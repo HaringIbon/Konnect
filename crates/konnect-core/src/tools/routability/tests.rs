@@ -661,6 +661,36 @@ fn fanout_pitch_uses_each_neighbours_own_track_width() {
 }
 
 #[test]
+fn stacked_pads_of_one_net_share_a_trace() {
+    // Live validation (Pass 25): the HRO TYPE-C-31-M-12 receptacle stacks A4
+    // and B9 (VBUS) at one position. With both on an airwire (airwires
+    // "mst" on the demo board) the north side read "0 mm apart, need
+    // 0.35 mm" and the board went `tight`.
+    let pad = |number: &str, net: &str, x: f64| PackagePad {
+        number: number.into(),
+        net: Some(net.into()),
+        local: (x, -4.0),
+        half: (0.3, 0.7),
+        demand: net != "GND",
+        round: false,
+        rule: Some((0.15, 0.2)),
+    };
+    let mut pads: Vec<PackagePad> = (0..12).map(|k| pad(&format!("S{k}"), "GND", -3.0 + k as f64 * 0.5)).collect();
+    pads.push(pad("A4", "VBUS", -2.45));
+    pads.push(pad("B9", "VBUS", -2.45));
+    pads.extend((0..8).map(|k| PackagePad { local: (-3.0 + k as f64 * 0.8, 4.0), ..pad(&format!("N{k}"), "GND", 0.0) }));
+    let far = vec![Vec::new(); pads.len()];
+    let usb = Package { reference: "J1".into(), pads: pads.clone(), rotation: 0.0 };
+    let report = escape::analyse_package(&usb, &far, 0.15, 0.2, (0.15, 0.2));
+    assert!(report.sides.iter().all(|s| s.fanout_pitch_ok), "{:?}", report.sides);
+    // Two different nets at the same spot still need two traces.
+    let mut other = pads;
+    other.iter_mut().find(|p| p.number == "B9").unwrap().net = Some("CC1".into());
+    let report = escape::analyse_package(&Package { reference: "J1".into(), pads: other, rotation: 0.0 }, &far, 0.15, 0.2, (0.15, 0.2));
+    assert!(report.sides.iter().any(|s| !s.fanout_pitch_ok), "{:?}", report.sides);
+}
+
+#[test]
 fn pads_too_close_even_for_fab_minimum_traces_make_the_board_tight() {
     // Two neighbouring south pads (0.5 mm apart) both wired out.
     let extra = format!("{}{}{}", qfn("U1", 10.0, 8.0, 4, "GNDX"), part("R1", 9.0, 16.0, "U1_S1", "Q1"), part("R2", 12.0, 16.0, "U1_S2", "Q2"));

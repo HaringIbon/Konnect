@@ -574,7 +574,10 @@ fn collect_pads(tree: &SexpNode) -> Vec<PadInfo> {
                 angle: pad_at.get_f64(3).unwrap_or(0.0),
                 size,
                 bbox,
-                smd: kind == "smd",
+                // A `connect` pad (KiCad's edge-connector / contact pad,
+                // e.g. Tag-Connect TC2030) has copper on its own layer and no
+                // drill: a single-layer pad like `smd`, not a through-hole.
+                smd: kind == "smd" || kind == "connect",
                 layer: if back { "B.Cu" } else { "F.Cu" },
                 footprint_center: (fx, fy),
                 footprint_rotation: rot,
@@ -2954,6 +2957,32 @@ mod low_inductance_tests {
         assert!(r.plan.pads.iter().all(|d| !d.reason.is_empty()), "{:#?}", r.plan.pads);
         // C2.1 is on a signal net: not a plane pad, no decision.
         assert!(r.plan.pads.iter().all(|d| d.pad != "C2.1"));
+    }
+
+    #[test]
+    fn a_connect_pad_is_single_layer_and_gets_its_own_via() {
+        // Live validation (Pass 25): the Tag-Connect TC2030 footprints on the
+        // module and Ethernet boards have `connect` pads on F.Cu only. They
+        // were read as through-hole ("reaches every layer, the plane
+        // included"), so a ripped GND/+3V3 contact got no via and the judge
+        // never saw it.
+        let tc = "(footprint \"TC2030\" (layer \"F.Cu\") (at 8 8) (property \"Reference\" \"J2\")
+              (pad \"\" np_thru_hole circle (at -2.54 0) (size 0.99 0.99) (drill 0.99) (layers \"*.Cu\" \"*.Mask\"))
+              (pad \"1\" connect circle (at -1.27 0.635) (size 0.79 0.79) (layers \"F.Cu\" \"F.Mask\") (net \"+3V3\"))
+              (pad \"5\" connect circle (at 1.27 -0.635) (size 0.79 0.79) (layers \"F.Cu\" \"F.Mask\") (net \"GND\")))";
+        let text = board(tc);
+        assert!(pad_of(&text, "J2.5").smd && pad_of(&text, "J2.1").smd);
+        let before = plane_verdicts(&konnect_sexp::parse_sexp(&text).unwrap(), &intent(Some(WIDE)));
+        assert!(before.iter().any(|v| v.pad == "J2.5"), "the judge sees the contact: {before:#?}");
+        let r = run(&text, &intent(Some(WIDE)));
+        for pad in ["J2.1", "J2.5"] {
+            assert_eq!(r.decision(pad).action, "via", "{:#?}", r.plan.pads);
+            assert_eq!(r.verdict(pad).status, "pass", "{:?}", r.verdict(pad));
+        }
+        assert_eq!(r.plan.through_hole_pads, 0);
+        // The routability pads read it as a one-layer end too.
+        let copper = copper_pads(&konnect_sexp::parse_sexp(&text).unwrap());
+        assert!(copper.iter().filter(|p| p.reference == "J2" && p.net.is_some()).all(|p| p.smd && p.layer == "F.Cu"));
     }
 
     #[test]

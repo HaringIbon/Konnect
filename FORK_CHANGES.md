@@ -1498,3 +1498,41 @@ Also: three MCP dispatch tests used fixed names in the shared temp dir and colli
 - **Known, not fixed:**
   - Exception pads that are on no plane net are emitted without `pad_uuid`/`at`, so they never match a planned pad. No effect today: such nets have no inner zone and are not fan-out nets.
   - `schematic_placement_tests::native_placement_preserves_unique_and_reused_paths_with_committed_readback` still fails intermittently in full runs and passes alone. This predates Pass 24.
+
+## Pass 25: Tier 2 live-validation fixes
+
+**What was run:** the Tier 2 tools against a running KiCad 10.0.8 pcbnew over IPC (headless Xvfb, release binary at 703bf6f, Freerouting 2.3.0), on copies of `stm32_demo`, `stm32_nrf_module` (also a copy with teardrops enabled on all 198 SMD pads) and `eth_board`. The undo history was read from pcbnew's Edit menu, and the board counts from its status bar.
+
+**Confirmed live (no change needed):**
+- `check_routability` reads the open board (`board_source: "ipc"`). An unsaved live move changes its airwires (demo D2 moved: 0 → 2 airwires), while the saved file still gives 0. After routing, the live and saved readings are identical (16 airwires, 11 demand), and they match pcbnew's "Unrouted" count.
+- `fanout_to_plane`:
+  - The applied `self_check`, read back from KiCad, equals the dry run on every pad of every board (demo 49, module 60, Ethernet 140). The one exception is cosmetic: on 4 Ethernet exposed pads with via grids, the "via" field names a different via of the grid.
+  - On save and re-read, `plane_connection` gives the same result for every pad, and planning again places 0 vias.
+  - The DRC gate ran before and after the fan-out and found 0 new errors.
+  - One undo entry ("Fan out to plane"); one Ctrl-Z removes the whole fan-out.
+  - A forced gate failure (a `.kicad_dru` rule that forbids GND vias) is rolled back byte for byte: the saved file's md5 is the same before and after. With teardrops enabled, this also holds.
+- `apply_specctra_ses accept:"per_net"`:
+  - The track, via and unconnected counts it reports match pcbnew's status bar.
+  - A clean import leaves 1 undo entry.
+  - With a rejected net (one forced with a width rule, and one natural case where Freerouting crossed a track on `/NRF_TX`), the call leaves exactly 3 entries. The second Ctrl-Z re-creates the rejected routes, as the warning says.
+  - Teardrops: tracks created over IPC do get teardrop zones (8 for 4 nets). A rejected net's teardrops leave with its routes, and the kept nets' teardrops survive the save. `rip_up_nets` removes a net's teardrops with its tracks.
+- `rip_up_nets` works live by nets, by footprint walk (locked fan-out copper is kept and the walk stops at plane vias) and by region with nets. Each call is one undo entry.
+
+**Fixed:**
+
+| # | Found live | Fix | Regression test (fails without the fix) |
+|---|---|---|---|
+| 1 | Tag-Connect TC2030 contacts (`connect` pads on F.Cu, no drill; on the module J2/J7 and the Ethernet board J3) were read as through-hole. `fanout_to_plane` reported them `through_hole` ("reaches every layer, the plane included"), so after a GND/+3V3 rip-up they kept no connection (4 of the module's 17 open plane airwires). The judge left them out of `plane_connection`, and routability counted them as all-layer ends. This is the "J2/J7 pad-5 gap" of Passes 17 and 22. | `collect_pads`: `smd` is `kind == "smd" \|\| kind == "connect"` (single-layer, no drill). Applies to the fan-out, the judge and `check_routability`. | `a_connect_pad_is_single_layer_and_gets_its_own_via` |
+| 2 | After the DRC gate rolls back a gated commit (`fanout_to_plane`, `route_path`), the undo history holds 2 entries ("Fan out to plane", "Undo Fan out to plane"). One Ctrl-Z in pcbnew re-created the refused fan-out (vias 52 → 95, all failing the rule), with no warning. `apply_specctra_ses` already warned about this. | `gate_rollback_error`: the rollback error, and the "does not serialise" error, name both entries and say that one Ctrl-Z re-creates the refused items. | `a_rolled_back_gate_warns_that_ctrl_z_re_creates_the_items` |
+| 3 | `check_routability` with `airwires: "mst"` on the routed demo gave a false `tight`: "J1 north side: neighbouring pads that both need a trace are 0 mm apart". These are the USB-C receptacle's stacked VBUS contacts, A4/B9 at one position. | The fan-out pitch check skips neighbours on the same net; one trace serves both. | `stacked_pads_of_one_net_share_a_trace` |
+
+**After the fixes** (debug build of this branch):
+- **Saved module board:** the judge now sees 64 plane pads (it saw 60): 5 fail and 2 unverified, where it reported 3 fails before. The fan-out plans vias for J2.1/J2.5/J7.1/J7.5, and the result is 2 fails, 62 pass.
+- **Live, on the module after a fan-out:** the dry run and the apply both place 4 vias (8 items), with 0 new DRC errors. Unconnected items go from 20 to 16, and the self-check matches.
+- **The demo board with `mst` airwires:** `fine`.
+- **Tests:** `konnect-core --lib` 2031 passed, 0 failed (was 2028).
+
+**Not fixed (noted):**
+- With `airwires: "mst"`, plane nets are not joined through zone fills: 59 plane airwires against KiCad's 5 on the demo. Plane airwires are not demand, so the verdict does not change. Signal demand was 13 against 11.
+- A gated rollback, or a per-net round, still leaves its entries in the undo history. KiCad's IPC has no way to drop a pushed commit.
+- `route_path` judges `pad_type == "smd"` from IPC and does not treat `connect` pads the same way.

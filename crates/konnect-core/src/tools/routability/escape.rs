@@ -387,11 +387,12 @@ fn analyse_perimeter(package: &Package, destinations: &[Vec<Pt>], w: f64, s: f64
             .collect();
         // Neighbouring pads that both need a trace: their centre distance
         // against the pitch the two traces need (half of each width plus the
-        // larger clearance). Reported as the smallest margin.
+        // larger clearance). Reported as the smallest margin. Two pads of
+        // one net (USB-C's stacked VBUS and GND contacts) share a trace.
         let rule = |i: usize| pads[i].rule.unwrap_or((w, s));
         let (demand_pitch, needed_pitch) = members
             .windows(2)
-            .filter(|m| pads[m[0]].demand && pads[m[1]].demand)
+            .filter(|m| pads[m[0]].demand && pads[m[1]].demand && (pads[m[0]].net.is_none() || pads[m[0]].net != pads[m[1]].net))
             .map(|m| {
                 let ((w1, s1), (w2, s2)) = (rule(m[0]), rule(m[1]));
                 (along(m[1]) - along(m[0]), (w1 + w2) / 2.0 + s1.max(s2))

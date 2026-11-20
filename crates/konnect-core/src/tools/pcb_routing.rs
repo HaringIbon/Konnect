@@ -3207,10 +3207,42 @@ pub(crate) fn gated_commit(
                 .with_context(|| format!("{error:#}; the compensating deletion also failed"))?;
             let restored = client.save_document_to_string_in(document.clone())?;
             if restored != before {
-                anyhow::bail!("{error:#}; the created items were deleted but the board does not serialise exactly as before");
+                anyhow::bail!(
+                    "{error:#}; the created items were deleted but the board does not serialise exactly as before.{}",
+                    gate_rollback_undo_warning(label)
+                );
             }
-            Err(error.context("rolled back: the board is exactly as before"))
+            Err(gate_rollback_error(error, label))
         }
+    }
+}
+
+/// A gated commit that was rolled back: the board is as before, but its undo
+/// history holds the commit and the compensating deletion (Pass 25, found
+/// live: one Ctrl-Z in pcbnew re-created a fan-out the DRC gate had refused).
+fn gate_rollback_error(error: anyhow::Error, label: &str) -> anyhow::Error {
+    error.context(format!("rolled back: the board is exactly as before.{}", gate_rollback_undo_warning(label)))
+}
+
+fn gate_rollback_undo_warning(label: &str) -> String {
+    format!(
+        " The undo history now holds 2 entries from this call ('{label}' and 'Undo {label}'): \
+         one Ctrl-Z re-creates the refused items, so do not undo past the state before this call"
+    )
+}
+
+#[cfg(test)]
+mod gate_rollback_tests {
+    use super::*;
+
+    #[test]
+    fn a_rolled_back_gate_warns_that_ctrl_z_re_creates_the_items() {
+        let error = gate_rollback_error(anyhow::anyhow!("the change adds DRC errors (27 items_not_allowed)"), "Fan out to plane");
+        let text = format!("{error:#}");
+        assert!(text.starts_with("rolled back: the board is exactly as before."), "{text}");
+        assert!(text.contains("'Fan out to plane' and 'Undo Fan out to plane'"), "{text}");
+        assert!(text.contains("one Ctrl-Z re-creates the refused items"), "{text}");
+        assert!(text.ends_with("the change adds DRC errors (27 items_not_allowed)"), "the cause is kept: {text}");
     }
 }
 
