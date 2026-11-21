@@ -2687,3 +2687,11 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`export_specctra_dsn`:** `kept_nets_already_joined` (kept plane nets left out of the job because their pour already joins them); excepted open pads in `plane_pads_unconnected` and `next_step`; `next_step` is the second key.
 - **`apply_specctra_ses`:** session wires shorter than 10 µm or with no width are dropped (`degenerate_wires_dropped` in the plan), so a net only they "routed" reads `no_routes`. `next_step` leads with the nets still open.
 - **`rip_up_nets`:** new `verbosity`; `items` is a count unless `"full"`; `next_step` comes first.
+- **Pass 27 review fixes:**
+  - `check_routability.previous_state` now declares its fields and is accepted (before, schema validation refused anything but `{}`). It is optional: the pre-check reads the board's route log `<board>.konnect-route-log.json` (new sidecar file, written by `check_routability`, `rip_up_nets` and `apply_specctra_ses`).
+  - `rip_up_state` gains `source` (`route_log`, `previous_state` or `none`), `proposed`, `rerouted` and `rerouted_before_this_round`. `ripped` now means nets actually ripped, not proposed. `stop_rip_up` needs an import since the last pre-check and an open set that is not a strict subset of the last one.
+  - `rip_up_nets` and `apply_specctra_ses` gain `route_log_note` (set only when the log could not be written). `apply_specctra_ses` `next_step` moves right after `success`.
+  - `plane_status`: new pad state `excepted_island` (excepted, with copper that reaches no fill or joined pad of its net), counted as open. `connect_excepted_pads` pads gain `state` and `isolated`.
+  - `fanout_to_plane` `site_advice` (`rip_up_one_net`) gains `net_sites`, `parts`, `reroute_blocked`, and `cost` when ripping would leave the net blocked; such advice may become `move_part` with an `alternative`. The two-net text reads "either … or …".
+  - `export_specctra_dsn`: new `nets_to_route`; with none, `next_step` leads with the actions. A kept plane net with a through-hole pad off its pour is no longer in `kept_nets_already_joined`.
+  - `server_stats.per_tool` keys are sorted by tool name.
