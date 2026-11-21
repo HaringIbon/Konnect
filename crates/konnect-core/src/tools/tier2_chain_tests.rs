@@ -105,7 +105,7 @@ fn ripped_board_fanout_precheck_and_export_agree_on_planes_open_pads_and_demand(
     assert_eq!(pad_set(action["pads"].as_array().unwrap()), open);
     assert_eq!(pre["verdict"], "tight", "{}", pre["recommendation"]);
     let advice = pre["recommendation"].as_str().unwrap();
-    assert!(advice.starts_with(&format!("First fan out the {} plane pad(s)", open.len())) && advice.contains("Routing itself is near no limit"), "{advice}");
+    assert!(advice.starts_with(&format!("First connect the {} plane pad(s)", open.len())) && advice.contains("Routing itself is near no limit"), "{advice}");
     let demand: BTreeSet<String> = pre["airwires"]["demand_net_names"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect();
     assert!(demand.is_disjoint(&planes), "plane nets are never demand: {demand:?}");
 
@@ -161,26 +161,52 @@ fn ripped_board_fanout_precheck_and_export_agree_on_planes_open_pads_and_demand(
 /// report). `PASS26_SCENARIO_DIR=<empty dir> cargo test -p konnect-core --lib
 /// scenario_b -- --ignored --nocapture` writes the fanned-out board (with
 /// its project, rules and intent), `precheck.json` (KiCad's DRC airwires,
-/// zones refilled), `export.json` and `default.dsn` (the grouped job of the
-/// Default class) into that directory; route the DSN with Freerouting.
+/// zones refilled), `fanout.json` (the tool's response), `export.json` and
+/// `default.dsn` (the grouped job of the Default class) into that directory;
+/// route the DSN with Freerouting. `PASS26_BOARD` / `PASS26_DSN` name another
+/// ripped board copy (its .kicad_pro, .kicad_dru and intent beside it) and
+/// KiCad's DSN of it instead of the fixture.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn scenario_b() {
     let Ok(dir) = std::env::var("PASS26_SCENARIO_DIR") else { return };
     let dir = std::path::PathBuf::from(dir);
-    let path = dir.join("stm32_demo_fanout.kicad_pcb");
-    std::fs::write(path.with_extension("kicad_pro"), PRO).unwrap();
-    std::fs::write(dir.join("stm32_demo_fanout.intent.json"), INTENT).unwrap();
-    std::fs::write(path.with_extension("kicad_dru"), DRU).unwrap();
+    let (board_text, dsn_text, stem, source) = match (std::env::var("PASS26_BOARD"), std::env::var("PASS26_DSN")) {
+        (Ok(b), Ok(d)) => {
+            let b = std::path::PathBuf::from(b);
+            (std::fs::read_to_string(&b).unwrap(), std::fs::read_to_string(d).unwrap(), "board_fanout".to_string(), Some(b))
+        }
+        _ => (BOARD.to_string(), DSN.to_string(), "stm32_demo_fanout".to_string(), None),
+    };
+    let path = dir.join(format!("{stem}.kicad_pcb"));
+    let side = |ext: &str, fallback: &str| match &source {
+        Some(b) => std::fs::read_to_string(b.with_extension(ext)).unwrap_or_default(),
+        None => fallback.to_string(),
+    };
+    std::fs::write(path.with_extension("kicad_pro"), side("kicad_pro", PRO)).unwrap();
+    std::fs::write(path.with_extension("kicad_dru"), side("kicad_dru", DRU)).unwrap();
+    let intent_text = match &source {
+        Some(b) => std::fs::read_to_string(b.with_file_name(format!("{}.intent.json", b.file_stem().unwrap().to_string_lossy()))).unwrap_or_else(|_| "{\"schema\": 1}".into()),
+        None => INTENT.to_string(),
+    };
+    std::fs::write(dir.join(format!("{stem}.intent.json")), intent_text).unwrap();
     let (intent, _) = crate::tools::design_intent::intent_for_board(&path).unwrap();
-    let ripped = konnect_sexp::parse_sexp(BOARD).unwrap();
+    let ripped = konnect_sexp::parse_sexp(&board_text).unwrap();
     let nets = PlaneNets::read(&ripped, &intent).fanout_nets();
-    std::fs::write(&path, BOARD).unwrap();
+    std::fs::write(&path, &board_text).unwrap();
     let classes = crate::tools::pcb_routing::netclass_fanout_options_for_tests(&path);
-    let (plan, _) = plan_with_judge(&ripped, &nets, &classes, false, &LowInductance::default(), &intent);
-    let fanned_text = board_with_plan(BOARD, &plan);
+    let settings = LowInductance::default();
+    let (plan, before) = plan_with_judge(&ripped, &nets, &classes, false, &settings, &intent);
+    let fanned_text = board_with_plan(&board_text, &plan);
     std::fs::write(&path, &fanned_text).unwrap();
     let fanned = konnect_sexp::parse_sexp(&fanned_text).unwrap();
+    let echo = |verbose| crate::tools::pcb_routing::FanoutRequestEcho {
+        dry_run: true, drc_gate: true, lock: true, legacy: false, board_source: "saved_file", settings: &settings, intent: &intent, intent_file: None, verbose,
+    };
+    let response = crate::tools::pcb_routing::fanout_response((plan.clone(), before.clone(), 0, None, Some(fanned_text.clone())), &echo(false));
+    let full = crate::tools::pcb_routing::fanout_response((plan.clone(), before, 0, None, Some(fanned_text.clone())), &echo(true));
+    std::fs::write(dir.join("fanout.json"), serde_json::to_string_pretty(&response).unwrap()).unwrap();
+    std::fs::write(dir.join("fanout_full.json"), serde_json::to_string_pretty(&full).unwrap()).unwrap();
     let rules = NetRules::for_board(&path).unwrap();
     let model = BoardModel::read_with_intent(&fanned, &intent);
     let (report, _) = crate::tools::pcb_routing::drc_with_project_rules("kicad-cli", &path, &fanned_text, true).await.unwrap();
@@ -189,7 +215,7 @@ async fn scenario_b() {
     let pre = analyse(&model, &rules, &airwires, None, &options).unwrap();
     std::fs::write(dir.join("precheck.json"), serde_json::to_string_pretty(&pre).unwrap()).unwrap();
     let group = crate::specctra::native::RoutingGroup { nets: BTreeSet::new(), classes: set(["Default"]) };
-    let export = crate::specctra::native::lower_grouped(&path, &fanned_text, DSN, Some(&group)).unwrap();
+    let export = crate::specctra::native::lower_grouped(&path, &fanned_text, &dsn_text, Some(&group)).unwrap();
     std::fs::write(dir.join("default.dsn"), &export.bundle.dsn).unwrap();
     let summary = serde_json::json!({
         "left_to_planes": export.left_to_planes,
@@ -200,16 +226,33 @@ async fn scenario_b() {
         "widened_classes": export.widened_classes,
     });
     std::fs::write(dir.join("export.json"), serde_json::to_string_pretty(&summary).unwrap()).unwrap();
+    let no_site = plan.pads.iter().filter(|d| d.action == "no_site").count();
     println!(
-        "pre-check: {} | demand {} airwires on {} nets | plane airwires {} | open plane pads {}\n{}\nexport: left_to_planes {:?}, job nets {}, open pads {:?}",
+        "fan-out: {} vias, {no_site} no_site, unconnected_pads {}, needs_action {}, response {} B (full {} B)\nnext_step: {}",
+        plan.fanouts.iter().filter(|f| f.via).count(),
+        response["unconnected_pads"],
+        response["needs_action"],
+        serde_json::to_string(&response).unwrap().len(),
+        serde_json::to_string(&full).unwrap().len(),
+        response["next_step"].as_str().unwrap_or("").chars().take(400).collect::<String>(),
+    );
+    println!(
+        "pre-check: {} | demand {} airwires on {} nets | plane airwires {} | open plane pads {} | plane nets {:?} in job {:?}\n{}",
         pre["verdict"],
         pre["airwires"]["demand"],
         pre["airwires"]["demand_nets"],
         pre["airwires"]["plane_net_airwires"],
         pre["planes"]["unconnected_pads"],
-        pre["recommendation"],
+        pre["airwires"]["plane_nets"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()),
+        pre["airwires"]["plane_nets_in_job"],
+        pre["recommendation"].as_str().unwrap_or("").chars().take(300).collect::<String>()
+    );
+    println!(
+        "export: left_to_planes {:?}, kept {:?}/{:?}, job nets {}, open pads {}",
         export.left_to_planes,
+        export.kept_for_mixed_planes,
+        export.kept_for_partial_planes,
         export.group.as_ref().map_or(0, |g| g.nets.len()),
-        export.plane_pads_unconnected.iter().map(|p| p.pad.clone()).collect::<Vec<_>>()
+        export.plane_pads_unconnected.len()
     );
 }

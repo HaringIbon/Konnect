@@ -21,8 +21,8 @@
 //!   routed on a single metal layer. The exception to this is the outermost
 //!   row, which allows two routes per layer." So with C routes per channel a
 //!   first layer escapes C + 1 rows and each further layer C rows:
-//!   `layers = 1 + ⌈max(0, R − (C + 1))/C⌉` — an estimate (UG1099 calls
-//!   Eq. 2-1 a "rough estimate", and one deep demand pad decides `R`), which
+//!   `layers = 1 + ⌈max(0, R − (C + 1))/C⌉` — an estimate (UG1099 gives
+//!   Eq. 2-1 as "a quick way to estimate", and one deep demand pad decides `R`), which
 //!   suits Freerouting (it does not optimise escape order). Since Pass 26
 //!   (Tier 2 review H4) it can only make a board `tight`.
 //!

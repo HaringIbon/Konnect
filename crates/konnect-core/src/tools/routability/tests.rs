@@ -541,14 +541,13 @@ fn plane_nets_are_not_demand() {
     assert_eq!(out["planes"]["unconnected_pads"], 2, "{}", out["planes"]);
     assert!(reasons(&out).contains(&("planes".to_string(), "tight".to_string())), "{:?}", reasons(&out));
     assert_eq!(out["needs_action"][0]["action"], "fan_out_plane_pads");
-    assert!(out["recommendation"].as_str().unwrap().starts_with("First fan out the 2 plane pad(s)"), "{}", out["recommendation"]);
-    // An unfilled zone keeps the net in the export's job (refill first), so
-    // its airwires are demand, with the reason.
+    assert!(out["recommendation"].as_str().unwrap().starts_with("First connect the 2 plane pad(s)"), "{}", out["recommendation"]);
+    // An unfilled zone: still left to its plane (the export drops it too),
+    // with a note to refill.
     let unfilled = model(20.0, 20.0, &format!("{parts}(zone (net \"GND\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20))))"));
     let out = analyse(&unfilled, &rules(), &mst_airwires(&unfilled), None, &options()).unwrap();
-    assert_eq!(out["airwires"]["plane_net_airwires"], 0);
-    assert_eq!(out["airwires"]["demand"], 2);
-    assert!(out["airwires"]["plane_nets_in_job"]["GND"].as_str().unwrap().contains("no fill"), "{}", out["airwires"]);
+    assert_eq!(out["airwires"]["plane_net_airwires"], 1);
+    assert!(out["planes"]["nets"][0]["fill_note"].as_str().unwrap().contains("no fill"), "{}", out["planes"]);
 }
 
 #[test]

@@ -282,7 +282,7 @@ pub fn tools() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "board":       { "type": "string" },
-                    "nets":        { "type": "array", "items": { "type": "string" }, "description": "Plane nets; defaults to the plane nets with an inner plane layer, by the rule check_routability and export_specctra_dsn share (plane_status: a power-typed inner layer, a pour over a quarter of the board, or the intent)" },
+                    "nets":        { "type": "array", "items": { "type": "string" }, "description": "Plane nets; defaults to the plane nets with an inner plane layer, by the rule check_routability and export_specctra_dsn share (plane_status: a pour over a quarter of the board, or the intent)" },
                     "mode":        { "type": "string", "enum": ["low_inductance", "legacy"], "default": "low_inductance" },
                     "share_with_ic": { "type": "string", "enum": ["auto", "never"], "default": "auto", "description": "auto: a capacitor pad shares an adjacent IC pin's via when they are on the same side and the planes are > 0.5 mm apart (learnemc widely-spaced); never: own via always" },
                     "via_in_pad":  { "type": "string", "enum": ["never", "filled_capped"], "default": "never", "description": "filled_capped declares filled and capped vias: small pads take the via in the pad, both pads of a two-pad part alike" },
@@ -994,7 +994,7 @@ async fn handle_fanout_to_plane(
             // (`plane_status`, Pass 26 review H1).
             let nets = nets_for_plan.clone().unwrap_or_else(|| crate::tools::plane_status::PlaneNets::read(tree, &intent).fanout_nets());
             if nets.is_empty() {
-                anyhow::bail!("no plane nets: no net has an inner-layer pour that is a plane (a power-typed layer, or a pour over a quarter of the board; a 2-layer board without a plane: the plane rule does not apply, declare a no_plane exception in the intent); pass `nets` to name them");
+                anyhow::bail!("no plane nets: no net has an inner-layer pour that is a plane (a pour over a quarter of the board, or the intent's plane_layers / role plane; a 2-layer board without a plane: the plane rule does not apply, declare a no_plane exception in the intent); pass `nets` to name them");
             }
             let (mut plan, before) = plan_with_judge(tree, &nets, &options_for, legacy, &settings, &intent);
             exclude_from_plan(&mut plan, &exclude_pads);
@@ -1171,6 +1171,17 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             action_pads.push(json!({ "pad": d.pad, "pad_uuid": d.pad_uuid, "at": d.at, "net": d.net, "decision": d.action, "decision_reason": d.reason }));
         }
     }
+    // Through-hole pads the plane's fill does not reach (no fan-out drops a
+    // via for them): open too, from the same plane_status.
+    if let Some(st) = &after_status {
+        for p in st.pads.iter().filter(|p| p.connection == "off_plane_fill" && nets.contains(&p.net)) {
+            action_pads.push(json!({
+                "pad": p.pad, "pad_uuid": p.pad_uuid, "at": p.at, "net": p.net,
+                "state": p.state, "status": p.judge, "connection": p.connection, "detail": p.detail,
+                "decision": "through_hole", "decision_reason": "a through-hole pad: no via is planned for it, and the plane's fill does not reach it",
+            }));
+        }
+    }
     let unconnected: Vec<&serde_json::Value> = action_pads.iter().filter(|p| p["state"] == "unconnected").collect();
     let left_nets: Vec<String> = after_status.as_ref().map(|st| st.nets.left_to_planes()).unwrap_or_default();
     let open_left: BTreeSet<String> = unconnected.iter().filter_map(|p| p["net"].as_str()).filter(|n| left_nets.iter().any(|l| l == n)).map(str::to_string).collect();
@@ -1189,7 +1200,11 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             .iter()
             .take(8)
             .map(|p| {
-                let why = p["decision_reason"].as_str().map(|r| r.split("; refused sites: ").nth(1).map(|b| format!(": blocked by {}", b.chars().take(120).collect::<String>())).unwrap_or_default()).unwrap_or_default();
+                let why = if p["connection"] == "off_plane_fill" {
+                    ": a through-hole pad the plane's fill does not reach (join it with a track to a plane via)".to_string()
+                } else {
+                    p["decision_reason"].as_str().map(|r| r.split("; refused sites: ").nth(1).map(|b| format!(": blocked by {}", b.chars().take(120).collect::<String>())).unwrap_or_default()).unwrap_or_default()
+                };
                 format!("{} ({}){why}", p["pad"].as_str().unwrap_or(""), p["net"].as_str().unwrap_or(""))
             })
             .collect();

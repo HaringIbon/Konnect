@@ -68,7 +68,7 @@ pub(crate) struct Threshold {
 
 pub(crate) const THRESHOLDS: &[Threshold] = &[
     Threshold { id: "escape.layers", rule: "a true lower bound on the escape's signal layers, at the fab minimum, exceeds the board's: the interior signals cannot all cross the pad ring (Wang's C per gap, corner gaps included, on the pads' layer; every other layer taken as free)", level: "doomed", value: 0.0, kind: "sourced", source: "a geometric necessary condition; per-gap capacity from wang-iccad06-escape-layer-minimization" },
-    Threshold { id: "escape.row_rule", rule: "the escape estimate (UG1099's outermost-row rule for grids, channel assignment for perimeter parts) needs more signal layers than the board has, at the fab minimum", level: "tight", value: 0.0, kind: "judgement", source: "xilinx-ug1099-bga-design-rules (Eq. 2-1 is a 'rough estimate'; the row rule assumes every ring needs its own channels, so one deep pad decides it); Tier 2 review H4: not a proof" },
+    Threshold { id: "escape.row_rule", rule: "the escape estimate (UG1099's outermost-row rule for grids, channel assignment for perimeter parts) needs more signal layers than the board has, at the fab minimum", level: "tight", value: 0.0, kind: "judgement", source: "xilinx-ug1099-bga-design-rules (Eq. 2-1 is 'a quick way to estimate the number of routing layers'; the row rule assumes every ring needs its own channels, so one deep pad decides it); Tier 2 review H4: not a proof" },
     Threshold { id: "cut.lower_bound", rule: "nets that must cross a full-board cut need more lanes than it has even with fab-minimum traces", level: "doomed", value: 1.0, kind: "sourced", source: "a geometric necessary condition (every route between the two sides crosses the line, so the line's free lanes at the fab minimum bound the crossings); the section-crossing approach is named in holden-tt42-density-equations" },
     Threshold { id: "cut.neck_down", rule: "nets that must cross a full-board cut fit its lanes only with traces necked to the fab minimum", level: "tight", value: 1.0, kind: "judgement", source: "Konnect judgement (Tier 2 review M1): the class width is a choice, the fab minimum is the limit" },
     Threshold { id: "density.beyond_calibration", rule: "U = Wd / Wc above 1: denser than the densest board routed so far (E is a one-board fit, so this is not a proof)", level: "tight", value: 1.0, kind: "judgement", source: "Konnect judgement; the Wd > Wc condition is holden-tt26-density-equation's, E is calibrated (FORK_CHANGES Pass 23)" },
@@ -1501,12 +1501,22 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let worst_nets = worst_nets(&demand, &crossing_list, worst_cuts.first().copied(), &congestion);
     // What the AI must act on, first: decision-ready, each with the tool.
     let mut needs_action: Vec<Value> = Vec::new();
-    if !open_plane_pads.is_empty() {
+    let (tht_open, smd_open): (Vec<&&crate::tools::plane_status::PlanePad>, Vec<&&crate::tools::plane_status::PlanePad>) =
+        open_plane_pads.iter().partition(|p| p.connection == "off_plane_fill");
+    if !smd_open.is_empty() {
         needs_action.push(json!({
             "action": "fan_out_plane_pads",
             "tool": "fanout_to_plane",
-            "pads": open_plane_pads.iter().map(|p| json!({"pad": p.pad, "net": p.net, "at": p.at})).collect::<Vec<_>>(),
+            "pads": smd_open.iter().map(|p| json!({"pad": p.pad, "net": p.net, "at": p.at})).collect::<Vec<_>>(),
             "why": "these nets are left to their planes (export_specctra_dsn drops them from the routing job), so a pad with no way down stays open after routing; a no_site result names what blocks the via",
+        }));
+    }
+    if !tht_open.is_empty() {
+        needs_action.push(json!({
+            "action": "join_through_hole_pads_to_plane",
+            "tool": "route_path",
+            "pads": tht_open.iter().map(|p| json!({"pad": p.pad, "net": p.net, "at": p.at})).collect::<Vec<_>>(),
+            "why": "through-hole pads the plane's fill does not reach (fanout_to_plane drops no via for them): join each with a short track to a plane via, or let the pour reach it",
         }));
     }
     if !rip_up_candidates.is_empty() {
@@ -1523,7 +1533,11 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let actions_first = |rest: String| -> String {
         let mut first = Vec::new();
         if !open_plane_pads.is_empty() {
-            first.push(format!("First fan out the {} plane pad(s) with no way down (needs_action[fan_out_plane_pads]); no autoroute connects them.", open_plane_pads.len()));
+            first.push(format!(
+                "First connect the {} plane pad(s) with no way down (needs_action: fan_out_plane_pads{}); no autoroute connects them.",
+                open_plane_pads.len(),
+                if tht_open.is_empty() { "" } else { ", join_through_hole_pads_to_plane" }
+            ));
         }
         if !rip_up_candidates.is_empty() {
             first.push(format!(

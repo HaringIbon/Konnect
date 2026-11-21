@@ -11,12 +11,11 @@
 //! whole of GND and +3V3 to Freerouting. Every one of them now reads
 //! [`PlaneNets`] and, where pads matter, [`PlaneStatus`].
 //!
-//! **Plane layers of a net** (one rule; the judge's Pass 18 coverage rule
-//! plus the layer type the export and the pre-check use):
+//! **Plane layers of a net** (one rule, the judge's Pass 18 coverage rule):
 //! - the intent's `plane_layers` for the net, when it names any;
 //! - else every layer where the net's zone copper (fill, else outline)
-//!   covers [`PLANE_MIN_COVERAGE`] of the board's outline box, and every
-//!   inner layer typed `power` that holds a zone of the net;
+//!   covers [`PLANE_MIN_COVERAGE`] of the board's outline box (a regulator's
+//!   local island is not a plane, whatever the layer's type);
 //! - else, for an intent role `plane` net, every layer it has a zone on.
 //!
 //! A net is a **plane net** when it has a plane layer that is an inner layer,
@@ -25,15 +24,17 @@
 //! **What the export does with it** ([`Disposition`]): a plane net with a
 //! plane layer that is inner and not `mixed` (a *solid* plane: the DSN types
 //! it `power`, Freerouting never routes there,
-//! `freerouting-2-3-0-structure-java`) leaves the routing job whenever its
-//! fill joins every via and through-hole pad of the net
-//! (`left_to_plane`). Its pads that do not reach the plane yet are reported,
-//! never routed as traces: a routed daisy chain would break the own-via rule
-//! (UG483 p.30 one land to one via, `xilinx-ug483-7series-pcb`; LearnEMC
-//! "never use traces", `learnemc-decoupling-widely-spaced-planes`). A plane
-//! net whose inner pours are all on `mixed` layers, whose solid fill misses
-//! a via, or that has no inner plane at all stays in the job, and its
-//! airwires are routing demand.
+//! `freerouting-2-3-0-structure-java`) always leaves the routing job
+//! (`left_to_plane`). What its plane does not reach is reported, never routed
+//! as traces: SMD pads with no way down (the judge), and vias or
+//! through-hole pads the fill does not reach directly or through the net's
+//! own tracks (`off_plane`), each an action item. A routed daisy chain would
+//! break the own-via rule (UG483 p.30 one land to one via,
+//! `xilinx-ug483-7series-pcb`; LearnEMC "never use traces",
+//! `learnemc-decoupling-widely-spaced-planes`). Before Pass 26 one shield
+//! pin off the fill (eth_board J2.SH) put the whole of GND back in the job.
+//! A plane net whose inner pours are all on `mixed` layers, or that has no
+//! inner plane at all, stays in the job, and its airwires are routing demand.
 
 use crate::tools::design_intent::{DesignIntent, PlaneVerdict};
 use konnect_sexp::SexpNode;
@@ -44,23 +45,20 @@ use std::collections::{BTreeMap, BTreeSet};
 /// A zone layer is a plane of its net when its copper covers at least this
 /// share of the board's outline box (Konnect judgement, Pass 18: a
 /// regulator's local pour is not a plane), unless the intent names the
-/// net's plane layers or the layer is typed `power`.
+/// net's plane layers.
 pub(crate) const PLANE_MIN_COVERAGE: f64 = 0.25;
 
 /// What the routing export does with a plane net.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Disposition {
-    /// Out of the routing job: its solid plane joins every via and
-    /// through-hole pad, so the refilled plane connects it. Pads without a
-    /// way down stay unconnected and are reported.
+    /// Out of the routing job: the refilled solid plane connects every pad
+    /// with a way down. Pads without one, and drops the fill misses, stay
+    /// unconnected and are reported.
     LeftToPlane,
     /// In the job: every inner pour of the net is on a `mixed` layer, which
     /// the router crosses, so its own traces must connect its pads.
     KeptForMixedPlane,
-    /// In the job: its solid-plane fill does not join every via and
-    /// through-hole pad (a partial pour, or no fill in the file).
-    KeptForPartialPlane,
     /// In the job: no inner plane layer (an intent `plane` net poured only on
     /// an outer layer).
     KeptNoInnerPlane,
@@ -78,6 +76,25 @@ pub(crate) struct PlaneNet {
     pub why: String,
     pub disposition: Disposition,
     pub disposition_reason: String,
+    /// Vias and through-hole pads of the net that its solid plane's fill
+    /// does not reach, directly or through the net's own tracks.
+    pub off_plane: Vec<OffPlaneDrop>,
+    /// Why the fill could not be checked, or is split (no fill in the file;
+    /// pieces no drop joins).
+    pub fill_note: Option<String>,
+}
+
+/// A via or through-hole pad of a plane net that its plane does not reach.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct OffPlaneDrop {
+    /// `via` or `through_hole_pad`.
+    pub kind: &'static str,
+    /// `REF.PAD` for a pad.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pad: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pad_uuid: Option<String>,
+    pub at: [f64; 2],
 }
 
 /// The board's plane nets.
@@ -101,7 +118,7 @@ pub(crate) fn plane_layers_by_net(
     zones: &BTreeMap<String, crate::tools::design_intent::ZoneLayers>,
     intent: &DesignIntent,
     board_area: Option<f64>,
-    layer_kinds: &BTreeMap<String, String>,
+    _layer_kinds: &BTreeMap<String, String>,
 ) -> BTreeMap<String, (Vec<String>, String)> {
     let mut out = BTreeMap::new();
     for (net, z) in zones {
@@ -117,11 +134,6 @@ pub(crate) fn plane_layers_by_net(
             let covering: Vec<String> = zone_layers
                 .iter()
                 .filter(|l| {
-                    let kind = layer_kinds.get(l.as_str()).map(String::as_str);
-                    if is_inner(l) && kind == Some("power") {
-                        reasons.push(format!("zone on {l}, a power-typed layer"));
-                        return true;
-                    }
                     let covers = board_area.is_none_or(|a| z.copper(l).iter().map(|p| crate::tools::design_intent::polygon_area(p)).sum::<f64>() >= PLANE_MIN_COVERAGE * a);
                     if covers {
                         reasons.push(match board_area {
@@ -160,14 +172,22 @@ impl PlaneNets {
         for (net, (layers, why)) in plane_layers_by_net(&zones, intent, area, &layer_kinds) {
             let mixed = |l: &str| layer_kinds.get(l).is_some_and(|k| k == "mixed");
             let solid: Vec<String> = layers.iter().filter(|l| is_inner(l) && !mixed(l)).cloned().collect();
+            let (mut off_plane, mut fill_note) = (Vec::new(), None);
             let (disposition, disposition_reason) = if !solid.is_empty() {
-                match fill_joins_every_drop(tree, &net, &solid) {
-                    Ok(()) => (
-                        Disposition::LeftToPlane,
-                        format!("solid plane on {}: left out of the routing job; the refilled plane connects every pad that has a way down", solid.join(", ")),
-                    ),
-                    Err(why) => (Disposition::KeptForPartialPlane, format!("kept in the routing job: {why}")),
+                let reach = plane_reach(tree, &net, &solid);
+                let mut reason = format!("solid plane on {}: left out of the routing job; the refilled plane connects every pad that has a way down", solid.join(", "));
+                if !reach.off.is_empty() {
+                    reason.push_str(&format!(
+                        "; its fill does not reach {} via(s)/through-hole pad(s) ({}): connect them to the plane",
+                        reach.off.len(),
+                        reach.off.iter().take(4).map(|d| d.pad.clone().unwrap_or_else(|| format!("via at ({:.3}, {:.3})", d.at[0], d.at[1]))).collect::<Vec<_>>().join(", ")
+                    ));
                 }
+                if let Some(note) = &reach.note {
+                    reason.push_str(&format!("; {note}"));
+                }
+                (off_plane, fill_note) = (reach.off, reach.note);
+                (Disposition::LeftToPlane, reason)
             } else if layers.iter().any(|l| is_inner(l) && mixed(l)) {
                 (
                     Disposition::KeptForMixedPlane,
@@ -177,7 +197,7 @@ impl PlaneNets {
                 (Disposition::KeptNoInnerPlane, "kept in the routing job: it has no inner plane layer".to_string())
             };
             solid_all.extend(solid.iter().cloned());
-            nets.insert(net.clone(), PlaneNet { net, layers, solid_layers: solid, why, disposition, disposition_reason });
+            nets.insert(net.clone(), PlaneNet { net, layers, solid_layers: solid, why, disposition, disposition_reason, off_plane, fill_note });
         }
         Self { nets, solid_layers: solid_all, layer_kinds }
     }
@@ -220,6 +240,8 @@ impl PlaneNets {
             "why": n.why,
             "disposition": n.disposition,
             "disposition_reason": n.disposition_reason,
+            "off_plane": n.off_plane,
+            "fill_note": n.fill_note,
         })).collect::<Vec<_>>())
     }
 }
@@ -235,9 +257,36 @@ impl PlaneNets {
 /// fill in the file keeps the net in the job (refill, then export). Pieces
 /// are joined when they touch on one layer, or when one drop (a via within
 /// its layer span, a through-hole pad on every layer) reaches both; every
-/// drop must then reach the same joined piece. (Moved from
+/// drop must then reach the same joined piece, directly or through the net's
+/// own tracks and SMD pads (Pass 26: a shield pin tracked to a plane via is
+/// joined; the eth_board's J2 shield kept GND in the job). (Moved from
 /// `specctra::native`, Pass 17.)
 pub(crate) fn fill_joins_every_drop(board: &SexpNode, net: &str, solid: &[String]) -> Result<(), String> {
+    let reach = plane_reach(board, net, solid);
+    match (reach.note, reach.off.is_empty()) {
+        (None, true) => Ok(()),
+        (Some(note), _) => Err(note),
+        (None, false) => Err(format!(
+            "its fill on {} does not reach {} of its drops, directly or through the net's tracks ({}{}): a partial pour, so the plane alone would leave them unjoined",
+            solid.join(", "),
+            reach.off.len(),
+            reach.off.iter().take(4).map(|d| d.pad.as_ref().map(|p| format!("through-hole pad {p}")).unwrap_or_else(|| format!("via at ({:.3}, {:.3})", d.at[0], d.at[1]))).collect::<Vec<_>>().join(", "),
+            if reach.off.len() > 4 { ", …" } else { "" }
+        )),
+    }
+}
+
+/// What a plane net's solid fill reaches.
+pub(crate) struct Reach {
+    /// Drops it does not reach, directly or through the net's tracks.
+    pub off: Vec<OffPlaneDrop>,
+    /// No fill to check, or a fill in pieces no drop joins.
+    pub note: Option<String>,
+}
+
+/// The drops (vias, through-hole pads) the solid fill of `net` does not
+/// reach; see [`fill_joins_every_drop`].
+pub(crate) fn plane_reach(board: &SexpNode, net: &str, solid: &[String]) -> Reach {
     use crate::tools::fanout::polygon_distance;
     let solid_layer = |layer: &str| solid.iter().any(|s| s == layer);
     // Stack order by name: F.Cu, In1.Cu … InN.Cu, B.Cu.
@@ -284,10 +333,10 @@ pub(crate) fn fill_joins_every_drop(board: &SexpNode, net: &str, solid: &[String
         }
     }
     if !unfilled.is_empty() {
-        return Err(format!("its zone on {} has no fill in the file: refill zones, then export again", unfilled.join(", ")));
+        return Reach { off: Vec::new(), note: Some(format!("its zone on {} has no fill in the file: refill zones, then check again", unfilled.join(", "))) };
     }
     if fills.is_empty() {
-        return Err("it has no filled copper on its solid plane layers".to_string());
+        return Reach { off: Vec::new(), note: Some("it has no filled copper on its solid plane layers".to_string()) };
     }
     let mut parent: Vec<usize> = (0..fills.len()).collect();
     fn root(parent: &mut [usize], mut i: usize) -> usize {
@@ -308,47 +357,96 @@ pub(crate) fn fill_joins_every_drop(board: &SexpNode, net: &str, solid: &[String
             }
         }
     }
-    let mut drops: Vec<(String, Vec<usize>)> = Vec::new();
+    // Drops (vias, through-hole pads) and the net's own tracks and SMD pads:
+    // a drop off the fill still joins the plane when the net's copper
+    // carries it to a drop on the fill (a shield pin tracked to a via).
+    struct Drop {
+        what: Option<OffPlaneDrop>,
+        fills: Vec<usize>,
+        at: Vec<(f64, f64)>,
+        reach: f64,
+        layers: Option<Vec<String>>,
+    }
+    let mut drops: Vec<Drop> = Vec::new();
     for via in konnect_sexp::board::vias(board).items.iter().filter(|v| v.net.as_deref() == Some(net)) {
         let span: Vec<u32> = via.layers.iter().filter_map(|l| order(l)).collect();
         let (lo, hi) = (span.iter().min().copied().unwrap_or(1), span.iter().max().copied().unwrap_or(0));
         let p = (via.x, via.y);
-        drops.push((
-            format!("via at ({:.3}, {:.3})", via.x, via.y),
-            fills
+        drops.push(Drop {
+            what: Some(OffPlaneDrop { kind: "via", pad: None, pad_uuid: None, at: [via.x, via.y] }),
+            fills: fills
                 .iter()
                 .enumerate()
                 .filter(|(_, (layer, f))| order(layer).is_some_and(|i| i >= lo && i <= hi) && polygon_distance(&[p, p, p], f) <= via.size / 2.0 + 1e-6)
                 .map(|(k, _)| k)
                 .collect(),
-        ));
+            at: vec![p, p, p],
+            reach: via.size / 2.0,
+            layers: None,
+        });
     }
-    for pad in crate::tools::fanout::copper_pads(board).iter().filter(|pad| !pad.smd && pad.net.as_deref() == Some(net)) {
-        drops.push((
-            format!("through-hole pad {}.{}", pad.reference, pad.number),
-            fills.iter().enumerate().filter(|(_, (_, f))| polygon_distance(&pad.outline, f) <= 0.01).map(|(k, _)| k).collect(),
-        ));
+    let pads = crate::tools::fanout::copper_pads(board);
+    for pad in pads.iter().filter(|pad| !pad.smd && pad.net.as_deref() == Some(net)) {
+        drops.push(Drop {
+            what: Some(OffPlaneDrop {
+                kind: "through_hole_pad",
+                pad: Some(format!("{}.{}", pad.reference, pad.number)),
+                pad_uuid: pad.uuid.clone(),
+                at: [(pad.center.0 * 1000.0).round() / 1000.0, (pad.center.1 * 1000.0).round() / 1000.0],
+            }),
+            fills: fills.iter().enumerate().filter(|(_, (_, f))| polygon_distance(&pad.outline, f) <= 0.01).map(|(k, _)| k).collect(),
+            at: pad.outline.clone(),
+            reach: 0.0,
+            layers: None,
+        });
     }
-    let off: Vec<&String> = drops.iter().filter(|(_, t)| t.is_empty()).map(|(what, _)| what).collect();
-    if !off.is_empty() {
-        return Err(format!(
-            "its fill on {} does not reach {} of its drops ({}{}): a partial pour, so the plane alone would leave them unjoined",
-            solid.join(", "),
-            off.len(),
-            off.iter().take(4).map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
-            if off.len() > 4 { ", …" } else { "" }
-        ));
+    let n_drops = drops.len();
+    // Connectors: the net's SMD pads (on their layer) and tracks.
+    for pad in pads.iter().filter(|pad| pad.smd && pad.net.as_deref() == Some(net)) {
+        drops.push(Drop { what: None, fills: Vec::new(), at: pad.outline.clone(), reach: 0.0, layers: Some(vec![pad.layer.to_string()]) });
     }
-    for (_, touched) in &drops {
-        for pair in touched.windows(2) {
-            join(&mut parent, pair[0], pair[1]);
+    let tracks: Vec<konnect_sexp::board::Track> = konnect_sexp::board::tracks(board).items.into_iter().filter(|t| t.net.as_deref() == Some(net)).collect();
+    let base = fills.len();
+    let node_count = base + drops.len() + tracks.len();
+    parent.resize(node_count, 0);
+    for (i, p) in parent.iter_mut().enumerate().skip(base) {
+        *p = i;
+    }
+    for (d, drop) in drops.iter().enumerate() {
+        for &f in &drop.fills {
+            join(&mut parent, base + d, f);
         }
     }
-    let roots: BTreeSet<usize> = drops.iter().map(|(_, touched)| root(&mut parent, touched[0])).collect();
-    if roots.len() > 1 {
-        return Err(format!("its fill on {} is in {} pieces that no drop joins: a partial pour", solid.join(", "), roots.len()));
+    let track_node = |t: usize| base + drops.len() + t;
+    for (t, track) in tracks.iter().enumerate() {
+        let ends = [(track.x1, track.y1), (track.x2, track.y2)];
+        let half = track.width / 2.0;
+        for (d, drop) in drops.iter().enumerate() {
+            if drop.layers.as_ref().is_some_and(|ls| !ls.contains(&track.layer)) {
+                continue;
+            }
+            if ends.iter().any(|&e| polygon_distance(&[e, e, e], &drop.at) <= drop.reach + half + 1e-3) {
+                join(&mut parent, track_node(t), base + d);
+            }
+        }
+        for (u, other) in tracks.iter().enumerate().skip(t + 1) {
+            if other.layer != track.layer {
+                continue;
+            }
+            let reach = half + other.width / 2.0 + 1e-3;
+            let other_ends = [(other.x1, other.y1), (other.x2, other.y2)];
+            let touches = ends.iter().any(|&e| other_ends.iter().any(|&o| (e.0 - o.0).hypot(e.1 - o.1) <= reach));
+            if touches {
+                join(&mut parent, track_node(t), track_node(u));
+            }
+        }
     }
-    Ok(())
+    let fill_roots: BTreeSet<usize> = (0..base).map(|k| root(&mut parent, k)).collect();
+    let off: Vec<OffPlaneDrop> = (0..n_drops).filter(|&d| !fill_roots.contains(&root(&mut parent, base + d))).filter_map(|d| drops[d].what.clone()).collect();
+    let on: Vec<usize> = (0..n_drops).filter(|&d| fill_roots.contains(&root(&mut parent, base + d))).collect();
+    let roots: BTreeSet<usize> = on.iter().map(|&d| root(&mut parent, base + d)).collect();
+    let note = (roots.len() > 1).then(|| format!("its fill on {} is in {} pieces that no drop or track joins: the plane alone leaves them apart", solid.join(", "), roots.len()));
+    Reach { off, note }
 }
 
 // ─── Per pad ────────────────────────────────────────────────────────────────
@@ -409,7 +507,27 @@ impl PlaneStatus {
     }
 
     pub(crate) fn from_verdicts(nets: PlaneNets, verdicts: &[PlaneVerdict]) -> Self {
-        let pads = verdicts.iter().filter(|v| nets.is_plane(&v.net)).map(PlanePad::from_verdict).collect();
+        let mut pads: Vec<PlanePad> = verdicts.iter().filter(|v| nets.is_plane(&v.net)).map(PlanePad::from_verdict).collect();
+        // Through-hole pads the plane does not reach: as open as an SMD pad
+        // with no via, and no fan-out drops a via for them.
+        for net in nets.nets.values() {
+            for drop in net.off_plane.iter().filter(|d| d.kind == "through_hole_pad") {
+                pads.push(PlanePad {
+                    pad: drop.pad.clone().unwrap_or_default(),
+                    pad_uuid: drop.pad_uuid.clone(),
+                    at: json!(drop.at),
+                    net: net.net.clone(),
+                    state: "unconnected",
+                    connection: "off_plane_fill".into(),
+                    judge: "n/a (through-hole)".into(),
+                    detail: format!(
+                        "through-hole pad that the {} fill on {} does not reach, directly or through the net's tracks: join it to the plane (a track to a plane via, or a pour that reaches it)",
+                        net.net,
+                        net.solid_layers.join(", ")
+                    ),
+                });
+            }
+        }
         Self { nets, pads }
     }
 
@@ -484,14 +602,17 @@ mod tests {
     }
 
     #[test]
-    fn a_small_zone_on_a_power_layer_is_a_plane_but_not_on_a_signal_layer() {
+    fn a_local_island_is_not_a_plane_whatever_the_layer_type() {
+        // Pass 18's judgement, kept: a regulator's local pour is not a plane.
         let small = zone("+5V", "In1.Cu", (1.0, 1.0, 6.0, 6.0), true);
-        let p = PlaneNets::read(&board("power", &small, ""), &DesignIntent::default());
-        assert!(p.is_plane("+5V"), "power-typed: {:?}", p.nets);
-        assert_eq!(p.solid_layers, BTreeSet::from(["In1.Cu".to_string()]));
-        let s = PlaneNets::read(&board("signal", &small, ""), &DesignIntent::default());
-        assert!(!s.is_plane("+5V"), "a local pour on a signal layer is not a plane");
-        assert!(s.solid_layers.is_empty());
+        for kind in ["power", "signal"] {
+            let p = PlaneNets::read(&board(kind, &small, ""), &DesignIntent::default());
+            assert!(!p.is_plane("+5V"), "{kind}: {:?}", p.nets);
+            assert!(p.solid_layers.is_empty());
+        }
+        // A pour over a quarter of the board is.
+        let big = zone("+5V", "In1.Cu", (0.0, 0.0, 20.0, 10.0), true);
+        assert!(PlaneNets::read(&board("power", &big, ""), &DesignIntent::default()).is_plane("+5V"));
     }
 
     #[test]
@@ -503,17 +624,42 @@ mod tests {
         assert!(!p.is_plane("SIG"), "an outer pour alone is not a plane net: {:?}", p.nets.get("SIG"));
     }
 
+    /// eth_board's USB shield (J2.SH): a through-hole pad off the fill but
+    /// tracked to a via on it is joined; untracked, it is not.
+    #[test]
+    fn a_drop_off_the_fill_joins_through_the_nets_tracks() {
+        let pad = "(footprint \"J\" (layer \"F.Cu\") (at 35 15) (property \"Reference\" \"J2\") \
+                   (pad \"SH\" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8) (layers \"*.Cu\") (net \"GND\")))";
+        let via = "(via (at 15 15) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"GND\") (uuid \"v1\"))";
+        let track = "(segment (start 35 15) (end 15 15) (width 0.25) (layer \"F.Cu\") (net \"GND\") (uuid \"t1\"))";
+        let plane = zone("GND", "In1.Cu", (0.0, 0.0, 20.0, 20.0), true);
+        let solid = vec!["In1.Cu".to_string()];
+        let alone = board("power", &plane, &format!("{pad}{via}"));
+        assert!(fill_joins_every_drop(&alone, "GND", &solid).unwrap_err().contains("through-hole pad J2.SH"));
+        // The net still leaves the job, and the pad is an open plane pad.
+        let status = PlaneStatus::read(&alone, &DesignIntent::default());
+        assert_eq!(status.nets.nets["GND"].disposition, Disposition::LeftToPlane);
+        let open: Vec<&str> = status.unconnected_left_to_planes().iter().map(|p| p.pad.as_str()).collect();
+        assert_eq!(open, vec!["J2.SH"]);
+        assert_eq!(status.unconnected_left_to_planes()[0].connection, "off_plane_fill");
+        let tracked = board("power", &plane, &format!("{pad}{via}{track}"));
+        assert_eq!(fill_joins_every_drop(&tracked, "GND", &solid), Ok(()));
+    }
+
     #[test]
     fn dispositions_mixed_partial_unfilled_and_outer_role_plane() {
         let mixed = PlaneNets::read(&board("mixed", &zone("GND", "In1.Cu", (0.0, 0.0, 40.0, 20.0), true), ""), &DesignIntent::default());
         assert_eq!(mixed.nets["GND"].disposition, Disposition::KeptForMixedPlane);
         assert!(mixed.solid_layers.is_empty());
+        // Pass 26: a solid-plane net always leaves the job; an unfilled zone
+        // or a drop the fill misses is reported, not routed as traces.
         let unfilled = PlaneNets::read(&board("power", &zone("GND", "In1.Cu", (0.0, 0.0, 40.0, 20.0), false), ""), &DesignIntent::default());
-        assert_eq!(unfilled.nets["GND"].disposition, Disposition::KeptForPartialPlane);
-        assert!(unfilled.nets["GND"].disposition_reason.contains("no fill"), "{}", unfilled.nets["GND"].disposition_reason);
+        assert_eq!(unfilled.nets["GND"].disposition, Disposition::LeftToPlane);
+        assert!(unfilled.nets["GND"].fill_note.as_deref().unwrap().contains("no fill"), "{:?}", unfilled.nets["GND"]);
         let via = "(via (at 35 15) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"GND\") (uuid \"v1\"))";
         let partial = PlaneNets::read(&board("power", &zone("GND", "In1.Cu", (0.0, 0.0, 20.0, 20.0), true), via), &DesignIntent::default());
-        assert_eq!(partial.nets["GND"].disposition, Disposition::KeptForPartialPlane);
+        assert_eq!(partial.nets["GND"].disposition, Disposition::LeftToPlane);
+        assert_eq!(partial.nets["GND"].off_plane, vec![OffPlaneDrop { kind: "via", pad: None, pad_uuid: None, at: [35.0, 15.0] }]);
         assert!(partial.nets["GND"].disposition_reason.contains("via at (35.000, 15.000)"), "{}", partial.nets["GND"].disposition_reason);
         let mut intent = DesignIntent::default();
         intent.nets.insert("SIG".into(), serde_json::from_value(json!({"role": "plane"})).unwrap());

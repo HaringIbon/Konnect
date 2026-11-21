@@ -67,9 +67,10 @@ pub(crate) struct NativeExport {
     /// that layer can cut the pour into islands, so the net's own traces must
     /// connect its pads.
     pub kept_for_mixed_planes: Vec<String>,
-    /// Plane nets kept in the routing job because their pour on a solid
-    /// plane layer does not reach every via and through-hole pad of the net
-    /// (a partial pour, or no fill in the file).
+    /// Always empty since Pass 26 (kept for the response's shape): a
+    /// solid-plane net whose fill misses some vias or through-hole pads used
+    /// to stay in the job, routed as traces; it now leaves the job and the
+    /// drops are reported (`plane_status`, `plane_pads_unconnected`).
     pub kept_for_partial_planes: Vec<String>,
     /// Pads of the nets left to their planes with no way down yet (no via,
     /// no pour, `no_site` after a fan-out): nothing routes them, so they stay
@@ -227,7 +228,9 @@ pub(crate) fn lower_grouped(
     use crate::tools::plane_status::Disposition;
     let left_to_planes = status.nets.left_to_planes();
     let kept_for_mixed_planes = status.nets.with(Disposition::KeptForMixedPlane);
-    let kept_for_partial_planes = status.nets.with(Disposition::KeptForPartialPlane);
+    // Since Pass 26 a solid-plane net always leaves the job; what its fill
+    // misses is reported (plane_status.nets[].off_plane) instead.
+    let kept_for_partial_planes: Vec<String> = Vec::new();
     let plane_pads_unconnected: Vec<crate::tools::plane_status::PlanePad> =
         status.unconnected_left_to_planes().into_iter().cloned().collect();
     let before_planes = dsn.clone();
@@ -1502,7 +1505,7 @@ mod round_trip_tests {
     /// Review B4: a net leaves the job only when its solid-plane pour lies
     /// under every via and through-hole pad of the net.
     #[test]
-    fn a_partial_pour_on_a_solid_plane_does_not_take_the_net_out_of_the_job() {
+    fn a_partial_pour_is_detected_and_a_shrunk_pour_is_no_plane() {
         let synthetic = |zones: &str, extra: &str| {
             konnect_sexp::parse_sexp(&format!(
                 "(kicad_pcb (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" power) (6 \"In2.Cu\" mixed) (2 \"B.Cu\" signal))
@@ -1539,8 +1542,12 @@ mod round_trip_tests {
         let void = "(zone (net \"+5V\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))
             (filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 20 0) (xy 20 40) (xy 0 40))))";
         assert!(!fill_joins_every_drop(&synthetic(void, ""), "+5V", &mixed).is_ok());
-        // End to end on the real fixture: +3V3's In2 pour shrunk to a corner
-        // no longer takes the fully fanned net out of the job.
+        // End to end on the real fixture: +3V3's In2 pour shrunk to a 1 mm
+        // corner is no plane at all (Pass 26: under a quarter of the board),
+        // so +3V3 is routed as an ordinary net. (Before Pass 26 the export
+        // kept a solid-plane net with a partial fill in the job,
+        // `kept_for_partial_planes`; it now leaves the job and the drops its
+        // fill misses are reported, see plane_status's tests.)
         let (_dir, path) = board();
         let fanned = board_with_fanned_3v3(BOARD);
         let whole = super::lower(&path, &fanned, DSN).unwrap();
@@ -1549,7 +1556,7 @@ mod round_trip_tests {
         let shrunk = with_3v3_pour_shrunk(&fanned);
         let partial = super::lower(&path, &shrunk, DSN).unwrap();
         assert_eq!(partial.left_to_planes, vec!["GND"]);
-        assert_eq!(partial.kept_for_partial_planes, vec!["+3V3"]);
+        assert!(partial.kept_for_partial_planes.is_empty());
         let root = super::super::parse_dsn_sexp(&partial.bundle.dsn).unwrap();
         assert!(root.find("network").unwrap().find_all("net").iter().any(|net| net.get(1).and_then(SexpNode::as_str) == Some("+3V3")));
     }

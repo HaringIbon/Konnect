@@ -261,11 +261,12 @@ pub fn tools() -> Vec<ToolDef> {
              (pcbnew Python on the same IPC snapshot): any layer count, any pad shape, arc \
              outlines, back-side parts, zones. Zones are removed from the routing job, since \
              Freerouting cannot route through Specctra planes. Plane nets (the rule \
-             fanout_to_plane and check_routability share: a power-typed inner layer, a pour over \
-             a quarter of the board, or the intent) on a solid inner plane leave the job; their \
-             pads with no way down are reported (plane_pads_unconnected, plane_status), never \
-             routed as traces. Other zone nets (mixed-layer or partial pours, outer pours) are \
-             routed as ordinary nets, and solid plane layers are not routed on. A .kicad_dru \
+             fanout_to_plane and check_routability share: a pour over a quarter of the board with \
+             an inner layer among them, or the intent) on a solid inner plane always leave the \
+             job; their pads with no way down, and vias or through-hole pads the fill misses, are \
+             reported (plane_pads_unconnected, plane_status), never routed as traces. Other zone \
+             nets (mixed-layer pours, outer or local pours) are routed as ordinary nets, and solid \
+             plane layers are not routed on. A .kicad_dru \
              track-width minimum wider than a net's class gives the net its own DSN class \
              (widened_classes). Refill zones after import. Existing tracks and vias must be locked on \
              either path, except in a grouped export (nets / net_classes), which routes only \
@@ -823,14 +824,6 @@ async fn export_specctra_with_kicad(
              cross; they stay in the routing job and are routed as traces so the pads stay \
              connected even where other routes split the pour.",
             native.kept_for_mixed_planes
-        ));
-    }
-    if !native.kept_for_partial_planes.is_empty() {
-        warnings.push(format!(
-            "Plane nets {:?} stay in the routing job and are routed as traces: their pour on a \
-             solid plane layer does not join every via and through-hole pad (see \
-             plane_status.nets[].disposition_reason).",
-            native.kept_for_partial_planes
         ));
     }
     if !native.kept_for_mixed_planes.is_empty() {
