@@ -2641,3 +2641,21 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`apply_specctra_ses`:** imported copper of a plane net that makes one of its pads newly fail `plane_connection` (a daisy chain, a long stub) rejects that net in `per_net` (`reason` names the pads) and rolls back an `all` import.
 - **`rip_up_nets` (footprint walk):** a net's walk stops where its copper enters its fill for every net (was: only nets with a zone or the intent role `plane`, which was every net with a zone); it stops at vias for plane nets by the shared rule (or intent role `plane`).
 - **Pairs:** `_DP` / `_DM` names are a pair in `per_net` imports.
+
+### Pass 26 review fixes
+
+- **Plane net rule (M-D):** a zone on an inner layer typed `power` is a plane of its net whatever its size (KiCad itself exports a power-typed layer as a plane), so each rail of a split power layer is a plane net, fanned out and left out of the routing job. On other layers the 25 % coverage rule now also needs the pour to be the layer's largest (inner layers), and every `why` that uses it says it is a Konnect judgement.
+- **`check_routability`:**
+  - New `needs_action` entries: `join_plane_pieces` (`net`, `pieces[]` with `drops` and `at`, `airwires_between[]`), `refill_zones`, `check_plane_connectivity` (plane-net KiCad airwires no open pad explains), `fan_out_kept_plane_net_pads` (open pads of plane nets the export keeps in the job). Pad lists carry `count` and are capped at 20 unless `verbosity: "full"` (new argument).
+  - New reasons: `planes.split_or_unfilled`, `planes.unexplained_airwires` (KiCad airwires only).
+  - `planes` gains `kept_net_unconnected_pads`, `split_or_unfilled`, `unexplained_airwires`. `rip_up_nets[]` entries gain `supply` and list signal nets first.
+- **`export_specctra_dsn`:** new `plane_fill_issues[]`, `kept_plane_pads_unconnected[]`, `retyped_signal_layers[]` (an inner signal-typed layer the DSN types `power`, with its plane nets and other nets' track count), with warnings. `next_step` lists the fill issues and the kept nets' open pads. The "Zones were removed" warning no longer says every zone net is routed.
+- **`apply_specctra_ses`:** on a plane net the export keeps in the job (mixed pour, no inner plane), a pad that was open and is now joined by the imported traces against the own-via rule is accepted, with `nets[].plane_rule_warnings`; only a pad that was connected and now fails rejects the net. On other plane nets every new fail still rejects.
+- **`fanout_to_plane`:**
+  - A pad the DRC gate refused reads `decision: "refused_by_drc"` with the error and the advice (`exclude_pads`, remove the cause, or an intent exception); `next_step` says that planning again gives the same via.
+  - A refused IC pin via takes the capacitor stubs that share it (`rejected_pads[]` entry with rule `shared_via_removed`).
+  - `rejected_pads[]` entries gain `at`; stacked pads with one number are blamed apart. `exclude_pads` also accepts `REF.PAD@x,y`.
+  - In summary mode `skipped[]` holds the skips that are not a pass (`no_site`, `not_planned`, `exception`, `excluded`), so scripts reading it for what is left are not silently satisfied. `verbosity: "full"` returns every skip as before.
+  - `next_step` names a split or unfilled plane on its nets and the pads left unverified by it; a `no_site` pad of a net the judge does not judge (an explicit non-plane `nets`) counts as unconnected.
+  - With no `.kicad_pro`, sizes are KiCad's default class (0.2 mm track and clearance, 0.6/0.3 via) with the `.kicad_dru` still applied, as in the pre-check (was 0.3 mm track, no `.kicad_dru`). Single-layer pads take the layer their own `(layers …)` names (a B.Cu card-edge finger in a front footprint).
+- **Rule resolver:** `.kicad_dru` `A.NetClass == '…'` track-width minimums, and clearance minimums naming a net or class on either item, now count.

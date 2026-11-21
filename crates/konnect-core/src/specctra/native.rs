@@ -665,6 +665,11 @@ pub(crate) struct WidenedClass {
 fn widen_classes(dsn: &str, rules: &crate::tools::routability::NetRules) -> Result<(String, Vec<WidenedClass>)> {
     let root = parse_dsn_sexp(dsn)?;
     let Some(network) = root.find("network") else { return Ok((dsn.to_string(), Vec::new())) };
+    // Widths below are µm: KiCad writes `(unit um)`; any other unit is left
+    // alone rather than mis-scaled (review Low 8).
+    if root.find("unit").and_then(|u| u.get(1)).and_then(SexpNode::as_str).is_some_and(|u| u != "um") {
+        return Ok((dsn.to_string(), Vec::new()));
+    }
     let width_of = |class: &SexpNode| -> Option<u64> {
         class.find("rule")?.find("width")?.get(1)?.as_str()?.parse::<f64>().ok().map(|w| w.round() as u64)
     };

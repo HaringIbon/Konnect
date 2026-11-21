@@ -300,10 +300,13 @@ fn analyse_grid(package: &Package, w: f64, s: f64) -> Option<EscapeReport> {
     // The lower bound: interior signals (no pad of their net on the outer
     // ring) against the loop through the outer ring's centres.
     let outer_nets: BTreeSet<&str> = pads.iter().filter(|p| ring_of(p) == Some(0)).filter_map(|p| p.net.as_deref()).collect();
-    let interior = pads
+    // Counted by net: two balls of one net need one crossing (review Low 7).
+    let interior_pads: Vec<&PackagePad> = pads
         .iter()
         .filter(|p| p.demand && ring_of(p).is_some_and(|r| r > 0) && p.net.as_deref().is_none_or(|n| !outer_nets.contains(n)))
-        .count();
+        .collect();
+    let interior = interior_pads.iter().filter_map(|p| p.net.as_deref()).collect::<BTreeSet<_>>().len() + interior_pads.iter().filter(|p| p.net.is_none()).count();
+    let outer_sites = pads.iter().filter(|p| ring_of(p) == Some(0)).count();
     let pad_mm = median(pads.iter().map(|p| 2.0 * p.half.0.max(p.half.1)).collect());
     let c = channel_capacity(pitch - pad_mm, w, s);
     let d = diagonal_capacity(pitch, pad_mm, w, s);
@@ -311,8 +314,10 @@ fn analyse_grid(package: &Package, w: f64, s: f64) -> Option<EscapeReport> {
     let demand = pads.iter().filter(|p| p.demand).count();
     let gaps = 2 * (xs.len() - 1) + 2 * (ys.len() - 1);
     let loop_mm = 2.0 * ((xs[xs.len() - 1] - xs[0]) + (ys[ys.len() - 1] - ys[0]));
-    let pad_layer = gaps * c;
     let per_other_layer = ((loop_mm / (w + s)) + 1e-9).floor() as usize;
+    // A depopulated outer ring has wider gaps than C: then only the
+    // free-layer bound holds on the pads' layer too.
+    let pad_layer = if outer_sites >= gaps { gaps * c } else { per_other_layer };
     let layers_lower_bound = if interior <= pad_layer {
         Some(1)
     } else if per_other_layer == 0 {
@@ -547,10 +552,12 @@ fn analyse_perimeter(package: &Package, destinations: &[Vec<Pt>], w: f64, s: f64
         })
         .sum();
     let ring_nets: BTreeSet<&str> = (0..pads.len()).filter(|&i| sides_of[i].is_some()).filter_map(|i| pads[i].net.as_deref()).collect();
-    let crossing = (0..pads.len())
+    let crossing_pads: Vec<usize> = (0..pads.len())
         .filter(|&i| sides_of[i].is_none() && pads[i].demand && pads[i].net.as_deref().is_none_or(|n| !ring_nets.contains(n)))
         .filter(|&i| destinations.get(i).is_some_and(|d| d.iter().any(|&p| !inner(p))))
-        .count();
+        .collect();
+    let crossing = crossing_pads.iter().filter_map(|&i| pads[i].net.as_deref()).collect::<BTreeSet<_>>().len()
+        + crossing_pads.iter().filter(|&&i| pads[i].net.is_none()).count();
     let ring_gap_capacity = work.iter().map(|w| w.channel_total).sum::<usize>() + corner_capacity;
     let layers_lower_bound = Some(if pads.iter().any(|p| p.demand) { 1 + usize::from(closed && crossing > ring_gap_capacity) } else { 0 });
     EscapeReport {

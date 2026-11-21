@@ -1100,7 +1100,7 @@ fn review_h3_an_airwire_blocked_on_every_layer_names_the_nets_to_rip_up() {
     let reason = out["reasons"].as_array().unwrap().iter().find(|r| r["threshold"]["id"] == "crossings.blocked_everywhere").expect("blocked reason");
     assert!(reason["detail"].as_str().unwrap().contains("X, Y"), "{reason}");
     let action = out["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "rip_up_and_reroute").expect("rip-up action");
-    assert_eq!(action["rip_up_nets"], json!([{ "net": "X", "blocks": ["N"] }, { "net": "Y", "blocks": ["N"] }]));
+    assert_eq!(action["rip_up_nets"], json!([{ "net": "X", "blocks": ["N"], "supply": false }, { "net": "Y", "blocks": ["N"], "supply": false }]));
     assert_eq!(action["then_route_group"], json!(["N", "X", "Y"]));
     assert!(out["recommendation"].as_str().unwrap().starts_with("Rip up X, Y"), "{}", out["recommendation"]);
     // Blocked on one layer only: no such reason.
@@ -1140,4 +1140,11 @@ fn review_m3_one_rule_resolver_reads_assignments_patterns_and_the_dru() {
     assert_eq!(r.rule("+5V").0, 0.15);
     assert_eq!(r.via("+5V"), Some((0.8, 0.4)));
     assert_eq!(r.via("/X"), Some((0.6, 0.3)));
+    // Review Low 8: NetClass width rules and clearance rules on either item.
+    let more = "(version 1)\n(rule \"power width\"\n  (condition \"A.NetClass == 'Power'\")\n  (constraint track_width (min 0.4mm)))\n\
+                (rule \"keep away\"\n  (condition \"A.NetName == '/X' || B.NetName == '/Y'\")\n  (constraint clearance (min 0.3mm)))\n";
+    let r = NetRules::from_project(Some(&project)).with_dru(more);
+    assert_eq!(r.rule("+5V"), (0.4, 0.25), "class width rule");
+    assert_eq!(r.dru_width("+5V"), Some((0.4, "power width")));
+    assert_eq!((r.rule("/X").1, r.rule("/Y").1, r.rule("/Z").1), (0.3, 0.3, 0.2));
 }

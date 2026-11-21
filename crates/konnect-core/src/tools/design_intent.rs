@@ -873,8 +873,10 @@ fn requirements(intent: &DesignIntent) -> Vec<NetRequirement> {
 }
 
 /// Copper layers that act as reference planes: those holding a zone of a
-/// `plane` net, else (no plane nets in the intent) any inner layer with a
-/// net zone.
+/// `plane` net (and the intent's `plane_layers`), else the inner plane
+/// layers of the plane nets by the rule every Tier 2 tool shares
+/// (`plane_status`, Pass 26 review Low 5), else any inner layer with a net
+/// zone (a board whose pours are all too small to be planes).
 fn plane_layers(tree: &SexpNode, intent: &DesignIntent) -> BTreeSet<String> {
     let zones = konnect_sexp::board::zones(tree).items;
     let plane_nets: BTreeSet<&str> = intent.nets.iter().filter(|(_, n)| n.role == "plane").map(|(k, _)| k.as_str()).collect();
@@ -884,6 +886,13 @@ fn plane_layers(tree: &SexpNode, intent: &DesignIntent) -> BTreeSet<String> {
         .flat_map(|z| z.layers.iter().filter(|l| l.ends_with(".Cu")).cloned())
         .collect();
     layers.extend(intent.plane_layers.iter().cloned());
+    if layers.is_empty() {
+        layers = crate::tools::plane_status::PlaneNets::read(tree, intent)
+            .nets
+            .into_values()
+            .flat_map(|n| n.layers.into_iter().filter(|l| l.starts_with("In")))
+            .collect();
+    }
     if layers.is_empty() {
         layers = zones
             .iter()

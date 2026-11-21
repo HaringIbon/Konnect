@@ -227,10 +227,8 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
     let project = std::fs::read_to_string(board_path.with_extension("kicad_pro"))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    let rules = match std::fs::read_to_string(board_path.with_extension("kicad_dru")) {
-        Ok(dru) => NetRules::from_project(project.as_ref()).with_dru(&dru),
-        Err(_) => NetRules::from_project(project.as_ref()),
-    };
+    let _ = &project;
+    let rules = NetRules::for_board(&board_path).unwrap_or_else(|| NetRules::from_project(None));
     // The intent beside the board decides plane exceptions and limits, as in
     // fanout_to_plane and check_design_intent.
     let (intent, intent_note) = match crate::tools::design_intent::intent_for_board(&board_path) {
@@ -326,6 +324,12 @@ pub(crate) struct NetRules {
     vias: BTreeMap<String, (f64, f64)>,
     /// `.kicad_dru` track-width minimums per net: (mm, rule name).
     dru_width: BTreeMap<String, (f64, String)>,
+    /// The same per net class (`A.NetClass == '…'`).
+    dru_class_width: BTreeMap<String, (f64, String)>,
+    /// `.kicad_dru` clearance minimums per net (`A.NetName` or `B.NetName`)
+    /// and per class (Pass 26 review, Low 8).
+    dru_clearance: BTreeMap<String, f64>,
+    dru_class_clearance: BTreeMap<String, f64>,
     /// `netclass_assignments`: an explicit net → class map, which KiCad
     /// applies before the patterns.
     assignments: BTreeMap<String, String>,
@@ -381,16 +385,23 @@ impl NetRules {
             classes,
             vias,
             dru_width: BTreeMap::new(),
+            dru_class_width: BTreeMap::new(),
+            dru_clearance: BTreeMap::new(),
+            dru_class_clearance: BTreeMap::new(),
             assignments,
             patterns,
         }
     }
 
-    /// The project beside `board` and its `.kicad_dru`; `None` when the
-    /// board has no readable project.
+    /// The project beside `board` and its `.kicad_dru`. Without a readable
+    /// project, KiCad's own default class (0.2 mm track and clearance, 0.6/0.3
+    /// via: docs/KICAD_NETCLASS_DEFAULTS.md), with the `.kicad_dru` still
+    /// applied: the pre-check, the fan-out and the export read the same
+    /// rules either way (review Low 8).
     pub(crate) fn for_board(board: &std::path::Path) -> Option<Self> {
-        let project = std::fs::read_to_string(board.with_extension("kicad_pro")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())?;
-        let rules = Self::from_project(Some(&project));
+        let project = std::fs::read_to_string(board.with_extension("kicad_pro")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+        let mut rules = Self::from_project(project.as_ref());
+        rules.vias.entry("Default".to_string()).or_insert((0.6, 0.3));
         Some(match std::fs::read_to_string(board.with_extension("kicad_dru")) {
             Ok(dru) => rules.with_dru(&dru),
             Err(_) => rules,
@@ -410,29 +421,58 @@ impl NetRules {
                 atom.parse().ok()
             }
         };
+        // Every name in `X.<key> == '…'` terms of a condition.
+        fn names(condition: &str, key: &str, sides: &[&str]) -> Vec<String> {
+            let mut out = Vec::new();
+            for side in sides {
+                let needle = format!("{side}.{key} == '");
+                let mut rest = condition;
+                while let Some(at) = rest.find(&needle) {
+                    let tail = &rest[at + needle.len()..];
+                    let Some(end) = tail.find("'") else { break };
+                    out.push(tail[..end].to_string());
+                    rest = &tail[end..];
+                }
+            }
+            out
+        }
         for rule in tree.find_all("rule") {
             let name = rule.get(1).and_then(SexpNode::as_str).unwrap_or("").to_string();
             let Some(condition) = rule.find("condition").and_then(|c| c.get(1)).and_then(SexpNode::as_str) else { continue };
             if condition.contains("!=") {
                 continue;
             }
-            let width = rule
-                .find_all("constraint")
-                .into_iter()
-                .filter(|c| c.get(1).and_then(SexpNode::as_str) == Some("track_width"))
-                .filter_map(|c| c.find("min").and_then(|m| m.get(1)).and_then(SexpNode::as_str).and_then(mm))
-                .fold(None, |a: Option<f64>, w| Some(a.map_or(w, |a| a.max(w))));
-            let Some(width) = width else { continue };
-            let mut rest = condition;
-            while let Some(at) = rest.find("NetName == '") {
-                let tail = &rest[at + "NetName == '".len()..];
-                let Some(end) = tail.find("'") else { break };
-                let net = tail[..end].to_string();
-                let entry = self.dru_width.entry(net).or_insert((0.0, String::new()));
-                if width > entry.0 {
-                    *entry = (width, name.clone());
+            let min_of = |kind: &str| {
+                rule.find_all("constraint")
+                    .into_iter()
+                    .filter(|c| c.get(1).and_then(SexpNode::as_str) == Some(kind))
+                    .filter_map(|c| c.find("min").and_then(|m| m.get(1)).and_then(SexpNode::as_str).and_then(mm))
+                    .fold(None, |a: Option<f64>, w| Some(a.map_or(w, |a| a.max(w))))
+            };
+            // A track width is the track's own (A); a clearance names either item.
+            if let Some(width) = min_of("track_width") {
+                for net in names(condition, "NetName", &["A"]) {
+                    let e = self.dru_width.entry(net).or_insert((0.0, String::new()));
+                    if width > e.0 {
+                        *e = (width, name.clone());
+                    }
                 }
-                rest = &tail[end..];
+                for class in names(condition, "NetClass", &["A"]) {
+                    let e = self.dru_class_width.entry(class).or_insert((0.0, String::new()));
+                    if width > e.0 {
+                        *e = (width, name.clone());
+                    }
+                }
+            }
+            if let Some(clearance) = min_of("clearance") {
+                for net in names(condition, "NetName", &["A", "B"]) {
+                    let e = self.dru_clearance.entry(net).or_insert(0.0);
+                    *e = e.max(clearance);
+                }
+                for class in names(condition, "NetClass", &["A", "B"]) {
+                    let e = self.dru_class_clearance.entry(class).or_insert(0.0);
+                    *e = e.max(clearance);
+                }
             }
         }
         self
@@ -446,7 +486,13 @@ impl NetRules {
     /// The `.kicad_dru` width minimum that names the net, when wider than its
     /// class: (mm, rule name).
     pub(crate) fn dru_width(&self, net: &str) -> Option<(f64, &str)> {
-        self.dru_width.get(net).filter(|(w, _)| *w > self.class_rule(net).0 + 1e-9).map(|(w, n)| (*w, n.as_str()))
+        let by_net = self.dru_width.get(net);
+        let by_class = self.dru_class_width.get(&self.class_of(net));
+        let best = match (by_net, by_class) {
+            (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        best.filter(|(w, _)| *w > self.class_rule(net).0 + 1e-9).map(|(w, n)| (*w, n.as_str()))
     }
 
     /// The net's class via diameter and drill, else `Default`'s.
@@ -467,6 +513,7 @@ impl NetRules {
     /// any `.kicad_dru` minimum that names the net.
     pub(crate) fn rule(&self, net: &str) -> (f64, f64) {
         let (w, s) = self.class_rule(net);
+        let s = [self.dru_clearance.get(net), self.dru_class_clearance.get(&self.class_of(net))].into_iter().flatten().fold(s, |a, &b| a.max(b));
         (self.dru_width(net).map_or(w, |(d, _)| d.max(w)), s)
     }
 
@@ -1185,8 +1232,15 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             }
         }
     }
+    // Ranked: signal nets before supply nets (review Low 10: ripping +5V to
+    // free a signal is a last resort), then by how many open airwires each
+    // blocks.
+    let supply = |net: &str| {
+        let name = net.rsplit('/').next().unwrap_or(net).to_ascii_uppercase();
+        crate::tools::pcb_routing::ground_like(net) || name.starts_with('+') || ["VBUS", "VCC", "VDD", "VIN", "VBAT"].iter().any(|p| name.starts_with(p))
+    };
     let mut rip_up_candidates: Vec<(String, BTreeSet<String>)> = blockers.into_iter().collect();
-    rip_up_candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    rip_up_candidates.sort_by(|a, b| supply(&a.0).cmp(&supply(&b.0)).then(b.1.len().cmp(&a.1.len())).then(a.0.cmp(&b.0)));
     rip_up_candidates.truncate(8);
     if blocked_everywhere_count > 0 {
         reasons.push(Reason {
@@ -1636,9 +1690,9 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         needs_action.push(json!({
             "action": "rip_up_and_reroute",
             "tool": "rip_up_nets",
-            "rip_up_nets": rip_up_candidates.iter().map(|(n, blocks)| json!({"net": n, "blocks": blocks})).collect::<Vec<_>>(),
+            "rip_up_nets": rip_up_candidates.iter().map(|(n, blocks)| json!({"net": n, "blocks": blocks, "supply": supply(n)})).collect::<Vec<_>>(),
             "then_route_group": group_nets,
-            "why": "these open airwires cross other nets' copper on every routing layer; rip up the blockers (rip_up_nets nets: [...], dry run first) and route them in one group (export_specctra_dsn nets: then_route_group, apply_specctra_ses accept 'per_net')",
+            "why": "these open airwires cross other nets' copper on every routing layer; rip up the blockers, signal nets first (supply: true marks a power or ground trunk: rip it only if the others do not free the airwire; rip_up_nets keeps locked copper unless include_locked), dry run first, and route them in one group (export_specctra_dsn nets: then_route_group, apply_specctra_ses accept 'per_net')",
         }));
     }
     let actions_first = |rest: String| -> String {

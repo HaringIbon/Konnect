@@ -1556,12 +1556,13 @@ Also: three MCP dispatch tests used fixed names in the shared temp dir and colli
 
 ### H1: one `plane_status` module (`tools/plane_status.rs`)
 
-**Plane layers** (the judge's Pass 18 rule, now everyone's):
+**Plane layers** (one rule for everyone; as revised by the review, M-D below):
 - the intent's `plane_layers` for the net;
-- else every layer where the net's zone copper (fill, else outline) covers ≥ 25 % of the board's outline box;
+- else every inner layer typed `power` with a zone of the net;
+- and every other layer where the net's zone copper (fill, else outline) covers ≥ 25 % of the board's outline box and, inner, is the layer's largest pour (Konnect judgement);
 - else every zone layer of an intent role `plane` net.
 
-A **plane net** has an inner plane layer, or the role `plane`. The layer type does not make a plane: a regulator's local island on a power-typed layer stays an ordinary, routed net.
+A **plane net** has an inner plane layer, or the role `plane`.
 
 **Disposition** (what the export does):
 - **`left_to_plane`**: the net has a solid plane (inner, not `mixed`). Such a net *always* leaves the routing job.
@@ -1740,3 +1741,37 @@ The SES round-trip fixture (Freerouting 2.1.0, from a job that routed GND/+3V3 a
 - Freerouting does not read the per-net `.kicad_dru` widths beyond `widened_classes`. Its neck-down at pins (VBUS 0.112 mm in Pass 22) is not addressed.
 - The calibration table was not re-run (copies not kept). See M5.
 - `WORKFLOW.md` (outside the worktree) was not updated.
+
+### Review fixes (Opus review of be55ede, `reviews/pass26-opus-review.md`)
+
+The review verified the M2 gate live (blame, partial delete, re-check, two undo entries) and the H1 chain on the live board (6 = 6 = 6 = KiCad's Unrouted). It found two chained gaps (H-A, M-A), three mediums and 13 lows.
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| H-A | A split or unfilled solid plane was left to the plane, but no tool made it an action: the pre-check said "routing itself is near no limit" | `PlaneNet.fill_issue` (`join_plane_pieces` with the pieces that carry drops, or `refill_zones`). Pre-check: a `needs_action` entry with the KiCad airwires between the pieces, and a `tight` reason (`planes.split_or_unfilled`). With KiCad airwires, plane-net airwires that no open pad explains are flagged (`planes.unexplained_airwires`, `check_plane_connectivity`). Export: `plane_fill_issues`, a warning and `next_step`. Fan-out: `next_step` names it, with the unverified pads | chained `a_split_plane_is_an_action_in_fanout_precheck_and_export` (GND fill replaced by two halves) |
+| M-A | Plane nets the export keeps in the job (mixed pour, no inner plane) were demand, but their open pads were listed nowhere, and `per_net` rejected the whole net when a route joined such a pad | Semantics: the export routes a kept net as traces, so a pad that had no way down and is now joined by them is the expected result. `per_net` accepts it with `plane_rule_warnings` and rejects only a pad that was connected and now fails. The open pads are listed up front: pre-check `fan_out_kept_plane_net_pads`, export `kept_plane_pads_unconnected` and `next_step` ("fan them out first to keep the own-via rule") | chained `a_plane_net_kept_in_the_job_lists_its_open_pads_and_its_routed_joins_are_warnings` (In1.Cu typed mixed) |
+| M-B | A refused IC via left the stub of a capacitor that shared it | `with_dependents`: a pad whose `shares_via_of` names a refused pad goes with it (`shared_via_removed`) | `gate_errors_are_blamed_on_the_pads_whose_items_they_name` |
+| M-C | Summary mode silently changed the user's build scripts (eth `build.py` check passed whatever was left) | Summary mode keeps the non-pass skips in `skipped`. The scripts in the parent repo (`boards/*/build.py`, the single-sided variant, the module log script, `poc/fanout_check.py`, `poc/autoroute_check.py`) pass `verbosity: "full"`; not committed there | handler test |
+| M-D | The 25 % threshold was unsourced; split power layers' small rails were not planes; a retyped signal layer was not reported | A zone on a power-typed inner layer is a plane: KiCad's own exporter writes the layer `(type power)` (`kicad-10-0-8-specctra-export`, `LT_POWER: layerType = T_power`), a layer Freerouting never routes on. Every rail of a split power layer is a plane net. Elsewhere 25 % stays, as the layer's largest pour only, and is labelled a judgement in `why`. The export reports `retyped_signal_layers` with a warning (type it power, or mixed if it is a routing layer) | `a_rail_on_a_power_layer_is_a_plane_and_a_local_pour_on_a_signal_layer_is_not`; export round-trip tests updated |
+| L1 | A refused pad read `decision: "via"`; the advice looped | `refused_by_drc` with the error; advice: `exclude_pads`, remove the cause, or an intent exception | — |
+| L2 | "Zones were removed … routed as ordinary nets" contradicted `left_to_planes` | Reworded | — |
+| L3 | Pre-check `needs_action` pads unbounded (45 kB) | 20 per entry with `count`; `verbosity: "full"` (new argument) | — |
+| L4 | Stacked same-number pads blamed and excluded together | Units keyed `REF.PAD@x,y`; `rejected_pads[].at`; `exclude_pads` takes either form | blame test |
+| L5 | Dead code; the planner's own "any inner zone" plane geometry; impedance reference planes from any inner zone | `all_pads_reach_planes`, `fanout::plane_nets` are test-only. `plan_with_judge` restricts a plane net's via landing to its plane layers (`BoardGeometry::read_with`); a non-plane net named in `nets` keeps any inner zone. `design_intent::plane_layers` takes the plane nets' inner plane layers before its old fallback | lib suite |
+| L6 | `plane_reach` joined tracks end to end only, segments only | T-junctions (an end on another segment's body) and arcs (sampled) join | lib suite |
+| L7 | Escape lower bound counted pads, assumed a full ring | Counted by net; a depopulated outer ring uses the free-layer bound on the pads' layer too | `review_h4_…` unchanged |
+| L8 | Resolver: no `NetClass`, `B.NetName` or clearance rules; no-`.kicad_pro` divergence; DSN unit assumed | `A.NetClass` width rules; clearance minimums on either item, by net or class; `for_board` always applies the `.kicad_dru`, with KiCad's default class (0.2/0.2, 0.6/0.3; `docs/KICAD_NETCLASS_DEFAULTS.md`) without a project; `widen_classes` leaves a non-µm DSN alone | `review_m3_one_rule_resolver_…` extended |
+| L9 | Single-layer pads took their layer from the footprint side | The pad's own `(layers …)` when it names one copper layer (card-edge `connect` fingers on B.Cu) | lib suite |
+| L10 | Rip-up advice named supply nets (+5V) among the first | Signal nets first; `supply: true` flags power and ground trunks | H3 test |
+| L11 | Explicit non-plane `nets`: `no_site` pads not counted | They count as unconnected | — |
+| L12 | The guard test indexed `routability/tests.rs` | Subdirectory `tests.rs` files are skipped | guard test |
+| L13 | `next_step` cut mid-word | `cut_words` at a list or word boundary | — |
+
+**Re-run on the reviewer's split-plane copy** (`reviews/pass26-live-artefacts/split`, KiCad-refilled keep-out across In1.Cu; `scenario_b` harness, KiCad airwires):
+- Pre-check: `tight` with `planes.unconnected_pads`, `planes.split_or_unfilled` and `planes.unexplained_airwires`. `needs_action`: `fan_out_plane_pads` (5) and `join_plane_pieces` for GND (pieces at (115.2, 125.5) with 22 drops and (145.0, 129.3) with 16; the one KiCad airwire between them).
+- Fan-out: `next_step` leads with the split and its 10 unverified pads.
+- Export: `left_to_planes [+3V3, GND]`, 5 open pads, the fill issue in `next_step`.
+
+**Tests:** `konnect-core --lib` 2049 passed, 0 failed. Workspace 2761 passed, 1 failed: the environmental `conformance_test` pin-label test. The flaky `schematic_placement_tests` failed in two intermediate full runs (other tests of that module, an IO race) and passed on re-run.
+
+**Still not done:** locked copper is not known to the pre-check's rip-up ranking (rip_up_nets keeps it unless `include_locked`); the split-plane case is in the chained test only synthetically (two rectangles), the real KiCad-refilled split was run through the harness, not committed as a fixture; the 25 % judgement has no source (it now only decides non-power-typed layers).

@@ -34,6 +34,9 @@ fn tool_sources() -> Vec<(PathBuf, String)> {
             }
         })
         .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        // A subdirectory's test module (`routability/tests.rs`) is not a
+        // handler; its helper names could shadow real functions.
+        .filter(|path| !(path.file_name().is_some_and(|n| n == "tests.rs") && path.parent() != Some(tools_dir().as_path())))
         .map(|path| {
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));

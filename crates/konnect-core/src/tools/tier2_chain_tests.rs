@@ -225,6 +225,9 @@ async fn scenario_b() {
         "plane_pads_unconnected": export.plane_pads_unconnected,
         "group": export.group,
         "widened_classes": export.widened_classes,
+        "plane_fill_issues": export.plane_fill_issues,
+        "kept_plane_pads_unconnected": export.kept_plane_pads_unconnected,
+        "retyped_signal_layers": export.retyped_signal_layers,
     });
     std::fs::write(dir.join("export.json"), serde_json::to_string_pretty(&summary).unwrap()).unwrap();
     let no_site = plan.pads.iter().filter(|d| d.action == "no_site").count();

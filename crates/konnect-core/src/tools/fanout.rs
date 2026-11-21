@@ -156,6 +156,7 @@ pub(crate) struct PadDecision {
     pub symmetry: Option<String>,
 }
 
+#[cfg(test)]
 impl FanoutPlan {
     /// Every SMD pad of the plan's nets already reaches its plane.
     pub(crate) fn all_pads_reach_planes(&self) -> bool {
@@ -164,8 +165,9 @@ impl FanoutPlan {
 }
 
 /// The plane nets a pad can drop to, by the rule every Tier 2 tool shares
-/// (`plane_status`, Pass 26 review H1), with an empty design intent. The
-/// tool itself reads the intent beside the board.
+/// (`plane_status`), with an empty design intent: tests and the board
+/// validation harness. The tool reads the intent beside the board.
+#[cfg(test)]
 pub(crate) fn plane_nets(tree: &SexpNode) -> Vec<String> {
     crate::tools::plane_status::PlaneNets::read(tree, &crate::tools::design_intent::DesignIntent::default()).fanout_nets()
 }
@@ -332,6 +334,16 @@ fn zone_layers(zone: &SexpNode) -> Vec<String> {
 
 impl BoardGeometry {
     fn read(tree: &SexpNode) -> Self {
+        Self::read_with(tree, None)
+    }
+
+    /// With `plane_layers` (plane nets → their inner plane layers, from
+    /// `plane_status`), a plane net's vias land only on its plane layers'
+    /// copper, not on any inner zone of the net (Pass 26 review, Low 5). A
+    /// net that is no plane net (a caller's explicit `nets`) keeps any inner
+    /// zone.
+    fn read_with(tree: &SexpNode, plane_layers: Option<&BTreeMap<String, Vec<String>>>) -> Self {
+        let wanted = |net: &str, layer: &str| plane_layers.and_then(|m| m.get(net)).is_none_or(|ls| ls.iter().any(|l| l == layer));
         let mut edges = Vec::new();
         for node in tree.children().unwrap_or_default() {
             if node.find_str("layer") != Some("Edge.Cuts") {
@@ -396,11 +408,11 @@ impl BoardGeometry {
             }
             let net = zone.find("net").and_then(konnect_sexp::net::net_name).filter(|n| !n.is_empty());
             if let Some(net) = net {
-                if layers.iter().any(|layer| is_inner(layer)) {
+                if layers.iter().any(|layer| is_inner(layer) && wanted(net, layer)) {
                     planes.entry(net.to_string()).or_default().push(polygon);
                 }
                 for fill in zone.find_all("filled_polygon") {
-                    if fill.find_str("layer").is_some_and(is_inner) {
+                    if fill.find_str("layer").is_some_and(|l| is_inner(l) && wanted(net, l)) {
                         let points = polygon_points(fill);
                         if points.len() >= 3 {
                             fills.entry(net.to_string()).or_default().push(points);
@@ -923,6 +935,9 @@ pub(crate) struct LowInductance {
     pub nets: BTreeMap<String, NetRegime>,
     /// Keyed by ([`pad_identity`], net).
     pub verdicts: BTreeMap<(String, String), JudgeVerdict>,
+    /// Plane nets → their inner plane layers (`plane_status`), set by
+    /// [`plan_with_judge`]: where their vias may land.
+    pub plane_layers: Option<BTreeMap<String, Vec<String>>>,
 }
 
 impl Default for LowInductance {
@@ -935,6 +950,7 @@ impl Default for LowInductance {
             avoid_courtyards: true,
             nets: BTreeMap::new(),
             verdicts: BTreeMap::new(),
+            plane_layers: None,
         }
     }
 }
@@ -1387,7 +1403,7 @@ pub(crate) fn plan_low_inductance(
     li: &LowInductance,
 ) -> FanoutPlan {
     let wanted: BTreeSet<&str> = nets.iter().map(String::as_str).collect();
-    let geometry = BoardGeometry::read(tree);
+    let geometry = BoardGeometry::read_with(tree, li.plane_layers.as_ref());
     let pads = collect_pads(tree);
     let yards_all = courtyards(tree);
     let yards: Vec<&Courtyard> = if li.avoid_courtyards { yards_all.iter().collect() } else { Vec::new() };
@@ -1896,6 +1912,13 @@ pub(crate) fn plan_with_judge(
     }
     let mut li = settings.clone();
     li.absorb(&before);
+    li.plane_layers = Some(
+        crate::tools::plane_status::PlaneNets::read(tree, intent)
+            .nets
+            .into_values()
+            .map(|n| (n.net, n.layers.into_iter().filter(|l| is_inner(l)).collect()))
+            .collect(),
+    );
     (plan_low_inductance(tree, nets, options_for, &li), before)
 }
 
