@@ -828,6 +828,14 @@ async fn export_specctra_with_kicad(
             native.kept_for_partial_planes
         ));
     }
+    if !native.kept_nets_already_joined.is_empty() {
+        warnings.push(format!(
+            "Plane nets {:?} are kept for a mixed or outer pour, but the pour already joins all their \
+             other pads, so they are left out of this job: the router would lay the whole net over \
+             the pour. If a route cuts the pour, apply_specctra_ses sees the net open and rejects that route.",
+            native.kept_nets_already_joined
+        ));
+    }
     if !native.kept_for_mixed_planes.is_empty() {
         warnings.push(format!(
             "Plane nets {:?} have their inner pour on a 'mixed' layer, which the router may \
@@ -979,6 +987,7 @@ async fn export_specctra_with_kicad(
             "widened_classes": native.widened_classes,
             "plane_fill_issues": native.plane_fill_issues,
             "kept_plane_pads_unconnected": native.kept_plane_pads_unconnected,
+            "kept_nets_already_joined": native.kept_nets_already_joined,
             "retyped_signal_layers": native.retyped_signal_layers,
             "group": native.group,
             "warnings": warnings,

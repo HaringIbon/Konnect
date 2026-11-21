@@ -339,10 +339,9 @@ fn a_split_plane_is_an_action_in_fanout_precheck_and_export() {
 
 /// Pass 26 review M-A and re-review Q1: a plane net the export keeps in the
 /// job (here GND with In1.Cu typed mixed) is routed, but its open pads are
-/// listed up front by the pre-check and the export, their pins are left out
-/// of the DSN net (Freerouting never daisy-chains them), their airwires are
-/// fan-out work, not demand, and `per_net` rejects a route that joins one by
-/// traces (the own-via rule).
+/// listed up front by the pre-check and the export, the net leaves the job
+/// when its pour already joins every other pad (N3), and `per_net` rejects a
+/// route that joins an open pad by traces (the own-via rule).
 #[test]
 fn a_plane_net_kept_in_the_job_leaves_its_open_pads_out_and_rejects_routed_joins() {
     let (_dir, path, intent, fanned) = fanned_fixture();
@@ -362,27 +361,17 @@ fn a_plane_net_kept_in_the_job_leaves_its_open_pads_out_and_rejects_routed_joins
     assert_eq!(pad_set(action["pads"].as_array().unwrap()), gnd_open);
     let fan = pre["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "fan_out_plane_pads");
     assert!(fan.is_none_or(|a| a["pads"].as_array().unwrap().iter().all(|p| p["net"] != "GND")), "GND is not left to a plane");
-    // Export: GND is in the job, and the same pads are reported.
+    // Export: the same pads are reported, and their pins are left out of the
+    // DSN net. Here every other GND pad is already joined by the pour, so
+    // GND has nothing to route and leaves the job (re-review N3: the router
+    // laid 160 mm of GND over the pour, which the import threw away).
     let group = crate::specctra::native::RoutingGroup { nets: BTreeSet::new(), classes: set(["Default"]) };
     let export = crate::specctra::native::lower_grouped(&path, &mixed_text, DSN, Some(&group)).unwrap();
     assert!(export.kept_for_mixed_planes.contains(&"GND".to_string()));
-    assert!(export.group.as_ref().unwrap().nets.contains(&"GND".to_string()));
+    assert_eq!(export.kept_nets_already_joined, vec!["GND"]);
+    assert!(!export.group.as_ref().unwrap().nets.contains(&"GND".to_string()), "nothing to route");
     let kept: BTreeSet<(String, String)> = export.kept_plane_pads_unconnected.iter().map(|p| (p.pad.clone(), p.net.clone())).collect();
     assert_eq!(kept, gnd_open);
-    let root = crate::specctra::parse_dsn_sexp(&export.bundle.dsn).unwrap();
-    let gnd_pins: Vec<String> = root
-        .find("network")
-        .unwrap()
-        .find_all("net")
-        .into_iter()
-        .find(|n| n.get(1).and_then(konnect_sexp::SexpNode::as_str) == Some("GND"))
-        .and_then(|n| n.find("pins").and_then(konnect_sexp::SexpNode::children).map(|c| c.iter().skip(1).filter_map(konnect_sexp::SexpNode::as_str).map(str::to_string).collect()))
-        .unwrap();
-    for (pad, _) in &gnd_open {
-        assert!(!gnd_pins.contains(&pad.replacen('.', "-", 1)), "{pad} is left out of the DSN net: {gnd_pins:?}");
-    }
-    assert!(gnd_pins.len() > 10, "the rest of GND stays in the job");
-    assert!(export.bundle.dsn.contains("(net GND"));
     // per_net: a route joining the open pad to a neighbour is a warning on
     // a kept net, a rejection on a net left to its plane.
     let (pad, _) = gnd_open.iter().next().unwrap().clone();

@@ -91,6 +91,9 @@ pub(crate) struct NativeExport {
     /// the DSN, so the router never joins them by traces (the import would
     /// reject that); fan them out (re-review Q1).
     pub kept_plane_pads_unconnected: Vec<crate::tools::plane_status::PlanePad>,
+    /// Kept plane nets whose pour already joins every other pad: left out of
+    /// the job, nothing to route (re-review N3).
+    pub kept_nets_already_joined: Vec<String>,
     pub copper_layers: usize,
     pub power_layers: Vec<String>,
     pub custom_rules: bool,
@@ -272,14 +275,30 @@ pub(crate) fn lower_grouped(
     let kept = status.kept_in_job();
     let kept_plane_pads_unconnected: Vec<crate::tools::plane_status::PlanePad> =
         status.pads.iter().filter(|p| p.state == "unconnected" && kept.contains(&p.net)).cloned().collect();
-    let dsn = drop_nets(&dsn, &left_to_planes)?;
+    // A kept plane net whose pour already joins every other pad (all
+    // `connected`, `excepted` or joined against the rule) has nothing to
+    // route: the router would lay the whole net over the pour, and the
+    // import would throw it away (re-review N3, 160 mm of GND). It leaves
+    // the job; its open pads are still reported.
+    let kept_nets_already_joined: Vec<String> = kept
+        .iter()
+        .filter(|net| {
+            let pads: Vec<&crate::tools::plane_status::PlanePad> = status.pads.iter().filter(|p| &p.net == *net && p.state != "unconnected").collect();
+            !pads.is_empty() && pads.iter().all(|p| matches!(p.state, "connected" | "excepted" | "fails_rule"))
+        })
+        .cloned()
+        .collect();
+    let mut dropped = left_to_planes.clone();
+    dropped.extend(kept_nets_already_joined.iter().cloned());
+    let dsn = drop_nets(&dsn, &dropped)?;
     // A kept plane net's pads with no way down leave its net in the DSN, so
     // Freerouting never joins them by traces (the import would reject that
     // as a daisy chain); they are reported as fan-out work (re-review Q1).
-    let dsn = drop_pins(&dsn, &kept_plane_pads_unconnected)?;
+    let pads_all = crate::tools::fanout::copper_pads(&board);
+    let dsn = drop_pins(&dsn, &kept_plane_pads_unconnected, &pads_all)?;
     let (dsn, group_report) = match group {
         Some(group) => {
-            let (dsn, report) = restrict_to_group(&board, &dsn, &before_planes, group, &left_to_planes)?;
+            let (dsn, report) = restrict_to_group(&board, &dsn, &before_planes, group, &dropped)?;
             (dsn, Some(report))
         }
         None => (dsn, None),
@@ -617,6 +636,7 @@ pub(crate) fn lower_grouped(
         plane_fill_issues,
         retyped_signal_layers,
         kept_plane_pads_unconnected,
+        kept_nets_already_joined,
         copper_layers,
         power_layers,
         custom_rules,
@@ -652,15 +672,30 @@ fn strip_planes(dsn: &str) -> Result<(String, Vec<RemovedPlane>)> {
     Ok((out, removed))
 }
 
-/// Take pads (`REF.PAD`, DSN pin `REF-PAD`) out of their net's `(pins …)`.
-fn drop_pins(dsn: &str, pads: &[crate::tools::plane_status::PlanePad]) -> Result<String> {
+/// The DSN pin name of a board pad: `REF-PAD`, and for the n-th repeat of
+/// a pad number in its footprint (stacked twins, KiCad's order) `REF-PAD@n`
+/// (re-review Low 1: `SW2-2` / `SW2-2@1`).
+fn dsn_pin_name(pad: &crate::tools::plane_status::PlanePad, pads: &[crate::tools::fanout::CopperPad]) -> Option<String> {
+    let (reference, number) = pad.pad.split_once('.')?;
+    let at = pad.at.as_array().filter(|a| a.len() == 2).map(|a| (a[0].as_f64().unwrap_or(f64::NAN), a[1].as_f64().unwrap_or(f64::NAN)));
+    let twins: Vec<&crate::tools::fanout::CopperPad> = pads.iter().filter(|p| p.reference == reference && p.number == number).collect();
+    let index = match at {
+        Some((x, y)) if twins.len() > 1 => twins.iter().position(|p| (p.center.0 - x).abs() < 2e-3 && (p.center.1 - y).abs() < 2e-3).unwrap_or(0),
+        _ => 0,
+    };
+    Some(if index == 0 { format!("{reference}-{number}") } else { format!("{reference}-{number}@{index}") })
+}
+
+/// Take pads (`REF.PAD`, DSN pin `REF-PAD`, `REF-PAD@n` for a stacked twin)
+/// out of their net's `(pins …)`.
+fn drop_pins(dsn: &str, pads: &[crate::tools::plane_status::PlanePad], board_pads: &[crate::tools::fanout::CopperPad]) -> Result<String> {
     if pads.is_empty() {
         return Ok(dsn.to_string());
     }
     let mut by_net: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for p in pads {
-        if let Some((reference, number)) = p.pad.split_once('.') {
-            by_net.entry(p.net.as_str()).or_default().insert(format!("{reference}-{number}"));
+        if let Some(pin) = dsn_pin_name(p, board_pads) {
+            by_net.entry(p.net.as_str()).or_default().insert(pin);
         }
     }
     let mut out = String::with_capacity(dsn.len());
@@ -1272,7 +1307,7 @@ fn restrict_to_group(
             }
             Some(_) => "it has a single pad, so there is nothing to connect",
             None if left_to_planes.contains(net) => {
-                "it is left to its solid plane (plane_status): the refilled plane connects every pad with a way down; pads without one are in plane_pads_unconnected"
+                "it is left to its plane (plane_status), or its pour already joins its pads: the refilled pour connects every pad with a way down; fan out the others first (check_routability lists them, fanout_to_plane drops their vias)"
             }
             None => "it has no pad to connect (a zone- or track-only net)",
         };
@@ -1342,6 +1377,27 @@ mod tests {
         assert_eq!(via_geometry("Via[0-1]_800:400_um").unwrap(), (800, 400));
         assert!(via_geometry("Via[0-1]_300:600_um").is_err());
         assert!(via_geometry("MyVia").is_err());
+    }
+
+    /// Re-review Low 1: a stacked twin's DSN pin is `REF-PAD@n`; the open
+    /// twin, not its connected sibling, leaves the net.
+    #[test]
+    fn drop_pins_takes_the_right_stacked_twin() {
+        let board = konnect_sexp::parse_sexp(
+            "(kicad_pcb (layers (0 \"F.Cu\" signal)) (footprint \"SW\" (layer \"F.Cu\") (at 10 10) (property \"Reference\" \"SW2\") \
+             (pad \"2\" smd rect (at -2 0) (size 1 1) (layers \"F.Cu\") (net \"GND\")) (pad \"2\" smd rect (at 2 0) (size 1 1) (layers \"F.Cu\") (net \"GND\"))))",
+        )
+        .unwrap();
+        let pads = crate::tools::fanout::copper_pads(&board);
+        let open = crate::tools::plane_status::PlanePad {
+            pad: "SW2.2".into(), pad_uuid: None, at: serde_json::json!([12.0, 10.0]), net: "GND".into(), state: "unconnected",
+            connection: "none".into(), judge: "unverified".into(), detail: String::new(), exception: None,
+        };
+        let dsn = "(pcb x\n  (network\n    (net GND\n      (pins SW2-2 SW2-2@1 C1-1)\n    )\n  )\n)\n";
+        let out = super::drop_pins(dsn, &[open.clone()], &pads).unwrap();
+        assert!(out.contains("(pins SW2-2 C1-1)"), "{out}");
+        let first = crate::tools::plane_status::PlanePad { at: serde_json::json!([8.0, 10.0]), ..open };
+        assert!(super::drop_pins(dsn, &[first], &pads).unwrap().contains("(pins SW2-2@1 C1-1)"));
     }
 
     #[test]
@@ -1925,7 +1981,7 @@ mod group_tests {
         // Since Pass 26 the solid-plane nets GND and +3V3 are never in the
         // job; they are reported with the reason.
         assert_eq!(power.nets, vec!["+5V"]);
-        let left: Vec<&str> = power.not_in_job.iter().filter(|n| n.reason.contains("solid plane")).map(|n| n.net.as_str()).collect();
+        let left: Vec<&str> = power.not_in_job.iter().filter(|n| n.reason.contains("left to its plane")).map(|n| n.net.as_str()).collect();
         assert_eq!(left, vec!["+3V3", "GND"], "{:?}", power.not_in_job);
         // `Default` is written `kicad_default`; single-pin nets are not routed.
         let default = lower_grouped(&path, BOARD, DSN, Some(&classes(&["Default"]))).unwrap();
@@ -1968,7 +2024,7 @@ mod group_tests {
         let export = lower(&path, &fanned, &dsn).unwrap();
         assert!(export.left_to_planes.contains(&"+3V3".to_string()), "fixture premise");
         let error = format!("{:#}", lower_grouped(&path, &fanned, &dsn, Some(&classes(&["Supply"]))).unwrap_err());
-        assert!(error.contains("'+3V3' (it is left to its solid plane"), "{error}");
+        assert!(error.contains("'+3V3' (it is left to its plane"), "{error}");
         // With a routable net beside it, the plane net is reported, not refused.
         let mut mixed = classes(&["Supply"]);
         mixed.nets.insert("/SDA".into());
