@@ -73,6 +73,10 @@ pub(crate) struct Board<'a> {
     pub tracks: &'a [TrackSeg],
     pub raster: &'a Raster,
     pub rules: Rules,
+    /// Each net's own vias and pours (fill, else outline), on any layer: one
+    /// that a cut line passes through already carries the net across it, so
+    /// the net owes the cut no crossing (Tier 2 review, Low).
+    pub straddlers: &'a [(Shape, String)],
 }
 
 fn lanes(gap: f64, w: f64, s: f64) -> usize {
@@ -137,9 +141,18 @@ pub(crate) struct Cut {
 }
 
 impl Cut {
-    /// A necessary condition fails: the nets that must cross cannot fit.
+    /// A necessary condition fails: the nets that must cross cannot fit even
+    /// with every one of them necked to the fab minimum (Tier 2 review M1:
+    /// the class width is a choice, so it cannot prove anything).
     pub(crate) fn proves_doom(&self) -> bool {
-        self.lower_bound_lanes_needed > self.lower_bound_min_pitch_lanes || self.lower_bound_utilization > 1.0 + 1e-9
+        self.lower_bound_lanes_needed > self.capacity_lanes_at_fab_minimum
+    }
+
+    /// The nets that must cross fit only if necked to the fab minimum: more
+    /// of them than lanes at the narrowest crossing net's class pitch, or
+    /// their class pitches over the free width.
+    pub(crate) fn needs_neck_down(&self) -> bool {
+        !self.proves_doom() && (self.lower_bound_lanes_needed > self.lower_bound_min_pitch_lanes || self.lower_bound_utilization > 1.0 + 1e-9)
     }
 }
 
@@ -200,6 +213,16 @@ pub(crate) fn cut(board: &Board, airwires: &[Airwire], pitch: &[f64], axis: Axis
             if let Some(net) = &track.net {
                 straddling.insert(net);
             }
+        }
+    }
+    for (shape, net) in board.straddlers {
+        let (x0, y0, x1, y1) = shape.bbox();
+        let (lo, hi) = match axis {
+            Axis::Horizontal => (y0, y1),
+            Axis::Vertical => (x0, x1),
+        };
+        if at >= lo && at <= hi && !shape.line_intervals(axis, at).is_empty() {
+            straddling.insert(net);
         }
     }
     let point = |along: f64| match axis {

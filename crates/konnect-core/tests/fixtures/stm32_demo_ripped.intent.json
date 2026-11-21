@@ -1,0 +1,176 @@
+{
+  "schema": 1,
+  "stackup": {
+    "outer_copper_oz": 1.0,
+    "inner_copper_oz": 0.5,
+    "outer_dielectric_mm": 0.2104,
+    "er": 4.4
+  },
+  "plane_layers": [
+    "In1.Cu",
+    "In2.Cu"
+  ],
+  "nets": {
+    "+3V3": {
+      "role": "plane"
+    },
+    "+5V": {
+      "role": "power",
+      "priority": 2,
+      "current_a": 0.5,
+      "max_temp_rise_c": 10.0,
+      "max_drop_mv": 100.0,
+      "source": "D1.1",
+      "why": "500 mA PTC hold current"
+    },
+    "/USB_C_N": {
+      "role": "diff_pair",
+      "priority": 1,
+      "pair": "/USB_C_P",
+      "max_length_mm": 15.0
+    },
+    "/USB_C_P": {
+      "role": "diff_pair",
+      "priority": 1,
+      "pair": "/USB_C_N",
+      "max_length_mm": 15.0,
+      "why": "connector to ESD stub: under 1/6 of an FS edge, lumped (research-power-usb §6)"
+    },
+    "/USB_D_N": {
+      "role": "diff_pair",
+      "priority": 1,
+      "pair": "/USB_D_P",
+      "impedance_ohm": 90.0,
+      "gap_mm": 0.2,
+      "max_length_mm": 50.0,
+      "max_skew_mm": 1.27
+    },
+    "/USB_D_P": {
+      "role": "diff_pair",
+      "priority": 1,
+      "pair": "/USB_D_N",
+      "impedance_ohm": 90.0,
+      "gap_mm": 0.2,
+      "max_length_mm": 50.0,
+      "max_skew_mm": 1.27,
+      "why": "USB FS pair, ESD array to MCU; 0.2 mm gap matches the 0.5 mm pin pitch (research-power-usb §6)"
+    },
+    "/VBUS_F": {
+      "role": "power",
+      "priority": 2,
+      "current_a": 0.5,
+      "max_temp_rise_c": 10.0
+    },
+    "GND": {
+      "role": "plane"
+    },
+    "VBUS": {
+      "role": "power",
+      "priority": 2,
+      "current_a": 0.5,
+      "max_temp_rise_c": 10.0
+    }
+  },
+  "ties": [
+    {
+      "part": "U2",
+      "to": "J1",
+      "max_mm": 5.0,
+      "why": "ESD array at the connector (USBLC6-2 DS4260)"
+    },
+    {
+      "part": "C4",
+      "to": "U1",
+      "pin": "24",
+      "max_mm": 2.0,
+      "why": "VDD decoupling (DS9826 Fig 13)"
+    },
+    {
+      "part": "C5",
+      "to": "U1",
+      "pin": "48",
+      "max_mm": 2.0,
+      "why": "VDD decoupling"
+    },
+    {
+      "part": "C7",
+      "to": "U1",
+      "pin": "9",
+      "max_mm": 2.0,
+      "why": "VDDA 10 nF"
+    },
+    {
+      "part": "C8",
+      "to": "U1",
+      "pin": "9",
+      "max_mm": 3.0,
+      "why": "VDDA 1 µF"
+    },
+    {
+      "part": "C9",
+      "to": "U1",
+      "pin": "36",
+      "max_mm": 2.0,
+      "why": "VDDIO2 decoupling"
+    },
+    {
+      "part": "C6",
+      "to": "U1",
+      "pin": "48",
+      "max_mm": 4.0,
+      "why": "VDD 4.7 µF bulk (DS9826 Fig 13)"
+    },
+    {
+      "part": "C10",
+      "to": "U1",
+      "pin": "36",
+      "max_mm": 4.0,
+      "why": "VDDIO2 4.7 µF"
+    },
+    {
+      "part": "C11",
+      "to": "U1",
+      "pin": "1",
+      "max_mm": 2.5,
+      "why": "VBAT"
+    },
+    {
+      "part": "C12",
+      "to": "U1",
+      "pin": "7",
+      "max_mm": 3.0,
+      "why": "NRST filter (DS9826 Fig 25)"
+    },
+    {
+      "part": "C2",
+      "to": "U3",
+      "pin": "1",
+      "max_mm": 2.0,
+      "why": "LDO input (ti-tlv755p §7.4)"
+    },
+    {
+      "part": "C3",
+      "to": "U3",
+      "pin": "5",
+      "max_mm": 2.0,
+      "why": "LDO output (ti-tlv755p §7.4)"
+    },
+    {
+      "part": "R1",
+      "to": "J1",
+      "pin": "A5",
+      "max_mm": 6.0,
+      "why": "CC1 Rd"
+    },
+    {
+      "part": "R2",
+      "to": "J1",
+      "pin": "B5",
+      "max_mm": 6.0,
+      "why": "CC2 Rd"
+    }
+  ],
+  "notes": [
+    "Feather case C: our +3V3 feeds its 3V pin, EN tied to GND, USB and BAT unconnected (research-nrf52-plugin §4)."
+  ]
+}

@@ -2681,18 +2681,26 @@ type Pt = (f64, f64);
 
 /// A net's zone copper per layer: outlines, and the fill when the file has one.
 #[derive(Default)]
-struct ZoneLayers {
+pub(crate) struct ZoneLayers {
     outlines: BTreeMap<String, Vec<Vec<Pt>>>,
     fills: BTreeMap<String, Vec<Vec<Pt>>>,
 }
 
 impl ZoneLayers {
+    /// Every copper layer with an outline or a fill of the zone's net.
+    pub(crate) fn layers(&self) -> impl Iterator<Item = &String> {
+        let mut all: Vec<&String> = self.outlines.keys().chain(self.fills.keys()).collect();
+        all.sort();
+        all.dedup();
+        all.into_iter()
+    }
+
     fn has_fill(&self, layer: &str) -> bool {
         self.fills.get(layer).is_some_and(|f| !f.is_empty())
     }
 
     /// The copper polygons on `layer`: the fill when present, else the outline.
-    fn copper(&self, layer: &str) -> &[Vec<Pt>] {
+    pub(crate) fn copper(&self, layer: &str) -> &[Vec<Pt>] {
         match self.fills.get(layer) {
             Some(f) if !f.is_empty() => f,
             _ => self.outlines.get(layer).map_or(&[], |o| o.as_slice()),
@@ -2762,7 +2770,7 @@ fn best_landing(lands: &[(String, Landing)]) -> Option<&(String, Landing)> {
 
 /// Every net's zone copper, per copper layer (footprint zones included;
 /// keep-outs have no net and are left out).
-fn zone_copper(tree: &SexpNode, copper_names: &[String]) -> BTreeMap<String, ZoneLayers> {
+pub(crate) fn zone_copper(tree: &SexpNode, copper_names: &[String]) -> BTreeMap<String, ZoneLayers> {
     let pts = |node: &SexpNode| -> Vec<Pt> {
         node.find("pts").map(|p| p.find_all("xy").iter().filter_map(|xy| Some((xy.get_f64(1)?, xy.get_f64(2)?))).collect()).unwrap_or_default()
     };
@@ -2884,23 +2892,19 @@ struct PlanePath {
     through_idx: Vec<usize>,
 }
 
-/// A zone layer counts as a plane of its net when its copper covers at least
-/// this share of the board's outline box (Konnect judgement: a regulator's
-/// local pour is not a plane), unless the intent names the net's plane layers.
-const PLANE_MIN_COVERAGE: f64 = 0.25;
 /// Planes at most this far apart count as closely spaced (LearnEMC's two
 /// decoupling pages split at ~0.5 mm [docdb learnemc-decoupling-closely-spaced-planes,
 /// learnemc-decoupling-widely-spaced-planes]).
 const CLOSE_PLANES_MM: f64 = 0.5;
 
 /// Shoelace area of a polygon (KiCad fills are fractured into one outline).
-fn polygon_area(poly: &[Pt]) -> f64 {
+pub(crate) fn polygon_area(poly: &[Pt]) -> f64 {
     let n = poly.len();
     (0..n).map(|i| poly[i].0 * poly[(i + 1) % n].1 - poly[(i + 1) % n].0 * poly[i].1).sum::<f64>().abs() / 2.0
 }
 
 /// Area of the board's Edge.Cuts bounding box, if it has an outline.
-fn board_box_area(tree: &SexpNode) -> Option<f64> {
+pub(crate) fn board_box_area(tree: &SexpNode) -> Option<f64> {
     let mut pts: Vec<Pt> = Vec::new();
     for node in tree.children().unwrap_or_default() {
         if node.find_str("layer") != Some("Edge.Cuts") {
@@ -2922,27 +2926,6 @@ fn board_box_area(tree: &SexpNode) -> Option<f64> {
     let (y0, y1) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.1), b.max(p.1)));
     let area = (x1 - x0) * (y1 - y0);
     (area > 1e-6).then_some(area)
-}
-
-/// The layers acting as `net`'s plane: the intent's `plane_layers` for the
-/// net, else zone layers covering [`PLANE_MIN_COVERAGE`] of the board (all
-/// zone layers of a `plane` net when none does, or when the board has no
-/// outline).
-fn net_plane_layers(net: &str, z: &ZoneLayers, intent: &DesignIntent, board_area: Option<f64>) -> Vec<String> {
-    let declared = intent.nets.get(net).map(|n| n.plane_layers.clone()).unwrap_or_default();
-    if !declared.is_empty() {
-        return declared.into_iter().filter(|l| z.outlines.contains_key(l)).collect();
-    }
-    let covering: Vec<String> = z
-        .outlines
-        .keys()
-        .filter(|l| board_area.is_none_or(|a| z.copper(l).iter().map(|p| polygon_area(p)).sum::<f64>() >= PLANE_MIN_COVERAGE * a))
-        .cloned()
-        .collect();
-    if covering.is_empty() && intent.nets.get(net).is_some_and(|n| n.role == "plane") {
-        return z.outlines.keys().cloned().collect();
-    }
-    covering
 }
 
 /// Distance between two different copper layers, mm (dielectric plus the
@@ -3015,12 +2998,13 @@ fn plane_connection_checks(
     let names: Vec<String> = layers.copper.iter().map(|c| c.0.clone()).collect();
     let zones = zone_copper(tree, &names);
     let board_area = board_box_area(tree);
-    // Plane nets: a plane layer (see net_plane_layers) on an inner layer
-    // (fanout_to_plane's default), or a `plane` net of the intent.
-    let net_planes: BTreeMap<String, Vec<String>> = zones
-        .iter()
-        .map(|(net, z)| (net.clone(), net_plane_layers(net, z, intent, board_area)))
-        .filter(|(net, l)| !l.is_empty() && (l.iter().any(|l| l.starts_with("In")) || intent.nets.get(net).is_some_and(|n| n.role == "plane")))
+    // Plane nets and their plane layers: the one rule every Tier 2 tool
+    // shares (`plane_status`, Pass 26 review H1).
+    let kinds: BTreeMap<String, String> =
+        konnect_sexp::layers::copper(&konnect_sexp::layers::layers(tree)).into_iter().map(|l| (l.name.clone(), l.kind.clone())).collect();
+    let net_planes: BTreeMap<String, Vec<String>> = crate::tools::plane_status::plane_layers_by_net(&zones, intent, board_area, &kinds)
+        .into_iter()
+        .map(|(net, (layers, _))| (net, layers))
         .collect();
     let plane_nets: Vec<String> = net_planes.keys().cloned().collect();
     let stack_known = layers.source == "board stackup" || intent.stackup.is_some();

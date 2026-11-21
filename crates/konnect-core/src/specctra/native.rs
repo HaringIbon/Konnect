@@ -57,19 +57,26 @@ pub(crate) struct RemovedPlane {
 pub(crate) struct NativeExport {
     pub bundle: ExportBundle,
     pub removed_planes: Vec<RemovedPlane>,
-    /// Plane nets whose every SMD pad already drops to the plane (see
-    /// `fanout_to_plane`): left out of the routing job entirely, because the
-    /// refilled planes connect them.
+    /// Plane nets on a solid inner plane whose fill joins every drop: left
+    /// out of the routing job, because the refilled planes connect them.
+    /// Since Pass 26 this holds whether or not every pad is fanned out; the
+    /// pads with no way down are in `plane_pads_unconnected`.
     pub left_to_planes: Vec<String>,
-    /// Plane nets that are fully fanned out but kept in the routing job,
-    /// because every inner pour of theirs is on a `mixed` layer: routes on
+    /// Plane nets kept in the routing job, because every inner pour of
+    /// theirs is on a `mixed` layer: routes on
     /// that layer can cut the pour into islands, so the net's own traces must
     /// connect its pads.
     pub kept_for_mixed_planes: Vec<String>,
-    /// Fully fanned plane nets kept in the routing job because their pour on
-    /// a solid plane layer does not reach every via and through-hole pad of
-    /// the net (a partial pour): the plane alone would leave those unjoined.
+    /// Plane nets kept in the routing job because their pour on a solid
+    /// plane layer does not reach every via and through-hole pad of the net
+    /// (a partial pour, or no fill in the file).
     pub kept_for_partial_planes: Vec<String>,
+    /// Pads of the nets left to their planes with no way down yet (no via,
+    /// no pour, `no_site` after a fan-out): nothing routes them, so they stay
+    /// open until they are fanned out (Pass 26).
+    pub plane_pads_unconnected: Vec<crate::tools::plane_status::PlanePad>,
+    /// Every plane net with its disposition and pad counts (`plane_status`).
+    pub plane_status: serde_json::Value,
     pub copper_layers: usize,
     pub power_layers: Vec<String>,
     pub custom_rules: bool,
@@ -203,25 +210,23 @@ pub(crate) fn lower_grouped(
         bail!("KiCad IPC snapshot root is not 'kicad_pcb'");
     }
     let (dsn, removed_planes) = strip_planes(raw_dsn)?;
-    // A layer the board types `mixed` carries a pour *and* signals: it stays
-    // routable, and the pour refills around the routes after import.
-    let mixed = konnect_sexp::layers::layers(&board)
-        .into_iter()
-        .filter(|layer| layer.kind == "mixed")
-        .map(|layer| layer.name)
-        .collect::<BTreeSet<_>>();
-    let plane_layers = removed_planes
-        .iter()
-        .filter(|plane| plane.layer.starts_with("In") && !mixed.contains(&plane.layer))
-        .map(|plane| plane.layer.clone())
-        .collect::<BTreeSet<_>>();
-    let dsn = retype_as_power(&dsn, &plane_layers)?;
-    let fully_fanned = fully_fanned_plane_nets(&board, &removed_planes);
-    let (left_to_planes, kept_for_mixed_planes) =
-        split_by_plane_layer(fully_fanned, &removed_planes, &mixed);
-    let (left_to_planes, kept_for_partial_planes): (Vec<String>, Vec<String>) = left_to_planes
-        .into_iter()
-        .partition(|net| solid_plane_reaches_every_drop(&board, net, &mixed));
+    // Which nets the planes carry, and where each plane pad stands: the one
+    // definition every Tier 2 tool shares (`plane_status`, Pass 26 review
+    // H1). A plane net on a solid inner plane leaves the job whatever its
+    // pads' state; pads without a way down are reported, never routed as
+    // traces (a routed daisy chain breaks the own-via rule).
+    let intent = crate::tools::design_intent::intent_for_board(board_path).map(|(intent, _)| intent).unwrap_or_default();
+    let status = crate::tools::plane_status::PlaneStatus::read(&board, &intent);
+    // The solid plane layers are typed `power` in the DSN: Freerouting never
+    // routes there (`freerouting-2-3-0-structure-java`). A `mixed` layer
+    // stays `(type signal)` and routable.
+    let dsn = retype_as_power(&dsn, &status.nets.solid_layers)?;
+    use crate::tools::plane_status::Disposition;
+    let left_to_planes = status.nets.left_to_planes();
+    let kept_for_mixed_planes = status.nets.with(Disposition::KeptForMixedPlane);
+    let kept_for_partial_planes = status.nets.with(Disposition::KeptForPartialPlane);
+    let plane_pads_unconnected: Vec<crate::tools::plane_status::PlanePad> =
+        status.unconnected_left_to_planes().into_iter().cloned().collect();
     let before_planes = dsn.clone();
     let dsn = drop_nets(&dsn, &left_to_planes)?;
     let (dsn, group_report) = match group {
@@ -551,6 +556,8 @@ pub(crate) fn lower_grouped(
         left_to_planes,
         kept_for_mixed_planes,
         kept_for_partial_planes,
+        plane_pads_unconnected,
+        plane_status: status.json(),
         copper_layers,
         power_layers,
         custom_rules,
@@ -584,171 +591,6 @@ fn strip_planes(dsn: &str) -> Result<(String, Vec<RemovedPlane>)> {
     }
     out.push_str(rest);
     Ok((out, removed))
-}
-
-/// Plane nets (a removed plane on an inner layer) whose every surface-mount
-/// pad is already joined to a same-net track or via. Through-hole pads reach
-/// the plane on their own.
-fn fully_fanned_plane_nets(board: &SexpNode, planes: &[RemovedPlane]) -> Vec<String> {
-    let nets = planes
-        .iter()
-        .filter(|plane| plane.layer.starts_with("In"))
-        .map(|plane| plane.net.clone())
-        .collect::<BTreeSet<_>>();
-    nets.into_iter()
-        .filter(|net| {
-            let defaults = |_: &str| crate::tools::fanout::FanoutOptions::default();
-            crate::tools::fanout::plan(board, std::slice::from_ref(net), &defaults)
-                .all_pads_reach_planes()
-        })
-        .collect()
-}
-
-/// Split fully fanned plane nets into those left to their planes and those
-/// kept in the routing job.
-///
-/// A net is left out only when at least one of its inner pours is on a layer
-/// that stays a solid plane (KiCad `power`, written `(type power)` in the
-/// DSN). Freerouting never routes on such a layer (`read_layer_scope` sets
-/// `is_signal = false` for `(type power)`; doc DB
-/// `freerouting-2-3-0-structure-java`), so the refilled pour joins every
-/// fan-out via. A `mixed` layer is written `(type signal)` and Freerouting
-/// routes other nets across it; a net dropped from the network
-/// (`freerouting-2-3-0-network-java`) has nothing that rejoins the pour
-/// islands those routes cut. Such a net stays in the job and is routed as
-/// an ordinary net (its stripped plane gives no `contains_plane` via
-/// discount, `freerouting-2-3-0-layerstructure-java`).
-fn split_by_plane_layer(
-    fully_fanned: Vec<String>,
-    planes: &[RemovedPlane],
-    mixed: &BTreeSet<String>,
-) -> (Vec<String>, Vec<String>) {
-    fully_fanned.into_iter().partition(|net| {
-        planes
-            .iter()
-            .any(|plane| &plane.net == net && plane.layer.starts_with("In") && !mixed.contains(&plane.layer))
-    })
-}
-
-/// Whether the filled copper of `net` on a solid plane layer (inner, not
-/// `mixed`) joins every via and every through-hole pad of the net into one
-/// connected piece.
-///
-/// A net leaves the routing job only because its plane joins all its
-/// fan-out vias. A partial pour (a +5V island on a layer that is mostly
-/// ground, beside the net's main pour on a `mixed` layer) joins only the
-/// vias inside it, so such a net must stay in the job. The pour is read by
-/// its `filled_polygon`s, so clearances, voids and islands count; a pour
-/// with no fill in the file keeps the net in the job (refill, then export).
-///
-/// A plane split into pieces is one conductor only where something joins
-/// the pieces, and a net dropped from the job gets nothing routed between
-/// them. Pieces are joined when they touch on one layer, or when one drop
-/// (a via within its layer span, a through-hole pad on every layer) reaches
-/// both; every drop must then reach the same joined piece.
-fn solid_plane_reaches_every_drop(board: &SexpNode, net: &str, mixed: &BTreeSet<String>) -> bool {
-    use crate::tools::fanout::polygon_distance;
-    let solid_layer = |layer: &str| layer.starts_with("In") && layer.ends_with(".Cu") && !mixed.contains(layer);
-    // Stack order by name: F.Cu, In1.Cu … InN.Cu, B.Cu (KiCad's copper order
-    // in every format, whatever the numeric layer ids).
-    let order = |layer: &str| -> Option<u32> {
-        match layer {
-            "F.Cu" => Some(0),
-            "B.Cu" => Some(u32::MAX),
-            _ => layer.strip_prefix("In")?.strip_suffix(".Cu")?.parse().ok(),
-        }
-    };
-    let table = konnect_sexp::board::net_table(board);
-    let mut zone_nodes: Vec<&SexpNode> = board.find_all("zone");
-    for footprint in konnect_sexp::board::footprints(board) {
-        zone_nodes.extend(footprint.find_all("zone"));
-    }
-    // (layer, fill outline) per filled piece.
-    let mut fills: Vec<(String, Vec<(f64, f64)>)> = Vec::new();
-    let mut unfilled = false;
-    for zone in zone_nodes {
-        // `(net "GND")` (KiCad 10) or `(net 3) (net_name "GND")` (KiCad ≤ 9).
-        if table.item_net(zone).as_deref() != Some(net) {
-            continue;
-        }
-        let layers: Vec<&str> = ["layers", "layer"]
-            .iter()
-            .filter_map(|tag| zone.find(tag))
-            .flat_map(|n| n.children().unwrap_or_default().iter().skip(1).filter_map(SexpNode::as_str))
-            .collect();
-        if !layers.iter().any(|l| solid_layer(l)) {
-            continue;
-        }
-        let mut found = false;
-        for fill in zone.find_all("filled_polygon") {
-            if let Some(layer) = fill.find_str("layer").filter(|l| solid_layer(l)) {
-                let points: Vec<(f64, f64)> = fill
-                    .find("pts")
-                    .map(|pts| pts.find_all("xy").iter().filter_map(|xy| Some((xy.get_f64(1)?, xy.get_f64(2)?))).collect())
-                    .unwrap_or_default();
-                if points.len() >= 3 {
-                    fills.push((layer.to_string(), points));
-                    found = true;
-                }
-            }
-        }
-        unfilled |= !found;
-    }
-    if unfilled || fills.is_empty() {
-        return false;
-    }
-    // Union-find over the pieces.
-    let mut parent: Vec<usize> = (0..fills.len()).collect();
-    fn root(parent: &mut [usize], mut i: usize) -> usize {
-        while parent[i] != i {
-            parent[i] = parent[parent[i]];
-            i = parent[i];
-        }
-        i
-    }
-    let join = |parent: &mut Vec<usize>, a: usize, b: usize| {
-        let (ra, rb) = (root(parent, a), root(parent, b));
-        parent[ra] = rb;
-    };
-    for a in 0..fills.len() {
-        for b in a + 1..fills.len() {
-            if fills[a].0 == fills[b].0 && polygon_distance(&fills[a].1, &fills[b].1) <= 1e-6 {
-                join(&mut parent, a, b);
-            }
-        }
-    }
-    // Per drop, the pieces it reaches (KiCad joins a via whose copper the
-    // fill touches on a layer the via spans; vias are solid-connected).
-    let mut drops: Vec<Vec<usize>> = Vec::new();
-    for via in konnect_sexp::board::vias(board).items.iter().filter(|v| v.net.as_deref() == Some(net)) {
-        let span: Vec<u32> = via.layers.iter().filter_map(|l| order(l)).collect();
-        let (lo, hi) = (span.iter().min().copied().unwrap_or(1), span.iter().max().copied().unwrap_or(0));
-        let p = (via.x, via.y);
-        drops.push(
-            fills
-                .iter()
-                .enumerate()
-                .filter(|(_, (layer, f))| order(layer).is_some_and(|i| i >= lo && i <= hi) && polygon_distance(&[p, p, p], f) <= via.size / 2.0 + 1e-6)
-                .map(|(k, _)| k)
-                .collect(),
-        );
-    }
-    for pad in crate::tools::fanout::copper_pads(board).iter().filter(|pad| !pad.smd && pad.net.as_deref() == Some(net)) {
-        drops.push(fills.iter().enumerate().filter(|(_, (_, f))| polygon_distance(&pad.outline, f) <= 0.01).map(|(k, _)| k).collect());
-    }
-    if drops.iter().any(Vec::is_empty) {
-        return false;
-    }
-    for touched in &drops {
-        for pair in touched.windows(2) {
-            join(&mut parent, pair[0], pair[1]);
-        }
-    }
-    let mut roots = drops.iter().map(|touched| root(&mut parent, touched[0]));
-    match roots.next() {
-        Some(first) => roots.all(|r| r == first),
-        None => true,
-    }
 }
 
 /// Remove nets from a DSN: their `(net …)` in the network, their names in
@@ -1242,7 +1084,7 @@ fn restrict_to_group(
             }
             Some(_) => "it has a single pad, so there is nothing to connect",
             None if left_to_planes.contains(net) => {
-                "every pad already reaches its plane (fully fanned out), so the plane connects it"
+                "it is left to its solid plane (plane_status): the refilled plane connects every pad with a way down; pads without one are in plane_pads_unconnected"
             }
             None => "it has no pad to connect (a zone- or track-only net)",
         };
@@ -1378,14 +1220,26 @@ mod tests {
 mod round_trip_tests {
     //! The real KiCad 10.0.8 + Freerouting 2.1.0 round trip in
     //! `tests/fixtures/specctra_native_4layer.README.md`.
-    use super::{balanced_len, parse_dsn_sexp, split_by_plane_layer, RemovedPlane};
+    use super::{balanced_len, parse_dsn_sexp};
+    use crate::tools::plane_status::fill_joins_every_drop;
     use konnect_sexp::SexpNode;
-    use std::collections::BTreeSet;
     use std::path::PathBuf;
 
     const BOARD: &str = include_str!("../../tests/fixtures/specctra_native_4layer.kicad_pcb");
     const DSN: &str = include_str!("../../tests/fixtures/specctra_native_4layer.dsn");
     const SES: &str = include_str!("../../tests/fixtures/specctra_native_4layer.ses");
+    /// The fixture session's tracks and vias once GND and +3V3 (244 / 12 with
+    /// them) are taken out.
+    const TRACKS_WITHOUT_PLANE_NETS: usize = 95;
+    const VIAS_WITHOUT_PLANE_NETS: usize = 7;
+
+    /// The fixture session (Freerouting 2.1.0, from a job that still routed
+    /// GND and +3V3 as traces) without those nets: since Pass 26 a plane net
+    /// on a solid plane is never in the job, so a session for today's job
+    /// holds no route for it.
+    pub(super) fn job_ses() -> String {
+        super::group_tests::session_without(&["GND", "+3V3"])
+    }
 
     fn board() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -1470,7 +1324,8 @@ mod round_trip_tests {
         let fanned = board_with_fanned_3v3(BOARD);
         assert_ne!(fanned, BOARD);
         let export = super::lower(&path, &fanned, DSN).unwrap();
-        assert_eq!(export.left_to_planes, vec!["+3V3"]);
+        // Since Pass 26 GND leaves the job too, fanned out or not.
+        assert_eq!(export.left_to_planes, vec!["+3V3", "GND"]);
         assert!(export.kept_for_mixed_planes.is_empty());
         let root = super::super::parse_dsn_sexp(&export.bundle.dsn).unwrap();
         let network = root.find("network").unwrap();
@@ -1485,7 +1340,7 @@ mod round_trip_tests {
         let mixed_board = with_in2_typed(&board_with_fanned_3v3(BOARD), "mixed");
         let dsn = DSN.replacen("(layer In2.Cu\n      (type power)", "(layer In2.Cu\n      (type signal)", 1);
         let export = super::lower(&path, &mixed_board, &dsn).unwrap();
-        assert!(export.left_to_planes.is_empty(), "{:?}", export.left_to_planes);
+        assert_eq!(export.left_to_planes, vec!["GND"], "GND's plane is on the power layer In1");
         assert_eq!(export.kept_for_mixed_planes, vec!["+3V3"]);
         assert_eq!(export.power_layers, vec!["In1.Cu"]);
         let root = super::super::parse_dsn_sexp(&export.bundle.dsn).unwrap();
@@ -1515,19 +1370,34 @@ mod round_trip_tests {
 
     #[test]
     fn a_net_with_a_pour_on_a_power_layer_too_still_leaves_the_job() {
-        let planes = [
-            RemovedPlane { net: "GND".into(), layer: "In1.Cu".into() },
-            RemovedPlane { net: "GND".into(), layer: "In2.Cu".into() },
-            RemovedPlane { net: "+3V3".into(), layer: "In2.Cu".into() },
-            RemovedPlane { net: "+5V".into(), layer: "B.Cu".into() },
-            RemovedPlane { net: "+5V".into(), layer: "In2.Cu".into() },
-        ];
-        let mixed = BTreeSet::from(["In2.Cu".to_string()]);
-        let fanned = vec!["+3V3".to_string(), "+5V".to_string(), "GND".to_string()];
-        let (left, kept) = split_by_plane_layer(fanned, &planes, &mixed);
-        assert_eq!(left, vec!["GND"]);
+        // GND on In1 (power) and In2 (mixed); +3V3 only on mixed In2; +5V on
+        // B.Cu and mixed In2. Every pour covers the board.
+        let fill = |net: &str, layer: &str| format!("(zone (net \"{net}\") (layers \"{layer}\") (polygon (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40))) (filled_polygon (layer \"{layer}\") (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40))))");
+        let board = konnect_sexp::parse_sexp(&format!(
+            "(kicad_pcb (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" power) (6 \"In2.Cu\" mixed) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user))
+              (gr_rect (start 0 0) (end 40 40) (layer \"Edge.Cuts\")) {} {} {} {} {})",
+            fill("GND", "In1.Cu"), fill("GND", "In2.Cu"), fill("+3V3", "In2.Cu"), fill("+5V", "B.Cu"), fill("+5V", "In2.Cu")
+        ))
+        .unwrap();
+        let planes = crate::tools::plane_status::PlaneNets::read(&board, &Default::default());
+        assert_eq!(planes.left_to_planes(), vec!["GND"]);
         // An outer-layer pour is never a solid plane.
-        assert_eq!(kept, vec!["+3V3", "+5V"]);
+        assert_eq!(planes.with(crate::tools::plane_status::Disposition::KeptForMixedPlane), vec!["+3V3", "+5V"]);
+    }
+
+    /// Pass 26 (review H1): a plane net on a solid plane leaves the job even
+    /// when some of its pads have no way down yet; those pads are reported,
+    /// never routed as traces.
+    #[test]
+    fn a_plane_net_that_is_not_fanned_out_still_leaves_the_job_and_names_its_open_pads() {
+        let (_dir, path) = board();
+        let export = super::lower(&path, BOARD, DSN).unwrap();
+        assert!(export.left_to_planes.contains(&"+3V3".to_string()), "{:?} / {}", export.left_to_planes, export.plane_status);
+        let root = super::super::parse_dsn_sexp(&export.bundle.dsn).unwrap();
+        let network = root.find("network").unwrap();
+        assert!(network.find_all("net").iter().all(|net| !export.left_to_planes.iter().any(|n| net.get(1).and_then(SexpNode::as_str) == Some(n.as_str()))));
+        assert!(!export.plane_pads_unconnected.is_empty(), "the fixture's +3V3 pads are not fanned out");
+        assert!(export.plane_pads_unconnected.iter().all(|p| export.left_to_planes.contains(&p.net) && p.state == "unconnected"));
     }
 
     /// Review B4: a net leaves the job only when its solid-plane pour lies
@@ -1545,41 +1415,41 @@ mod round_trip_tests {
             ))
             .unwrap()
         };
-        let mixed = BTreeSet::from(["In2.Cu".to_string()]);
+        let mixed = vec!["In1.Cu".to_string()];
         let island = "(zone (net \"+5V\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10)))
             (filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 10 0) (xy 10 10) (xy 0 10))))";
         let main = "(zone (net \"+5V\") (layers \"In2.Cu\") (polygon (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))
             (filled_polygon (layer \"In2.Cu\") (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40))))";
         // The In1 island covers one of the two vias; the pour that covers
         // both is on the mixed layer, which routes may cut.
-        assert!(!super::solid_plane_reaches_every_drop(&synthetic(&format!("{island} {main}"), ""), "+5V", &mixed));
+        assert!(!fill_joins_every_drop(&synthetic(&format!("{island} {main}"), ""), "+5V", &mixed).is_ok());
         // The same big pour on the solid layer does reach both.
         let solid = main.replace("In2.Cu", "In1.Cu");
-        assert!(super::solid_plane_reaches_every_drop(&synthetic(&solid, ""), "+5V", &mixed));
+        assert!(fill_joins_every_drop(&synthetic(&solid, ""), "+5V", &mixed).is_ok());
         // A through-hole pad outside the pour counts like a via outside it.
         let pad = "(footprint \"J\" (layer \"F.Cu\") (at 45 45) (property \"Reference\" \"J1\")
             (pad \"1\" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8) (layers \"*.Cu\") (net \"+5V\")))";
-        assert!(!super::solid_plane_reaches_every_drop(&synthetic(&solid, pad), "+5V", &mixed));
+        assert!(!fill_joins_every_drop(&synthetic(&solid, pad), "+5V", &mixed).is_ok());
         // Other nets' vias do not matter, and a net without any solid pour is not reached.
-        assert!(!super::solid_plane_reaches_every_drop(&synthetic(main, ""), "+5V", &mixed));
+        assert!(!fill_joins_every_drop(&synthetic(main, ""), "+5V", &mixed).is_ok());
         // Review L1: the fill, not the outline, decides. An unfilled pour
         // keeps the net in the job, and so does a fill that misses a via
         // (a void around (30, 5)) although the outline covers it.
         let unfilled = "(zone (net \"+5V\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40))))";
-        assert!(!super::solid_plane_reaches_every_drop(&synthetic(unfilled, ""), "+5V", &mixed));
+        assert!(!fill_joins_every_drop(&synthetic(unfilled, ""), "+5V", &mixed).is_ok());
         let void = "(zone (net \"+5V\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))
             (filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 20 0) (xy 20 40) (xy 0 40))))";
-        assert!(!super::solid_plane_reaches_every_drop(&synthetic(void, ""), "+5V", &mixed));
+        assert!(!fill_joins_every_drop(&synthetic(void, ""), "+5V", &mixed).is_ok());
         // End to end on the real fixture: +3V3's In2 pour shrunk to a corner
         // no longer takes the fully fanned net out of the job.
         let (_dir, path) = board();
         let fanned = board_with_fanned_3v3(BOARD);
         let whole = super::lower(&path, &fanned, DSN).unwrap();
-        assert_eq!(whole.left_to_planes, vec!["+3V3"]);
+        assert_eq!(whole.left_to_planes, vec!["+3V3", "GND"]);
         assert!(whole.kept_for_partial_planes.is_empty());
         let shrunk = with_3v3_pour_shrunk(&fanned);
         let partial = super::lower(&path, &shrunk, DSN).unwrap();
-        assert!(partial.left_to_planes.is_empty(), "{:?}", partial.left_to_planes);
+        assert_eq!(partial.left_to_planes, vec!["GND"]);
         assert_eq!(partial.kept_for_partial_planes, vec!["+3V3"]);
         let root = super::super::parse_dsn_sexp(&partial.bundle.dsn).unwrap();
         assert!(root.find("network").unwrap().find_all("net").iter().any(|net| net.get(1).and_then(SexpNode::as_str) == Some("+3V3")));
@@ -1598,25 +1468,25 @@ mod round_trip_tests {
             ))
             .unwrap()
         };
-        let none = BTreeSet::new();
+        let none = vec!["In1.Cu".to_string(), "In2.Cu".to_string()];
         let piece = |layer: &str, x0: f64, x1: f64| format!("(filled_polygon (layer \"{layer}\") (pts (xy {x0} 0) (xy {x1} 0) (xy {x1} 10) (xy {x0} 10)))");
         // In1 split in two halves, one via in each: nothing joins them.
         let split = format!("(zone (net \"+5V\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 40 0) (xy 40 10) (xy 0 10))) {} {})", piece("In1.Cu", 0.0, 10.0), piece("In1.Cu", 20.0, 40.0));
-        assert!(!super::solid_plane_reaches_every_drop(&synthetic(&split), "+5V", &none));
+        assert!(!fill_joins_every_drop(&synthetic(&split), "+5V", &none).is_ok());
         // A third via reaching both halves through In2's whole plane joins them.
         let joined = format!("{split} (zone (net \"+5V\") (layers \"In2.Cu\") (polygon (pts (xy 0 0) (xy 40 0) (xy 40 10) (xy 0 10))) {})", piece("In2.Cu", 0.0, 40.0));
-        assert!(super::solid_plane_reaches_every_drop(&synthetic(&joined), "+5V", &none));
+        assert!(fill_joins_every_drop(&synthetic(&joined), "+5V", &none).is_ok());
         // Touching halves on one layer are one piece.
         let touching = format!("(zone (net \"+5V\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 40 0) (xy 40 10) (xy 0 10))) {} {})", piece("In1.Cu", 0.0, 20.0), piece("In1.Cu", 20.0, 40.0));
-        assert!(super::solid_plane_reaches_every_drop(&synthetic(&touching), "+5V", &none));
+        assert!(fill_joins_every_drop(&synthetic(&touching), "+5V", &none).is_ok());
         // A blind via F.Cu–In1 does not reach a plane on In2.
         let whole2 = format!("(zone (net \"+5V\") (layers \"In2.Cu\") (polygon (pts (xy 0 0) (xy 40 0) (xy 40 10) (xy 0 10))) {})", piece("In2.Cu", 0.0, 40.0));
-        assert!(super::solid_plane_reaches_every_drop(&synthetic(&whole2), "+5V", &none));
+        assert!(fill_joins_every_drop(&synthetic(&whole2), "+5V", &none).is_ok());
         let blind = format!("{whole2} (via (at 15 5) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"In1.Cu\") (net \"+5V\"))");
-        assert!(!super::solid_plane_reaches_every_drop(&synthetic(&blind), "+5V", &none));
+        assert!(!fill_joins_every_drop(&synthetic(&blind), "+5V", &none).is_ok());
         // KiCad ≤ 9: `(net 3) (net_name "+5V")` on the zone.
         let old = whole2.replace("(net \"+5V\")", "(net 3) (net_name \"+5V\")");
-        assert!(super::solid_plane_reaches_every_drop(&synthetic(&old), "+5V", &none));
+        assert!(fill_joins_every_drop(&synthetic(&old), "+5V", &none).is_ok());
     }
 
     /// The fixture with the outline and fill of every `+3V3` zone replaced
@@ -1688,10 +1558,14 @@ mod round_trip_tests {
     fn freerouting_session_plans_onto_the_signal_layers() {
         let (_dir, path) = board();
         let export = super::lower(&path, BOARD, DSN).unwrap();
+        let ses = job_ses();
         let plan =
-            crate::specctra_ses::parse_import_plan(&path, BOARD, &export.bundle.manifest, SES)
+            crate::specctra_ses::parse_import_plan(&path, BOARD, &export.bundle.manifest, &ses)
                 .unwrap();
-        assert_eq!((plan.tracks.len(), plan.vias.len(), plan.arcs.len()), (244, 12, 0));
+        assert_eq!((plan.tracks.len(), plan.vias.len(), plan.arcs.len()), (TRACKS_WITHOUT_PLANE_NETS, VIAS_WITHOUT_PLANE_NETS, 0));
+        // The plane nets' routes are refused: they are not in the job.
+        let full = crate::specctra_ses::parse_import_plan(&path, BOARD, &export.bundle.manifest, SES).unwrap_err();
+        assert!(format!("{full:#}").contains("unknown net"), "{full:#}");
         assert!(plan.duplicate_wires_dropped > 0);
         assert!(plan.refill_zones);
         assert!(plan.tracks.iter().all(|track| track.layer == "F.Cu" || track.layer == "B.Cu"));
@@ -1704,9 +1578,10 @@ mod round_trip_tests {
     fn a_session_naming_variants_by_base_image_is_accepted() {
         let (_dir, path) = board();
         let export = super::lower(&path, BOARD, DSN).unwrap();
-        let base_named = SES.replace("C_0603_1608Metric::1", "C_0603_1608Metric");
-        let renamed = SES.replace("C_0603_1608Metric::1", "C_0805_2012Metric");
-        assert_ne!(base_named, SES, "the 2.1.0 fixture keeps variant names");
+        let ses = job_ses();
+        let base_named = ses.replace("C_0603_1608Metric::1", "C_0603_1608Metric");
+        let renamed = ses.replace("C_0603_1608Metric::1", "C_0805_2012Metric");
+        assert_ne!(base_named, ses, "the 2.1.0 fixture keeps variant names");
         crate::specctra_ses::parse_import_plan(&path, BOARD, &export.bundle.manifest, &base_named)
             .unwrap();
         assert!(crate::specctra_ses::parse_import_plan(
@@ -1722,8 +1597,9 @@ mod round_trip_tests {
     fn a_session_routing_on_a_plane_layer_is_refused() {
         let (_dir, path) = board();
         let export = super::lower(&path, BOARD, DSN).unwrap();
-        let cut = SES.replacen("(path B.Cu ", "(path In1.Cu ", 1);
-        assert_ne!(cut, SES);
+        let ses = job_ses();
+        let cut = ses.replacen("(path B.Cu ", "(path In1.Cu ", 1);
+        assert_ne!(cut, ses);
         let error =
             crate::specctra_ses::parse_import_plan(&path, BOARD, &export.bundle.manifest, &cut)
                 .unwrap_err();
@@ -1753,7 +1629,7 @@ mod round_trip_tests {
         let export = super::lower(&path, BOARD, DSN).unwrap();
         let edited = BOARD.replacen("(paper \"A4\")", "(paper \"A3\")", 1);
         assert_ne!(edited, BOARD);
-        assert!(crate::specctra_ses::parse_import_plan(&path, &edited, &export.bundle.manifest, SES)
+        assert!(crate::specctra_ses::parse_import_plan(&path, &edited, &export.bundle.manifest, &job_ses())
             .is_err());
     }
 }
@@ -1836,7 +1712,12 @@ mod group_tests {
         let (_dir, path) = board_file(BOARD);
         // KiCad writes the class as `Power,Default` (a net in two classes).
         let power = lower_grouped(&path, BOARD, DSN, Some(&classes(&["Power"]))).unwrap();
-        assert_eq!(power.group.unwrap().nets, vec!["+3V3", "+5V", "GND"]);
+        let power = power.group.unwrap();
+        // Since Pass 26 the solid-plane nets GND and +3V3 are never in the
+        // job; they are reported with the reason.
+        assert_eq!(power.nets, vec!["+5V"]);
+        let left: Vec<&str> = power.not_in_job.iter().filter(|n| n.reason.contains("solid plane")).map(|n| n.net.as_str()).collect();
+        assert_eq!(left, vec!["+3V3", "GND"], "{:?}", power.not_in_job);
         // `Default` is written `kicad_default`; single-pin nets are not routed.
         let default = lower_grouped(&path, BOARD, DSN, Some(&classes(&["Default"]))).unwrap();
         let group = default.group.unwrap();
@@ -1876,9 +1757,9 @@ mod group_tests {
         assert_ne!(dsn, DSN);
         let (_dir, path) = board_file(&fanned);
         let export = lower(&path, &fanned, &dsn).unwrap();
-        assert_eq!(export.left_to_planes, vec!["+3V3"], "fixture premise");
+        assert!(export.left_to_planes.contains(&"+3V3".to_string()), "fixture premise");
         let error = format!("{:#}", lower_grouped(&path, &fanned, &dsn, Some(&classes(&["Supply"]))).unwrap_err());
-        assert!(error.contains("'+3V3' (every pad already reaches its plane"), "{error}");
+        assert!(error.contains("'+3V3' (it is left to its solid plane"), "{error}");
         // With a routable net beside it, the plane net is reported, not refused.
         let mut mixed = classes(&["Supply"]);
         mixed.nets.insert("/SDA".into());
@@ -1911,6 +1792,15 @@ mod group_tests {
     /// The fixture session cut down to `keep`'s nets, as a grouped job
     /// returns it.
     fn session_with_only(keep: &[&str]) -> String {
+        session_filtered(&|name| keep.contains(&name))
+    }
+
+    /// The fixture session without `drop`'s nets.
+    pub(super) fn session_without(drop: &[&str]) -> String {
+        session_filtered(&|name| !drop.contains(&name))
+    }
+
+    fn session_filtered(keep: &dyn Fn(&str) -> bool) -> String {
         let mut out = String::new();
         let start = SES.find("(network_out").unwrap();
         let end = start + balanced_len(&SES[start..]).unwrap();
@@ -1921,7 +1811,7 @@ mod group_tests {
             let form_end = at + balanced_len(&rest[at..]).unwrap();
             let form = &rest[at..form_end];
             let name = form[5..].split_whitespace().next().unwrap();
-            if keep.contains(&name) {
+            if keep(name) {
                 out.push_str("      ");
                 out.push_str(form);
                 out.push('\n');
@@ -1954,12 +1844,13 @@ mod group_tests {
         let locked = board.replace("(uuid \"aaaaaaaa", "(locked yes)\n\t\t(uuid \"aaaaaaaa");
         assert_ne!(locked, board);
         let whole = lower(&path, &locked, &dsn).unwrap();
-        crate::specctra_ses::parse_import_plan(&path, &locked, &whole.bundle.manifest, SES).unwrap();
+        let job = super::round_trip_tests::job_ses();
+        crate::specctra_ses::parse_import_plan(&path, &locked, &whole.bundle.manifest, &job).unwrap();
         // The same whole-board manifest on the same board with one track
         // unlocked is refused because of the lock, before the revision check.
         let one_unlocked = locked.replacen("(locked yes)\n\t\t(uuid \"aaaaaaaa-0000-0000-0000-000000000002", "(uuid \"aaaaaaaa-0000-0000-0000-000000000002", 1);
         assert_ne!(one_unlocked, locked);
-        let error = crate::specctra_ses::parse_import_plan(&path, &one_unlocked, &whole.bundle.manifest, SES).unwrap_err();
+        let error = crate::specctra_ses::parse_import_plan(&path, &one_unlocked, &whole.bundle.manifest, &job).unwrap_err();
         assert!(format!("{error:#}").contains("not locked"), "{error:#}");
     }
 
@@ -1967,7 +1858,7 @@ mod group_tests {
     fn a_plan_keeps_only_the_requested_nets_and_refuses_strangers() {
         let (_dir, path) = board_file(BOARD);
         let export = lower(&path, BOARD, DSN).unwrap();
-        let mut plan = crate::specctra_ses::parse_import_plan(&path, BOARD, &export.bundle.manifest, SES).unwrap();
+        let mut plan = crate::specctra_ses::parse_import_plan(&path, BOARD, &export.bundle.manifest, &super::round_trip_tests::job_ses()).unwrap();
         let all = plan.per_net();
         let sda = all.iter().find(|r| r.net == "/SDA").unwrap().clone();
         plan.retain_nets(&["/SDA".to_string()].into()).unwrap();

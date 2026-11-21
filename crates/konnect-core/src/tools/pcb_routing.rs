@@ -291,7 +291,8 @@ pub fn tools() -> Vec<ToolDef> {
                     "max_stub":    { "type": "number", "default": 2.5, "description": "Longest stub from pad centre to via centre (mm); low_inductance also keeps the connecting trace within the plane_connection limit" },
                     "lock":        { "type": "boolean", "default": true },
                     "drc_gate":    { "type": "boolean", "default": true, "description": "Run KiCad DRC before and after (project rules, zones refilled) and undo the fan-out if it adds any DRC error" },
-                    "dry_run":     { "type": "boolean", "default": false }
+                    "dry_run":     { "type": "boolean", "default": false },
+                    "verbosity":   { "type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary: pads lists only the pads that need action (unconnected, failing, unverified, no_site), each with its decision and self-check; full: also all_pads, fanouts, skipped and self_check.pads" }
                 },
                 "required": ["board"]
             }),
@@ -904,7 +905,7 @@ async fn handle_fanout_to_plane(
     args: &serde_json::Value,
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
-    use crate::tools::fanout::{board_with_plan, plan_with_judge, plane_nets, FanoutOptions, LowInductance};
+    use crate::tools::fanout::{board_with_plan, plan_with_judge, FanoutOptions, LowInductance};
     let board = get_path(args, "board")?;
     // Sizes come from each net's net class in the .kicad_pro; explicit
     // arguments override them for every net.
@@ -994,6 +995,11 @@ async fn handle_fanout_to_plane(
     let dry_run = args["dry_run"].as_bool().unwrap_or(false);
     let lock = args["lock"].as_bool().unwrap_or(true);
     let drc_gate = args["drc_gate"].as_bool().unwrap_or(true);
+    let verbose = match args["verbosity"].as_str().unwrap_or("summary") {
+        "summary" => false,
+        "full" => true,
+        _ => return Ok(invalid("verbosity", "must be 'summary' or 'full'")),
+    };
     let cli_path = ctx.config.kicad_cli.clone();
     let runtime = tokio::runtime::Handle::current();
     let board_for_gate = board.canonicalize().unwrap_or_else(|_| board.clone());
@@ -1002,9 +1008,11 @@ async fn handle_fanout_to_plane(
         let settings = settings.clone();
         let intent = intent.clone();
         move |tree: &konnect_sexp::SexpNode| -> anyhow::Result<_> {
-            let nets = nets_for_plan.clone().unwrap_or_else(|| plane_nets(tree));
+            // The plane nets by the one rule every Tier 2 tool shares
+            // (`plane_status`, Pass 26 review H1).
+            let nets = nets_for_plan.clone().unwrap_or_else(|| crate::tools::plane_status::PlaneNets::read(tree, &intent).fanout_nets());
             if nets.is_empty() {
-                anyhow::bail!("no plane nets: the board has no zone on an inner layer (a 2-layer board without a plane: the plane rule does not apply; declare a no_plane exception in the intent); pass `nets` to name them");
+                anyhow::bail!("no plane nets: no net has an inner-layer pour that is a plane (a power-typed layer, or a pour over a quarter of the board; a 2-layer board without a plane: the plane rule does not apply, declare a no_plane exception in the intent); pass `nets` to name them");
             }
             Ok(plan_with_judge(tree, &nets, &options_for, legacy, &settings, &intent))
         }
@@ -1065,7 +1073,7 @@ async fn handle_fanout_to_plane(
     match result {
         Ok(outcome) => Ok(CallToolResult::json(&fanout_response(
             outcome,
-            &FanoutRequestEcho { dry_run, drc_gate, lock, legacy, board_source, settings: &settings, intent: &intent, intent_file: intent_file.as_deref() },
+            &FanoutRequestEcho { dry_run, drc_gate, lock, legacy, board_source, settings: &settings, intent: &intent, intent_file: intent_file.as_deref(), verbose },
         ))),
         Err(failure) => Ok(CallToolResult::error_kind(
             ToolErrorKind::HandlerError {
@@ -1077,15 +1085,18 @@ async fn handle_fanout_to_plane(
 }
 
 /// What the response echoes of the request.
-struct FanoutRequestEcho<'a> {
-    dry_run: bool,
-    drc_gate: bool,
-    lock: bool,
-    legacy: bool,
-    board_source: &'static str,
-    settings: &'a crate::tools::fanout::LowInductance,
-    intent: &'a crate::tools::design_intent::DesignIntent,
-    intent_file: Option<&'a Path>,
+pub(crate) struct FanoutRequestEcho<'a> {
+    pub(crate) dry_run: bool,
+    pub(crate) drc_gate: bool,
+    pub(crate) lock: bool,
+    pub(crate) legacy: bool,
+    pub(crate) board_source: &'static str,
+    pub(crate) settings: &'a crate::tools::fanout::LowInductance,
+    pub(crate) intent: &'a crate::tools::design_intent::DesignIntent,
+    pub(crate) intent_file: Option<&'a Path>,
+    /// `verbosity: "full"`: every pad, fan-out and skip; else only the pads
+    /// that need action (Tier 2 review M4).
+    pub(crate) verbose: bool,
 }
 
 /// The IPC items for a plan: a via where the item places one (a tie into an
@@ -1114,14 +1125,22 @@ fn fanout_ipc_items(
 }
 
 /// The response, with the judge's self-check on the planned or applied board.
-fn fanout_response((fanout, before, created, gate, after): FanoutOutcome, echo: &FanoutRequestEcho) -> serde_json::Value {
+///
+/// Action first (Tier 2 review H2): `unconnected_pads` (plane pads with no
+/// way down after the fan-out, e.g. `no_site`), `needs_action` (those plus
+/// pads still failing or unverified) and `next_step` naming them. By default
+/// `pads` holds only those pads, each with its decision and its self-check;
+/// `verbosity: "full"` adds every pad, `fanouts`, `skipped` and
+/// `self_check.pads` (review M4).
+pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutcome, echo: &FanoutRequestEcho) -> serde_json::Value {
     use crate::tools::fanout::self_check;
     let nets = fanout.nets.clone();
     let applied = !echo.dry_run && !fanout.fanouts.is_empty();
-    let after_verdicts = after
-        .as_deref()
-        .and_then(|text| konnect_sexp::parse_sexp(text).ok())
-        .map(|tree| crate::tools::design_intent::plane_verdicts(&tree, echo.intent));
+    let after_tree = after.as_deref().and_then(|text| konnect_sexp::parse_sexp(text).ok());
+    let after_verdicts = after_tree.as_ref().map(|tree| crate::tools::design_intent::plane_verdicts(tree, echo.intent));
+    let after_status = after_tree.as_ref().zip(after_verdicts.as_deref()).map(|(tree, v)| {
+        crate::tools::plane_status::PlaneStatus::from_verdicts(crate::tools::plane_status::PlaneNets::read(tree, echo.intent), v)
+    });
     let stage = if echo.dry_run && !fanout.fanouts.is_empty() {
         "planned (dry run: the plan's items added to the board text, zones not refilled)"
     } else if applied {
@@ -1142,7 +1161,72 @@ fn fanout_response((fanout, before, created, gate, after): FanoutOutcome, echo: 
     let shared = fanout.fanouts.iter().filter(|f| f.shares_via_of.is_some()).count();
     let vias = fanout.fanouts.iter().filter(|f| f.via).count();
     let settings = echo.settings;
-    json!({
+    // One row per pad that needs action: its self-check (not `pass`) or a
+    // decision that placed nothing it needed, with that decision's reason.
+    let same_pad = |d: &crate::tools::fanout::PadDecision, row: &serde_json::Value| match (row["pad_uuid"].as_str(), d.pad_uuid.as_deref()) {
+        (Some(a), Some(b)) => a == b,
+        _ => row["pad"] == json!(d.pad) && row["at"].as_array().is_some_and(|at| at.len() == 2 && (at[0].as_f64().unwrap_or(f64::NAN) - d.at[0]).abs() < 1e-3 && (at[1].as_f64().unwrap_or(f64::NAN) - d.at[1]).abs() < 1e-3),
+    };
+    let check_rows: Vec<serde_json::Value> = check["pads"].as_array().cloned().unwrap_or_default();
+    let mut action_pads: Vec<serde_json::Value> = Vec::new();
+    for row in check_rows.iter().filter(|r| r["status"] != "pass") {
+        let decision = fanout.pads.iter().find(|d| same_pad(d, row));
+        let state = after_status
+            .as_ref()
+            .and_then(|st| st.pads.iter().find(|p| p.pad == row["pad"].as_str().unwrap_or("") && p.at == row["at"]))
+            .map(|p| p.state);
+        action_pads.push(json!({
+            "pad": row["pad"], "pad_uuid": row["pad_uuid"], "at": row["at"], "net": row["net"],
+            "state": state, "status": row["status"], "connection": row["connection"], "detail": row["detail"],
+            "decision": decision.map(|d| d.action), "decision_reason": decision.map(|d| d.reason.clone()),
+        }));
+    }
+    for d in fanout.pads.iter().filter(|d| matches!(d.action, "no_site" | "not_planned")) {
+        if !check_rows.iter().any(|row| same_pad(d, row)) {
+            action_pads.push(json!({ "pad": d.pad, "pad_uuid": d.pad_uuid, "at": d.at, "net": d.net, "decision": d.action, "decision_reason": d.reason }));
+        }
+    }
+    let unconnected: Vec<&serde_json::Value> = action_pads.iter().filter(|p| p["state"] == "unconnected").collect();
+    let left_nets: Vec<String> = after_status.as_ref().map(|st| st.nets.left_to_planes()).unwrap_or_default();
+    let open_left: BTreeSet<String> = unconnected.iter().filter_map(|p| p["net"].as_str()).filter(|n| left_nets.iter().any(|l| l == n)).map(str::to_string).collect();
+    let next_step = if !unconnected.is_empty() {
+        let names: Vec<String> = unconnected
+            .iter()
+            .take(8)
+            .map(|p| {
+                let why = p["decision_reason"].as_str().map(|r| r.split("; refused sites: ").nth(1).map(|b| format!(": blocked by {}", b.chars().take(120).collect::<String>())).unwrap_or_default()).unwrap_or_default();
+                format!("{} ({}){why}", p["pad"].as_str().unwrap_or(""), p["net"].as_str().unwrap_or(""))
+            })
+            .collect();
+        format!(
+            "{} plane pad(s) still have no way down to their plane: {}{}. {}Free a site (move the part or the blocking track), then run fanout_to_plane again; or declare an intent exception with its source.",
+            unconnected.len(),
+            names.join("; "),
+            if unconnected.len() > 8 { "; …" } else { "" },
+            if open_left.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "export_specctra_dsn leaves {} to the plane (out of the routing job), so the autorouter will not connect these pads. ",
+                    open_left.iter().cloned().collect::<Vec<_>>().join(", ")
+                )
+            }
+        )
+    } else if failing > 0 {
+        format!("{failing} pad(s) still fail plane_connection: see pads; a no_site decision names what blocks each site (move the part, free the site, or declare an exception with its source)")
+    } else if echo.drc_gate && applied {
+        "KiCad DRC found no new errors (zones refilled); autoroute the remaining nets.".to_string()
+    } else {
+        "Refill zones and run DRC.".to_string()
+    };
+    let mut decisions: BTreeMap<&str, usize> = BTreeMap::new();
+    for d in &fanout.pads {
+        *decisions.entry(d.action).or_default() += 1;
+    }
+    let mut out = json!({
+        "unconnected_pads": unconnected.len(),
+        "needs_action": action_pads.len(),
+        "next_step": next_step,
         "drc_gate": gate,
         "dry_run": echo.dry_run,
         "board_source": echo.board_source,
@@ -1156,6 +1240,7 @@ fn fanout_response((fanout, before, created, gate, after): FanoutOutcome, echo: 
         "created_items": created,
         "locked": echo.lock && applied,
         "through_hole_pads_skipped": fanout.through_hole_pads,
+        "decisions": decisions,
         "settings": if echo.legacy { serde_json::Value::Null } else { json!({
             "share_with_ic": if settings.share_with_ic { "auto" } else { "never" },
             "via_in_pad": if settings.via_in_pad { "filled_capped" } else { "never" },
@@ -1163,21 +1248,21 @@ fn fanout_response((fanout, before, created, gate, after): FanoutOutcome, echo: 
             "share_max_gap_mm": settings.share_max_gap_mm.map_or(json!("butted (no connecting trace beyond the own-via gap)"), |g| json!(g)),
             "avoid_courtyards": settings.avoid_courtyards,
         }) },
-        "fanouts": fanout.fanouts,
-        "skipped": fanout.skipped,
-        "pads": fanout.pads,
+        "pads": action_pads,
         "self_check": check,
-        "next_step": if failing > 0 {
-            format!("{failing} pad(s) still fail plane_connection: see self_check.pads; a no_site decision in pads names what blocks each site (move the part, free the site, or declare an exception with its source)")
-        } else if echo.drc_gate && applied {
-            "KiCad DRC found no new errors (zones refilled); autoroute the remaining nets.".to_string()
-        } else {
-            "Refill zones and run DRC.".to_string()
-        }
-    })
+    });
+    if echo.verbose {
+        out["all_pads"] = json!(fanout.pads);
+        out["fanouts"] = json!(fanout.fanouts);
+        out["skipped"] = json!(fanout.skipped);
+    } else if let Some(m) = out["self_check"].as_object_mut() {
+        m.remove("pads");
+        out["verbosity_note"] = json!("summary: pads lists only the pads that need action; verbosity 'full' adds all_pads, fanouts, skipped and self_check.pads");
+    }
+    out
 }
 
-type FanoutOutcome = (
+pub(crate) type FanoutOutcome = (
     crate::tools::fanout::FanoutPlan,
     Vec<crate::tools::design_intent::PlaneVerdict>,
     usize,
@@ -1630,8 +1715,9 @@ pub(crate) struct ZoneFill {
 pub(crate) struct WalkReport {
     pub footprint: String,
     pub net: String,
-    /// A net with a zone or the intent role `plane`: only the footprint's own
-    /// fan-out goes (the walk stops at its vias and at the pour).
+    /// A plane net (`plane_status`, or the intent role `plane`): only the
+    /// footprint's own fan-out goes (the walk stops at its vias). Every
+    /// net's walk also stops where its copper enters the net's fill.
     pub plane_net: bool,
     /// A power or ground net (a plane net, intent role `power`, a ground-like
     /// name, or more than 3 pads): the walk also stops at the first branch,
@@ -1689,9 +1775,9 @@ fn node_points(item: &CopperRecord) -> Vec<(f64, f64)> {
 }
 
 /// The copper connected to `reference`'s pads, net by net: a walk outward
-/// from its pads that stops at another footprint's pad, and on a plane net
-/// (`plane_nets`: a zone or the intent role `plane`) also at a via and where
-/// the copper enters the net's filled zone. So a moved part takes its own
+/// from its pads that stops at another footprint's pad and where the copper
+/// enters the net's filled zone, and on a plane net (`plane_nets`: the
+/// shared `plane_status` rule, or the intent role `plane`) also at a via. So a moved part takes its own
 /// stubs, fan-out and the tracks up to the next pad with it, never a plane
 /// net's other copper. Pure, for tests.
 pub(crate) fn walk_from_footprint(
@@ -1738,8 +1824,7 @@ pub(crate) fn walk_from_footprint(
             let stop_at = |p: (f64, f64), reach: f64, layer: Option<&str>| -> Option<&'static str> {
                 if others.iter().any(|pad| reaches_pad(p, reach, layer, pad)) {
                     Some("other_pad")
-                } else if plane
-                    && fills.iter().any(|fill| {
+                } else if fills.iter().any(|fill| {
                         fill.net == net
                             && layer.is_none_or(|l| l == fill.layer)
                             && crate::tools::fanout::point_in_polygon(p, &fill.polygon)
@@ -1822,8 +1907,8 @@ pub(crate) fn walk_from_footprint(
 
 /// Pads, zone fills and plane nets for the footprint walk, from the board
 /// text (and the design intent's `plane` roles beside it).
-/// Pads, fills, plane nets (a zone or intent role `plane`) and power nets
-/// (intent role `power`).
+/// Pads, fills, plane nets (`plane_status`, or intent role `plane`) and
+/// power nets (intent role `power`).
 type WalkContext = (Vec<WalkPad>, Vec<ZoneFill>, BTreeSet<String>, BTreeSet<String>);
 
 fn walk_context(tree: &konnect_sexp::SexpNode, board: &Path) -> WalkContext {
@@ -1836,11 +1921,12 @@ fn walk_context(tree: &konnect_sexp::SexpNode, board: &Path) -> WalkContext {
             layer: pad.smd.then(|| pad.layer.to_string()),
         })
         .collect();
+    // Every net's fill stops the walk where its copper enters it; plane nets
+    // (the rule every Tier 2 tool shares, `plane_status`, Pass 26 review H1)
+    // also stop it at a via.
     let mut fills = Vec::new();
-    let mut plane_nets = BTreeSet::new();
     for zone in tree.find_all("zone") {
         let Some(net) = zone.find("net").and_then(konnect_sexp::net::net_name).filter(|n| !n.is_empty()) else { continue };
-        plane_nets.insert(net.to_string());
         for fill in zone.find_all("filled_polygon") {
             let points: Vec<(f64, f64)> = fill
                 .find("pts")
@@ -1851,14 +1937,11 @@ fn walk_context(tree: &konnect_sexp::SexpNode, board: &Path) -> WalkContext {
             }
         }
     }
-    let intent = std::fs::read_to_string(format!("{}.intent.json", board.with_extension("").display()))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-    let mut power_nets = BTreeSet::new();
-    if let Some(nets) = intent.as_ref().and_then(|i| i["nets"].as_object()) {
-        plane_nets.extend(nets.iter().filter(|(_, spec)| spec["role"] == "plane").map(|(net, _)| net.clone()));
-        power_nets.extend(nets.iter().filter(|(_, spec)| spec["role"] == "power").map(|(net, _)| net.clone()));
-    }
+    let intent = crate::tools::design_intent::intent_for_board(board).map(|(intent, _)| intent).unwrap_or_default();
+    let mut plane_nets: BTreeSet<String> = crate::tools::plane_status::PlaneNets::read(tree, &intent).nets.into_keys().collect();
+    // A `plane` net whose pour is not drawn yet still keeps its fan-out.
+    plane_nets.extend(intent.nets.iter().filter(|(_, n)| n.role == "plane").map(|(net, _)| net.clone()));
+    let power_nets = intent.nets.iter().filter(|(_, n)| n.role == "power").map(|(net, _)| net.clone()).collect();
     (pads, fills, plane_nets, power_nets)
 }
 
@@ -2272,10 +2355,11 @@ mod rip_up_tests {
         assert_eq!((gnd.stopped_at.get("plane_via"), gnd.stopped_at.get("zone")), (Some(&1), Some(&1)), "{gnd:?}");
         let sda = reports.iter().find(|r| r.net == "SDA").unwrap();
         assert_eq!((sda.items, sda.stopped_at.get("other_pad")), (3, Some(&1)), "{sda:?}");
-        // Without a plane role, GND is still a supply net (by name): it goes
-        // through the via, which is no branch, but stops nowhere else here.
+        // Not a plane net, GND is still a supply net (by name): it goes
+        // through the via, which is no branch. Since Pass 26 every net's walk
+        // stops where its copper enters its fill (g5 stays).
         let (found, _) = walk_from_footprint("U1", &items, &pads, &fills, &BTreeSet::new(), &BTreeSet::new());
-        assert!(found.contains("g2") && found.contains("g5") && !found.contains("g3"), "{found:?}");
+        assert!(found.contains("g2") && !found.contains("g5") && !found.contains("g3"), "{found:?}");
     }
 
     /// Review A: a traced +3V3 bus from U2 with taps to U1, C5 and U3.
@@ -3398,6 +3482,54 @@ struct LiveTrial<'a> {
     /// Teardrop zones the import made (KIID → net): a trial without a net
     /// leaves its teardrops out with its tracks.
     new_teardrops: &'a std::collections::HashMap<String, String>,
+    /// The intent, the plane nets and every plane pad's `plane_connection`
+    /// status before the import: a trial that makes a pad of an imported
+    /// plane net fail rejects that net (Pass 26).
+    intent: &'a crate::tools::design_intent::DesignIntent,
+    plane_nets: &'a BTreeSet<String>,
+    plane_before: &'a BTreeMap<String, String>,
+}
+
+/// `plane_connection` status per plane pad (keyed by pad identity and net).
+fn plane_verdict_states(tree: &konnect_sexp::SexpNode, intent: &crate::tools::design_intent::DesignIntent) -> BTreeMap<String, String> {
+    crate::tools::design_intent::plane_verdicts(tree, intent).into_iter().map(|v| (plane_verdict_key(&v), v.status)).collect()
+}
+
+fn plane_verdict_key(v: &crate::tools::design_intent::PlaneVerdict) -> String {
+    let at = &v.measured["at"];
+    let centre = (at[0].as_f64().unwrap_or(0.0), at[1].as_f64().unwrap_or(0.0));
+    format!("{}|{}", crate::tools::fanout::pad_identity(&v.pad, v.measured["pad_uuid"].as_str(), centre), v.net)
+}
+
+/// [`new_plane_fails`] of `after` against `before`, for the chained Tier 2 test.
+#[cfg(test)]
+pub(crate) fn new_plane_fails_for_tests(
+    before: &konnect_sexp::SexpNode,
+    after: &konnect_sexp::SexpNode,
+    intent: &crate::tools::design_intent::DesignIntent,
+    nets: &BTreeSet<String>,
+) -> BTreeMap<String, Vec<String>> {
+    new_plane_fails(after, intent, &plane_verdict_states(before, intent), nets)
+}
+
+/// Pads of `nets` that fail `plane_connection` on `tree` but did not before:
+/// net → `REF.PAD (connection)`. Imported copper that daisy-chains a plane
+/// net's pads, or leaves a long stub, is not a plane connection (the user's
+/// own-via rule; UG483 p.30).
+pub(crate) fn new_plane_fails(
+    tree: &konnect_sexp::SexpNode,
+    intent: &crate::tools::design_intent::DesignIntent,
+    before: &BTreeMap<String, String>,
+    nets: &BTreeSet<String>,
+) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for v in crate::tools::design_intent::plane_verdicts(tree, intent) {
+        if v.status != "fail" || !nets.contains(&v.net) || before.get(&plane_verdict_key(&v)).is_some_and(|was| was == "fail") {
+            continue;
+        }
+        out.entry(v.net.clone()).or_default().push(format!("{} ({})", v.pad, v.measured["connection"].as_str().unwrap_or("")));
+    }
+    out
 }
 
 /// Teardrop zones in `after` that `before` does not have, with their nets.
@@ -3439,7 +3571,12 @@ impl crate::tools::route_verdict::Trial for LiveTrial<'_> {
             "the trial DRC reports no unconnected items, so no net's routing can be verified",
         )?;
         self.last = Some((nets.clone(), report, json));
-        Ok(verdict::TrialResult { blame, unconnected })
+        let plane_fails = if nets.iter().any(|n| self.plane_nets.contains(n)) {
+            new_plane_fails(&tree, self.intent, self.plane_before, nets)
+        } else {
+            BTreeMap::new()
+        };
+        Ok(verdict::TrialResult { blame, unconnected, plane_fails })
     }
 }
 
@@ -3520,6 +3657,9 @@ async fn handle_apply_specctra_ses(
     let drc_output_for_ipc = drc_output.clone();
     let cli_path = ctx.config.kicad_cli.clone();
     let runtime = tokio::runtime::Handle::current();
+    // Imported plane-net copper is judged by plane_connection too (Pass 26,
+    // review H1): a routed daisy chain is not a plane connection.
+    let intent = crate::tools::design_intent::intent_for_board(&board).map(|(intent, _)| intent).unwrap_or_default();
 
     let result = with_board_ipc_classified(ctx, &board, move |client, document| {
         let open_boards = client.get_open_board_paths()?;
@@ -3628,6 +3768,8 @@ async fn handle_apply_specctra_ses(
         ))?;
         let before_tree = konnect_sexp::parse_sexp(&before).context("parse the board before the import")?;
         let before_nets = verdict::item_nets(&before_tree);
+        let plane_nets: BTreeSet<String> = crate::tools::plane_status::PlaneNets::read(&before_tree, &intent).nets.into_keys().collect();
+        let plane_before = plane_verdict_states(&before_tree, &intent);
         let unconnected_before = verdict::unconnected_by_net(&baseline, &before_nets);
         if accept == Accept::PerNet && unconnected_before.is_none() {
             anyhow::bail!("this kicad-cli reports no unconnected items, so no net's routing can be verified; use accept 'all'");
@@ -3723,6 +3865,9 @@ async fn handle_apply_specctra_ses(
                     runtime: &runtime,
                     last: None,
                     new_teardrops: &new_teardrops,
+                    intent: &intent,
+                    plane_nets: &plane_nets,
+                    plane_before: &plane_before,
                 };
                 let decision = match accept {
                     Accept::All => {
@@ -3742,12 +3887,23 @@ async fn handle_apply_specctra_ses(
                             );
                         }
                         let unconnected = verdict::unconnected_by_net(&report, &before_nets).unwrap_or_default();
+                        if with_routes.iter().any(|n| plane_nets.contains(n)) {
+                            let tree = konnect_sexp::parse_sexp(&full_text).context("parse the imported board")?;
+                            let fails = new_plane_fails(&tree, &intent, &plane_before, &with_routes);
+                            if !fails.is_empty() {
+                                anyhow::bail!(
+                                    "the routes join plane pads against the own-via rule ({}); the import was rolled back. \
+                                     Fan those pads out to their plane (fanout_to_plane), or use accept 'per_net', which drops these nets and keeps the rest",
+                                    fails.iter().map(|(net, pads)| format!("{net}: {}", pads.join(", "))).collect::<Vec<_>>().join("; ")
+                                );
+                            }
+                        }
                         trial.last = Some((with_routes.clone(), report, json));
                         verdict::Decision {
                             accepted: with_routes.clone(),
                             rounds: 1,
                             trials: 1,
-                            accepted_trial: Some(verdict::TrialResult { blame: Default::default(), unconnected }),
+                            accepted_trial: Some(verdict::TrialResult { blame: Default::default(), unconnected, plane_fails: BTreeMap::new() }),
                             ..Default::default()
                         }
                     }
@@ -6797,8 +6953,15 @@ mod fanout_handler_tests {
         assert_eq!(check["before"]["unverified"], 2, "{check}");
         assert_eq!(check["summary"]["pass"], 2, "{check}");
         assert_eq!(check["failing"], 0);
-        assert!(check["pads"].as_array().unwrap().iter().all(|p| p["at"].is_array()));
-        assert_eq!(v["pads"].as_array().unwrap().len(), 2);
+        // Summary (the default): nothing needs action, so no pad is listed.
+        assert_eq!((v["unconnected_pads"].as_u64(), v["needs_action"].as_u64()), (Some(0), Some(0)), "{v}");
+        assert!(v["pads"].as_array().unwrap().is_empty() && check.get("pads").is_none() && v.get("fanouts").is_none(), "{v}");
+        assert_eq!(v["decisions"]["via"], 2);
+        let full = json!({ "board": board.display().to_string(), "dry_run": true, "verbosity": "full" });
+        let v: serde_json::Value = serde_json::from_str(&text(&handle_fanout_to_plane(&full, &ctx(dir.path())).await.unwrap())).unwrap();
+        assert!(v["self_check"]["pads"].as_array().unwrap().iter().all(|p| p["at"].is_array()));
+        assert_eq!(v["all_pads"].as_array().unwrap().len(), 2);
+        assert_eq!(v["fanouts"].as_array().unwrap().len(), 2);
         assert!(v["locked"] == false && v["created_items"] == 0);
         // The saved file is untouched.
         assert!(!std::fs::read_to_string(&board).unwrap().contains("(via "));
@@ -6855,7 +7018,7 @@ mod fanout_handler_tests {
         use crate::tools::fanout::{FanoutPlan, LowInductance};
         let intent = crate::tools::design_intent::DesignIntent { schema: 1, ..Default::default() };
         let settings = LowInductance::default();
-        let echo = |dry_run| FanoutRequestEcho { dry_run, drc_gate: true, lock: true, legacy: false, board_source: "ipc", settings: &settings, intent: &intent, intent_file: None };
+        let echo = |dry_run| FanoutRequestEcho { dry_run, drc_gate: true, lock: true, legacy: false, board_source: "ipc", settings: &settings, intent: &intent, intent_file: None, verbose: false };
         let plan = |n: usize| {
             let mut p = FanoutPlan { nets: vec!["GND".into()], mode: "low_inductance", ..FanoutPlan::default() };
             p.fanouts = (0..n)

@@ -21,11 +21,23 @@
 //!   routed on a single metal layer. The exception to this is the outermost
 //!   row, which allows two routes per layer." So with C routes per channel a
 //!   first layer escapes C + 1 rows and each further layer C rows:
-//!   `layers = 1 + ⌈max(0, R − (C + 1))/C⌉` — an upper bound, which suits
-//!   Freerouting (it does not optimise escape order).
+//!   `layers = 1 + ⌈max(0, R − (C + 1))/C⌉` — an estimate (UG1099 calls
+//!   Eq. 2-1 a "rough estimate", and one deep demand pad decides `R`), which
+//!   suits Freerouting (it does not optimise escape order). Since Pass 26
+//!   (Tier 2 review H4) it can only make a board `tight`.
+//!
+//! **Doom is a true lower bound** (`layers_lower_bound`), at the fab minimum
+//! and on the favourable reading: every interior signal (one that has no pad
+//! of its own net on the outer ring) must cross the closed loop through the
+//! outer ring's pad centres on some layer. On the pads' own layer it crosses
+//! in a gap between two ring pads, at most Wang's C traces per gap (corner
+//! gaps included); on any other layer nothing is assumed in the way, so the
+//! loop holds ⌊length/(w + s)⌋ traces. A part fails only when even that
+//! cannot carry its interior signals.
 
 use super::geom::Pt;
 use serde::Serialize;
+use std::collections::BTreeSet;
 
 /// Wang's grid-channel capacity: traces between two adjacent pads whose
 /// edges are `gap` apart (`gap = p − d`).
@@ -183,6 +195,14 @@ pub(crate) struct EscapeReport {
     pub layers_needed_at_class_rules: Option<usize>,
     /// The class widths need more layers than necked-down traces do.
     pub needs_neck_down: bool,
+    /// A true lower bound on the signal layers the escape needs, at the fab
+    /// minimum (see the module doc); `None` when no number of layers can
+    /// carry the interior signals across the ring. Only this can doom.
+    pub layers_lower_bound: Option<usize>,
+    /// Interior signals that must cross the pad ring, and what the ring's
+    /// gaps on the pads' layer carry at the fab minimum.
+    pub interior_crossing_ring: usize,
+    pub ring_gap_capacity: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -247,6 +267,9 @@ pub(crate) fn analyse_package(package: &Package, destinations: &[Vec<Pt>], w: f6
     report.interior_needs_via = necked.interior_needs_via.clone();
     report.via_outside_ring = necked.via_outside_ring.clone();
     report.needs_neck_down = report.layers_needed_at_class_rules != report.layers_needed;
+    report.layers_lower_bound = necked.layers_lower_bound;
+    report.interior_crossing_ring = necked.interior_crossing_ring;
+    report.ring_gap_capacity = necked.ring_gap_capacity;
     if let (Some(grid), Some(necked)) = (report.grid.as_mut(), necked.grid.as_ref()) {
         grid.c_at_fab_minimum = necked.c;
     }
@@ -266,16 +289,37 @@ fn analyse_grid(package: &Package, w: f64, s: f64) -> Option<EscapeReport> {
     let pitch = median(xs.windows(2).map(|w| w[1] - w[0]).chain(ys.windows(2).map(|w| w[1] - w[0])).collect());
     let index = |grid: &[f64], v: f64| grid.iter().position(|g| (g - v).abs() <= 0.02);
     let mut signal_rows = 0;
+    let ring_of = |pad: &PackagePad| -> Option<usize> {
+        let (i, j) = (index(&xs, pad.local.0)?, index(&ys, pad.local.1)?);
+        Some(i.min(j).min(xs.len() - 1 - i).min(ys.len() - 1 - j))
+    };
     for pad in pads.iter().filter(|p| p.demand) {
-        let (Some(i), Some(j)) = (index(&xs, pad.local.0), index(&ys, pad.local.1)) else { continue };
-        let ring = i.min(j).min(xs.len() - 1 - i).min(ys.len() - 1 - j);
+        let Some(ring) = ring_of(pad) else { continue };
         signal_rows = signal_rows.max(ring + 1);
     }
+    // The lower bound: interior signals (no pad of their net on the outer
+    // ring) against the loop through the outer ring's centres.
+    let outer_nets: BTreeSet<&str> = pads.iter().filter(|p| ring_of(p) == Some(0)).filter_map(|p| p.net.as_deref()).collect();
+    let interior = pads
+        .iter()
+        .filter(|p| p.demand && ring_of(p).is_some_and(|r| r > 0) && p.net.as_deref().is_none_or(|n| !outer_nets.contains(n)))
+        .count();
     let pad_mm = median(pads.iter().map(|p| 2.0 * p.half.0.max(p.half.1)).collect());
     let c = channel_capacity(pitch - pad_mm, w, s);
     let d = diagonal_capacity(pitch, pad_mm, w, s);
     let n = xs.len().max(ys.len());
     let demand = pads.iter().filter(|p| p.demand).count();
+    let gaps = 2 * (xs.len() - 1) + 2 * (ys.len() - 1);
+    let loop_mm = 2.0 * ((xs[xs.len() - 1] - xs[0]) + (ys[ys.len() - 1] - ys[0]));
+    let pad_layer = gaps * c;
+    let per_other_layer = ((loop_mm / (w + s)) + 1e-9).floor() as usize;
+    let layers_lower_bound = if interior <= pad_layer {
+        Some(1)
+    } else if per_other_layer == 0 {
+        None
+    } else {
+        Some(1 + (interior - pad_layer).div_ceil(per_other_layer))
+    };
     let grid = GridReport {
         columns: xs.len(),
         rows: ys.len(),
@@ -303,6 +347,9 @@ fn analyse_grid(package: &Package, w: f64, s: f64) -> Option<EscapeReport> {
         interior_needs_via_at_class_rules_only: Vec::new(),
         via_outside_ring_at_class_rules_only: Vec::new(),
         grid: Some(grid),
+        layers_lower_bound,
+        interior_crossing_ring: interior,
+        ring_gap_capacity: pad_layer,
     })
 }
 
@@ -478,6 +525,34 @@ fn analyse_perimeter(package: &Package, destinations: &[Vec<Pt>], w: f64, s: f64
         });
     }
     let needs_second_layer = !interior_needs_via.is_empty() || !via_outside_ring.is_empty();
+    // The lower bound (module doc): with pads on all four sides the ring is
+    // closed, and an interior signal leaving the part (a destination outside
+    // the ring, no ring pad of its own net) crosses it in a gap between two
+    // ring pads, the corner gaps included, on the pads' layer; any other
+    // layer is taken as free. One layer fails only when the gaps cannot carry
+    // them; two always can on this reading.
+    let rect_gap = |a: &PackagePad, b: &PackagePad| {
+        let dx = ((a.local.0 - b.local.0).abs() - a.half.0 - b.half.0).max(0.0);
+        let dy = ((a.local.1 - b.local.1).abs() - a.half.1 - b.half.1).max(0.0);
+        dx.hypot(dy)
+    };
+    let side_members = |side: LocalSide| work.iter().find(|w| w.side == side).map(|w| w.members.as_slice());
+    let closed = [LocalSide::North, LocalSide::East, LocalSide::South, LocalSide::West].iter().all(|s| side_members(*s).is_some());
+    let corner_capacity: usize = [(LocalSide::North, LocalSide::East), (LocalSide::East, LocalSide::South), (LocalSide::South, LocalSide::West), (LocalSide::West, LocalSide::North)]
+        .iter()
+        .filter_map(|(a, b)| {
+            let (ma, mb) = (side_members(*a)?, side_members(*b)?);
+            let gap = ma.iter().flat_map(|&i| mb.iter().map(move |&j| (i, j))).filter(|(i, j)| i != j).map(|(i, j)| rect_gap(&pads[i], &pads[j])).fold(f64::INFINITY, f64::min);
+            gap.is_finite().then(|| channel_capacity(gap, w, s))
+        })
+        .sum();
+    let ring_nets: BTreeSet<&str> = (0..pads.len()).filter(|&i| sides_of[i].is_some()).filter_map(|i| pads[i].net.as_deref()).collect();
+    let crossing = (0..pads.len())
+        .filter(|&i| sides_of[i].is_none() && pads[i].demand && pads[i].net.as_deref().is_none_or(|n| !ring_nets.contains(n)))
+        .filter(|&i| destinations.get(i).is_some_and(|d| d.iter().any(|&p| !inner(p))))
+        .count();
+    let ring_gap_capacity = work.iter().map(|w| w.channel_total).sum::<usize>() + corner_capacity;
+    let layers_lower_bound = Some(if pads.iter().any(|p| p.demand) { 1 + usize::from(closed && crossing > ring_gap_capacity) } else { 0 });
     EscapeReport {
         reference: package.reference.clone(),
         kind: "perimeter",
@@ -493,6 +568,9 @@ fn analyse_perimeter(package: &Package, destinations: &[Vec<Pt>], w: f64, s: f64
         needs_neck_down: false,
         interior_needs_via_at_class_rules_only: Vec::new(),
         via_outside_ring_at_class_rules_only: Vec::new(),
+        layers_lower_bound,
+        interior_crossing_ring: crossing,
+        ring_gap_capacity,
     }
 }
 

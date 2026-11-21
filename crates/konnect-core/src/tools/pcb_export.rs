@@ -796,24 +796,35 @@ async fn export_specctra_with_kicad(
     let mut warnings = Vec::new();
     if !native.left_to_planes.is_empty() {
         warnings.push(format!(
-            "Plane nets {:?} are fully fanned out to their planes and were left out of the \
-             routing job; they connect through the planes once zones are refilled.",
+            "Plane nets {:?} are on solid plane layers and were left out of the routing job; the \
+             refilled planes connect every pad that has a via or pour down to them.",
             native.left_to_planes
+        ));
+    }
+    if !native.plane_pads_unconnected.is_empty() {
+        let names: Vec<String> = native.plane_pads_unconnected.iter().take(12).map(|p| format!("{} ({})", p.pad, p.net)).collect();
+        warnings.push(format!(
+            "{} pad(s) of the nets left to their planes have no way down yet ({}{}): the router \
+             does not route them, so they stay unconnected. Fan them out first (fanout_to_plane; \
+             a no_site pad names what blocks its via) or declare an intent exception.",
+            native.plane_pads_unconnected.len(),
+            names.join(", "),
+            if native.plane_pads_unconnected.len() > 12 { ", …" } else { "" }
         ));
     }
     if !native.kept_for_mixed_planes.is_empty() {
         warnings.push(format!(
-            "Plane nets {:?} are fully fanned out but their pour is on a 'mixed' layer, which \
-             the router may cross; they stay in the routing job and are routed as traces so the \
-             pads stay connected even where other routes split the pour.",
+            "Plane nets {:?} have their inner pour on a 'mixed' layer, which the router may \
+             cross; they stay in the routing job and are routed as traces so the pads stay \
+             connected even where other routes split the pour.",
             native.kept_for_mixed_planes
         ));
     }
     if !native.kept_for_partial_planes.is_empty() {
         warnings.push(format!(
-            "Plane nets {:?} are fully fanned out, but their pour on a solid plane layer does not \
-             lie under every via and through-hole pad of the net (a partial pour); they stay in \
-             the routing job and are routed as traces.",
+            "Plane nets {:?} stay in the routing job and are routed as traces: their pour on a \
+             solid plane layer does not join every via and through-hole pad (see \
+             plane_status.nets[].disposition_reason).",
             native.kept_for_partial_planes
         ));
     }
@@ -875,6 +886,16 @@ async fn export_specctra_with_kicad(
             "left_to_planes": native.left_to_planes,
             "kept_for_mixed_planes": native.kept_for_mixed_planes,
             "kept_for_partial_planes": native.kept_for_partial_planes,
+            "plane_pads_unconnected": native.plane_pads_unconnected.len(),
+            "plane_status": native.plane_status,
+            "next_step": if native.plane_pads_unconnected.is_empty() {
+                "route_specctra_dsn, then apply_specctra_ses (accept 'per_net').".to_string()
+            } else {
+                format!(
+                    "{} plane pad(s) will stay unconnected after routing (plane_status.unconnected_pads): fan them out (fanout_to_plane) before or after routing; the router is not given them.",
+                    native.plane_pads_unconnected.len()
+                )
+            },
             "group": native.group,
             "warnings": warnings,
             "capabilities": {

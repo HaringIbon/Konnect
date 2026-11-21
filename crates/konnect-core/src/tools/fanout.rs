@@ -163,10 +163,11 @@ impl FanoutPlan {
     }
 }
 
-/// Nets with a zone on an inner copper layer: the planes a pad can drop to.
+/// The plane nets a pad can drop to, by the rule every Tier 2 tool shares
+/// (`plane_status`, Pass 26 review H1), with an empty design intent. The
+/// tool itself reads the intent beside the board.
 pub(crate) fn plane_nets(tree: &SexpNode) -> Vec<String> {
-    let geometry = BoardGeometry::read(tree);
-    geometry.planes.keys().cloned().collect()
+    crate::tools::plane_status::PlaneNets::read(tree, &crate::tools::design_intent::DesignIntent::default()).fanout_nets()
 }
 
 fn is_inner(layer: &str) -> bool {

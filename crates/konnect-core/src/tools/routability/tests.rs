@@ -246,13 +246,49 @@ fn a_qfn_with_no_channel_sends_its_interior_net_down_a_via() {
     assert_eq!(u1["interior_needs_via"][0]["net"], "SIG", "{u1}");
     assert_eq!(u1["layers_needed"], 2);
     assert!(!reasons(&out).iter().any(|r| r.1 == "doomed"), "{:?}", reasons(&out));
-    // On one signal layer the same part is doomed (sourced threshold).
+    // On one signal layer the channel estimate needs a via, but the ring's
+    // corner gaps (about 1 mm here) carry the centre net out: not a proof,
+    // so `tight` (Pass 26, Tier 2 review H4).
     let one = Options { signal_layers: Some(vec!["F.Cu".into()]), ..options() };
     let out = analyse(&m, &rules(), &airwires, None, &one).unwrap();
-    assert_eq!(out["verdict"], "doomed");
+    assert_eq!(out["verdict"], "tight", "{:?}", reasons(&out));
     let reason = out["reasons"].as_array().unwrap().iter().find(|r| r["metric"] == "escape").unwrap();
+    assert_eq!(reason["threshold"]["id"], "escape.row_rule");
+    let u1 = out["escape"].as_array().unwrap().iter().find(|e| e["reference"] == "U1").unwrap();
+    assert_eq!((u1["interior_crossing_ring"].as_u64(), u1["layers_lower_bound"].as_u64()), (Some(1), Some(1)), "{u1}");
+    assert!(u1["ring_gap_capacity"].as_u64().unwrap() >= 4, "four corner gaps: {u1}");
+    // With traces so wide that no gap, corners included, takes one even at
+    // the fab minimum, one layer is a proof (sourced threshold).
+    let coarse = NetRules::from_project(Some(&json!({
+        "net_settings": { "classes": [ { "name": "Default", "track_width": 0.6, "clearance": 0.6 } ] },
+        "board": { "design_settings": { "rules": { "min_track_width": 0.6, "min_clearance": 0.6 } } }
+    })));
+    let out = analyse(&m, &coarse, &airwires, None, &one).unwrap();
+    assert_eq!(out["verdict"], "doomed", "{:?}", reasons(&out));
+    let reason = out["reasons"].as_array().unwrap().iter().find(|r| r["metric"] == "escape" && r["level"] == "doomed").unwrap();
     assert_eq!(reason["threshold"]["kind"], "sourced");
     assert!(reason["threshold"]["source"].as_str().unwrap().contains("wang-iccad06"));
+    assert!(reason["detail"].as_str().unwrap().contains("must cross the pad ring"), "{reason}");
+}
+
+/// Tier 2 review H4: an 8×8 BGA at 0.8 mm with C = 1 at the fab minimum on
+/// two layers. The row rule says 3 layers, yet rows 1-2 escape on top and
+/// rows 3-4 on the bottom through dog-bones: `tight`, never `doomed`.
+#[test]
+fn review_h4_the_row_rule_is_an_estimate_and_never_dooms() {
+    let mut pads = Vec::new();
+    for j in 0..8 {
+        for i in 0..8 {
+            pads.push(PackagePad { number: format!("{i}{j}"), net: Some(format!("B{i}{j}")), local: (i as f64 * 0.8, j as f64 * 0.8), half: (0.2, 0.2), demand: true, round: true, rule: None });
+        }
+    }
+    let package = Package { reference: "U9".into(), pads, rotation: 0.0 };
+    let report = escape::analyse_package(&package, &vec![Vec::new(); 64], 0.127, 0.127, (0.127, 0.127));
+    assert_eq!(report.grid.as_ref().unwrap().c, 1);
+    assert_eq!(report.layers_needed, Some(3), "UG1099 row rule: 4 rows, C = 1");
+    // 36 interior balls; 28 ring gaps × 1 on top; the loop (22.4 mm) holds 88
+    // fab-minimum traces on the bottom: at least 2 layers.
+    assert_eq!((report.interior_crossing_ring, report.ring_gap_capacity, report.layers_lower_bound), (36, 28, Some(2)));
 }
 
 #[test]
@@ -334,6 +370,42 @@ fn a_keepout_wall_with_a_narrow_gap_proves_doom() {
     let airwires: Vec<Airwire> = mst_airwires(&m).into_iter().filter(|w| w.net.starts_with('V')).collect();
     let out = analyse(&m, &rules(), &airwires, None, &options()).unwrap();
     assert!(out["cuts"]["doomed"].as_array().unwrap().is_empty(), "{}", out["cuts"]);
+}
+
+/// Tier 2 review M1: a cut is judged at the fab minimum. Six nets against
+/// the 1 mm gap: 4 lanes at 0.2/0.2, but 10 at a 0.1/0.1 fab minimum (5 per
+/// layer; the edge end gets its clearance back): `tight` (`cut.neck_down`),
+/// not doomed.
+#[test]
+fn review_m1_a_cut_that_fits_only_necked_down_is_tight_not_doomed() {
+    let m = model(20.0, 20.0, &format!("{}{}", wall(19.0), crossing_nets(6)));
+    let airwires: Vec<Airwire> = mst_airwires(&m).into_iter().filter(|w| w.net.starts_with('V')).collect();
+    let fine_fab = NetRules::from_project(Some(&json!({
+        "net_settings": { "classes": [ { "name": "Default", "track_width": 0.2, "clearance": 0.2 } ] },
+        "board": { "design_settings": { "rules": { "min_track_width": 0.1, "min_clearance": 0.1 } } }
+    })));
+    let out = analyse(&m, &fine_fab, &airwires, None, &options()).unwrap();
+    assert!(out["cuts"]["doomed"].as_array().unwrap().is_empty(), "{}", out["cuts"]);
+    assert_eq!(out["verdict"], "tight", "{:?}", reasons(&out));
+    let reason = out["reasons"].as_array().unwrap().iter().find(|r| r["threshold"]["id"] == "cut.neck_down").expect("neck-down reason");
+    assert_eq!(reason["level"], "tight");
+    assert!(reason["detail"].as_str().unwrap().contains("necked to the fab minimum"), "{reason}");
+}
+
+/// Tier 2 review (Low): a net whose own via or pour straddles the cut line
+/// already crosses it, and owes the cut no crossing.
+#[test]
+fn a_net_with_its_own_via_or_pour_on_the_cut_line_owes_no_crossing() {
+    let via = "(via (at 19.5 10) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"V0\"))";
+    let m = model(20.0, 20.0, &format!("{}{}{via}", wall(19.0), crossing_nets(6)));
+    let airwires: Vec<Airwire> = mst_airwires(&m).into_iter().filter(|w| w.net.starts_with('V')).collect();
+    let out = analyse(&m, &rules(), &airwires, None, &options()).unwrap();
+    assert_eq!(out["cuts"]["doomed"][0]["demand_nets_lower_bound"], 5, "{}", out["cuts"]);
+    let pour = "(zone (net \"V1\") (layers \"B.Cu\") (polygon (pts (xy 19.1 2) (xy 19.9 2) (xy 19.9 18) (xy 19.1 18))))";
+    let m = model(20.0, 20.0, &format!("{}{}{via}{pour}", wall(19.0), crossing_nets(6)));
+    let airwires: Vec<Airwire> = mst_airwires(&m).into_iter().filter(|w| w.net.starts_with('V')).collect();
+    let out = analyse(&m, &rules(), &airwires, None, &options()).unwrap();
+    assert_eq!(out["cuts"]["doomed"][0]["demand_nets_lower_bound"], 4, "{}", out["cuts"]);
 }
 
 #[test]
@@ -450,22 +522,37 @@ fn drc_unconnected_items_become_airwires_between_the_nearest_anchors() {
 
 // ─── Planes, group, density, congestion ─────────────────────────────────────
 
+/// A filled zone over the whole `w × h` board on `layer`.
+fn filled_zone(net: &str, layer: &str, w: f64, h: f64) -> String {
+    let pts = format!("(pts (xy 0 0) (xy {w} 0) (xy {w} {h}) (xy 0 {h}))");
+    format!("(zone (net \"{net}\") (layers \"{layer}\") (polygon {pts}) (filled_polygon (layer \"{layer}\") {pts}))")
+}
+
 #[test]
 fn plane_nets_are_not_demand() {
-    let extra = format!(
-        "{}{}(zone (net \"GND\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20))))",
-        part("R1", 4.0, 10.0, "GND", "N"),
-        part("R2", 16.0, 10.0, "N", "GND")
-    );
-    let m = model(20.0, 20.0, &extra);
+    let parts = format!("{}{}", part("R1", 4.0, 10.0, "GND", "N"), part("R2", 16.0, 10.0, "N", "GND"));
+    let m = model(20.0, 20.0, &format!("{parts}{}", filled_zone("GND", "In1.Cu", 20.0, 20.0)));
     let out = analyse(&m, &rules(), &mst_airwires(&m), None, &options()).unwrap();
     assert_eq!(out["airwires"]["plane_net_airwires"], 1);
     assert_eq!(out["airwires"]["demand"], 1);
     assert_eq!(out["airwires"]["plane_nets"]["GND"], "plane on In1.Cu");
+    // Pass 26 (H1): the GND pads have no way down, and the export leaves GND
+    // to its plane, so no autoroute connects them: tight, with the action.
+    assert_eq!(out["planes"]["unconnected_pads"], 2, "{}", out["planes"]);
+    assert!(reasons(&out).contains(&("planes".to_string(), "tight".to_string())), "{:?}", reasons(&out));
+    assert_eq!(out["needs_action"][0]["action"], "fan_out_plane_pads");
+    assert!(out["recommendation"].as_str().unwrap().starts_with("First fan out the 2 plane pad(s)"), "{}", out["recommendation"]);
+    // An unfilled zone keeps the net in the export's job (refill first), so
+    // its airwires are demand, with the reason.
+    let unfilled = model(20.0, 20.0, &format!("{parts}(zone (net \"GND\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20))))"));
+    let out = analyse(&unfilled, &rules(), &mst_airwires(&unfilled), None, &options()).unwrap();
+    assert_eq!(out["airwires"]["plane_net_airwires"], 0);
+    assert_eq!(out["airwires"]["demand"], 2);
+    assert!(out["airwires"]["plane_nets_in_job"]["GND"].as_str().unwrap().contains("no fill"), "{}", out["airwires"]);
 }
 
 #[test]
-fn a_mixed_layer_pour_is_blocked_and_its_net_left_to_it() {
+fn a_mixed_layer_pour_is_blocked_and_its_net_is_demand() {
     let text = format!(
         "(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" mixed) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user)) \
          (gr_rect (start 0 0) (end 20 20) (layer \"Edge.Cuts\")) {}{} \
@@ -476,7 +563,11 @@ fn a_mixed_layer_pour_is_blocked_and_its_net_left_to_it() {
     let m = BoardModel::read(&parse_sexp(&format!("{text})")).unwrap());
     let out = analyse(&m, &rules(), &mst_airwires(&m), None, &options()).unwrap();
     assert_eq!(out["rules"]["signal_layers"], json!(["F.Cu", "In1.Cu", "B.Cu"]));
-    assert_eq!(out["airwires"]["plane_net_airwires"], 1);
+    // Pass 26 (H1): the export keeps a mixed-layer plane net in the routing
+    // job, so its airwires are demand, as the export will route them.
+    assert_eq!(out["airwires"]["plane_net_airwires"], 0);
+    assert_eq!(out["airwires"]["demand"], 2);
+    assert!(out["airwires"]["plane_nets_in_job"]["P"].as_str().unwrap().contains("mixed"), "{}", out["airwires"]);
     let caps = &out["density"]["per_layer_capacity_mm"];
     assert!(caps["In1.Cu"].as_f64().unwrap() < 0.55 * caps["B.Cu"].as_f64().unwrap(), "{caps}");
 }
@@ -541,7 +632,7 @@ fn rudy_conserves_wire_length_and_finds_overflow() {
     raster.mark_board(&edges);
     let layers = vec!["F.Cu".to_string()];
     let rules = Rules { w: 0.2, s: 0.2, s_min: 0.2, fab_w: 0.2, fab_s: 0.2 };
-    let board = Board { layers: &layers, edges: &edges, obstacles: &[], tracks: &[], raster: &raster, rules };
+    let board = Board { layers: &layers, edges: &edges, obstacles: &[], tracks: &[], raster: &raster, rules, straddlers: &[] };
     let ws = vec![wire("A", (2.0, 2.0), (12.0, 7.0))];
     let c = capacity::congestion(&board, &ws, &[0.4], 1.0);
     // One wire, 15 mm of RUDY over 50 mm² of 400 cells: no overflow.
@@ -556,14 +647,14 @@ fn rudy_conserves_wire_length_and_finds_overflow() {
     // A pad covering a cell takes its supply away (SimPLR: obstacles count).
     let pad = Obstacle { shape: Shape::Poly(vec![(5.0, 5.0), (6.0, 5.0), (6.0, 6.0), (5.0, 6.0)]), layers: vec![0], net: None, pad: true, edge: false };
     raster.mark_obstacle(&pad.shape, &pad.layers);
-    let board = Board { layers: &layers, edges: &edges, obstacles: std::slice::from_ref(&pad), tracks: &[], raster: &raster, rules };
+    let board = Board { layers: &layers, edges: &edges, obstacles: std::slice::from_ref(&pad), tracks: &[], raster: &raster, rules, straddlers: &[] };
     let c = capacity::congestion(&board, &[wire("A", (5.2, 5.5), (5.8, 5.5))], &[0.4], 1.0);
     assert_eq!((c.overflow_cells, c.blocked_cells_with_demand), (0, 1), "a wholly blocked cell is a pin field, not overflow: {c:?}");
     // A pad covering 90 % of a cell leaves 0.25 mm of track; 3 wires through it overflow.
     let mut raster = Raster::new((0.0, 0.0, 20.0, 20.0), 0.1, 1);
     raster.mark_board(&edges);
     raster.mark_obstacle(&Shape::Poly(vec![(5.0, 5.0), (6.0, 5.0), (6.0, 5.9), (5.0, 5.9)]), &[0]);
-    let board = Board { layers: &layers, edges: &edges, obstacles: &[], tracks: &[], raster: &raster, rules };
+    let board = Board { layers: &layers, edges: &edges, obstacles: &[], tracks: &[], raster: &raster, rules, straddlers: &[] };
     let three: Vec<Airwire> = (0..3).map(|i| wire(&format!("W{i}"), (5.0, 5.95), (6.0, 5.95))).collect();
     let c = capacity::congestion(&board, &three, &[0.4; 3], 1.0);
     assert_eq!(c.overflow_cells, 1, "{c:?}");
@@ -760,10 +851,10 @@ fn review_m5_a_pin_wired_to_its_own_exposed_pad_is_a_stub_not_escape() {
 fn review_m3_a_signal_typed_inner_layer_poured_over_the_board_is_a_plane() {
     let text = format!(
         "(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user)) \
-         (gr_rect (start 0 0) (end 20 20) (layer \"Edge.Cuts\")) {}{} \
-         (zone (net \"GND\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20)))))",
+         (gr_rect (start 0 0) (end 20 20) (layer \"Edge.Cuts\")) {}{}{})",
         part("R1", 4.0, 10.0, "GND", "N"),
-        part("R2", 16.0, 10.0, "N", "GND")
+        part("R2", 16.0, 10.0, "N", "GND"),
+        filled_zone("GND", "In1.Cu", 20.0, 20.0)
     );
     let m = BoardModel::read(&parse_sexp(&text).unwrap());
     let out = analyse(&m, &rules(), &mst_airwires(&m), None, &options()).unwrap();
@@ -790,18 +881,23 @@ fn review_l8_zone_layer_wildcards_are_expanded() {
     let zone = m.zones.iter().find(|z| z.net.as_deref() == Some("GND")).unwrap();
     assert_eq!(zone.layers, vec!["F.Cu".to_string(), "B.Cu".to_string()]);
     let out = analyse(&m, &rules(), &mst_airwires(&m), None, &options()).unwrap();
-    assert!(out["airwires"]["plane_nets"]["GND"].as_str().unwrap().contains("F.Cu"));
+    // Pass 26: an outer pour alone is not a plane net (the export routes it
+    // as a net), so its airwire is demand.
+    assert!(out["airwires"]["plane_nets"].get("GND").is_none(), "{}", out["airwires"]);
+    assert_eq!(out["airwires"]["demand"], 2);
+    // `*.Cu` reaches the inner layer, and makes GND a plane net there.
+    let all = model(20.0, 20.0, &extra.replace("\"F&B.Cu\"", "\"*.Cu\"").replace("(polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20)))", "(polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20))) (filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20)))"));
+    let zone = all.zones.iter().find(|z| z.net.as_deref() == Some("GND")).unwrap();
+    assert_eq!(zone.layers, vec!["F.Cu".to_string(), "In1.Cu".to_string(), "B.Cu".to_string()]);
+    let out = analyse(&all, &rules(), &mst_airwires(&all), None, &options()).unwrap();
+    assert!(out["airwires"]["plane_nets"]["GND"].as_str().unwrap().contains("In1.Cu"), "{}", out["airwires"]);
 }
 
 #[tokio::test]
 async fn review_m4_groups_are_read_as_export_specctra_dsn_reads_them() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("b.kicad_pcb");
-    let extra = format!(
-        "{}{}(zone (net \"GND\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20))))",
-        part("R1", 4.0, 10.0, "GND", "N"),
-        part("R2", 16.0, 10.0, "N", "GND")
-    );
+    let extra = format!("{}{}{}", part("R1", 4.0, 10.0, "GND", "N"), part("R2", 16.0, 10.0, "N", "GND"), filled_zone("GND", "In1.Cu", 20.0, 20.0));
     std::fs::write(&path, board_text(20.0, 20.0, &extra)).unwrap();
     let ctx = crate::tools::ToolContext::new(crate::tools::ServerConfig::default(), std::sync::Arc::new(crate::router::ToolRouter::new()));
     let text = |r: &CallToolResult| match &r.content[0] {
@@ -988,4 +1084,29 @@ fn followup_n5_pin_to_pin_across_the_part_stays_demand() {
         let side = u1["sides"].as_array().unwrap().iter().find(|s| s["faces"] == faces).unwrap();
         assert_eq!(side["demand_pads"], 1, "{faces}: {side}");
     }
+}
+
+/// Tier 2 review H3: an open airwire whose line crosses other nets' copper
+/// on every routing layer gives `tight`, with the blocking nets as rip-up
+/// candidates and the group to route again.
+#[test]
+fn review_h3_an_airwire_blocked_on_every_layer_names_the_nets_to_rip_up() {
+    let blockers = "(segment (start 10 2) (end 10 18) (width 0.2) (layer \"F.Cu\") (net \"X\")) \
+                    (segment (start 11 2) (end 11 18) (width 0.2) (layer \"B.Cu\") (net \"Y\"))";
+    let m = model(20.0, 20.0, &format!("{}{}{blockers}", part("R1", 3.0, 10.0, "A", "N"), part("R2", 17.0, 10.0, "N", "B")));
+    let airwires: Vec<Airwire> = mst_airwires(&m).into_iter().filter(|w| w.net == "N").collect();
+    assert_eq!(airwires.len(), 1);
+    let out = analyse(&m, &rules(), &airwires, None, &options()).unwrap();
+    assert_eq!(out["verdict"], "tight", "{:?}", reasons(&out));
+    let reason = out["reasons"].as_array().unwrap().iter().find(|r| r["threshold"]["id"] == "crossings.blocked_everywhere").expect("blocked reason");
+    assert!(reason["detail"].as_str().unwrap().contains("X, Y"), "{reason}");
+    let action = out["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "rip_up_and_reroute").expect("rip-up action");
+    assert_eq!(action["rip_up_nets"], json!([{ "net": "X", "blocks": ["N"] }, { "net": "Y", "blocks": ["N"] }]));
+    assert_eq!(action["then_route_group"], json!(["N", "X", "Y"]));
+    assert!(out["recommendation"].as_str().unwrap().starts_with("Rip up X, Y"), "{}", out["recommendation"]);
+    // Blocked on one layer only: no such reason.
+    let one = model(20.0, 20.0, &format!("{}{}{}", part("R1", 3.0, 10.0, "A", "N"), part("R2", 17.0, 10.0, "N", "B"), "(segment (start 10 2) (end 10 18) (width 0.2) (layer \"F.Cu\") (net \"X\"))"));
+    let airwires: Vec<Airwire> = mst_airwires(&one).into_iter().filter(|w| w.net == "N").collect();
+    let out = analyse(&one, &rules(), &airwires, None, &options()).unwrap();
+    assert!(!out["reasons"].as_array().unwrap().iter().any(|r| r["threshold"]["id"] == "crossings.blocked_everywhere"));
 }

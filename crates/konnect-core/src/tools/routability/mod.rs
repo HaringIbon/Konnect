@@ -67,13 +67,17 @@ pub(crate) struct Threshold {
 }
 
 pub(crate) const THRESHOLDS: &[Threshold] = &[
-    Threshold { id: "escape.layers", rule: "escape needs more signal layers than the board has", level: "doomed", value: 0.0, kind: "sourced", source: "wang-iccad06-escape-layer-minimization; xilinx-ug1099-bga-design-rules (Eq. 2-1 and the outermost-row rule)" },
-    Threshold { id: "cut.lower_bound", rule: "nets that must cross a full-board cut need more lanes than it has", level: "doomed", value: 1.0, kind: "sourced", source: "a geometric necessary condition (every route between the two sides crosses the line, so the line's free lanes bound the crossings); the section-crossing approach is named in holden-tt42-density-equations" },
+    Threshold { id: "escape.layers", rule: "a true lower bound on the escape's signal layers, at the fab minimum, exceeds the board's: the interior signals cannot all cross the pad ring (Wang's C per gap, corner gaps included, on the pads' layer; every other layer taken as free)", level: "doomed", value: 0.0, kind: "sourced", source: "a geometric necessary condition; per-gap capacity from wang-iccad06-escape-layer-minimization" },
+    Threshold { id: "escape.row_rule", rule: "the escape estimate (UG1099's outermost-row rule for grids, channel assignment for perimeter parts) needs more signal layers than the board has, at the fab minimum", level: "tight", value: 0.0, kind: "judgement", source: "xilinx-ug1099-bga-design-rules (Eq. 2-1 is a 'rough estimate'; the row rule assumes every ring needs its own channels, so one deep pad decides it); Tier 2 review H4: not a proof" },
+    Threshold { id: "cut.lower_bound", rule: "nets that must cross a full-board cut need more lanes than it has even with fab-minimum traces", level: "doomed", value: 1.0, kind: "sourced", source: "a geometric necessary condition (every route between the two sides crosses the line, so the line's free lanes at the fab minimum bound the crossings); the section-crossing approach is named in holden-tt42-density-equations" },
+    Threshold { id: "cut.neck_down", rule: "nets that must cross a full-board cut fit its lanes only with traces necked to the fab minimum", level: "tight", value: 1.0, kind: "judgement", source: "Konnect judgement (Tier 2 review M1): the class width is a choice, the fab minimum is the limit" },
     Threshold { id: "density.beyond_calibration", rule: "U = Wd / Wc above 1: denser than the densest board routed so far (E is a one-board fit, so this is not a proof)", level: "tight", value: 1.0, kind: "judgement", source: "Konnect judgement; the Wd > Wc condition is holden-tt26-density-equation's, E is calibrated (FORK_CHANGES Pass 23)" },
     Threshold { id: "density.u_tight", rule: "U above 1/1.2 (less than about 20 % spare)", level: "tight", value: 0.833, kind: "judgement", source: "Konnect judgement after holden-tt26-density-equation, which says both 'about 20 % is a good target, especially if autorouting' (U <= 0.83) and 'Try achieving a layout performance of from 1.05 to 1.15' (U about 0.87-0.95); the stricter reading is used" },
     Threshold { id: "crossings.layers", rule: "DSatur colours of the crossing graph exceed the signal layers by more than this", level: "tight", value: 1.0, kind: "judgement", source: "Konnect judgement, calibrated: the PoC mcu_board needs 3 colours on 2 layers and Freerouting completes it" },
     Threshold { id: "crossings.k_over_e", rule: "crossings per airwire", level: "tight", value: 0.3, kind: "judgement", source: "Konnect judgement" },
     Threshold { id: "crossings.vias", rule: "via estimate per airwire", level: "tight", value: 1.0, kind: "judgement", source: "Konnect judgement (2 vias per hop)" },
+    Threshold { id: "crossings.blocked_everywhere", rule: "open airwires whose straight line crosses other nets' existing copper on every routing layer", level: "tight", value: 0.0, kind: "judgement", source: "Konnect judgement (Tier 2 review H3: on the module board the two such airwires, /NRF_TX and /SWDIO, failed three grouped Freerouting retries); not calibrated: the 16 calibration runs were on ripped boards" },
+    Threshold { id: "planes.unconnected_pads", rule: "pads of nets left to their planes with no way down: the export does not route them, so no autoroute connects them", level: "tight", value: 0.0, kind: "judgement", source: "Konnect judgement (Tier 2 review H1/H2); the own-via rule: xilinx-ug483-7series-pcb p.30, learnemc-decoupling-widely-spaced-planes" },
     Threshold { id: "escape.ambiguous_layers", rule: "the escape fits only if inner layers typed signal but poured over half the board are routed on", level: "tight", value: 0.0, kind: "judgement", source: "Konnect judgement: doom proofs read such a layer as routable, advisory metrics as a plane" },
     Threshold { id: "escape.neck_down", rule: "the escape fits the board's signal layers only with traces necked to the fab minimum in the breakout", level: "tight", value: 0.0, kind: "judgement", source: "Konnect judgement; neck-down in the breakout is allowed by xilinx-ug1099-bga-design-rules" },
     Threshold { id: "escape.channel", rule: "interior nets over a side's channel capacity", level: "tight", value: 0.8, kind: "judgement", source: "Konnect judgement" },
@@ -211,7 +215,13 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok());
     let rules = NetRules::from_project(project.as_ref());
-    let model = BoardModel::read(&tree);
+    // The intent beside the board decides plane exceptions and limits, as in
+    // fanout_to_plane and check_design_intent.
+    let (intent, intent_note) = match crate::tools::design_intent::intent_for_board(&board_path) {
+        Ok((intent, _)) => (intent, None),
+        Err(error) => (Default::default(), Some(format!("the design intent beside the board cannot be read ({error:#}); plane exceptions are not applied"))),
+    };
+    let model = BoardModel::read_with_intent(&tree, &intent);
 
     let group = if nets.is_some() || classes.is_some() {
         match Group::resolve(nets.unwrap_or_default(), classes.unwrap_or_default(), &model, &rules) {
@@ -251,6 +261,9 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
         Err(message) => return Ok(refuse(message)),
     };
     report["board_source"] = json!(board_source);
+    if let Some(note) = intent_note {
+        report["intent_note"] = json!(note);
+    }
     report["airwires"]["source"] = json!(airwire_source);
     if let Some(reason) = fallback_reason.filter(|_| airwire_source == "mst") {
         report["airwires"]["fallback_reason"] = json!(reason);
@@ -390,6 +403,9 @@ pub(crate) struct BoardModel {
     pub outline: BoardOutline,
     pub parts: Vec<konnect_sexp::board::FootprintCourtyard>,
     pub nets: BTreeSet<String>,
+    /// Plane nets and their pads, by the one rule the Tier 2 tools share
+    /// (`plane_status`, Pass 26 review H1).
+    pub plane: crate::tools::plane_status::PlaneStatus,
 }
 
 fn pts(node: &SexpNode) -> Vec<Pt> {
@@ -405,7 +421,15 @@ fn net_of(node: &SexpNode) -> Option<String> {
 }
 
 impl BoardModel {
+    /// The model with an empty design intent (tests, and boards without one).
     pub(crate) fn read(tree: &SexpNode) -> Self {
+        Self::read_with_intent(tree, &crate::tools::design_intent::DesignIntent::default())
+    }
+
+    /// The model, with plane nets and pad states judged with the intent
+    /// beside the board (its exceptions and limits), as `check_design_intent`
+    /// and `fanout_to_plane` judge them.
+    pub(crate) fn read_with_intent(tree: &SexpNode, intent: &crate::tools::design_intent::DesignIntent) -> Self {
         let copper: Vec<(String, String)> = konnect_sexp::layers::copper(&konnect_sexp::layers::layers(tree))
             .into_iter()
             .map(|l| (l.name.clone(), l.kind.clone()))
@@ -479,60 +503,52 @@ impl BoardModel {
             outline: BoardOutline::read(tree),
             parts: konnect_sexp::board::footprint_courtyards(tree).items,
             nets,
+            plane: crate::tools::plane_status::PlaneStatus::read(tree, intent),
         }
     }
 }
 
-fn polygon_area(points: &[Pt]) -> f64 {
-    let n = points.len();
-    (0..n).map(|i| points[i].0 * points[(i + 1) % n].1 - points[(i + 1) % n].0 * points[i].1).sum::<f64>().abs() / 2.0
-}
-
-/// Plane nets and plane layers.
+/// Plane nets and plane layers, from the shared `plane_status` rule.
 pub(crate) struct Planes {
-    /// Nets whose connections planes or pours make, and why. Their airwires
-    /// are fan-out work (a via per pad), not routing demand.
+    /// Plane nets the routing export leaves to their planes, and why. Their
+    /// airwires are fan-out work (a via per pad), not routing demand.
     pub nets: BTreeMap<String, String>,
-    /// Inner copper layers typed `power`: never routed on unless the caller
-    /// names them, and then their pour is blocked.
+    /// Plane nets the export keeps in the routing job (a mixed-layer pour, a
+    /// partial pour, no inner plane): their airwires are routing demand.
+    pub kept: BTreeMap<String, String>,
+    /// Inner copper layers typed `power` that carry a solid plane: never
+    /// routed on unless the caller names them, and then their pour is blocked.
     pub layers: BTreeSet<String>,
-    /// Inner layers typed `signal` (KiCad's default) but poured over at
-    /// least half the board: a plane or a routing layer with a flood, which
-    /// the file cannot tell apart. Doom proofs take the favourable reading
-    /// (routable, pour unblocked); advisory metrics the unfavourable one
-    /// (a plane). Their nets are plane nets either way.
+    /// Inner layers typed `signal` (KiCad's default) that carry a solid
+    /// plane (a pour over at least a quarter of the board). The export types
+    /// them `power`, so the router does not use them; the file cannot tell a
+    /// plane from a routing layer with a flood, so doom proofs take the
+    /// favourable reading (routable, pour unblocked) and advisory metrics the
+    /// unfavourable one (a plane).
     pub ambiguous: BTreeSet<String>,
 }
 
-pub(crate) fn planes(model: &BoardModel, board_area: f64) -> Planes {
-    let kind_of = |layer: &str| model.copper.iter().find(|(n, _)| n == layer).map(|(_, k)| k.as_str());
+pub(crate) fn planes(model: &BoardModel) -> Planes {
+    use crate::tools::plane_status::Disposition;
+    let p = &model.plane.nets;
     let mut nets = BTreeMap::new();
-    let mut layers = BTreeSet::new();
-    let mut ambiguous = BTreeSet::new();
-    for zone in &model.zones {
-        let Some(net) = &zone.net else { continue };
-        let large = board_area > 0.0 && polygon_area(&zone.outline) >= 0.5 * board_area;
-        for layer in &zone.layers {
-            let outer = layer == "F.Cu" || layer == "B.Cu";
-            let reason = match kind_of(layer) {
-                Some("power") => {
-                    layers.insert(layer.clone());
-                    Some(format!("plane on {layer}"))
-                }
-                Some("mixed") => Some(format!("pour on mixed layer {layer} (its area counts as blocked for routing)")),
-                Some(_) if large && outer => Some(format!("pour on {layer} over at least half the board (judgement)")),
-                Some(_) if large => {
-                    ambiguous.insert(layer.clone());
-                    Some(format!("pour on {layer}: an inner layer typed signal but poured over at least half the board (ambiguous: a plane for the advisory metrics, routable for the doom proofs)"))
-                }
-                _ => None,
+    let mut kept = BTreeMap::new();
+    for net in p.nets.values() {
+        if net.disposition == Disposition::LeftToPlane {
+            let layers = net.solid_layers.join(", ");
+            let reason = if net.solid_layers.iter().all(|l| p.layer_kinds.get(l).is_some_and(|k| k == "power")) {
+                format!("plane on {layers}")
+            } else {
+                format!("pour on {layers}: an inner layer typed signal that carries the net's plane (ambiguous: a plane for the advisory metrics and the export, routable for the doom proofs)")
             };
-            if let Some(reason) = reason {
-                nets.entry(net.clone()).or_insert(reason);
-            }
+            nets.insert(net.net.clone(), reason);
+        } else {
+            kept.insert(net.net.clone(), net.disposition_reason.clone());
         }
     }
-    Planes { nets, layers, ambiguous }
+    let ambiguous = p.signal_typed_solid_layers();
+    let layers = p.solid_layers.iter().filter(|l| !ambiguous.contains(*l)).cloned().collect();
+    Planes { nets, kept, layers, ambiguous }
 }
 
 // ─── Airwires ───────────────────────────────────────────────────────────────
@@ -869,7 +885,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let mut raster = Raster::new(bbox, res, 0);
     raster.mark_board(&edges);
     let board_area = raster.total_inside_area();
-    let plane_info = planes(model, board_area);
+    let plane_info = planes(model);
     let planes = &plane_info.nets;
 
     // Signal layers. Advisory metrics: signal and mixed copper minus inner
@@ -936,6 +952,10 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             demand.push(w.clone());
         }
     }
+    // Plane pads the export leaves open (no way down) and pads joined
+    // against the own-via rule, from the same judge fanout_to_plane uses.
+    let open_plane_pads = model.plane.unconnected_left_to_planes();
+    let rule_failing_plane_pads = model.plane.in_state("fails_rule", None);
     let mut group_note = None;
     if let Some(g) = group.filter(|_| demand.is_empty()) {
         // As export_specctra_dsn: a group none of whose nets is routable (all
@@ -978,7 +998,14 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let s_min = demand.iter().map(|w| rules.rule(&w.net).1).fold(s0, f64::min);
     let cut_rules = Rules { w: w0, s: s0, s_min, fab_w: rules.fab_w, fab_s: rules.fab_s };
     let tracks: Vec<TrackSeg> = model.tracks.iter().map(|t| t.seg.clone()).collect();
-    let board = Board { layers: &layers, edges: &edges, obstacles: &obstacles, tracks: &tracks, raster: &raster, rules: cut_rules };
+    // Each net's own vias and pours: a cut through one owes no crossing.
+    let mut straddlers: Vec<(Shape, String)> = model.vias.iter().filter_map(|v| Some((Shape::Circle { c: v.at, r: v.size / 2.0 }, v.net.clone()?))).collect();
+    for zone in &model.zones {
+        let Some(net) = &zone.net else { continue };
+        let polygons: Vec<&Vec<Pt>> = if zone.fills.is_empty() { vec![&zone.outline] } else { zone.fills.iter().map(|(_, p)| p).collect() };
+        straddlers.extend(polygons.into_iter().filter(|p| p.len() >= 3).map(|p| (Shape::Poly(p.clone()), net.clone())));
+    }
+    let board = Board { layers: &layers, edges: &edges, obstacles: &obstacles, tracks: &tracks, raster: &raster, rules: cut_rules, straddlers: &straddlers };
     let mut reasons: Vec<Reason> = Vec::new();
 
     // 1. Crossings.
@@ -1021,6 +1048,37 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         .map(|(w, _)| airwire_json(w))
         .collect();
     let blocked_everywhere_count = blocks.iter().filter(|b| b.iter().all(|&n| n > 0)).count();
+    // Review H3: an open airwire blocked on every layer by other nets'
+    // copper needs those nets moved; name them as rip-up candidates (plane
+    // nets excluded: their copper is fan-out, kept by rip_up_nets' walk).
+    let mut blockers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut blocked_nets: BTreeSet<String> = BTreeSet::new();
+    for (w, b) in demand.iter().zip(&blocks) {
+        if b.iter().all(|&n| n > 0) {
+            blocked_nets.insert(w.net.clone());
+            for net in crossings::blocking_nets(w, &tracks, &layers) {
+                if !model.plane.nets.is_plane(&net) {
+                    blockers.entry(net).or_default().insert(w.net.clone());
+                }
+            }
+        }
+    }
+    let mut rip_up_candidates: Vec<(String, BTreeSet<String>)> = blockers.into_iter().collect();
+    rip_up_candidates.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+    rip_up_candidates.truncate(8);
+    if blocked_everywhere_count > 0 {
+        reasons.push(Reason {
+            metric: "crossings",
+            level: "tight",
+            threshold: "crossings.blocked_everywhere",
+            detail: format!(
+                "{blocked_everywhere_count} open airwire(s) ({}) cross other nets' existing copper on every routing layer; a router must detour round it, so rip up the blocking nets ({}) and route them together with these",
+                blocked_nets.iter().take(6).cloned().collect::<Vec<_>>().join(", "),
+                if rip_up_candidates.is_empty() { "none outside the plane nets".to_string() } else { rip_up_candidates.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>().join(", ") }
+            ),
+            measured: json!(blocked_everywhere_count),
+        });
+    }
     let vias_per_airwire = if e > 0 { plan.vias_estimate as f64 / e as f64 } else { 0.0 };
     if plan.colours as f64 > layers.len() as f64 + threshold("crossings.layers").value {
         reasons.push(Reason { metric: "crossings", level: "tight", threshold: "crossings.layers", detail: format!("the crossing graph needs {} colours (straight-line layers) and the board routes on {}", plan.colours, layers.len()), measured: json!(plan.colours) });
@@ -1137,8 +1195,37 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     for (report, w, s) in &packages {
         let (fw, fs) = (rules.fab_w.min(*w), rules.fab_s.min(*s));
         let over = |needed: Option<usize>| needed.is_none_or(|n| n > layers.len());
-        if let Some(needed) = report.layers_needed.filter(|&n| n > proof_layers.len()) {
-            reasons.push(Reason { metric: "escape", level: "doomed", threshold: "escape.layers", detail: format!("{} needs {needed} signal layers to escape its pins even with traces necked to the fab minimum ({fw}/{fs} mm), and the board has {} routable layers", report.reference, proof_layers.len()), measured: json!(needed) });
+        // Doom only on the true lower bound (Tier 2 review H4); the row rule
+        // and the channel assignment are estimates and give `tight`.
+        let lb = report.layers_lower_bound;
+        if lb.is_none_or(|n| n > proof_layers.len()) {
+            reasons.push(Reason {
+                metric: "escape",
+                level: "doomed",
+                threshold: "escape.layers",
+                detail: match lb {
+                    Some(n) => format!(
+                        "{}: {} interior signal(s) must cross the pad ring, and its gaps carry {} even with traces necked to the fab minimum ({fw}/{fs} mm), so at least {n} signal layers are needed and the board has {} routable",
+                        report.reference, report.interior_crossing_ring, report.ring_gap_capacity, proof_layers.len()
+                    ),
+                    None => format!("{}: inner rows cannot cross the ring on any number of layers at the fab minimum ({fw}/{fs} mm); needs via-in-pad/HDI or a finer process", report.reference),
+                },
+                measured: json!(lb),
+            });
+        } else if report.layers_needed.is_none_or(|n| n > proof_layers.len()) {
+            reasons.push(Reason {
+                metric: "escape",
+                level: "tight",
+                threshold: "escape.row_rule",
+                detail: format!(
+                    "{}: the escape estimate needs {} signal layers at the fab minimum ({fw}/{fs} mm) and the board has {}; the lower bound is {} layer(s), so it is not proven either way (dog-bones, routing two rows per layer, or a finer process may fit)",
+                    report.reference,
+                    report.layers_needed.map_or("more".to_string(), |n| n.to_string()),
+                    proof_layers.len(),
+                    lb.unwrap_or(0)
+                ),
+                measured: json!(report.layers_needed),
+            });
         } else if let Some(needed) = report.layers_needed.filter(|&n| n > layers.len()) {
             reasons.push(Reason {
                 metric: "escape",
@@ -1151,8 +1238,6 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
                 ),
                 measured: json!(needed),
             });
-        } else if report.layers_needed.is_none() {
-            reasons.push(Reason { metric: "escape", level: "doomed", threshold: "escape.layers", detail: format!("{}: inner rows cannot escape: no trace fits between pads even at the fab minimum ({fw}/{fs} mm); needs via-in-pad/HDI or a finer process", report.reference), measured: Value::Null });
         } else if report.needs_neck_down && over(report.layers_needed_at_class_rules) {
             reasons.push(Reason {
                 metric: "escape",
@@ -1188,7 +1273,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // advisory utilisation on the unfavourable one.
     let cuts = capacity::full_board_cuts(&board, &demand, &pitch, CUT_STEP_MM);
     let proof_cuts = if proof_differs {
-        let proof_board = Board { layers: &proof_layers, edges: &edges, obstacles: &proof_obstacles, tracks: &tracks, raster: &raster, rules: cut_rules };
+        let proof_board = Board { layers: &proof_layers, edges: &edges, obstacles: &proof_obstacles, tracks: &tracks, raster: &raster, rules: cut_rules, straddlers: &straddlers };
         capacity::full_board_cuts(&proof_board, &demand, &pitch, CUT_STEP_MM)
     } else {
         cuts.clone()
@@ -1205,10 +1290,24 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             level: "doomed",
             threshold: "cut.lower_bound",
             detail: format!(
-                "the {} line {}={} crosses the whole board; with existing copper kept, {} nets must cross it ({}) but it has {} lanes ({} at the fab minimum)",
+                "the {} line {}={} crosses the whole board; with existing copper kept, {} nets must cross it ({}) but it has {} lanes even at the fab minimum ({} at the class widths)",
                 axis_name(worst.axis), if worst.axis == geom::Axis::Horizontal { "y" } else { "x" }, worst.at,
                 worst.demand_nets_lower_bound, worst.lower_bound_nets.iter().take(6).cloned().collect::<Vec<_>>().join(", "),
-                worst.capacity_lanes, worst.capacity_lanes_at_fab_minimum
+                worst.capacity_lanes_at_fab_minimum, worst.capacity_lanes
+            ),
+            measured: json!(worst.lower_bound_utilization),
+        });
+    }
+    if let Some(worst) = proof_cuts.iter().filter(|c| c.needs_neck_down()).max_by(|a, b| a.lower_bound_utilization.total_cmp(&b.lower_bound_utilization)).filter(|_| doomed_cuts.is_empty()) {
+        reasons.push(Reason {
+            metric: "cuts",
+            level: "tight",
+            threshold: "cut.neck_down",
+            detail: format!(
+                "the {} line {}={} crosses the whole board; with existing copper kept, {} nets must cross it ({}) and fit its {} lanes only with traces necked to the fab minimum ({} lanes at the class widths)",
+                axis_name(worst.axis), if worst.axis == geom::Axis::Horizontal { "y" } else { "x" }, worst.at,
+                worst.demand_nets_lower_bound, worst.lower_bound_nets.iter().take(6).cloned().collect::<Vec<_>>().join(", "),
+                worst.capacity_lanes_at_fab_minimum, worst.capacity_lanes
             ),
             measured: json!(worst.lower_bound_utilization),
         });
@@ -1278,6 +1377,23 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // Rotation what-ifs for the parts most involved in crossings.
     let rotation_hints = rotation_hints(&demand, &by_part, &part_frames, &by_footprint, k);
 
+    // Plane pads no autoroute connects (whole board only: a group pre-check
+    // is about the group's routes; the pads are still reported).
+    if group.is_none() && !open_plane_pads.is_empty() {
+        reasons.push(Reason {
+            metric: "planes",
+            level: "tight",
+            threshold: "planes.unconnected_pads",
+            detail: format!(
+                "{} pad(s) of nets left to their planes have no way down ({}{}); export_specctra_dsn leaves those nets out of the routing job, so they stay open after any autoroute: fan them out first",
+                open_plane_pads.len(),
+                open_plane_pads.iter().take(8).map(|p| format!("{} ({})", p.pad, p.net)).collect::<Vec<_>>().join(", "),
+                if open_plane_pads.len() > 8 { ", …" } else { "" }
+            ),
+            measured: json!(open_plane_pads.len()),
+        });
+    }
+
     // Verdict.
     let verdict = if reasons.iter().any(|r| r.level == "doomed") {
         "doomed"
@@ -1287,17 +1403,59 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         "fine"
     };
     let worst_nets = worst_nets(&demand, &crossing_list, worst_cuts.first().copied(), &congestion);
+    // What the AI must act on, first: decision-ready, each with the tool.
+    let mut needs_action: Vec<Value> = Vec::new();
+    if !open_plane_pads.is_empty() {
+        needs_action.push(json!({
+            "action": "fan_out_plane_pads",
+            "tool": "fanout_to_plane",
+            "pads": open_plane_pads.iter().map(|p| json!({"pad": p.pad, "net": p.net, "at": p.at})).collect::<Vec<_>>(),
+            "why": "these nets are left to their planes (export_specctra_dsn drops them from the routing job), so a pad with no way down stays open after routing; a no_site result names what blocks the via",
+        }));
+    }
+    if !rip_up_candidates.is_empty() {
+        let mut group_nets: BTreeSet<String> = blocked_nets.clone();
+        group_nets.extend(rip_up_candidates.iter().map(|(n, _)| n.clone()));
+        needs_action.push(json!({
+            "action": "rip_up_and_reroute",
+            "tool": "rip_up_nets",
+            "rip_up_nets": rip_up_candidates.iter().map(|(n, blocks)| json!({"net": n, "blocks": blocks})).collect::<Vec<_>>(),
+            "then_route_group": group_nets,
+            "why": "these open airwires cross other nets' copper on every routing layer; rip up the blockers (rip_up_nets nets: [...], dry run first) and route them in one group (export_specctra_dsn nets: then_route_group, apply_specctra_ses accept 'per_net')",
+        }));
+    }
+    let actions_first = |rest: String| -> String {
+        let mut first = Vec::new();
+        if !open_plane_pads.is_empty() {
+            first.push(format!("First fan out the {} plane pad(s) with no way down (needs_action[fan_out_plane_pads]); no autoroute connects them.", open_plane_pads.len()));
+        }
+        if !rip_up_candidates.is_empty() {
+            first.push(format!(
+                "Rip up {} and route them together with {} (needs_action[rip_up_and_reroute]): those airwires are blocked on every layer.",
+                rip_up_candidates.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>().join(", "),
+                blocked_nets.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if first.is_empty() { rest } else { format!("{} {rest}", first.join(" ")) }
+    };
     let recommendation = match verdict {
         "doomed" => format!(
             "Do not autoroute yet: a doomed reason is a proof (a full-board cut or a pin escape that cannot fit, with existing copper kept), so no router can finish. Act on the named place first ({}), then check again.",
             reasons.iter().filter(|r| r.level == "doomed").map(|r| r.detail.clone()).collect::<Vec<_>>().join("; ")
         ),
-        "tight" => format!(
-            "Tight, not proven either way: estimators miss what a real router sees (kim-iccad11-simplr), so the tiebreaker is a short time-boxed Freerouting pass of the worst nets first: export_specctra_dsn with nets {:?}, route_specctra_dsn with about 10-20 passes, apply_specctra_ses accept 'per_net'. If they route, route the rest; if not, act on the reasons ({}).",
+        "tight" if reasons.iter().all(|r| r.metric == "planes") => actions_first(
+            "Routing itself is near no limit: after the fan-out, autoroute (export_specctra_dsn, route_specctra_dsn, apply_specctra_ses accept 'per_net').".to_string(),
+        ),
+        "tight" => actions_first(format!(
+            "Tight, not proven either way: estimators miss what a real router sees (kim-iccad11-simplr), so the tiebreaker is a short time-boxed Freerouting pass of the worst nets first: export_specctra_dsn with nets {:?}, route_specctra_dsn with about 10-20 passes, apply_specctra_ses accept 'per_net'. If they route, route the rest; if not, act on the reasons ({}). Tight is the usual verdict for a real board; it does not predict how many nets stay open (calibrated in-sample on 5 designs, FORK_CHANGES Pass 23/26).",
             worst_nets,
             reasons.iter().map(|r| r.metric).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")
-        ),
+        )),
         _ if group_note.is_some() => format!("Fine: {}.", group_note.clone().unwrap_or_default()),
+        _ if !open_plane_pads.is_empty() => format!(
+            "Fine for this group's routes; note that {} plane pad(s) elsewhere have no way down (needs_action).",
+            open_plane_pads.len()
+        ),
         _ => "Fine: no metric is near its limit; autoroute.".to_string(),
     };
 
@@ -1308,16 +1466,25 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let demand_nets: BTreeSet<&String> = demand.iter().map(|w| &w.net).collect();
     let mut out = json!({
         "verdict": verdict,
+        "needs_action": needs_action,
         "reasons": reasons.iter().map(Reason::json).collect::<Vec<_>>(),
         "recommendation": recommendation,
         "airwires": {
             "total": all_airwires.len(),
             "demand": e,
             "demand_nets": demand_nets.len(),
+            "demand_net_names": demand_nets,
             "plane_net_airwires": plane_airwires,
             "outside_group": outside_group,
             "plane_nets": planes,
-            "note": "plane-net airwires are fan-out work (a via per pad to the plane), not routing demand",
+            "plane_nets_in_job": plane_info.kept,
+            "note": "plane_nets are left to their planes by export_specctra_dsn: their airwires are fan-out work (a via per pad), not routing demand. plane_nets_in_job stay in the routing job (mixed-layer or partial pour, no inner plane), so their airwires are demand",
+        },
+        "planes": {
+            "unconnected_pads": open_plane_pads.len(),
+            "fails_rule_pads": rule_failing_plane_pads.len(),
+            "pads_needing_action": open_plane_pads.iter().chain(rule_failing_plane_pads.iter()).take(40).collect::<Vec<_>>(),
+            "nets": model.plane.nets.json(),
         },
         "rules": {
             "signal_layers": layers,

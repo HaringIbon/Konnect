@@ -166,6 +166,10 @@ pub(crate) enum Rejection {
     NoImprovement,
     /// `require_complete` and the net is still not fully connected.
     Incomplete,
+    /// A plane net's routes join its pads against the own-via rule (a daisy
+    /// chain, a long stub): `plane_connection` fails where it did not before
+    /// (Pass 26, Tier 2 review H1).
+    PlaneConnection,
 }
 
 impl Rejection {
@@ -175,6 +179,7 @@ impl Rejection {
             Rejection::MoreUnconnected => format!("its routes leave {after} unconnected items where there were {before}"),
             Rejection::NoImprovement => format!("its routes join nothing new: still {after} unconnected"),
             Rejection::Incomplete => format!("require_complete, and it still has {after} unconnected items"),
+            Rejection::PlaneConnection => "its routes join plane pads against the own-via rule (see plane_connection_fails); fan the pads out to the plane instead".to_string(),
         }
     }
 }
@@ -241,6 +246,9 @@ pub(crate) struct TrialResult {
     pub blame: Attribution,
     /// Unconnected items per net on that board.
     pub unconnected: BTreeMap<String, usize>,
+    /// Plane nets of the trial whose pads fail `plane_connection` there but
+    /// did not before the import: net → `REF.PAD connection` (Pass 26).
+    pub plane_fails: BTreeMap<String, Vec<String>>,
 }
 
 /// A DRC of the board with only some nets' routes on it. The live
@@ -358,8 +366,14 @@ pub(crate) fn decide(
                 let errors = result.blame.by_net.get(net).cloned().unwrap_or_default();
                 let was = before.get(net).copied().unwrap_or(0);
                 let now = result.unconnected.get(net).copied().unwrap_or(0);
+                let plane = result.plane_fails.get(net).filter(|p| !p.is_empty());
                 if let Some(rejection) = judge_net(errors.len(), was, now, options.require_complete) {
                     verdicts.push((net.clone(), rejection.reason(was, now), errors, now));
+                } else if let Some(pads) = plane {
+                    // A plane net's routes must not daisy-chain its pads (the
+                    // user's own-via rule; UG483 p.30 one land to one via).
+                    let shown: Vec<&str> = pads.iter().take(6).map(String::as_str).collect();
+                    verdicts.push((net.clone(), format!("{}: {}", Rejection::PlaneConnection.reason(was, now), shown.join(", ")), errors, now));
                 }
             }
             if verdicts.is_empty() {
@@ -521,11 +535,11 @@ pub(crate) fn drop_orphaned_halves(
 }
 
 /// Differential pairs by name among `nets`: `X_P`/`X_N`, `XP`/`XN` with a
-/// separator before (`USB_DP`/`USB_DN`), and `X+`/`X-`.
+/// separator before (`USB_DP`/`USB_DN`, `USB_DP`/`USB_DM`), and `X+`/`X-`.
 pub(crate) fn name_pairs(nets: &BTreeSet<String>) -> Vec<BTreeSet<String>> {
     let mut out = Vec::new();
     for net in nets {
-        for (p, n) in [("_P", "_N"), ("+", "-"), ("_DP", "_DN")] {
+        for (p, n) in [("_P", "_N"), ("+", "-"), ("_DP", "_DN"), ("_DP", "_DM")] {
             if let Some(stem) = net.strip_suffix(p) {
                 let partner = format!("{stem}{n}");
                 if nets.contains(&partner) {
@@ -847,6 +861,8 @@ mod tests {
         cutter: Vec<&'static str>,
         incomplete: Vec<&'static str>,
         together: Vec<&'static str>,
+        /// Plane nets whose routes daisy-chain a pad (Pass 26).
+        chained: Vec<&'static str>,
         runs: Vec<BTreeSet<String>>,
     }
 
@@ -868,6 +884,9 @@ mod tests {
                 }
                 if self.incomplete.contains(&net.as_str()) {
                     result.unconnected.insert(net.clone(), 1);
+                }
+                if self.chained.contains(&net.as_str()) {
+                    result.plane_fails.insert(net.clone(), vec!["C9.1 (daisy_chain)".into()]);
                 }
             }
             if !self.together.is_empty() && self.together.iter().all(|n| nets.contains(*n)) {
@@ -913,6 +932,26 @@ mod tests {
         assert!(d.rejected["C"].reason.contains("join nothing new"), "{:?}", d.rejected["C"]);
         assert_eq!(d.rounds, 2, "one round finds both, the second confirms the rest");
         assert_eq!(board.runs.last().unwrap(), &set(&["A"]));
+    }
+
+    /// Pass 26 (Tier 2 review H1): a plane net whose imported routes
+    /// daisy-chain its pads is rejected with the pads named; DRC and
+    /// connectivity alone would have accepted it.
+    #[test]
+    fn a_plane_net_whose_routes_daisy_chain_its_pads_is_rejected() {
+        let nets = ["GND", "SIG"];
+        let mut board = FakeBoard { chained: vec!["GND"], ..Default::default() };
+        let d = decide(&singles(&nets), &open_before(&nets), OPTIONS, &mut board).unwrap();
+        assert_eq!(d.accepted, set(&["SIG"]));
+        assert_eq!(d.rejected["GND"].by, "judged");
+        assert!(d.rejected["GND"].reason.contains("own-via rule") && d.rejected["GND"].reason.contains("C9.1 (daisy_chain)"), "{:?}", d.rejected["GND"]);
+    }
+
+    #[test]
+    fn name_pairs_include_dp_dm() {
+        let pairs = name_pairs(&set(&["USB_DP", "USB_DM", "X_P", "X_N", "LONE"]));
+        assert!(pairs.contains(&set(&["USB_DP", "USB_DM"])) && pairs.contains(&set(&["X_P", "X_N"])), "{pairs:?}");
+        assert_eq!(pairs.len(), 2);
     }
 
     #[test]
