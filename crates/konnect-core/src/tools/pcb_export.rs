@@ -957,6 +957,7 @@ async fn export_specctra_with_kicad(
     Ok(CallToolResult::text(
         json!({
             "success": true,
+            "next_step": next_step,
             "method": "kicad_native_pcbnew",
             "strict_exporter_refusal": strict_reason,
             "board": board_path,
@@ -979,7 +980,6 @@ async fn export_specctra_with_kicad(
             "plane_fill_issues": native.plane_fill_issues,
             "kept_plane_pads_unconnected": native.kept_plane_pads_unconnected,
             "retyped_signal_layers": native.retyped_signal_layers,
-            "next_step": next_step,
             "group": native.group,
             "warnings": warnings,
             "capabilities": {

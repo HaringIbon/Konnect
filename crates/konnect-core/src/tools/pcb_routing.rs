@@ -2063,6 +2063,12 @@ fn copper_widths(tree: &konnect_sexp::SexpNode) -> std::collections::HashMap<Str
 pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
     use konnect_ipc::gen::kiapi::common::types::KiCadObjectType as ObjectType;
     let board = get_path(args, "board")?;
+    // Items (one row per KIID) only on request (Pass 27, re-review N7).
+    let verbose = match args["verbosity"].as_str().unwrap_or("summary") {
+        "summary" => false,
+        "full" => true,
+        _ => return Ok(invalid_specctra_argument("verbosity", "must be 'summary' or 'full'")),
+    };
     let names = |field: &str| -> Result<Vec<String>, CallToolResult> {
         let value = &args[field];
         if value.is_null() {
@@ -2170,6 +2176,13 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
     .await?;
     match result {
         Ok((nets, selected, kept_locked, walks, deleted)) => Ok(CallToolResult::json(&json!({
+            "next_step": if deleted {
+                "Export the nets as a group (export_specctra_dsn with nets) and route them again; refill zones if the board has any; then call check_routability with previous_state if it advised this rip-up."
+            } else if dry_run {
+                "Dry run: call again with dry_run false to delete."
+            } else {
+                "Nothing matched."
+            },
             "dry_run": dry_run,
             "deleted": deleted,
             "nets": nets,
@@ -2182,15 +2195,8 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
                 "by_net": rip_up_summary(&kept_locked),
                 "note": "locked copper (hand routes, fan-out) is kept unless include_locked is true"
             },
-            "items": selected,
+            "items": if verbose { json!(selected) } else { json!(format!("{} item(s); verbosity 'full' lists each with its KIID", selected.len())) },
             "undo": if deleted { "one KiCad undo step ('Rip up nets')" } else { "nothing changed" },
-            "next_step": if deleted {
-                "Export the nets as a group (export_specctra_dsn with nets) and route them again; refill zones if the board has any."
-            } else if dry_run {
-                "Dry run: call again with dry_run false to delete."
-            } else {
-                "Nothing matched."
-            },
         }))),
         Err(failure) => Ok(CallToolResult::error_kind(
             ToolErrorKind::HandlerError { reason: failure.message().to_string() },
