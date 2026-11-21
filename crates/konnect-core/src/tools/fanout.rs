@@ -1706,10 +1706,30 @@ pub(crate) fn plan_low_inductance(
                 "end" => "at the pad's end: no legal side site was as good (UG483 p.24 prefers the sides) [docdb xilinx-ug483-7series-pcb]",
                 "corner" => "at the pad's corner, towards the part's other pad: closest legal site to it [docdb learnemc-decoupling-widely-spaced-planes]",
                 "inner" => "towards the part's other pad [docdb learnemc-decoupling-widely-spaced-planes]",
-                _ => "outward from the part, against the pad [docdb xilinx-ug483-7series-pcb]",
+                _ => "outward from the part",
+            };
+            // Review (Low): "against the pad" only when it is (UG483 p.24
+            // "butted directly against the pads"): the drill edge at the hole
+            // gap, plus one search step.
+            let butted = li.hole_gap_mm + options.via_drill_mm / 2.0 - options.via_size_mm / 2.0 + 0.05 + 1e-6;
+            let distance = if site.via_gap <= butted {
+                "butted against the pad, as UG483 p.24 asks [docdb xilinx-ug483-7series-pcb]".to_string()
+            } else {
+                format!(
+                    "not butted against the pad: the nearest legal site is {:.2} mm out (UG483 p.24 asks vias \"butted directly against the pads\" [docdb xilinx-ug483-7series-pcb]; closer sites are blocked)",
+                    site.via_gap
+                )
+            };
+            // The 0.25 mm hole gap: Eurocircuits gives it for tombstoning
+            // (two-terminal parts) and for the soldermask dam that keeps
+            // solder from wicking into the hole (any pad).
+            let hole_why = if pads_of(&pad.reference) == 2 {
+                "per Eurocircuits, against tombstoning [docdb eurocircuits-tombstoning]"
+            } else {
+                "a soldermask dam so solder does not wick into the hole (Eurocircuits states the 0.25 mm on its tombstoning page, where tombstoning itself concerns two-terminal parts) [docdb eurocircuits-tombstoning]"
             };
             decision.reason = format!(
-                "own via {:.2} mm from the pad edge (drill edge {:.2} mm; ≥ {} mm per Eurocircuits [docdb eurocircuits-tombstoning]), {:.2} mm connecting trace (≤ {limit} mm); {why}{}",
+                "own via {:.2} mm from the pad edge (drill edge {:.2} mm; ≥ {} mm: {hole_why}), {:.2} mm connecting trace (≤ {limit} mm); {why}; {distance}{}",
                 site.via_gap,
                 site.hole_gap,
                 li.hole_gap_mm,
@@ -2708,6 +2728,8 @@ mod low_inductance_tests {
             assert!(d.via_gap_mm.unwrap() < 0.2, "butted against the pad: {d:?}");
             assert!(d.stub_mm.unwrap() < 0.3, "{d:?}");
             assert!(d.reason.contains("eurocircuits-tombstoning") && d.reason.contains("UG483"), "{}", d.reason);
+            // Pass 26 (review Low): the claims match the site and the part.
+            assert!(d.reason.contains("butted against the pad, as UG483") && d.reason.contains("against tombstoning"), "{}", d.reason);
             let v = r.verdict(&d.pad);
             assert_eq!((v.status.as_str(), v.measured["connection"].as_str()), ("pass", Some("via")), "{v:?}");
         }

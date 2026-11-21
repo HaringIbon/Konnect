@@ -100,19 +100,24 @@ pub fn tools() -> Vec<ToolDef> {
     vec![tool!(
         "check_routability",
         "Routability pre-check before autorouting (read-only, seconds instead of a 10-minute \
-         route). Verdict 'doomed' | 'tight' | 'fine' with reasons, each naming the threshold \
-         and whether it is sourced or a judgement, plus the numbers, coordinates and nets \
-         behind it: airwire crossings (DSatur layer and via estimate, worst net pairs, \
-         rotation what-ifs for the parts most involved), pin-escape capacity per IC side \
-         (Wang channel capacity, UG1099 row rule; nets behind the part, interior nets needing \
-         a via), full-board section cuts (a failing cut proves the placement cannot route) \
-         and cuts through the gaps between parts, a RUDY congestion grid with obstacles \
-         subtracted, Holden's wiring density U = Wd/Wc and pin density. Airwires are KiCad's \
-         own (offline kicad-cli DRC, zones refilled, existing copper counted); without \
-         kicad-cli a per-net minimum spanning tree. Nets carried by planes or pours are not \
-         demand. 'nets' / 'net_classes' pre-check one routing group (same meaning as \
-         export_specctra_dsn). A 'tight' verdict recommends a short grouped Freerouting pass \
-         of the worst nets as the tiebreaker.",
+         route). Verdict 'doomed' | 'tight' | 'fine' with needs_action first (plane pads to fan \
+         out, nets to rip up, each with the tool), then reasons, each naming the threshold and \
+         whether it is sourced or a judgement, plus the numbers, coordinates and nets behind \
+         it: airwire crossings (DSatur layer and via estimate, worst net pairs, airwires \
+         blocked by existing copper on every layer with the blocking nets as rip-up \
+         candidates, rotation what-ifs), pin-escape capacity per IC side (Wang channel \
+         capacity, UG1099 row rule as an estimate), full-board section cuts and cuts through \
+         the gaps between parts, a RUDY congestion grid, Holden's wiring density U = Wd/Wc \
+         and pin density. 'doomed' only on true lower bounds at the fab minimum (a full-board \
+         cut, or interior pins that cannot cross the pad ring); estimates and class-width \
+         limits give 'tight'. Airwires are KiCad's own (offline kicad-cli DRC, zones refilled, \
+         existing copper counted); without kicad-cli a per-net minimum spanning tree. Plane \
+         nets the export leaves to their planes are not demand (the rule fanout_to_plane and \
+         export_specctra_dsn share); plane nets the export keeps in the job are. Rules per net: \
+         net class (assignments, patterns) with .kicad_dru width minimums. 'nets' / \
+         'net_classes' pre-check one routing group (same meaning as export_specctra_dsn). A \
+         'tight' verdict recommends a short grouped Freerouting pass of the worst nets as the \
+         tiebreaker.",
         json!({
             "type": "object",
             "properties": {
@@ -214,7 +219,10 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
     let project = std::fs::read_to_string(board_path.with_extension("kicad_pro"))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    let rules = NetRules::from_project(project.as_ref());
+    let rules = match std::fs::read_to_string(board_path.with_extension("kicad_dru")) {
+        Ok(dru) => NetRules::from_project(project.as_ref()).with_dru(&dru),
+        Err(_) => NetRules::from_project(project.as_ref()),
+    };
     // The intent beside the board decides plane exceptions and limits, as in
     // fanout_to_plane and check_design_intent.
     let (intent, intent_note) = match crate::tools::design_intent::intent_for_board(&board_path) {
@@ -287,10 +295,22 @@ fn read_saved(board: &std::path::Path) -> anyhow::Result<Result<String, CallTool
 
 // ─── Board model ────────────────────────────────────────────────────────────
 
-/// Net classes and the project's minimums, from the `.kicad_pro`.
+/// The one per-net rule resolver (Pass 26, Tier 2 review M3), shared by
+/// `check_routability`, `fanout_to_plane`, `route_path` and the Specctra
+/// export: the net's class (`netclass_assignments` first, then
+/// `netclass_patterns`, else `Default`, as KiCad applies them), its width
+/// raised to any `.kicad_dru` `track_width` minimum that names the net
+/// (`A.NetName == '…'`, the form `apply_design_intent` writes; layer-limited
+/// rules count too, the wider wins), and the project's minimums. The DRC
+/// gates run KiCad's DRC with the same `.kicad_dru`, so a width taken from
+/// here passes them.
 #[derive(Debug, Clone)]
 pub(crate) struct NetRules {
     classes: BTreeMap<String, (f64, f64)>,
+    /// Class via diameter and drill, when the project gives them.
+    vias: BTreeMap<String, (f64, f64)>,
+    /// `.kicad_dru` track-width minimums per net: (mm, rule name).
+    dru_width: BTreeMap<String, (f64, String)>,
     /// `netclass_assignments`: an explicit net → class map, which KiCad
     /// applies before the patterns.
     assignments: BTreeMap<String, String>,
@@ -305,6 +325,7 @@ impl NetRules {
         let null = Value::Null;
         let settings = project.map(|p| &p["net_settings"]).unwrap_or(&null);
         let mut classes = BTreeMap::new();
+        let mut vias = BTreeMap::new();
         let default = settings["classes"]
             .as_array()
             .and_then(|cs| cs.iter().find(|c| c["name"] == "Default"))
@@ -316,6 +337,9 @@ impl NetRules {
                     name.to_string(),
                     (class["track_width"].as_f64().unwrap_or(default.0), class["clearance"].as_f64().unwrap_or(default.1)),
                 );
+                if let (Some(d), Some(h)) = (class["via_diameter"].as_f64(), class["via_drill"].as_f64()) {
+                    vias.insert(name.to_string(), (d, h));
+                }
             }
         }
         classes.entry("Default".to_string()).or_insert(default);
@@ -340,9 +364,79 @@ impl NetRules {
             fab_s: design["min_clearance"].as_f64().unwrap_or(default.1).min(default.1),
             edge_clearance: design["min_copper_edge_clearance"].as_f64().unwrap_or(0.0),
             classes,
+            vias,
+            dru_width: BTreeMap::new(),
             assignments,
             patterns,
         }
+    }
+
+    /// The project beside `board` and its `.kicad_dru`; `None` when the
+    /// board has no readable project.
+    pub(crate) fn for_board(board: &std::path::Path) -> Option<Self> {
+        let project = std::fs::read_to_string(board.with_extension("kicad_pro")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())?;
+        let rules = Self::from_project(Some(&project));
+        Some(match std::fs::read_to_string(board.with_extension("kicad_dru")) {
+            Ok(dru) => rules.with_dru(&dru),
+            Err(_) => rules,
+        })
+    }
+
+    /// Add the `.kicad_dru` track-width minimums that name nets.
+    pub(crate) fn with_dru(mut self, dru: &str) -> Self {
+        let Ok(tree) = konnect_sexp::parse_sexp(&format!("(dru\n{dru}\n)")) else { return self };
+        let mm = |atom: &str| -> Option<f64> {
+            let atom = atom.trim();
+            if let Some(v) = atom.strip_suffix("mm") {
+                v.parse().ok()
+            } else if let Some(v) = atom.strip_suffix("mil") {
+                v.parse::<f64>().ok().map(|v| v * 0.0254)
+            } else {
+                atom.parse().ok()
+            }
+        };
+        for rule in tree.find_all("rule") {
+            let name = rule.get(1).and_then(SexpNode::as_str).unwrap_or("").to_string();
+            let Some(condition) = rule.find("condition").and_then(|c| c.get(1)).and_then(SexpNode::as_str) else { continue };
+            if condition.contains("!=") {
+                continue;
+            }
+            let width = rule
+                .find_all("constraint")
+                .into_iter()
+                .filter(|c| c.get(1).and_then(SexpNode::as_str) == Some("track_width"))
+                .filter_map(|c| c.find("min").and_then(|m| m.get(1)).and_then(SexpNode::as_str).and_then(mm))
+                .fold(None, |a: Option<f64>, w| Some(a.map_or(w, |a| a.max(w))));
+            let Some(width) = width else { continue };
+            let mut rest = condition;
+            while let Some(at) = rest.find("NetName == '") {
+                let tail = &rest[at + "NetName == '".len()..];
+                let Some(end) = tail.find("'") else { break };
+                let net = tail[..end].to_string();
+                let entry = self.dru_width.entry(net).or_insert((0.0, String::new()));
+                if width > entry.0 {
+                    *entry = (width, name.clone());
+                }
+                rest = &tail[end..];
+            }
+        }
+        self
+    }
+
+    /// Track width and clearance of the net's class alone (no `.kicad_dru`).
+    pub(crate) fn class_rule(&self, net: &str) -> (f64, f64) {
+        self.classes[&self.class_of(net)]
+    }
+
+    /// The `.kicad_dru` width minimum that names the net, when wider than its
+    /// class: (mm, rule name).
+    pub(crate) fn dru_width(&self, net: &str) -> Option<(f64, &str)> {
+        self.dru_width.get(net).filter(|(w, _)| *w > self.class_rule(net).0 + 1e-9).map(|(w, n)| (*w, n.as_str()))
+    }
+
+    /// The net's class via diameter and drill, else `Default`'s.
+    pub(crate) fn via(&self, net: &str) -> Option<(f64, f64)> {
+        self.vias.get(&self.class_of(net)).or_else(|| self.vias.get("Default")).copied()
     }
 
     pub(crate) fn class_of(&self, net: &str) -> String {
@@ -354,9 +448,11 @@ impl NetRules {
             .unwrap_or_else(|| "Default".to_string())
     }
 
-    /// Track width and clearance of a net's class.
+    /// Track width and clearance of a net: its class, the width raised to
+    /// any `.kicad_dru` minimum that names the net.
     pub(crate) fn rule(&self, net: &str) -> (f64, f64) {
-        self.classes[&self.class_of(net)]
+        let (w, s) = self.class_rule(net);
+        (self.dru_width(net).map_or(w, |(d, _)| d.max(w)), s)
     }
 
     pub(crate) fn default_rule(&self) -> (f64, f64) {

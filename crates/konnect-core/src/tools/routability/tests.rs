@@ -1110,3 +1110,35 @@ fn review_h3_an_airwire_blocked_on_every_layer_names_the_nets_to_rip_up() {
     let out = analyse(&one, &rules(), &airwires, None, &options()).unwrap();
     assert!(!out["reasons"].as_array().unwrap().iter().any(|r| r["threshold"]["id"] == "crossings.blocked_everywhere"));
 }
+
+/// Tier 2 review M3: one resolver for every tool: assignments, then
+/// patterns, then Default, the width raised to a `.kicad_dru` minimum that
+/// names the net (the form apply_design_intent writes, layer-limited or
+/// not), and the class via.
+#[test]
+fn review_m3_one_rule_resolver_reads_assignments_patterns_and_the_dru() {
+    let project = json!({
+        "net_settings": {
+            "classes": [
+                { "name": "Default", "track_width": 0.2, "clearance": 0.2, "via_diameter": 0.6, "via_drill": 0.3 },
+                { "name": "Power", "track_width": 0.15, "clearance": 0.25, "via_diameter": 0.8, "via_drill": 0.4 }
+            ],
+            "netclass_assignments": { "VBUS": "Power" },
+            "netclass_patterns": [ { "pattern": "+*", "netclass": "Power" } ]
+        }
+    });
+    let dru = "(version 1)\n(rule \"intent: width VBUS\"\n  (condition \"A.NetName == 'VBUS'\")\n  (constraint track_width (min 0.5mm)))\n\
+               (rule \"intent: impedance /D_N//D_P F.Cu\"\n  (layer \"F.Cu\")\n  (condition \"A.NetName == '/D_N' || A.NetName == '/D_P'\")\n  (constraint track_width (min 0.25mm) (opt 0.3mm)))\n\
+               (rule \"not this\"\n  (condition \"A.NetName != 'GND'\")\n  (constraint track_width (min 0.9mm)))\n\
+               (rule \"fab\"\n  (condition \"A.Type == 'track'\")\n  (constraint track_width (min 0.127mm)))\n";
+    let r = NetRules::from_project(Some(&project)).with_dru(dru);
+    assert_eq!(r.class_of("VBUS"), "Power");
+    assert_eq!(r.class_rule("VBUS"), (0.15, 0.25));
+    assert_eq!(r.rule("VBUS"), (0.5, 0.25), "the dru minimum wins over the class width");
+    assert_eq!(r.dru_width("VBUS"), Some((0.5, "intent: width VBUS")));
+    assert_eq!(r.rule("/D_P"), (0.25, 0.2));
+    assert_eq!(r.rule("GND"), (0.2, 0.2), "a != condition names no net");
+    assert_eq!(r.rule("+5V").0, 0.15);
+    assert_eq!(r.via("+5V"), Some((0.8, 0.4)));
+    assert_eq!(r.via("/X"), Some((0.6, 0.3)));
+}

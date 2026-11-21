@@ -260,9 +260,14 @@ pub fn tools() -> Vec<ToolDef> {
              board outside that profile is exported by KiCad's own Specctra exporter instead \
              (pcbnew Python on the same IPC snapshot): any layer count, any pad shape, arc \
              outlines, back-side parts, zones. Zones are removed from the routing job, since \
-             Freerouting cannot route through Specctra planes; zone nets are routed as \
-             ordinary nets on the signal layers, and inner layers KiCad types 'power' are not \
-             routed on. Refill zones after import. Existing tracks and vias must be locked on \
+             Freerouting cannot route through Specctra planes. Plane nets (the rule \
+             fanout_to_plane and check_routability share: a power-typed inner layer, a pour over \
+             a quarter of the board, or the intent) on a solid inner plane leave the job; their \
+             pads with no way down are reported (plane_pads_unconnected, plane_status), never \
+             routed as traces. Other zone nets (mixed-layer or partial pours, outer pours) are \
+             routed as ordinary nets, and solid plane layers are not routed on. A .kicad_dru \
+             track-width minimum wider than a net's class gives the net its own DSN class \
+             (widened_classes). Refill zones after import. Existing tracks and vias must be locked on \
              either path, except in a grouped export (nets / net_classes), which routes only \
              the named nets and holds everything else fixed. Writes a revision-bound reverse \
              manifest beside the DSN for SES import.",
@@ -860,10 +865,20 @@ async fn export_specctra_with_kicad(
             ));
         }
     }
+    if !native.widened_classes.is_empty() {
+        warnings.push(format!(
+            "{} net(s) got a DSN class of their own at the width their .kicad_dru minimum asks \
+             (wider than their net class), so the router lays them at the width the import's DRC \
+             checks: {}.",
+            native.widened_classes.len(),
+            native.widened_classes.iter().map(|w| format!("{} {} um (class {} um)", w.net, w.width_um, w.was_um)).collect::<Vec<_>>().join(", ")
+        ));
+    }
     if native.custom_rules {
         warnings.push(
-            "The board's .kicad_dru custom rules are not in the DSN; the router does not see \
-             them. The SES import runs DRC with them."
+            "The board's .kicad_dru custom rules are not in the DSN, except track-width \
+             minimums that name a net (widened_classes); the router does not see the rest. \
+             The SES import runs DRC with them."
                 .to_string(),
         );
     }
@@ -888,6 +903,7 @@ async fn export_specctra_with_kicad(
             "kept_for_partial_planes": native.kept_for_partial_planes,
             "plane_pads_unconnected": native.plane_pads_unconnected.len(),
             "plane_status": native.plane_status,
+            "widened_classes": native.widened_classes,
             "next_step": if native.plane_pads_unconnected.is_empty() {
                 "route_specctra_dsn, then apply_specctra_ses (accept 'per_net').".to_string()
             } else {

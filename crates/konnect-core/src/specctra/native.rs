@@ -77,6 +77,9 @@ pub(crate) struct NativeExport {
     pub plane_pads_unconnected: Vec<crate::tools::plane_status::PlanePad>,
     /// Every plane net with its disposition and pad counts (`plane_status`).
     pub plane_status: serde_json::Value,
+    /// Nets moved into a class of their own because a `.kicad_dru` width
+    /// minimum names them and is wider than their class (Pass 26, M3).
+    pub widened_classes: Vec<WidenedClass>,
     pub copper_layers: usize,
     pub power_layers: Vec<String>,
     pub custom_rules: bool,
@@ -235,6 +238,13 @@ pub(crate) fn lower_grouped(
             (dsn, Some(report))
         }
         None => (dsn, None),
+    };
+    // Intent widths the net classes do not carry (a `.kicad_dru` track-width
+    // minimum naming the net) go into the DSN as a class of their own, so the
+    // router lays them at the width the import's DRC checks (review M3).
+    let (dsn, widened_classes) = match crate::tools::routability::NetRules::for_board(board_path) {
+        Some(rules) => widen_classes(&dsn, &rules)?,
+        None => (dsn, Vec::new()),
     };
     let dsn = edge_clearance_keepouts(&dsn, board_edge_clearance_mm(board_path))?;
     // Not `validate_dsn_syntax`: Topola's reader rejects KiCad's own image
@@ -558,6 +568,7 @@ pub(crate) fn lower_grouped(
         kept_for_partial_planes,
         plane_pads_unconnected,
         plane_status: status.json(),
+        widened_classes,
         copper_layers,
         power_layers,
         custom_rules,
@@ -591,6 +602,94 @@ fn strip_planes(dsn: &str) -> Result<(String, Vec<RemovedPlane>)> {
     }
     out.push_str(rest);
     Ok((out, removed))
+}
+
+/// A net the export gave its own DSN class, at the width its `.kicad_dru`
+/// minimum asks.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct WidenedClass {
+    pub net: String,
+    pub class: String,
+    pub from_class: String,
+    pub width_um: u64,
+    pub was_um: u64,
+    pub rule: String,
+}
+
+/// Move every net whose resolved width (`NetRules::rule`: class, raised to
+/// a `.kicad_dru` minimum naming it) is wider than its DSN class into a
+/// class of its own: a copy of the old class (same via and clearance) with
+/// the wider `(width …)`. Freerouting routes a net at its class width
+/// (`freerouting-2-3-0-network-java`), and does not read `.kicad_dru`.
+fn widen_classes(dsn: &str, rules: &crate::tools::routability::NetRules) -> Result<(String, Vec<WidenedClass>)> {
+    let root = parse_dsn_sexp(dsn)?;
+    let Some(network) = root.find("network") else { return Ok((dsn.to_string(), Vec::new())) };
+    let width_of = |class: &SexpNode| -> Option<u64> {
+        class.find("rule")?.find("width")?.get(1)?.as_str()?.parse::<f64>().ok().map(|w| w.round() as u64)
+    };
+    let mut moves: Vec<(String, String, u64, u64, String)> = Vec::new();
+    for class in network.find_all("class") {
+        let name = dsn_atom(class, 1, "class name")?.to_string();
+        let Some(width) = width_of(class) else { continue };
+        for net in class.children().unwrap_or_default().iter().skip(2).filter_map(SexpNode::as_str) {
+            let Some((wanted, rule)) = rules.dru_width(net) else { continue };
+            let wanted_um = (wanted * 1000.0).round() as u64;
+            if wanted_um > width {
+                moves.push((net.to_string(), name.clone(), width, wanted_um, rule.to_string()));
+            }
+        }
+    }
+    if moves.is_empty() {
+        return Ok((dsn.to_string(), Vec::new()));
+    }
+    let moved: Vec<String> = moves.iter().map(|m| m.0.clone()).collect();
+    let quoted = |name: &str| if name.chars().any(|c| c.is_whitespace() || "()\"".contains(c)) { format!("\"{name}\"") } else { name.to_string() };
+    // Take the nets out of their classes, and copy each source class.
+    let mut out = String::with_capacity(dsn.len() + 256 * moves.len());
+    let mut rest = dsn;
+    let mut sources: BTreeMap<String, String> = BTreeMap::new();
+    while let Some(start) = rest.find("(class ") {
+        let end = start + balanced_len(&rest[start..]).context("unbalanced DSN class")?;
+        let form = &rest[start..end];
+        let body_end = form.find("(circuit").or_else(|| form.find("(rule")).unwrap_or(form.len() - 1);
+        let tokens = dsn_tokens(&form[1..body_end]);
+        let class_name = tokens.get(1).cloned().unwrap_or_default();
+        let members: Vec<String> = tokens.iter().skip(2).cloned().collect();
+        sources.insert(class_name.clone(), form[body_end..].to_string());
+        let kept: Vec<String> = members.iter().filter(|m| !moved.contains(&m.trim_matches('"').to_string())).cloned().collect();
+        if kept.len() == members.len() {
+            out.push_str(&rest[..end]);
+        } else if kept.is_empty() {
+            out.push_str(rest[..start].trim_end_matches([' ', '\t']));
+        } else {
+            out.push_str(&rest[..start]);
+            out.push_str(&format!("(class {class_name} {}\n      ", kept.join(" ")));
+            out.push_str(&form[body_end..]);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    // New classes go at the end of the network.
+    let network_at = out.find("(network").context("DSN has no network")?;
+    let network_end = network_at + balanced_len(&out[network_at..]).context("unbalanced DSN network")?;
+    let mut added = String::new();
+    let mut report = Vec::new();
+    for (i, (net, from, was, width, rule)) in moves.iter().enumerate() {
+        let class = format!("konnect_width_{}", i + 1);
+        let body = sources.get(from).cloned().unwrap_or_else(|| ")".to_string());
+        let body = match body.find("(width ") {
+            Some(at) => {
+                let close = at + body[at..].find(')').unwrap_or(0);
+                format!("{}(width {width}{}", &body[..at], &body[close..])
+            }
+            None => body,
+        };
+        added.push_str(&format!("    (class {class} {}\n      {}\n", quoted(net), body.trim_end()));
+        report.push(WidenedClass { net: net.clone(), class, from_class: from.clone(), width_um: *width, was_um: *was, rule: rule.clone() });
+    }
+    let insert_at = out[..network_end - 1].trim_end().len();
+    out.insert_str(insert_at, &format!("\n{}", added.trim_end_matches('\n')));
+    Ok((out, report))
 }
 
 /// Remove nets from a DSN: their `(net …)` in the network, their names in
@@ -1767,6 +1866,39 @@ mod group_tests {
         assert_eq!(report.nets, vec!["/SDA"]);
         assert_eq!(report.not_in_job.len(), 1);
         assert_eq!(report.not_in_job[0].net, "+3V3");
+    }
+
+    /// Review M3: a `.kicad_dru` width minimum wider than the net's class
+    /// becomes a DSN class of its own, so Freerouting routes the net at the
+    /// width the import's DRC checks.
+    #[test]
+    fn a_dru_width_wider_than_the_class_gets_its_own_dsn_class() {
+        let (dir, path) = board_file(BOARD);
+        std::fs::write(
+            path.with_extension("kicad_pro"),
+            r#"{"net_settings": {"classes": [{"name": "Default", "track_width": 0.2, "clearance": 0.2}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            path.with_extension("kicad_dru"),
+            "(version 1)\n(rule \"intent: width /SDA\"\n  (condition \"A.NetName == '/SDA'\")\n  (constraint track_width (min 0.45mm)))\n\
+             (rule \"narrower\"\n  (condition \"A.NetName == '/SCL'\")\n  (constraint track_width (min 0.1mm)))\n",
+        )
+        .unwrap();
+        let export = lower_grouped(&path, BOARD, DSN, Some(&nets(&["/SDA", "/SCL"]))).unwrap();
+        assert_eq!(export.widened_classes.len(), 1, "{:?}", export.widened_classes);
+        let w = &export.widened_classes[0];
+        assert_eq!((w.net.as_str(), w.width_um, w.was_um, w.rule.as_str()), ("/SDA", 450, 200, "intent: width /SDA"));
+        let root = super::parse_dsn_sexp(&export.bundle.dsn).unwrap();
+        let classes = root.find("network").unwrap().find_all("class");
+        let own = classes.iter().find(|c| c.get(1).and_then(super::SexpNode::as_str) == Some(w.class.as_str())).expect("the new class");
+        assert_eq!(own.find("rule").unwrap().find("width").unwrap().get(1).and_then(super::SexpNode::as_str), Some("450"));
+        assert!(own.find("circuit").is_some(), "the via rule is copied");
+        assert!(classes.iter().filter(|c| c.get(1).and_then(super::SexpNode::as_str) != Some(w.class.as_str())).all(|c| !c.children().unwrap().iter().skip(2).any(|t| t.as_str() == Some("/SDA"))));
+        let manifest: serde_json::Value = serde_json::from_str(&export.bundle.manifest).unwrap();
+        let sda = manifest["nets"].as_array().unwrap().iter().find(|n| n["name"] == "/SDA").unwrap();
+        assert_eq!(sda["class_name"], serde_json::json!(w.class));
+        drop(dir);
     }
 
     #[test]

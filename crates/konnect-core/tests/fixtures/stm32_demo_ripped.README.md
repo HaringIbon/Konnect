@@ -13,5 +13,6 @@ plane / B.Cu) as the Tier 2 review's scenario B leaves it.
   unmodified. The fan-out the test adds changes only the board's wiring, not
   the network, classes or planes the export reads, so the test lowers this
   DSN with the fanned-out board as the snapshot.
-- `stm32_demo_ripped.kicad_pro`, `stm32_demo_ripped.intent.json`: the board's
-  project (net classes) and design intent, unchanged.
+- `stm32_demo_ripped.kicad_pro`, `stm32_demo_ripped.kicad_dru`,
+  `stm32_demo_ripped.intent.json`: the board's project (net classes), custom
+  rules (fab and intent widths) and design intent, unchanged.
