@@ -532,17 +532,34 @@ fn fanout_site_advice_followed_frees_the_pad() {
     let no_site: Vec<&crate::tools::fanout::PadDecision> = plan.pads.iter().filter(|d| d.action == "no_site").collect();
     assert!(!no_site.is_empty());
     assert!(no_site.iter().all(|d| d.site_advice.is_some()), "every no_site pad has advice");
-    let rip_advised: Vec<(&crate::tools::fanout::PadDecision, String)> = no_site
+    // Review P3: every rip-up advice is followed; the pad is freed, and the
+    // advice told the truth about the ripped net: it carries a `cost` exactly
+    // when the pre-check then finds that net blocked on every layer.
+    let rip_advised: Vec<(&crate::tools::fanout::PadDecision, String, bool)> = no_site
         .iter()
         .filter(|d| d.site_advice.as_ref().unwrap()["kind"] == "rip_up_one_net")
-        .map(|d| (*d, d.site_advice.as_ref().unwrap()["nets"][0].as_str().unwrap().to_string()))
+        .map(|d| {
+            let a = d.site_advice.as_ref().unwrap();
+            (*d, a["nets"][0].as_str().unwrap().to_string(), a.get("cost").is_some())
+        })
         .collect();
     assert!(!rip_advised.is_empty(), "{:?}", no_site.iter().map(|d| (&d.pad, &d.site_advice)).collect::<Vec<_>>());
-    for (pad, blocker) in rip_advised {
+    for (pad, blocker, costly) in rip_advised {
         let freed_text = rip_net(BOARD, &blocker);
         let freed = konnect_sexp::parse_sexp(&freed_text).unwrap();
         let (again, _) = plan_with_judge(&freed, &nets, &classes, false, &settings, &intent);
         let now = again.pads.iter().find(|d| d.pad == pad.pad && d.at == pad.at).unwrap();
         assert!(matches!(now.action, "via" | "via_in_pad" | "share" | "tie"), "{} after ripping {blocker}: {} {}", pad.pad, now.action, now.reason);
+        let after = konnect_sexp::parse_sexp(&board_with_plan(&freed_text, &again)).unwrap();
+        let pre = precheck(&path, &after, &intent);
+        let blocked: Vec<String> = pre["rip_up_state"]["blocked_nets"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        assert_eq!(blocked.contains(&blocker), costly, "{}: ripping {blocker}, the pre-check's blocked nets {blocked:?}", pad.pad);
+    }
+    // Advice that would trade a plane pad for a blocked net says so.
+    for d in &no_site {
+        let advice = d.site_advice.as_ref().unwrap();
+        if advice["kind"] == "move_part" && advice.get("alternative").is_some() {
+            assert!(advice["alternative"]["cost"].as_str().unwrap().contains("trades this plane pad"), "{advice}");
+        }
     }
 }
