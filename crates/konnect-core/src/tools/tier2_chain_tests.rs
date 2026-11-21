@@ -500,3 +500,60 @@ fn an_excepted_pad_with_no_copper_stays_open_until_routed_as_its_exception_says(
     let pre2 = precheck(&path, &routed, &intent);
     assert!(pre2["needs_action"].as_array().unwrap().iter().all(|a| a["action"] != "connect_excepted_pads"));
 }
+
+/// The board text without the top-level tracks, arcs and vias of `net`.
+fn rip_net(text: &str, net: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut block: Vec<&str> = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let t = line.trim_end_matches(['\n', '\r']);
+        if block.is_empty() && matches!(t, "\t(via" | "\t(segment" | "\t(arc") {
+            block.push(line);
+            continue;
+        }
+        if !block.is_empty() {
+            block.push(line);
+            if t == "\t)" {
+                let joined: String = block.concat();
+                if !joined.contains(&format!("(net \"{net}\")")) {
+                    out.push_str(&joined);
+                }
+                block.clear();
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+/// Pass 27 (re-review N6), following the fan-out's own advice: every
+/// `no_site` pad carries `site_advice`; for each pad whose advice is to move
+/// one net, rip that net and fan out again: the pad then gets its via (the
+/// open set shrinks). A `move_part` advice names only parts whose bodies
+/// alone block the sites.
+#[test]
+fn fanout_site_advice_followed_frees_the_pad() {
+    let (_dir, path, intent, _) = fanned_fixture();
+    let ripped = konnect_sexp::parse_sexp(BOARD).unwrap();
+    let nets = PlaneNets::read(&ripped, &intent).fanout_nets();
+    let classes = crate::tools::pcb_routing::netclass_fanout_options_for_tests(&path);
+    let settings = LowInductance::default();
+    let (plan, _) = plan_with_judge(&ripped, &nets, &classes, false, &settings, &intent);
+    let no_site: Vec<&crate::tools::fanout::PadDecision> = plan.pads.iter().filter(|d| d.action == "no_site").collect();
+    assert!(!no_site.is_empty());
+    assert!(no_site.iter().all(|d| d.site_advice.is_some()), "every no_site pad has advice");
+    let rip_advised: Vec<(&crate::tools::fanout::PadDecision, String)> = no_site
+        .iter()
+        .filter(|d| d.site_advice.as_ref().unwrap()["kind"] == "rip_up_one_net")
+        .map(|d| (*d, d.site_advice.as_ref().unwrap()["nets"][0].as_str().unwrap().to_string()))
+        .collect();
+    assert!(!rip_advised.is_empty(), "{:?}", no_site.iter().map(|d| (&d.pad, &d.site_advice)).collect::<Vec<_>>());
+    for (pad, blocker) in rip_advised {
+        let freed_text = rip_net(BOARD, &blocker);
+        let freed = konnect_sexp::parse_sexp(&freed_text).unwrap();
+        let (again, _) = plan_with_judge(&freed, &nets, &classes, false, &settings, &intent);
+        let now = again.pads.iter().find(|d| d.pad == pad.pad && d.at == pad.at).unwrap();
+        assert!(matches!(now.action, "via" | "via_in_pad" | "share" | "tie"), "{} after ripping {blocker}: {} {}", pad.pad, now.action, now.reason);
+    }
+}

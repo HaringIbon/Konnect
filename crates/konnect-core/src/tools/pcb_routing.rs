@@ -1192,6 +1192,7 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             .as_ref()
             .and_then(|st| st.pads.iter().find(|p| p.pad == row["pad"].as_str().unwrap_or("") && p.at == row["at"]))
             .map(|p| p.state);
+        let advice = decision.and_then(|d| d.site_advice.clone());
         let (decision, reason) = match refused_of(&row["pad"], &row["at"]) {
             Some(r) => (Some("refused_by_drc"), Some(refused_reason(r))),
             None => (decision.map(|d| d.action), decision.map(|d| d.reason.clone())),
@@ -1199,7 +1200,7 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
         action_pads.push(json!({
             "pad": row["pad"], "pad_uuid": row["pad_uuid"], "at": row["at"], "net": row["net"],
             "state": state, "status": row["status"], "connection": row["connection"], "detail": row["detail"],
-            "decision": decision, "decision_reason": reason,
+            "decision": decision, "decision_reason": reason, "site_advice": advice,
         }));
     }
     // A no_site or not_planned pad the judge has no row for (a net it does
@@ -1207,7 +1208,7 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
     // was placed (review Low 11).
     for d in fanout.pads.iter().filter(|d| matches!(d.action, "no_site" | "not_planned")) {
         if !check_rows.iter().any(|row| same_pad(d, row)) {
-            action_pads.push(json!({ "pad": d.pad, "pad_uuid": d.pad_uuid, "at": d.at, "net": d.net, "state": "unconnected", "decision": d.action, "decision_reason": d.reason }));
+            action_pads.push(json!({ "pad": d.pad, "pad_uuid": d.pad_uuid, "at": d.at, "net": d.net, "state": "unconnected", "decision": d.action, "decision_reason": d.reason, "site_advice": d.site_advice }));
         }
     }
     // Through-hole pads the plane's fill does not reach (no fan-out drops a
@@ -1267,14 +1268,17 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
                 } else {
                     match p["decision"].as_str() {
                         Some("refused_by_drc") => ": refused by the DRC gate (exclude_pads)".to_string(),
-                        _ => p["decision_reason"].as_str().map(|r| r.split("; refused sites: ").nth(1).map(|b| format!(": blocked by {}", cut_words(b, 140))).unwrap_or_default()).unwrap_or_default(),
+                        _ => match p["site_advice"]["text"].as_str() {
+                            Some(advice) => format!(": {advice}"),
+                            None => p["decision_reason"].as_str().map(|r| r.split("; refused sites: ").nth(1).map(|b| format!(": blocked by {}", cut_words(b, 140))).unwrap_or_default()).unwrap_or_default(),
+                        },
                     }
                 };
                 format!("{} ({}){why}", p["pad"].as_str().unwrap_or(""), p["net"].as_str().unwrap_or(""))
             })
             .collect();
         format!(
-            "{refused_note}{fill_note}{} plane pad(s) still have no way down to their plane: {}{}. {}Free a site (move the part or the blocking track), then run fanout_to_plane again; or declare an intent exception with its source.",
+            "{refused_note}{fill_note}{} plane pad(s) still have no way down to their plane: {}{}. {}Each pad's site_advice says the smallest change that frees a site (a rip-up checked against every site, or a part to move); after it, run fanout_to_plane again; or declare an intent exception with its source and route the pad with route_path.",
             unconnected.len(),
             names.join("; "),
             if unconnected.len() > 8 { "; …" } else { "" },
@@ -7398,7 +7402,7 @@ mod fanout_handler_tests {
         };
         let decision = |pad: &str| PadDecision {
             pad: pad.into(), pad_uuid: None, at: [0.0, 0.0], net: "GND".into(), layer: "F.Cu".into(), action: "via", reason: "own via".into(), source: None,
-            via: Some([1.0, 0.0]), placement: Some("side"), stub_mm: Some(0.1), via_gap_mm: None, hole_gap_mm: None, shares_via_of: None, symmetry: None,
+            via: Some([1.0, 0.0]), placement: Some("side"), stub_mm: Some(0.1), via_gap_mm: None, hole_gap_mm: None, shares_via_of: None, symmetry: None, site_advice: None,
         };
         let mut plan = FanoutPlan { fanouts: vec![fanout("1", true, false), fanout("2", false, false), fanout("3", true, true)], pads: vec![decision("C1.1"), decision("C1.2")], ..FanoutPlan::default() };
         assert_eq!(fanout_item_units(&plan), vec!["C1.1@0.000,0.000", "C1.1@0.000,0.000", "C1.2@0.000,0.000", "C1.3@0.000,0.000"]);

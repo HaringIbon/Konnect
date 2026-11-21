@@ -154,6 +154,12 @@ pub(crate) struct PadDecision {
     /// Two-pad parts: how the part's other pad was treated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry: Option<String>,
+    /// For `no_site`: the smallest change that makes a site legal, found by
+    /// re-checking every candidate site with each blocker taken away
+    /// (Pass 27, re-review N6): `rip_up_one_net` (`nets`), `move_part`
+    /// (`parts`: only part bodies block), or `no_single_change`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_advice: Option<serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -1347,6 +1353,103 @@ fn li_site(
     best
 }
 
+/// The smallest change that makes one via site of a `no_site` pad legal.
+/// Every candidate site that only other copper or part bodies refuse is
+/// re-checked against each obstacle: a site that one other net's tracks
+/// alone block is freed by moving that net; a site that only part bodies
+/// block is freed by moving the part. Sites off the plane fill, in a
+/// keep-out or past the limit are not candidates (no rip-up frees them).
+#[allow(clippy::too_many_arguments)]
+fn site_advice(
+    pad: &PadInfo,
+    net: &str,
+    part: &PartContext,
+    obstacles: &[&Obstacle],
+    geometry: &BoardGeometry,
+    options: &FanoutOptions,
+    li: &LowInductance,
+    limit: f64,
+    yards: &[&Courtyard],
+) -> serde_json::Value {
+    let via_r = options.via_size_mm / 2.0;
+    let drill_r = options.via_drill_mm / 2.0;
+    let r0 = (li.hole_gap_mm + drill_r).max(via_r);
+    let step = 0.05;
+    let mut by_net: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_part: BTreeMap<String, usize> = BTreeMap::new();
+    let mut candidates = 0usize;
+    let mut k = 0;
+    loop {
+        let r = r0 + step * k as f64;
+        k += 1;
+        if r - via_r > limit + 1e-9 {
+            break;
+        }
+        for site in ring_points(pad, r, step) {
+            let centre = (site.0 - pad.center.0).hypot(site.1 - pad.center.1);
+            if centre > options.max_stub_mm + 1e-9
+                || under_own_body(pad, site, via_r, part)
+                || !geometry.inside_board(site, options.edge_clearance_mm + via_r)
+                || !geometry.reaches_plane_with(net, site, via_r)
+                || !geometry.via_allowed(site, via_r)
+                || !geometry.track_allowed(pad.center, site, part.half_w, pad.layer)
+                || (centre - exit_distance(pad, site) - via_r).max(0.0) > limit + 1e-9
+            {
+                continue;
+            }
+            candidates += 1;
+            let bodies: BTreeSet<&str> = yards
+                .iter()
+                .filter(|y| y.reference != pad.reference && (y.back == (pad.layer == "B.Cu")) && y.circle_reaches_body(site, via_r, y.margin))
+                .map(|y| y.reference.as_str())
+                .collect();
+            let hits: Vec<&&Obstacle> = obstacles.iter().filter(|o| !site_is_clear(site, pad, net, std::slice::from_ref(**o), via_r, part.half_w, options.clearance_mm, true)).collect();
+            let track_nets: BTreeSet<String> = hits.iter().filter_map(|o| match o {
+                Obstacle::Segment { net: Some(n), .. } => Some(n.clone()),
+                _ => None,
+            }).collect();
+            let others = hits.iter().filter(|o| !matches!(o, Obstacle::Segment { net: Some(_), .. })).count();
+            if bodies.is_empty() && others == 0 && track_nets.len() == 1 {
+                *by_net.entry(track_nets.into_iter().next().unwrap_or_default()).or_default() += 1;
+            } else if hits.is_empty() && !bodies.is_empty() {
+                for b in bodies {
+                    *by_part.entry(b.to_string()).or_default() += 1;
+                }
+            }
+        }
+    }
+    let ranked = |m: &BTreeMap<String, usize>| {
+        let mut v: Vec<(&String, &usize)> = m.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        v.into_iter().take(3).map(|(n, _)| n.clone()).collect::<Vec<_>>()
+    };
+    if !by_net.is_empty() {
+        let nets = ranked(&by_net);
+        serde_json::json!({
+            "kind": "rip_up_one_net",
+            "nets": nets,
+            "text": format!("moving {} alone frees a site (rip_up_nets nets: [\"{}\"], then fan out again)", nets[0], nets[0]),
+        })
+    } else if !by_part.is_empty() {
+        let parts = ranked(&by_part);
+        serde_json::json!({
+            "kind": "move_part",
+            "parts": parts,
+            "text": format!("only part bodies block its sites: move {} (or this part); no rip-up frees one", parts.join(" or ")),
+        })
+    } else {
+        serde_json::json!({
+            "kind": "no_single_change",
+            "candidate_sites": candidates,
+            "text": if candidates == 0 {
+                "no site within the limit lands on the plane: move the part, or declare an intent exception with its source".to_string()
+            } else {
+                "every site is blocked by more than one net, a pad or a via: no single rip-up frees one; move the part, or declare an intent exception with its source".to_string()
+            },
+        })
+    }
+}
+
 /// Distance from `p` to the pad's rotated rectangle (0 inside).
 fn point_rect_distance_rot(p: Point, pad: &PadInfo) -> f64 {
     point_polygon_distance(p, &pad.corners())
@@ -1477,6 +1580,7 @@ pub(crate) fn plan_low_inductance(
             hole_gap_mm: None,
             shares_via_of: None,
             symmetry: None,
+            site_advice: None,
         };
         let skip = |reason: &str| SkippedPad { reference: pad.reference.clone(), pad: pad.number.clone(), net: net.to_string(), reason: reason.to_string() };
         if !pad.smd {
@@ -1786,6 +1890,7 @@ pub(crate) fn plan_low_inductance(
             result.pads.push(decision);
             continue;
         }
+        decision.site_advice = Some(site_advice(pad, net, &part, &near, &geometry, &options, li, limit, &yards_near));
         decision.reason = format!(
             "no via site against the pad within {limit} mm (pad edge to via edge) clears other copper, keep-outs{} and lands on the plane; refused sites: {}{}",
             if li.avoid_courtyards { ", other parts' bodies" } else { "" },
