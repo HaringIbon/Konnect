@@ -807,7 +807,7 @@ async fn export_specctra_with_kicad(
             native.left_to_planes
         ));
     }
-    let fan_open: Vec<&crate::tools::plane_status::PlanePad> = native.plane_pads_unconnected.iter().filter(|p| p.state != "excepted_unconnected").collect();
+    let fan_open: Vec<&crate::tools::plane_status::PlanePad> = native.plane_pads_unconnected.iter().filter(|p| !crate::tools::plane_status::is_excepted_open(p.state)).collect();
     if !fan_open.is_empty() {
         let names: Vec<String> = fan_open.iter().take(12).map(|p| format!("{} ({})", p.pad, p.net)).collect();
         warnings.push(format!(
@@ -916,15 +916,15 @@ async fn export_specctra_with_kicad(
     }
     let next_step: String = {
                 let mut steps: Vec<String> = Vec::new();
-                let excepted: Vec<String> = native.plane_pads_unconnected.iter().filter(|p| p.state == "excepted_unconnected").map(|p| format!("{} ({})", p.pad, p.net)).collect();
+                let excepted: Vec<String> = native.plane_pads_unconnected.iter().filter(|p| crate::tools::plane_status::is_excepted_open(p.state)).map(|p| format!("{} ({}{})", p.pad, p.net, if p.state == "excepted_island" { ", an isolated island" } else { "" })).collect();
                 if !excepted.is_empty() {
                     steps.push(format!(
-                        "{} pad(s) under an intent exception have no copper ({}): their net is left to its plane, so the router is not given them; route each as its exception says with route_path.",
+                        "{} pad(s) under an intent exception are not joined to their net yet ({}): no copper, or copper that reaches no plane fill or joined pad; their net is left to its plane, so the router is not given them; route each on as its exception says with route_path.",
                         excepted.len(),
                         excepted.join(", ")
                     ));
                 }
-                let fan_open = native.plane_pads_unconnected.iter().filter(|p| p.state != "excepted_unconnected").count();
+                let fan_open = native.plane_pads_unconnected.iter().filter(|p| !crate::tools::plane_status::is_excepted_open(p.state)).count();
                 if fan_open > 0 {
                     steps.push(format!(
                         "{fan_open} plane pad(s) will stay unconnected after routing (plane_status.unconnected_pads): fan them out (fanout_to_plane) before or after routing; the router is not given them."
@@ -956,10 +956,18 @@ async fn export_specctra_with_kicad(
                         ));
                     }
                 }
-                if steps.is_empty() {
-                    "route_specctra_dsn, then apply_specctra_ses (accept 'per_net').".to_string()
+                // No demand: lead with the actions, not the router (review Low).
+                if native.nets_to_route.is_empty() {
+                    let none = "No routing demand: the board's copper already joins the pins of every net in the job (nets_to_route is empty), so there is nothing to autoroute.";
+                    if steps.is_empty() {
+                        format!("{none} Run check_routability or run_drc to confirm.")
+                    } else {
+                        format!("{none} Next: {}", steps.join(" "))
+                    }
+                } else if steps.is_empty() {
+                    format!("route_specctra_dsn, then apply_specctra_ses (accept 'per_net'): {} net(s) to route.", native.nets_to_route.len())
                 } else {
-                    format!("route_specctra_dsn, then apply_specctra_ses (accept 'per_net'); also: {}", steps.join(" "))
+                    format!("route_specctra_dsn, then apply_specctra_ses (accept 'per_net'): {} net(s) to route; also: {}", native.nets_to_route.len(), steps.join(" "))
                 }
             };
     Ok(CallToolResult::text(
@@ -988,6 +996,7 @@ async fn export_specctra_with_kicad(
             "plane_fill_issues": native.plane_fill_issues,
             "kept_plane_pads_unconnected": native.kept_plane_pads_unconnected,
             "kept_nets_already_joined": native.kept_nets_already_joined,
+            "nets_to_route": native.nets_to_route,
             "retyped_signal_layers": native.retyped_signal_layers,
             "group": native.group,
             "warnings": warnings,

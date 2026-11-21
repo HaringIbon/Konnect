@@ -126,6 +126,9 @@ fn ripped_board_fanout_precheck_and_export_agree_on_planes_open_pads_and_demand(
     assert!(manifest["nets"].as_array().unwrap().iter().all(|n| !planes.contains(n["name"].as_str().unwrap())));
     let exported_open: BTreeSet<(String, String)> = export.plane_pads_unconnected.iter().map(|p| (p.pad.clone(), p.net.clone())).collect();
     assert_eq!(exported_open, open);
+    // The export's demand is the pre-check's (here none: its next_step then
+    // leads with the plane actions, not the router).
+    assert_eq!(export.nets_to_route.iter().cloned().collect::<BTreeSet<_>>(), demand, "the export's demand is the pre-check's");
     // The pre-check of the same group: its demand is routed by the job.
     let g = Group::resolve(vec![], vec!["Default".into()], &model, &rules).unwrap();
     let pre_group = analyse(&model, &rules, &airwires, Some(&g), &options).unwrap();
@@ -370,6 +373,27 @@ fn a_plane_net_kept_in_the_job_leaves_its_open_pads_out_and_rejects_routed_joins
     assert!(export.kept_for_mixed_planes.contains(&"GND".to_string()));
     assert_eq!(export.kept_nets_already_joined, vec!["GND"]);
     assert!(!export.group.as_ref().unwrap().nets.contains(&"GND".to_string()), "nothing to route");
+    assert!(!export.nets_to_route.contains(&"GND".to_string()), "{:?} of {:?}", export.nets_to_route, export.group.as_ref().unwrap().nets);
+    // A group of nets the copper already joins: no demand (review Low: the
+    // export's next_step then leads with the actions, not the router).
+    let copper = crate::tools::plane_status::BoardCopper::read(&mixed);
+    let joined: Vec<String> = crate::tools::fanout::copper_pads(&mixed)
+        .iter()
+        .filter_map(|p| p.net.clone())
+        .filter(|n| n.starts_with('/'))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|n| {
+            let i = copper.islands(n);
+            i.pads.len() >= 2 && i.pad_root.iter().all(|r| *r == i.pad_root[0])
+        })
+        .take(2)
+        .collect();
+    assert!(!joined.is_empty(), "the ripped board keeps some routed signal nets");
+    let routed_group = crate::specctra::native::RoutingGroup { nets: joined.iter().cloned().collect(), classes: BTreeSet::new() };
+    let none = crate::specctra::native::lower_grouped(&path, &mixed_text, DSN, Some(&routed_group)).unwrap();
+    assert_eq!(none.group.as_ref().unwrap().nets, joined);
+    assert!(none.nets_to_route.is_empty(), "{:?}", none.nets_to_route);
     let kept: BTreeSet<(String, String)> = export.kept_plane_pads_unconnected.iter().map(|p| (p.pad.clone(), p.net.clone())).collect();
     assert_eq!(kept, gnd_open);
     // per_net: a route joining the open pad to a neighbour is a warning on
@@ -394,6 +418,60 @@ fn a_plane_net_kept_in_the_job_leaves_its_open_pads_out_and_rejects_routed_joins
     let routed = konnect_sexp::parse_sexp(&format!("{}{track}{}", &mixed_text[..at], &mixed_text[at..])).unwrap();
     let fails = crate::tools::pcb_routing::plane_judgement_for_tests(&mixed, &routed, &intent, &set(["GND"]));
     assert!(fails.get("GND").is_some_and(|w| w.iter().any(|x| x.starts_with(&format!("{pad} ")))), "{fails:?}");
+}
+
+/// Pass 27 review (N3 coverage and the through-hole Low): the same kept GND,
+/// but with one through-hole GND pad off its pour (J3.3 moved onto GND: the
+/// fill keeps its clearance around it). The pour no longer joins every pad,
+/// so GND *stays* in the job: the pre-check counts J3.3's airwire as demand,
+/// the export keeps GND in the group, routes J3.3, and leaves the open SMD
+/// pads' pins out of the DSN net.
+#[test]
+fn a_kept_plane_net_with_a_pad_off_its_pour_stays_in_the_job_without_its_open_pins() {
+    let (_dir, path, intent, fanned) = fanned_fixture();
+    let mixed_text = fanned.replacen("(4 \"In1.Cu\" power)", "(4 \"In1.Cu\" mixed)", 1);
+    let off_text = mixed_text.replacen("(net \"unconnected-(J3-Pin_3-Pad3)\")", "(net \"GND\")", 1);
+    assert_ne!(off_text, mixed_text);
+    let dsn = DSN
+        .replacen("    (net \"unconnected-(J3-Pin_3-Pad3)\"\n      (pins J3-3)\n    )\n", "", 1)
+        .replacen("        C6-2)", "        C6-2 J3-3)", 1);
+    assert_ne!(dsn, DSN);
+    let off = konnect_sexp::parse_sexp(&off_text).unwrap();
+    let copper = crate::tools::plane_status::BoardCopper::read(&off);
+    assert_eq!(crate::tools::plane_status::through_hole_pads_off_fill(&copper, "GND"), vec!["J3.3"]);
+    let status = PlaneStatus::read(&off, &intent);
+    let gnd_open: BTreeSet<(String, String)> =
+        status.pads.iter().filter(|p| p.net == "GND" && p.state == "unconnected").map(|p| (p.pad.clone(), p.net.clone())).collect();
+    assert!(!gnd_open.is_empty());
+    // Pre-check: J3.3's airwire is GND demand.
+    let pre = precheck(&path, &off, &intent);
+    let model = BoardModel::read_with_intent(&off, &intent);
+    let demand_j33 = mst_airwires(&model).iter().any(|w| w.net == "GND" && [&w.a, &w.b].iter().any(|e| e.pad == Some(("J3".into(), "3".into()))));
+    assert!(demand_j33, "the MST joins J3.3");
+    assert!(pre["airwires"]["plane_nets_in_job"]["GND"].is_string(), "{}", pre["airwires"]);
+    // Export: GND stays in the job; J3.3 is routed, the open pads are not.
+    std::fs::write(&path, &off_text).unwrap();
+    let group = crate::specctra::native::RoutingGroup { nets: BTreeSet::new(), classes: set(["Default"]) };
+    let export = crate::specctra::native::lower_grouped(&path, &off_text, &dsn, Some(&group)).unwrap();
+    assert!(export.kept_nets_already_joined.is_empty(), "{:?}", export.kept_nets_already_joined);
+    assert!(export.group.as_ref().unwrap().nets.contains(&"GND".to_string()), "GND stays in the job");
+    let kept: BTreeSet<(String, String)> = export.kept_plane_pads_unconnected.iter().map(|p| (p.pad.clone(), p.net.clone())).collect();
+    assert_eq!(kept, gnd_open);
+    let tree = crate::specctra::parse_dsn_sexp(&export.bundle.dsn).unwrap();
+    let gnd_pins: BTreeSet<String> = tree
+        .find("network")
+        .unwrap()
+        .find_all("net")
+        .into_iter()
+        .filter(|n| n.children().and_then(|c| c.get(1)).and_then(|c| c.as_str()) == Some("GND"))
+        .flat_map(|n| n.find("pins").map(|p| p.children().unwrap_or_default().iter().skip(1).filter_map(|c| c.as_str().map(str::to_string)).collect::<Vec<_>>()).unwrap_or_default())
+        .collect();
+    assert!(gnd_pins.contains("J3-3"), "{gnd_pins:?}");
+    assert!(export.nets_to_route.contains(&"GND".to_string()), "J3.3 is GND demand in the export too");
+    for (pad, _) in &gnd_open {
+        let pin = pad.replacen('.', "-", 1);
+        assert!(!gnd_pins.contains(&pin), "{pin} left out of the DSN net: {gnd_pins:?}");
+    }
 }
 
 /// Pass 26 re-review Q4: a 4 × 3.5 mm VBUS pour on the power-typed In2.Cu
@@ -432,9 +510,11 @@ fn a_local_power_layer_island_keeps_its_net_routed_in_every_tool() {
 /// AI declares one (`datasheet`, as the reviewer did). The pads must stay
 /// open in every tool, with `route_path` advice (their net is left to its
 /// plane, so the router is not given them). Following that advice (a trace
-/// C7.1 → U1.9) shrinks the open set.
+/// C7.1 → U1.9) alone leaves an isolated island: still open, as
+/// `excepted_island`, with mst and KiCad airwires (Pass 27 review P4). Only
+/// C7.1 → U1.9 → the plane closes them and shrinks the open set.
 #[test]
-fn an_excepted_pad_with_no_copper_stays_open_until_routed_as_its_exception_says() {
+fn an_excepted_pad_stays_open_until_its_copper_reaches_the_plane() {
     let (dir, path, _, fanned) = fanned_fixture();
     let mut intent_json: Value = serde_json::from_str(INTENT).unwrap();
     intent_json["plane_exceptions"] = serde_json::json!([
@@ -476,17 +556,59 @@ fn an_excepted_pad_with_no_copper_stays_open_until_routed_as_its_exception_says(
     let export = crate::specctra::native::lower_grouped(&path, &fanned, DSN, Some(&group)).unwrap();
     let listed: BTreeSet<String> = export.plane_pads_unconnected.iter().filter(|p| p.state == "excepted_unconnected").map(|p| p.pad.clone()).collect();
     assert_eq!(listed, excepted);
-    // Follow the advice: route C7.1 to U1.9 as the exception says.
+    // Follow the advice, part 1: C7.1 to U1.9 as the exception says. The two
+    // pads now share copper, but it reaches nothing else of +3V3: an isolated
+    // island, still open (review P4), under both airwire sources.
     let pads = crate::tools::fanout::copper_pads(&tree);
     let at = |name: &str| pads.iter().find(|p| format!("{}.{}", p.reference, p.number) == name).map(|p| (p.center, p.layer)).unwrap();
     let ((a, layer), (b, _)) = (at("C7.1"), at("U1.9"));
-    let track = format!("\t(segment\n\t\t(start {} {})\n\t\t(end {} {})\n\t\t(width 0.2)\n\t\t(layer \"{layer}\")\n\t\t(net \"+3V3\")\n\t\t(uuid \"00000000-0000-0000-0000-00000000e7c0\")\n\t)\n", a.0, a.1, b.0, b.1);
+    let segment = |from: (f64, f64), to: (f64, f64), uuid: &str| {
+        format!("\t(segment\n\t\t(start {} {})\n\t\t(end {} {})\n\t\t(width 0.2)\n\t\t(layer \"{layer}\")\n\t\t(net \"+3V3\")\n\t\t(uuid \"00000000-0000-0000-0000-{uuid}\")\n\t)\n", from.0, from.1, to.0, to.1)
+    };
     let end = fanned.rfind("\n)").unwrap() + 1;
-    let routed = konnect_sexp::parse_sexp(&format!("{}{track}{}", &fanned[..end], &fanned[end..])).unwrap();
-    let again = PlaneStatus::read(&routed, &intent);
+    let island_text = format!("{}{}{}", &fanned[..end], segment(a, b, "00000000e7c0"), &fanned[end..]);
+    let island = konnect_sexp::parse_sexp(&island_text).unwrap();
+    let again = PlaneStatus::read(&island, &intent);
+    let rows: Vec<&crate::tools::plane_status::PlanePad> = again.pads.iter().filter(|p| excepted.contains(&p.pad)).collect();
+    assert!(rows.iter().all(|p| p.state == "excepted_island" && p.detail.contains("isolated island")), "{rows:?}");
     let still: BTreeSet<String> = again.unconnected_left_to_planes().iter().map(|p| p.pad.clone()).collect();
-    assert!(still.len() < open.len() && still.is_disjoint(&excepted), "open {open:?} → {still:?}");
-    let pre2 = precheck(&path, &routed, &intent);
+    assert!(excepted.is_subset(&still), "an island is not closed: {still:?}");
+    let island_action = |pre: &Value| -> BTreeSet<String> {
+        let action = pre["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "connect_excepted_pads").expect("connect_excepted_pads");
+        assert!(action["pads"].as_array().unwrap().iter().all(|p| p["isolated"] == true && p["state"] == "excepted_island"), "{action}");
+        action["pads"].as_array().unwrap().iter().map(|p| p["pad"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(island_action(&precheck(&path, &island, &intent)), excepted, "mst airwires");
+    // KiCad's airwire for the island runs from one of its pads to the plane
+    // net (here: the nearest +3V3 via): explained by the open island pads,
+    // not an unexplained plane open.
+    let vias = konnect_sexp::board::vias(&island).items;
+    let via = vias.iter().filter(|v| v.net.as_deref() == Some("+3V3")).min_by(|x, y| (x.x - b.0).hypot(x.y - b.1).total_cmp(&(y.x - b.0).hypot(y.y - b.1))).expect("a +3V3 via");
+    use crate::tools::routability::crossings::{Airwire, AirwireEnd, EndLayers};
+    let kicad = vec![Airwire {
+        net: "+3V3".into(),
+        a: AirwireEnd { at: b, layers: EndLayers::One(layer.to_string()), pad: Some(("U1".into(), "9".into())) },
+        b: AirwireEnd { at: (via.x, via.y), layers: EndLayers::All, pad: None },
+    }];
+    let model = BoardModel::read_with_intent(&island, &intent);
+    let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false, previous: None };
+    let pre_kicad = analyse(&model, &NetRules::for_board(&path).unwrap(), &kicad, None, &options).unwrap();
+    assert_eq!(island_action(&pre_kicad), excepted, "KiCad airwires");
+    assert_eq!(pre_kicad["planes"]["unexplained_airwires"], 0, "{}", pre_kicad["planes"]);
+    // Export: listed as islands.
+    std::fs::write(&path, &island_text).unwrap();
+    let export = crate::specctra::native::lower_grouped(&path, &island_text, DSN, Some(&group)).unwrap();
+    let listed: BTreeSet<String> = export.plane_pads_unconnected.iter().filter(|p| p.state == "excepted_island").map(|p| p.pad.clone()).collect();
+    assert_eq!(listed, excepted);
+    // Part 2: on from U1.9 to the plane (a track to the nearest +3V3 via):
+    // the island reaches the fill, and both pads close.
+    let joined_text = format!("{}{}{}", &island_text[..end], segment(b, (via.x, via.y), "00000000e7c1"), &island_text[end..]);
+    let joined = konnect_sexp::parse_sexp(&joined_text).unwrap();
+    let closed = PlaneStatus::read(&joined, &intent);
+    assert!(closed.pads.iter().filter(|p| excepted.contains(&p.pad)).all(|p| p.state == "excepted"), "{:?}", closed.pads.iter().filter(|p| excepted.contains(&p.pad)).collect::<Vec<_>>());
+    let open_after: BTreeSet<String> = closed.unconnected_left_to_planes().iter().map(|p| p.pad.clone()).collect();
+    assert!(open_after.len() < open.len() && open_after.is_disjoint(&excepted), "open {open:?} → {open_after:?}");
+    let pre2 = precheck(&path, &joined, &intent);
     assert!(pre2["needs_action"].as_array().unwrap().iter().all(|a| a["action"] != "connect_excepted_pads"));
 }
 

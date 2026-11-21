@@ -1141,7 +1141,7 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
     let after_tree = after.as_deref().and_then(|text| konnect_sexp::parse_sexp(text).ok());
     let after_verdicts = after_tree.as_ref().map(|tree| crate::tools::design_intent::plane_verdicts(tree, echo.intent));
     let after_status = after_tree.as_ref().zip(after_verdicts.as_deref()).map(|(tree, v)| {
-        crate::tools::plane_status::PlaneStatus::from_verdicts(crate::tools::plane_status::PlaneNets::read(tree, echo.intent), v)
+        crate::tools::plane_status::PlaneStatus::from_verdicts(tree, crate::tools::plane_status::PlaneNets::read(tree, echo.intent), v)
     });
     let stage = if echo.dry_run && !fanout.fanouts.is_empty() {
         "planned (dry run: the plan's items added to the board text, zones not refilled)"
@@ -1222,7 +1222,7 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             }));
         }
     }
-    let unconnected: Vec<&serde_json::Value> = action_pads.iter().filter(|p| p["state"] == "unconnected" || p["state"] == "excepted_unconnected").collect();
+    let unconnected: Vec<&serde_json::Value> = action_pads.iter().filter(|p| p["state"] == "unconnected" || p["state"].as_str().is_some_and(crate::tools::plane_status::is_excepted_open)).collect();
     let left_nets: Vec<String> = after_status.as_ref().map(|st| st.nets.left_to_planes()).unwrap_or_default();
     let open_left: BTreeSet<String> = unconnected.iter().filter_map(|p| p["net"].as_str()).filter(|n| left_nets.iter().any(|l| l == n)).map(str::to_string).collect();
     let refused: Vec<String> = rejected.iter().map(|r| format!("{} ({})", r.pad, r.errors.first().map_or("", |e| e.rule.as_str()))).collect();
@@ -1265,6 +1265,8 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
                     ": its net has no inner plane, so fanout_to_plane cannot drop it; it is routed as an ordinary net (export_specctra_dsn)".to_string()
                 } else if p["state"] == "excepted_unconnected" {
                     ": an intent exception covers it but it has no copper: route it as the exception says with route_path (the autorouter is not given this net)".to_string()
+                } else if p["state"] == "excepted_island" {
+                    ": an intent exception covers it, but its copper is an isolated island (it reaches no plane fill or joined pad): route it on as the exception says with route_path (the autorouter is not given this net)".to_string()
                 } else if p["connection"] == "off_plane_fill" {
                     ": a through-hole pad the plane's fill does not reach (join it with a track to a plane via)".to_string()
                 } else {

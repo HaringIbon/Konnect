@@ -94,6 +94,10 @@ pub(crate) struct NativeExport {
     /// Kept plane nets whose pour already joins every other pad: left out of
     /// the job, nothing to route (re-review N3).
     pub kept_nets_already_joined: Vec<String>,
+    /// Nets in the job whose pins the board's copper does not yet join into
+    /// one piece: the routing demand. Empty: nothing to autoroute (Pass 27
+    /// review Low).
+    pub nets_to_route: Vec<String>,
     pub copper_layers: usize,
     pub power_layers: Vec<String>,
     pub custom_rules: bool,
@@ -280,11 +284,17 @@ pub(crate) fn lower_grouped(
     // route: the router would lay the whole net over the pour, and the
     // import would throw it away (re-review N3, 160 mm of GND). It leaves
     // the job; its open pads are still reported.
+    // A through-hole pad the judge does not see, off the net's pour, keeps
+    // the net in the job: the pre-check counts its airwire as demand, and
+    // the router joins it (review Low).
+    let copper = crate::tools::plane_status::BoardCopper::read(&board);
     let kept_nets_already_joined: Vec<String> = kept
         .iter()
         .filter(|net| {
             let pads: Vec<&crate::tools::plane_status::PlanePad> = status.pads.iter().filter(|p| &p.net == *net && p.state != "unconnected").collect();
-            !pads.is_empty() && pads.iter().all(|p| matches!(p.state, "connected" | "excepted" | "fails_rule"))
+            !pads.is_empty()
+                && pads.iter().all(|p| matches!(p.state, "connected" | "excepted" | "fails_rule"))
+                && crate::tools::plane_status::through_hole_pads_off_fill(&copper, net).is_empty()
         })
         .cloned()
         .collect();
@@ -319,6 +329,33 @@ pub(crate) fn lower_grouped(
     if root.head() != Some("pcb") {
         bail!("KiCad's Specctra export root is not 'pcb'");
     }
+    // The demand: job nets whose pins lie in more than one copper piece.
+    let nets_to_route: Vec<String> = {
+        let mut open = Vec::new();
+        for net in root.find("network").map(|n| n.find_all("net")).unwrap_or_default() {
+            let Some(name) = net.children().and_then(|c| c.get(1)).and_then(|c| c.as_str()) else { continue };
+            let pins: BTreeSet<String> = net
+                .find("pins")
+                .map(|p| p.children().unwrap_or_default().iter().skip(1).filter_map(|c| c.as_str()).map(|c| c.split('@').next().unwrap_or(c).to_string()).collect())
+                .unwrap_or_default();
+            if pins.len() < 2 {
+                continue;
+            }
+            let islands = copper.islands(name);
+            let roots: BTreeSet<usize> = islands
+                .pads
+                .iter()
+                .zip(&islands.pad_root)
+                .filter(|(p, _)| pins.contains(&format!("{}-{}", p.reference, p.number)))
+                .map(|(_, r)| *r)
+                .collect();
+            if roots.len() != 1 {
+                open.push(name.to_string());
+            }
+        }
+        open.sort();
+        open
+    };
     // A grouped export fixes every existing item, so it need not be locked.
     let (locked_tracks, locked_vias) = if group_report.is_some() {
         existing_routing(&board)?
@@ -637,6 +674,7 @@ pub(crate) fn lower_grouped(
         retyped_signal_layers,
         kept_plane_pads_unconnected,
         kept_nets_already_joined,
+        nets_to_route,
         copper_layers,
         power_layers,
         custom_rules,

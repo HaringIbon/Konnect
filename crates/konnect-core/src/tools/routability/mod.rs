@@ -1834,7 +1834,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // What the AI must act on, first: decision-ready, each with the tool.
     let mut needs_action: Vec<Value> = Vec::new();
     let (excepted_open, fan_open): (Vec<&&crate::tools::plane_status::PlanePad>, Vec<&&crate::tools::plane_status::PlanePad>) =
-        open_plane_pads.iter().partition(|p| p.state == "excepted_unconnected");
+        open_plane_pads.iter().partition(|p| crate::tools::plane_status::is_excepted_open(p.state));
     let (tht_open, smd_open): (Vec<&&crate::tools::plane_status::PlanePad>, Vec<&&crate::tools::plane_status::PlanePad>) =
         fan_open.into_iter().partition(|p| p.connection == "off_plane_fill");
     let shown = if options.verbose { usize::MAX } else { ACTION_PADS_SHOWN };
@@ -1857,8 +1857,8 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             "action": "connect_excepted_pads",
             "tool": "route_path",
             "count": excepted_open.len(),
-            "pads": excepted_open.iter().take(shown).map(|p| json!({"pad": p.pad, "net": p.net, "at": p.at, "exception": p.exception})).collect::<Vec<_>>(),
-            "why": "an intent exception covers these pads, so no via is planned, but they have no copper yet; the export leaves their net to its plane, so the autorouter is not given them: route each as its exception says (route_path), then check again",
+            "pads": excepted_open.iter().take(shown).map(|p| json!({"pad": p.pad, "net": p.net, "at": p.at, "state": p.state, "isolated": p.state == "excepted_island", "exception": p.exception})).collect::<Vec<_>>(),
+            "why": "an intent exception covers these pads, so no via is planned, but they have no copper yet (excepted_unconnected) or their copper is an isolated island that reaches no plane fill or joined pad of the net (excepted_island); the export leaves their net to its plane, so the autorouter is not given them: route each on as its exception says (route_path), then check again",
         }));
     }
     if !rule_failing_plane_pads.is_empty() {
