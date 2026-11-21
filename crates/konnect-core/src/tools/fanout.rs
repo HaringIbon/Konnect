@@ -3266,7 +3266,7 @@ mod board_validation {
         let model = BoardModel::read(&tree);
         let (report, _) = rt.block_on(crate::tools::pcb_routing::drc_with_project_rules("kicad-cli", board, text, true)).unwrap();
         let airwires = airwires_from_drc(report.unconnected_items.as_deref().unwrap_or(&[]), &model);
-        let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false };
+        let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false, previous: None };
         let r = analyse(&model, &rules, &airwires, None, &options).unwrap();
         let reasons: Vec<String> = r["reasons"].as_array().into_iter().flatten().map(|x| format!("{}:{}", x["metric"].as_str().unwrap_or(""), x["level"].as_str().unwrap_or(""))).collect();
         format!(

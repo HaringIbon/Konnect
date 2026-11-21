@@ -30,7 +30,7 @@ fn rules() -> NetRules {
 }
 
 fn options() -> Options {
-    Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false }
+    Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: true, previous: None }
 }
 
 fn end(x: f64, y: f64, layers: EndLayers) -> AirwireEnd {
@@ -1102,16 +1102,20 @@ fn review_h3_an_airwire_blocked_on_every_layer_names_the_nets_to_rip_up() {
     let reason = out["reasons"].as_array().unwrap().iter().find(|r| r["threshold"]["id"] == "crossings.blocked_everywhere").expect("blocked reason");
     assert!(reason["detail"].as_str().unwrap().contains("X, Y"), "{reason}");
     let action = out["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "rip_up_and_reroute").expect("rip-up action");
-    assert_eq!(action["rip_up_nets"], json!([{ "net": "X", "blocks": ["N"], "supply": false, "locked": false }, { "net": "Y", "blocks": ["N"], "supply": false, "locked": false }]));
-    // A locked blocker is flagged and ranked last.
+    assert_eq!(action["rip_up_nets"], json!([{ "net": "X", "blocks": ["N"], "supply": false }, { "net": "Y", "blocks": ["N"], "supply": false }]));
+    assert_eq!(action["then_route_group"], json!(["N", "X", "Y"]));
+    // Pass 27 (N1): one plan. The grouped pass leads; the rip-up is its fallback.
+    let advice = out["recommendation"].as_str().unwrap();
+    assert!(advice.starts_with("Tight") && advice.contains("the fallback is to rip up X, Y"), "{advice}");
+    // A locked blocker (or a pair half, a USB net) is never proposed, only listed.
     let locked_x = blockers.replacen("(net \"X\"))", "(net \"X\") (locked yes) (uuid \"tx\"))", 1);
     let m2 = model(20.0, 20.0, &format!("{}{}{locked_x}", part("R1", 3.0, 10.0, "A", "N"), part("R2", 17.0, 10.0, "N", "B")));
     let aw: Vec<Airwire> = mst_airwires(&m2).into_iter().filter(|w| w.net == "N").collect();
     let out2 = analyse(&m2, &rules(), &aw, None, &options()).unwrap();
     let a2 = out2["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "rip_up_and_reroute").unwrap();
-    assert_eq!(a2["rip_up_nets"][1], json!({ "net": "X", "blocks": ["N"], "supply": false, "locked": true }), "{a2}");
-    assert_eq!(action["then_route_group"], json!(["N", "X", "Y"]));
-    assert!(out["recommendation"].as_str().unwrap().starts_with("Rip up X, Y"), "{}", out["recommendation"]);
+    assert_eq!(a2["rip_up_nets"], json!([{ "net": "Y", "blocks": ["N"], "supply": false }]), "{a2}");
+    assert_eq!(a2["protected_blockers"], json!([{ "net": "X", "protected": "locked", "blocks": ["N"] }]));
+    assert!(!out2["recommendation"].as_str().unwrap().contains("rip up X"), "{}", out2["recommendation"]);
     // Blocked on one layer only: no such reason.
     let one = model(20.0, 20.0, &format!("{}{}{}", part("R1", 3.0, 10.0, "A", "N"), part("R2", 17.0, 10.0, "N", "B"), "(segment (start 10 2) (end 10 18) (width 0.2) (layer \"F.Cu\") (net \"X\"))"));
     let airwires: Vec<Airwire> = mst_airwires(&one).into_iter().filter(|w| w.net == "N").collect();
@@ -1185,4 +1189,39 @@ fn final_check_outer_only_plane_pads_and_track_ended_airwires() {
     let track_ended = vec![Airwire { net: "GND".into(), a: end(6.0, 10.0, EndLayers::One("F.Cu".into())), b: end(10.0, 17.0, EndLayers::One("B.Cu".into())) }];
     let out = analyse(&m, &rules(), &track_ended, None, &options()).unwrap();
     assert_eq!((out["airwires"]["demand"].as_u64(), out["airwires"]["plane_net_airwires"].as_u64()), (Some(0), Some(1)), "{}", out["airwires"]);
+}
+
+/// Pass 27 (N1), following the tool's own advice: rip up what it names, let
+/// the reroute come back the same way (the worst case the live run saw), call
+/// again with `previous_state`. The open set did not shrink, so the tool must
+/// say stop and must not name the nets it just had routed; if the airwire
+/// does route, the open set shrinks and there is nothing to stop.
+#[test]
+fn n1_rip_up_advice_followed_converges_or_says_stop() {
+    let parts = format!("{}{}", part("R1", 3.0, 10.0, "A", "N"), part("R2", 17.0, 10.0, "N", "B"));
+    let blockers = "(segment (start 10 2) (end 10 18) (width 0.2) (layer \"F.Cu\") (net \"X\")) \
+                    (segment (start 11 2) (end 11 18) (width 0.2) (layer \"B.Cu\") (net \"Y\"))";
+    let run = |extra: &str, previous: Option<Value>| {
+        let m = model(20.0, 20.0, &format!("{parts}{extra}"));
+        let aw: Vec<Airwire> = mst_airwires(&m).into_iter().filter(|w| w.net == "N").collect();
+        analyse(&m, &rules(), &aw, None, &Options { previous, ..options() }).unwrap()
+    };
+    let first = run(blockers, None);
+    let advice = first["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "rip_up_and_reroute").unwrap();
+    let ripped: Vec<String> = advice["rip_up_nets"].as_array().unwrap().iter().map(|r| r["net"].as_str().unwrap().to_string()).collect();
+    assert_eq!(ripped, ["X", "Y"]);
+    // Followed: X and Y ripped and routed again along the same lines; N still open.
+    let second = run(blockers, Some(first["rip_up_state"].clone()));
+    let names: Vec<&str> = second["needs_action"].as_array().unwrap().iter().map(|a| a["action"].as_str().unwrap()).collect();
+    assert!(names.contains(&"stop_rip_up") && !names.contains(&"rip_up_and_reroute"), "{names:?}");
+    let stop = second["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "stop_rip_up").unwrap();
+    assert_eq!(stop["tool"], "route_path");
+    assert_eq!(stop["route_by_hand"].as_array().unwrap().len(), 1);
+    assert!(second["recommendation"].as_str().unwrap().starts_with("Stop ripping up"), "{}", second["recommendation"]);
+    assert!(!second["recommendation"].as_str().unwrap().contains("rip up X"));
+    // Followed, and N routed this time: the open set shrank; no stop, no rip-up.
+    let routed = format!("{blockers}(segment (start 3.8 10) (end 16.2 10) (width 0.2) (layer \"F.Cu\") (net \"N\"))");
+    let m = model(20.0, 20.0, &format!("{parts}{routed}"));
+    let third = analyse(&m, &rules(), &[], None, &Options { previous: Some(first["rip_up_state"].clone()), ..options() }).unwrap();
+    assert!(third["needs_action"].as_array().unwrap().iter().all(|a| a["action"] != "stop_rip_up" && a["action"] != "rip_up_and_reroute"), "{}", third["needs_action"]);
 }
