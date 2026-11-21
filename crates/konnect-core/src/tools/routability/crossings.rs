@@ -131,6 +131,17 @@ pub(crate) fn track_blocks(airwires: &[Airwire], tracks: &[TrackSeg], layers: &[
         .collect()
 }
 
+/// The other nets whose existing copper the airwire's straight line crosses
+/// on any of `layers`.
+pub(crate) fn blocking_nets(w: &Airwire, tracks: &[TrackSeg], layers: &[String]) -> std::collections::BTreeSet<String> {
+    tracks
+        .iter()
+        .filter(|t| layers.contains(&t.layer) && t.net.as_deref() != Some(w.net.as_str()))
+        .filter(|t| proper_intersection(w.a.at, w.b.at, t.a, t.b).is_some())
+        .filter_map(|t| t.net.clone())
+        .collect()
+}
+
 /// DSatur greedy colouring (Brélaz): repeatedly colour the uncoloured node
 /// with the most distinct neighbour colours (ties: highest degree) with the
 /// smallest colour free among its neighbours. An upper bound on the

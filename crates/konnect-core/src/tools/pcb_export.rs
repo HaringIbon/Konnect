@@ -260,9 +260,15 @@ pub fn tools() -> Vec<ToolDef> {
              board outside that profile is exported by KiCad's own Specctra exporter instead \
              (pcbnew Python on the same IPC snapshot): any layer count, any pad shape, arc \
              outlines, back-side parts, zones. Zones are removed from the routing job, since \
-             Freerouting cannot route through Specctra planes; zone nets are routed as \
-             ordinary nets on the signal layers, and inner layers KiCad types 'power' are not \
-             routed on. Refill zones after import. Existing tracks and vias must be locked on \
+             Freerouting cannot route through Specctra planes. Plane nets (the rule \
+             fanout_to_plane and check_routability share: a pour over a quarter of the board with \
+             an inner layer among them, or the intent) on a solid inner plane always leave the \
+             job; their pads with no way down, and vias or through-hole pads the fill misses, are \
+             reported (plane_pads_unconnected, plane_status), never routed as traces. Other zone \
+             nets (mixed-layer pours, outer or local pours) are routed as ordinary nets, and solid \
+             plane layers are not routed on. A .kicad_dru \
+             track-width minimum wider than a net's class gives the net its own DSN class \
+             (widened_classes). Refill zones after import. Existing tracks and vias must be locked on \
              either path, except in a grouped export (nets / net_classes), which routes only \
              the named nets and holds everything else fixed. Writes a revision-bound reverse \
              manifest beside the DSN for SES import.",
@@ -796,25 +802,36 @@ async fn export_specctra_with_kicad(
     let mut warnings = Vec::new();
     if !native.left_to_planes.is_empty() {
         warnings.push(format!(
-            "Plane nets {:?} are fully fanned out to their planes and were left out of the \
-             routing job; they connect through the planes once zones are refilled.",
+            "Plane nets {:?} are on solid plane layers and were left out of the routing job; the \
+             refilled planes connect every pad that has a via or pour down to them.",
             native.left_to_planes
         ));
     }
-    if !native.kept_for_mixed_planes.is_empty() {
+    if !native.plane_pads_unconnected.is_empty() {
+        let names: Vec<String> = native.plane_pads_unconnected.iter().take(12).map(|p| format!("{} ({})", p.pad, p.net)).collect();
         warnings.push(format!(
-            "Plane nets {:?} are fully fanned out but their pour is on a 'mixed' layer, which \
-             the router may cross; they stay in the routing job and are routed as traces so the \
-             pads stay connected even where other routes split the pour.",
-            native.kept_for_mixed_planes
+            "{} pad(s) of the nets left to their planes have no way down yet ({}{}): the router \
+             does not route them, so they stay unconnected. Fan them out first (fanout_to_plane; \
+             a no_site pad names what blocks its via) or declare an intent exception.",
+            native.plane_pads_unconnected.len(),
+            names.join(", "),
+            if native.plane_pads_unconnected.len() > 12 { ", …" } else { "" }
         ));
     }
     if !native.kept_for_partial_planes.is_empty() {
         warnings.push(format!(
-            "Plane nets {:?} are fully fanned out, but their pour on a solid plane layer does not \
-             lie under every via and through-hole pad of the net (a partial pour); they stay in \
-             the routing job and are routed as traces.",
+            "Nets {:?} have a local pour on a power-typed layer that cannot serve their pads: they \
+             are routed as ordinary nets on the signal layers, and the pour is kept (see \
+             plane_status.nets[].disposition_reason).",
             native.kept_for_partial_planes
+        ));
+    }
+    if !native.kept_for_mixed_planes.is_empty() {
+        warnings.push(format!(
+            "Plane nets {:?} have their inner pour on a 'mixed' layer, which the router may \
+             cross; they stay in the routing job and are routed as traces so the pads stay \
+             connected even where other routes split the pour.",
+            native.kept_for_mixed_planes
         ));
     }
     if !native.kept_for_mixed_planes.is_empty() {
@@ -829,9 +846,30 @@ async fn export_specctra_with_kicad(
     if !native.removed_planes.is_empty() {
         warnings.push(
             "Zones were removed from the routing job (Freerouting cannot route through Specctra \
-             planes). Their nets are routed as ordinary nets; refill zones after the SES import."
+             planes). Nets left to their planes are not in the job; every other zone net is \
+             routed as an ordinary net. Refill zones after the SES import."
                 .to_string(),
         );
+    }
+    for issue in &native.plane_fill_issues {
+        warnings.push(format!(
+            "{} ({}): no route joins it, since the net is not in the routing job.",
+            issue["detail"].as_str().unwrap_or(""),
+            issue["action"].as_str().unwrap_or("")
+        ));
+    }
+    for layer in &native.retyped_signal_layers {
+        warnings.push(format!(
+            "Inner layer {} is typed signal in the board but carries the plane of {}; the DSN types it \
+             power, so the router does not route on it{}. If it is a plane, type it power in Board \
+             Setup; if it is a routing layer with a flood, type it mixed.",
+            layer["layer"].as_str().unwrap_or(""),
+            layer["plane_nets"],
+            match layer["other_net_tracks"].as_u64() {
+                Some(n) if n > 0 => format!(" (it holds {n} track(s) of other nets)"),
+                _ => String::new(),
+            }
+        ));
     }
     if let Some(group) = &native.group {
         warnings.push(format!(
@@ -849,13 +887,63 @@ async fn export_specctra_with_kicad(
             ));
         }
     }
+    if !native.widened_classes.is_empty() {
+        warnings.push(format!(
+            "{} net(s) got a DSN class of their own at the width their .kicad_dru minimum asks \
+             (wider than their net class), so the router lays them at the width the import's DRC \
+             checks: {}.",
+            native.widened_classes.len(),
+            native.widened_classes.iter().map(|w| format!("{} {} um (class {} um)", w.net, w.width_um, w.was_um)).collect::<Vec<_>>().join(", ")
+        ));
+    }
     if native.custom_rules {
         warnings.push(
-            "The board's .kicad_dru custom rules are not in the DSN; the router does not see \
-             them. The SES import runs DRC with them."
+            "The board's .kicad_dru custom rules are not in the DSN, except track-width \
+             minimums that name a net (widened_classes); the router does not see the rest. \
+             The SES import runs DRC with them."
                 .to_string(),
         );
     }
+    let next_step: String = {
+                let mut steps: Vec<String> = Vec::new();
+                if !native.plane_pads_unconnected.is_empty() {
+                    steps.push(format!(
+                        "{} plane pad(s) will stay unconnected after routing (plane_status.unconnected_pads): fan them out (fanout_to_plane) before or after routing; the router is not given them.",
+                        native.plane_pads_unconnected.len()
+                    ));
+                }
+                for issue in &native.plane_fill_issues {
+                    steps.push(format!("{} (plane_fill_issues).", issue["detail"].as_str().unwrap_or("")));
+                }
+                if !native.kept_plane_pads_unconnected.is_empty() {
+                    // Outer-only plane nets cannot be fanned out (final check, Low).
+                    let outer: std::collections::BTreeSet<&str> = native.plane_status["nets"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|n| n["disposition"] == "kept_no_inner_plane")
+                        .filter_map(|n| n["net"].as_str())
+                        .collect();
+                    let (out_pads, in_pads): (Vec<_>, Vec<_>) = native.kept_plane_pads_unconnected.iter().partition(|p| outer.contains(p.net.as_str()));
+                    if !in_pads.is_empty() {
+                        steps.push(format!(
+                            "{} open pad(s) of plane nets kept in the job (kept_plane_pads_unconnected) are left out of the routing job: routes that join plane pads by traces are rejected by apply_specctra_ses; fan them out (fanout_to_plane), or declare an intent exception with its source.",
+                            in_pads.len()
+                        ));
+                    }
+                    if !out_pads.is_empty() {
+                        steps.push(format!(
+                            "{} open pad(s) of plane nets with only an outer-layer pour are left out of the routing job; fanout_to_plane cannot reach an outer pour: join each to the pour with route_path (a track and a via), or declare the no_plane intent exception with its source.",
+                            out_pads.len()
+                        ));
+                    }
+                }
+                if steps.is_empty() {
+                    "route_specctra_dsn, then apply_specctra_ses (accept 'per_net').".to_string()
+                } else {
+                    format!("route_specctra_dsn, then apply_specctra_ses (accept 'per_net'); also: {}", steps.join(" "))
+                }
+            };
     Ok(CallToolResult::text(
         json!({
             "success": true,
@@ -875,6 +963,13 @@ async fn export_specctra_with_kicad(
             "left_to_planes": native.left_to_planes,
             "kept_for_mixed_planes": native.kept_for_mixed_planes,
             "kept_for_partial_planes": native.kept_for_partial_planes,
+            "plane_pads_unconnected": native.plane_pads_unconnected.len(),
+            "plane_status": native.plane_status,
+            "widened_classes": native.widened_classes,
+            "plane_fill_issues": native.plane_fill_issues,
+            "kept_plane_pads_unconnected": native.kept_plane_pads_unconnected,
+            "retyped_signal_layers": native.retyped_signal_layers,
+            "next_step": next_step,
             "group": native.group,
             "warnings": warnings,
             "capabilities": {

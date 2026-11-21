@@ -1498,3 +1498,310 @@ Also: three MCP dispatch tests used fixed names in the shared temp dir and colli
 - **Known, not fixed:**
   - Exception pads that are on no plane net are emitted without `pad_uuid`/`at`, so they never match a planned pad. No effect today: such nets have no inner zone and are not fan-out nets.
   - `schematic_placement_tests::native_placement_preserves_unique_and_reused_paths_with_committed_readback` still fails intermittently in full runs and passes alone. This predates Pass 24.
+
+## Pass 25: Tier 2 live-validation fixes
+
+**What was run:** the Tier 2 tools against a running KiCad 10.0.8 pcbnew over IPC (headless Xvfb, release binary at 703bf6f, Freerouting 2.3.0), on copies of `stm32_demo`, `stm32_nrf_module` (also a copy with teardrops enabled on all 198 SMD pads) and `eth_board`. The undo history was read from pcbnew's Edit menu, and the board counts from its status bar.
+
+**Confirmed live (no change needed):**
+- `check_routability` reads the open board (`board_source: "ipc"`). An unsaved live move changes its airwires (demo D2 moved: 0 → 2 airwires), while the saved file still gives 0. After routing, the live and saved readings are identical (16 airwires, 11 demand), and they match pcbnew's "Unrouted" count.
+- `fanout_to_plane`:
+  - The applied `self_check`, read back from KiCad, equals the dry run on every pad of every board (demo 49, module 60, Ethernet 140). The one exception is cosmetic: on 4 Ethernet exposed pads with via grids, the "via" field names a different via of the grid.
+  - On save and re-read, `plane_connection` gives the same result for every pad, and planning again places 0 vias.
+  - The DRC gate ran before and after the fan-out and found 0 new errors.
+  - One undo entry ("Fan out to plane"); one Ctrl-Z removes the whole fan-out.
+  - A forced gate failure (a `.kicad_dru` rule that forbids GND vias) is rolled back byte for byte: the saved file's md5 is the same before and after. With teardrops enabled, this also holds.
+- `apply_specctra_ses accept:"per_net"`:
+  - The track, via and unconnected counts it reports match pcbnew's status bar.
+  - A clean import leaves 1 undo entry.
+  - With a rejected net (one forced with a width rule, and one natural case where Freerouting crossed a track on `/NRF_TX`), the call leaves exactly 3 entries. The second Ctrl-Z re-creates the rejected routes, as the warning says.
+  - Teardrops: tracks created over IPC do get teardrop zones (8 for 4 nets). A rejected net's teardrops leave with its routes, and the kept nets' teardrops survive the save. `rip_up_nets` removes a net's teardrops with its tracks.
+- `rip_up_nets` works live by nets, by footprint walk (locked fan-out copper is kept and the walk stops at plane vias) and by region with nets. Each call is one undo entry.
+
+**Fixed:**
+
+| # | Found live | Fix | Regression test (fails without the fix) |
+|---|---|---|---|
+| 1 | Tag-Connect TC2030 contacts (`connect` pads on F.Cu, no drill; on the module J2/J7 and the Ethernet board J3) were read as through-hole. `fanout_to_plane` reported them `through_hole` ("reaches every layer, the plane included"), so after a GND/+3V3 rip-up they kept no connection (4 of the module's 17 open plane airwires). The judge left them out of `plane_connection`, and routability counted them as all-layer ends. This is the "J2/J7 pad-5 gap" of Passes 17 and 22. | `collect_pads`: `smd` is `kind == "smd" \|\| kind == "connect"` (single-layer, no drill). Applies to the fan-out, the judge and `check_routability`. | `a_connect_pad_is_single_layer_and_gets_its_own_via` |
+| 2 | After the DRC gate rolls back a gated commit (`fanout_to_plane`, `route_path`), the undo history holds 2 entries ("Fan out to plane", "Undo Fan out to plane"). One Ctrl-Z in pcbnew re-created the refused fan-out (vias 52 → 95, all failing the rule), with no warning. `apply_specctra_ses` already warned about this. | `gate_rollback_error`: the rollback error, and the "does not serialise" error, name both entries and say that one Ctrl-Z re-creates the refused items. | `a_rolled_back_gate_warns_that_ctrl_z_re_creates_the_items` |
+| 3 | `check_routability` with `airwires: "mst"` on the routed demo gave a false `tight`: "J1 north side: neighbouring pads that both need a trace are 0 mm apart". These are the USB-C receptacle's stacked VBUS contacts, A4/B9 at one position. | The fan-out pitch check skips neighbours on the same net; one trace serves both. | `stacked_pads_of_one_net_share_a_trace` |
+
+**After the fixes** (debug build of this branch):
+- **Saved module board:** the judge now sees 64 plane pads (it saw 60): 5 fail and 2 unverified, where it reported 3 fails before. The fan-out plans vias for J2.1/J2.5/J7.1/J7.5, and the result is 2 fails, 62 pass.
+- **Live, on the module after a fan-out:** the dry run and the apply both place 4 vias (8 items), with 0 new DRC errors. Unconnected items go from 20 to 16, and the self-check matches.
+- **The demo board with `mst` airwires:** `fine`.
+- **Tests:** `konnect-core --lib` 2031 passed, 0 failed (was 2028).
+
+**Not fixed (noted):**
+- With `airwires: "mst"`, plane nets are not joined through zone fills: 59 plane airwires against KiCad's 5 on the demo. Plane airwires are not demand, so the verdict does not change. Signal demand was 13 against 11.
+- A gated rollback, or a per-net round, still leaves its entries in the undo history. KiCad's IPC has no way to drop a pushed commit.
+- `route_path` judges `pad_type == "smd"` from IPC and does not treat `connect` pads the same way.
+
+## Pass 26: Tier 2 integration fixes
+
+**Problem (Tier 2 milestone review, `reviews/tier2-fable-review.md`):** the three Tier 2 tools worked one by one but did not compose. Five places had their own idea of a plane net. After a normal fan-out that left `no_site` pads (scenario B on `stm32_demo`: 5 open plane pads), `check_routability` said `fine … autoroute` while `export_specctra_dsn` handed all of GND and +3V3 to Freerouting (40 GND wires, 61 violations). The pre-check also called blocked airwires `fine`, and it called estimates (UG1099 row rule, class-width cuts) `doomed`.
+
+**Principle:** each tool returns decision-ready, verified results that agree with the others, so the AI needs few steps. A regression test now chains the tools (below), because the per-pass reviews never ran them in sequence.
+
+**Sources (doc DB):**
+- `freerouting-2-3-0-structure-java`: a `(type power)` layer is not routed on.
+- `freerouting-2-3-0-network-java`: a net is routed at its class width.
+- `xilinx-ug483-7series-pcb`: p.24 "Vias should be butted directly against the pads"; p.30 one land to one via; sharing vias among capacitors "should not be used under any circumstances".
+- `learnemc-decoupling-widely-spaced-planes`: "Never use traces on decoupling capacitors! Locate the via adjacent to the mounting pad".
+- `eurocircuits-tombstoning`: 0.25 mm pad edge to hole edge. Tombstoning "is related mainly to Passive Components with 2 terminals"; a hole too close for "a reliable Soldermask Dam" lets solder wick into it.
+- `xilinx-ug1099-bga-design-rules`: Eq. 2-1 is "a quick way to estimate the number of routing layers"; the outermost-row rule.
+- `wang-iccad06-escape-layer-minimization`: C traces per gap.
+- `holden-tt42-density-equations`: section crossing.
+- `kim-iccad11-simplr`: estimators miss what a router sees.
+
+### H1: one `plane_status` module (`tools/plane_status.rs`)
+
+**Plane layers** (one rule for everyone; as revised by the review, M-D below):
+- the intent's `plane_layers` for the net;
+- every layer where the net's zone copper (fill, else outline) covers ≥ 25 % of the board's outline box (Konnect judgement);
+- and every inner layer typed `power` with a zone of the net, when that pour can serve the net's pads (else `kept_partial_plane`, see the re-review fixes);
+- else every zone layer of an intent role `plane` net.
+
+A **plane net** has an inner plane layer, or the role `plane`.
+
+**Disposition** (what the export does):
+- **`left_to_plane`**: the net has a solid plane (inner, not `mixed`). Such a net *always* leaves the routing job.
+- **`kept_for_mixed_plane`**: every inner pour is on a mixed layer; the net stays in the job and its airwires are demand.
+- **`kept_no_inner_plane`**: an outer-only role `plane` net; it stays in the job.
+
+What a solid plane does not reach is reported, never routed as traces:
+- SMD pads with no way down (from the judge);
+- vias and through-hole pads the fill misses, directly or through the net's own tracks and SMD pads (`off_plane`; this is the old Pass 17 fill check, now following tracks);
+- a fill note (no fill in the file; a fill in pieces).
+
+Per pad, the module derives a state from `plane_verdicts`: `connected`, `fails_rule` (daisy chain, long stub), `unconnected`, `unverified` or `excepted`. A through-hole pad off the fill is `unconnected` (`connection: off_plane_fill`).
+
+**Consumers:**
+
+| Place | Before | Now |
+|---|---|---|
+| `fanout_to_plane` default nets | any inner zone | `PlaneNets::fanout_nets` (with the intent) |
+| `check_routability` demand | power layer, mixed pour, or ≥ 50 % pour (outer too); never demand | not demand only if `left_to_plane`; kept plane nets are demand (`airwires.plane_nets_in_job`); open plane pads are a `tight` reason |
+| `plane_connection` judge | coverage or role | `plane_layers_by_net` (same rule, same code) |
+| `rip_up_nets` footprint walk | any zone = plane | plane nets by the rule (or role `plane`) stop at vias; every net stops where its copper enters its fill |
+| `export_specctra_dsn` | left out only if the legacy walk found every pad fanned **and** the fill reached every drop | solid plane → always out; `plane_pads_unconnected`, `plane_status`, `next_step`; only solid plane layers retyped `power` |
+| `apply_specctra_ses` | DRC and connectivity only | imported copper of a plane net that makes a pad newly fail `plane_connection` rejects the net in `per_net` (`reason` names the pads) and rolls back `all` |
+
+**Review "Uncertain" (THT pad vs legacy walk):** the export no longer runs the legacy walk. The judge counts a through-hole pad as a way down. A through-hole *drop* off the fill is reported, and does not keep the net in the job. On the ripped Ethernet copy this was the case that still kept all of GND in the job: J2's two shield pins.
+
+### H2, H3 and recommendation 2: action first
+
+- **`fanout_to_plane`:**
+  - Leads with `unconnected_pads`, `needs_action` and a `next_step` that names each open pad with its blockers.
+  - When the export will leave the pad's net to the plane, the `next_step` says the autorouter will not connect the pad.
+  - The open pads come from the same `plane_status` the export uses, through-hole pads off the fill included.
+- **`check_routability`:**
+  - `needs_action[]` comes first: `fan_out_plane_pads`, `join_through_hole_pads_to_plane`, and `rip_up_and_reroute`.
+  - `rip_up_and_reroute` (H3) lists the blocking nets per blocked airwire and the group to route again. An open airwire whose line crosses other nets' copper on every routing layer gives `tight` (`crossings.blocked_everywhere`, judgement; plane nets are never rip-up candidates).
+  - Open plane pads give `tight` (`planes.unconnected_pads`, whole board only). When that is the only reason, the recommendation says routing itself is near no limit.
+  - New output: `planes{}` and `airwires.demand_net_names`.
+
+### H4, M1: doom only on true lower bounds at the fab minimum
+
+- **Escape** (`escape.rs`, `layers_lower_bound`):
+  - Every interior signal (no pad of its net on the outer ring) must cross the closed loop through the outer ring.
+  - On the pads' layer it crosses through the ring's gaps: Wang's C per gap at the fab minimum, corner gaps included (perimeter parts), or the 2(cols−1)+2(rows−1) gaps of a grid.
+  - Every other layer is taken as free: ⌊loop length/(w+s)⌋ traces.
+  - `doomed` only when even this cannot carry them. The UG1099 row rule and the perimeter channel estimate (`layers_needed`) give `tight` (`escape.row_rule`).
+  - The review's 8×8 BGA at 0.8 mm (C = 1, 2 layers): the row rule says 3; the lower bound is 2 (36 interior balls, 28 on top, 88 lanes below). Result: `tight`.
+  - A QFN with a signal centre pad on one layer now escapes through a corner gap (`tight`). It is `doomed` only when no gap takes a trace even at the fab minimum.
+- **Cuts:**
+  - `proves_doom` compares the forced crossings with `capacity_lanes_at_fab_minimum`.
+  - When they fit only necked down, the reason is `tight` (`cut.neck_down`). The module "wall" case (7 nets, 6 class lanes, 10 at the fab minimum) is now `tight`.
+- **Low:** a net's own via or pour on the cut line counts as already crossing it (`Board.straddlers`).
+
+### M3: one per-net rule resolver
+
+`routability::NetRules` resolves a net's class (`netclass_assignments`, then `netclass_patterns`, else `Default`). It raises the width to any `.kicad_dru` `track_width` minimum that names the net (`A.NetName == '…'`, layer-limited rules too; `!=` conditions ignored), and gives the class via. It is used by:
+- the pre-check (`NetRules::for_board`);
+- `fanout_to_plane` and `route_path` (`netclass_fanout_options` now builds on it; it read patterns only);
+- the export: a net whose `.kicad_dru` width is wider than its DSN class moves into its own class `konnect_width_<n>`, a copy of the old one at the new width (`widened_classes`).
+
+The DRC gates already run KiCad's DRC with the same `.kicad_dru`.
+
+**Low (schema defaults):** `fanout_to_plane` no longer advertises defaults for `via_size`, `via_drill`, `track_width` and `clearance`. Omitted, the net class applies. This is the bug class of the `share_max_gap` default fixed in Pass 24.
+
+### M2: per-pad blame in the fan-out gate, `exclude_pads`
+
+`gated_fanout_commit` maps every created KIID to its pad.
+- New DRC errors are blamed on the pads whose items they name, and only those pads' items are deleted, in one more commit (`drc_gate.rejected_pads[]` with up to 3 errors each, `undo_entries: 2`).
+- The board is checked again after the deletion.
+- The whole fan-out is undone when:
+  - an error names no created item;
+  - more than half the pads are blamed (a project rule refusing it whole);
+  - errors remain;
+  - or unconnected items rise.
+- The rollback message names the third undo entry when there is one.
+- `exclude_pads: ["REF.PAD"]` leaves pads out (`action: excluded`).
+- `route_path` keeps the all-or-nothing `gated_commit`.
+
+### M4: compact responses
+
+`fanout_to_plane` defaults to `verbosity: "summary"`:
+- `pads[]` lists only the pads that need action, one row each, merging the decision and the self-check;
+- `decisions` gives the counts;
+- `fanouts`, `skipped`, `self_check.pads` and the full `all_pads[]` come with `verbosity: "full"`.
+
+Ripped Ethernet board: 16 kB, against 199 kB for full (the review measured 124–178 kB).
+
+### M5: calibration claims
+
+The verdict is not a ranking. In-sample, every real board reads `tight`. The 16-run calibration (Pass 23) had one `doomed` row, the wall board, which is now `tight` by M1, so "16 of 16 consistent" no longer holds as stated. The `tight` recommendation now says so ("tight is the usual verdict for a real board; it does not predict how many nets stay open").
+
+The new reasons are judgement, uncalibrated:
+- `crossings.blocked_everywhere` has one data point (the module's /NRF_TX and /SWDIO, which failed three grouped retries);
+- `planes.unconnected_pads` is a fact more than an estimate: the export does not route those pads.
+
+The 16 board copies were not kept, so the table was not re-run.
+
+### Low
+
+- **Reason text:**
+  - "against the pad" with UG483 only when the via is butted, within one 0.05 mm step of the drill-gap position; otherwise "not butted … closer sites are blocked".
+  - The 0.25 mm hole gap is cited as tombstoning for two-terminal parts only, and as a soldermask dam against wicking for other pads.
+- **`name_pairs`** knows `_DP` / `_DM`.
+- **Guard test:** `schema_parameter_usage` now reads tool modules in subdirectories. It never found `check_routability`'s handler in `tools/routability/`, which is a hidden failure since Pass 23.
+
+### The chained regression test
+
+`tools::tier2_chain_tests::ripped_board_fanout_precheck_and_export_agree_on_planes_open_pads_and_demand`.
+
+**Fixture:** `tests/fixtures/stm32_demo_ripped.*` is `stm32_demo` with GND/+3V3 tracks and vias ripped and zones refilled by kicad-cli, plus KiCad's DSN of it, the project, the rules and the intent (see the README).
+
+**Steps:**
+1. **Ripped board:** the plane set is {GND, +3V3}, both `left_to_plane`.
+2. **Fan-out** as the handler plans it: the fan-out's nets are that set, and `no_site` pads are left. The open pads after it (C4.1, C5.1, C7.1, U1.9 on +3V3; C8.2 on GND) are a subset of `no_site`; J1.B12 is `no_site` but passes after the fan-out, through the via planned for its stacked twin J1.A1 at the same position. `fanout_response` reports exactly those pads, its `next_step` names the export consequence, and it is compact.
+3. **`check_routability`:** the same plane set, no `plane_nets_in_job`, the same open pads in `planes` and `needs_action`. The verdict is `tight` with the plane-only advice, and no plane net is demand.
+4. **`lower_grouped`** of the Default class (the review's call): `left_to_planes` is the same set (the review got `[]`), GND/+3V3 are in neither the job nor the manifest, and `plane_pads_unconnected` is the same pads. The pre-check's demand for the same group is a subset of the job.
+5. **Per-net plane judge:** a GND/+3V3 track daisy-chaining an open pad to a connected one is reported by `new_plane_fails`.
+
+### Scenario B re-run (`scenario_b`, ignored harness; Freerouting 2.3.0, 18 passes)
+
+| | Review (703bf6f) | Pass 26 |
+|---|---|---|
+| `check_routability` on the fanned board (KiCad airwires) | `fine`, demand 0, "autoroute" | `tight`: `planes.unconnected_pads`. 5 open pads, the same as KiCad's 5 plane airwires; needs_action names them; "routing itself is near no limit" |
+| `lower_grouped` (Default class) | `left_to_planes: []`, GND and +3V3 in the job | `left_to_planes: [+3V3, GND]`, 46 job nets, `plane_pads_unconnected` = the same 5 |
+| Freerouting | 98 s, 77 → 44 unrouted (router's count), 40 GND wires (151 mm) and 11 +3V3 wires, 61 violations | 17 s, 0 plane-net wires. The router's own count was 43 → 20 unrouted, 4 violations |
+| Session imported by KiCad on a locked copy, then kicad-cli DRC | not done | +24 items (pad snaps), 0 DRC errors, unconnected 5 → 5: exactly the 5 open plane pads |
+
+On the Freerouting row: Freerouting counts KiCad's fixed signal wiring as unrouted; KiCad's DRC had 0 signal airwires before and after.
+
+**Ripped Ethernet copy:** 136 vias; 22 `no_site` and 2 shield pins off the fill.
+- Fan-out: `unconnected_pads: 24`.
+- Pre-check: 24 open plane pads, equal to KiCad's 24 plane airwires; `rip_up_and_reroute` names the nets.
+- Export: `left_to_planes: [+3V3, GND]`, 24 open pads.
+- Before the track-following fill check and the always-out rule, the shield pins kept all of GND in the job.
+
+**Saved boards** (copies; `check_routability` with KiCad airwires; originals' md5 unchanged):
+
+| Board | Before | Now |
+|---|---|---|
+| `stm32_demo` | `fine` | `fine` |
+| `stm32_nrf_module` | `fine` (3 demand airwires, 2 plane airwires) | `tight`: `crossings.blocked_everywhere` (/NRF_TX, /SWDIO; rip-up candidates /BOOT_SW, /NRST, +5V, /NRF_IRQ, /NRF_RESET, /NRF_RX, /SWCLK) and `planes.unconnected_pads` (J2.5, J7.5) |
+| `eth_board` | `fine` | `tight`: `crossings.blocked_everywhere`. GND is now `left_to_plane`: the J2 shield is tracked to the plane. Before this pass the export kept it for a partial pour |
+| PoC `mcu_board`, `led_board` | `fine` | `fine` |
+
+### Tests
+
+- `konnect-core --lib`: 2047 passed, 0 failed (was 2031).
+- Workspace: 2759 passed, 1 failed: the environmental `conformance_test` pin-label test.
+- `schematic_placement_tests` fails intermittently in full runs, as before.
+
+New tests:
+- `plane_status` (4): coverage rule; local island; dispositions; tracked shield pin, with the off-plane through-hole pad as an open pad.
+- Export:
+  - an unfanned plane net still leaves the job and names its pads;
+  - a `.kicad_dru` width gets its own DSN class;
+  - the mixed/power split on a synthetic board.
+- Routability:
+  - H3 blocked airwire with rip-up candidates; H4 row rule vs lower bound;
+  - QFN corner gap (`tight`) vs coarse rules (`doomed`);
+  - M1 neck-down cut; straddling via and pour;
+  - M3 resolver;
+  - plane-pad reason and the unfilled zone.
+- `route_verdict`: plane-net daisy chain rejected; `_DP`/`_DM`.
+- Fan-out gate: blame by KIID, `exclude_pads`, item-to-pad map; compact vs full response; reason citations.
+- The chained test.
+
+The SES round-trip fixture (Freerouting 2.1.0, from a job that routed GND/+3V3 as traces) is now read without those nets: 95 of its 244 tracks and 7 of its 12 vias remain.
+
+### Not done, or not verified
+
+- **No live IPC run.**
+  - `gated_fanout_commit`'s partial deletion and re-check run only inside the IPC closure. They are unit-tested through `blame_fanout_pads` and the item map, not against pcbnew.
+  - The `per_net` plane check runs offline on the trial text with stale fills. A daisy chain shows in the track graph, but a pour-only connection may read `unverified`; only new `fail`s reject.
+- `route_path` keeps all-or-nothing gating, and still checks `pad_type == "smd"` only (Pass 25 note).
+- `with_dru` reads track-width minimums only (no per-net clearance rules). The fab minimum is still the project's `min_track_width` / `min_clearance`.
+- A two-pad part's symmetric stub width can fall below a `.kicad_dru` minimum of the wider net. This is not seen on the benchmark boards, where only GND/+3V3 are fanned.
+- Freerouting does not read the per-net `.kicad_dru` widths beyond `widened_classes`. Its neck-down at pins (VBUS 0.112 mm in Pass 22) is not addressed.
+- The calibration table was not re-run (copies not kept). See M5.
+- `WORKFLOW.md` (outside the worktree) was not updated.
+
+### Review fixes (Opus review of be55ede, `reviews/pass26-opus-review.md`)
+
+The review verified the M2 gate live (blame, partial delete, re-check, two undo entries) and the H1 chain on the live board (6 = 6 = 6 = KiCad's Unrouted). It found two chained gaps (H-A, M-A), three mediums and 13 lows.
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| H-A | A split or unfilled solid plane was left to the plane, but no tool made it an action: the pre-check said "routing itself is near no limit" | `PlaneNet.fill_issue` (`join_plane_pieces` with the pieces that carry drops, or `refill_zones`). Pre-check: a `needs_action` entry with the KiCad airwires between the pieces, and a `tight` reason (`planes.split_or_unfilled`). With KiCad airwires, plane-net airwires that no open pad explains are flagged (`planes.unexplained_airwires`, `check_plane_connectivity`). Export: `plane_fill_issues`, a warning and `next_step`. Fan-out: `next_step` names it, with the unverified pads | chained `a_split_plane_is_an_action_in_fanout_precheck_and_export` (GND fill replaced by two halves) |
+| M-A | Plane nets the export keeps in the job (mixed pour, no inner plane) were demand, but their open pads were listed nowhere, and `per_net` rejected the whole net when a route joined such a pad | Semantics: the export routes a kept net as traces, so a pad that had no way down and is now joined by them is the expected result. `per_net` accepts it with `plane_rule_warnings` and rejects only a pad that was connected and now fails. The open pads are listed up front: pre-check `fan_out_kept_plane_net_pads`, export `kept_plane_pads_unconnected` and `next_step` ("fan them out first to keep the own-via rule") | chained `a_plane_net_kept_in_the_job_lists_its_open_pads_and_its_routed_joins_are_warnings` (In1.Cu typed mixed) |
+| M-B | A refused IC via left the stub of a capacitor that shared it | `with_dependents`: a pad whose `shares_via_of` names a refused pad goes with it (`shared_via_removed`) | `gate_errors_are_blamed_on_the_pads_whose_items_they_name` |
+| M-C | Summary mode silently changed the user's build scripts (eth `build.py` check passed whatever was left) | Summary mode keeps the non-pass skips in `skipped`. The scripts in the parent repo (`boards/*/build.py`, the single-sided variant, the module log script, `poc/fanout_check.py`, `poc/autoroute_check.py`) pass `verbosity: "full"`; not committed there | handler test |
+| M-D | The 25 % threshold was unsourced; split power layers' small rails were not planes; a retyped signal layer was not reported | A zone on a power-typed inner layer is a plane: KiCad's own exporter writes the layer `(type power)` (`kicad-10-0-8-specctra-export`, `LT_POWER: layerType = T_power`), a layer Freerouting never routes on. Every rail of a split power layer is a plane net. Elsewhere 25 % stays, as the layer's largest pour only, and is labelled a judgement in `why`. The export reports `retyped_signal_layers` with a warning (type it power, or mixed if it is a routing layer) | `a_rail_on_a_power_layer_is_a_plane_and_a_local_pour_on_a_signal_layer_is_not`; export round-trip tests updated |
+| L1 | A refused pad read `decision: "via"`; the advice looped | `refused_by_drc` with the error; advice: `exclude_pads`, remove the cause, or an intent exception | — |
+| L2 | "Zones were removed … routed as ordinary nets" contradicted `left_to_planes` | Reworded | — |
+| L3 | Pre-check `needs_action` pads unbounded (45 kB) | 20 per entry with `count`; `verbosity: "full"` (new argument) | — |
+| L4 | Stacked same-number pads blamed and excluded together | Units keyed `REF.PAD@x,y`; `rejected_pads[].at`; `exclude_pads` takes either form | blame test |
+| L5 | Dead code; the planner's own "any inner zone" plane geometry; impedance reference planes from any inner zone | `all_pads_reach_planes`, `fanout::plane_nets` are test-only. `plan_with_judge` restricts a plane net's via landing to its plane layers (`BoardGeometry::read_with`); a non-plane net named in `nets` keeps any inner zone. `design_intent::plane_layers` takes the plane nets' inner plane layers before its old fallback | lib suite |
+| L6 | `plane_reach` joined tracks end to end only, segments only | T-junctions (an end on another segment's body) and arcs (sampled) join | lib suite |
+| L7 | Escape lower bound counted pads, assumed a full ring | Counted by net; a depopulated outer ring uses the free-layer bound on the pads' layer too | `review_h4_…` unchanged |
+| L8 | Resolver: no `NetClass`, `B.NetName` or clearance rules; no-`.kicad_pro` divergence; DSN unit assumed | `A.NetClass` width rules; clearance minimums on either item, by net or class; `for_board` always applies the `.kicad_dru`, with KiCad's default class (0.2/0.2, 0.6/0.3; `docs/KICAD_NETCLASS_DEFAULTS.md`) without a project; `widen_classes` leaves a non-µm DSN alone | `review_m3_one_rule_resolver_…` extended |
+| L9 | Single-layer pads took their layer from the footprint side | The pad's own `(layers …)` when it names one copper layer (card-edge `connect` fingers on B.Cu) | lib suite |
+| L10 | Rip-up advice named supply nets (+5V) among the first | Signal nets first; `supply: true` flags power and ground trunks | H3 test |
+| L11 | Explicit non-plane `nets`: `no_site` pads not counted | They count as unconnected | — |
+| L12 | The guard test indexed `routability/tests.rs` | Subdirectory `tests.rs` files are skipped | guard test |
+| L13 | `next_step` cut mid-word | `cut_words` at a list or word boundary | — |
+
+**Re-run on the reviewer's split-plane copy** (`reviews/pass26-live-artefacts/split`, KiCad-refilled keep-out across In1.Cu; `scenario_b` harness, KiCad airwires):
+- Pre-check: `tight` with `planes.unconnected_pads`, `planes.split_or_unfilled` and `planes.unexplained_airwires`. `needs_action`: `fan_out_plane_pads` (5) and `join_plane_pieces` for GND (pieces at (115.2, 125.5) with 22 drops and (145.0, 129.3) with 16; the one KiCad airwire between them).
+- Fan-out: `next_step` leads with the split and its 10 unverified pads.
+- Export: `left_to_planes [+3V3, GND]`, 5 open pads, the fill issue in `next_step`.
+
+**Tests:** `konnect-core --lib` 2049 passed, 0 failed. Workspace 2761 passed, 1 failed: the environmental `conformance_test` pin-label test. The flaky `schematic_placement_tests` failed in two intermediate full runs (other tests of that module, an IO race) and passed on re-run.
+
+**Still not done:** locked copper is not known to the pre-check's rip-up ranking (rip_up_nets keeps it unless `include_locked`); the split-plane case is in the chained test only synthetically (two rectangles), the real KiCad-refilled split was run through the harness, not committed as a fixture; the 25 % judgement has no source (it now only decides non-power-typed layers).
+
+### Re-review fixes (Opus re-review of 32efda8)
+
+The re-review confirmed H-A, the live gate, M-B, M-C and L1–L13, and found one new high (Q4) and a medium on the M-A semantics (Q1). The user decided Q1: reject.
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| Q4 (High) | A 4 × 3.5 mm VBUS pour on power-typed In2 made VBUS `left_to_plane`: its 6 pads `no_site`, VBUS never routed, pre-check demand 0 | A pour that is a plane only by its power-typed layer is a plane net only if it can serve the net's pads (each within 1.5 mm of its fill, the judge's connecting-trace limit on the benchmark stack-up). Otherwise **`kept_partial_plane`**: in `PlaneNets::partial`, never in `nets`, so every consumer treats it as an ordinary routed net (not judged, not fanned by default, demand, in the export's job, its pour kept), and it is reported with the reason. The layer stays typed power (not routed on) | chained `a_local_power_layer_island_keeps_its_net_routed_in_every_tool` (the reviewer's pour, added to the fixture); `a_power_layer_island_is_a_plane_only_when_it_serves_the_pads`; the export round trip (a 1 mm +3V3 corner far from its pads is routed) |
+| Q4 Low | "Largest pour only" left half of a split signal-typed layer neither routable nor a plane | Every pour over 25 % is a plane; the layer is solid for both nets | `a_rail_on_a_power_layer_is_a_plane_…` |
+| Q1 (decided: reject) | Accept-with-warning let undocumented daisy chains through on kept plane nets | `plane_judgement` rejects every new `fail` on every plane net; documented exceptions reach the judge as `excepted_*` and pass. `plane_rule_warnings` removed, no opt-in. The export leaves a kept net's open pads out of its DSN `(pins …)`, so Freerouting never daisy-chains them, reports them, and its `next_step` says joined pads would be rejected. The pre-check counts their airwires as fan-out work | chained `a_plane_net_kept_in_the_job_leaves_its_open_pads_out_and_rejects_routed_joins` (expects `fails`, the pins absent from the DSN net) |
+| Low | The split airwire counted under both `join_plane_pieces` and `unexplained_airwires` | Counted once (`airwires_between_plane_pieces`) | split test |
+| Low | Rip-up did not know locked nets | `(locked yes)` / bare `locked` read on tracks and arcs; `locked: true`, ranked last | H3 test |
+| Nit | Summary `skipped` listed J1.B12 and not refused pads | Pads that pass after the fan-out are left out; `refused_by_drc` pads added | chained test |
+| Gap | The split test was synthetic with MST airwires | `tests/fixtures/stm32_demo_split.*`: the reviewer's KiCad-refilled split copy and kicad-cli's DRC of it; the test uses KiCad's 6 airwires | `a_split_plane_is_an_action_in_fanout_precheck_and_export` |
+
+Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test build warned).
+
+**Tests:** `konnect-core --lib` 2051 passed, 0 failed. Workspace 2763 passed, 1 failed: the environmental `conformance_test` pin-label test.
+
+**Not done:** the 1.5 mm island reach is a geometric proxy (pad edge to fill), not a full via-site search; a pad that is in reach but has no legal site is still `no_site` after the fan-out and listed as an open plane pad.
+
+### Final check fixes (`reviews/pass26-opus-review.md`, "Final check": go, three Lows)
+
+| # | Low | Fix | Test |
+|---|---|---|---|
+| 1 | For an outer-only plane net (`kept_no_inner_plane`, e.g. a 2-layer board's bottom pour), "fan them out (fanout_to_plane)" was a dead end: the fan-out drops vias only to inner planes | Pre-check: their open pads get `join_outer_plane_pads` (tool `route_path`: a short track and a via to the pour's layer, or the `no_plane` intent exception with its source), not `fan_out_kept_plane_net_pads`. The export's `next_step` says the same | `final_check_outer_only_plane_pads_and_track_ended_airwires` |
+| 2 | A KiCad airwire ending on the track of a left-out pad group (not on the pad) was counted as demand | The tracks joined to a kept net's open pads (a walk over their copper) leave the job with them; an airwire ending on their copper is fan-out work | same test |
+| 3 | The island reach was a 1.5 mm constant | It is the judge's limit for the net: the intent's `max_plane_stub_mm` (per net, then board-wide), else the stack-up default (`plane_stub_limit`, the same function `plane_connection` uses). The reason text names the limit used | lib suite (island tests unchanged on the JLC stack-up, 1.5 mm) |
+
+**Tests:** `konnect-core --lib` 2052 passed, 0 failed.

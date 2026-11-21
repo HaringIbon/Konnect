@@ -156,6 +156,7 @@ pub(crate) struct PadDecision {
     pub symmetry: Option<String>,
 }
 
+#[cfg(test)]
 impl FanoutPlan {
     /// Every SMD pad of the plan's nets already reaches its plane.
     pub(crate) fn all_pads_reach_planes(&self) -> bool {
@@ -163,10 +164,12 @@ impl FanoutPlan {
     }
 }
 
-/// Nets with a zone on an inner copper layer: the planes a pad can drop to.
+/// The plane nets a pad can drop to, by the rule every Tier 2 tool shares
+/// (`plane_status`), with an empty design intent: tests and the board
+/// validation harness. The tool reads the intent beside the board.
+#[cfg(test)]
 pub(crate) fn plane_nets(tree: &SexpNode) -> Vec<String> {
-    let geometry = BoardGeometry::read(tree);
-    geometry.planes.keys().cloned().collect()
+    crate::tools::plane_status::PlaneNets::read(tree, &crate::tools::design_intent::DesignIntent::default()).fanout_nets()
 }
 
 fn is_inner(layer: &str) -> bool {
@@ -331,6 +334,16 @@ fn zone_layers(zone: &SexpNode) -> Vec<String> {
 
 impl BoardGeometry {
     fn read(tree: &SexpNode) -> Self {
+        Self::read_with(tree, None)
+    }
+
+    /// With `plane_layers` (plane nets → their inner plane layers, from
+    /// `plane_status`), a plane net's vias land only on its plane layers'
+    /// copper, not on any inner zone of the net (Pass 26 review, Low 5). A
+    /// net that is no plane net (a caller's explicit `nets`) keeps any inner
+    /// zone.
+    fn read_with(tree: &SexpNode, plane_layers: Option<&BTreeMap<String, Vec<String>>>) -> Self {
+        let wanted = |net: &str, layer: &str| plane_layers.and_then(|m| m.get(net)).is_none_or(|ls| ls.iter().any(|l| l == layer));
         let mut edges = Vec::new();
         for node in tree.children().unwrap_or_default() {
             if node.find_str("layer") != Some("Edge.Cuts") {
@@ -395,11 +408,11 @@ impl BoardGeometry {
             }
             let net = zone.find("net").and_then(konnect_sexp::net::net_name).filter(|n| !n.is_empty());
             if let Some(net) = net {
-                if layers.iter().any(|layer| is_inner(layer)) {
+                if layers.iter().any(|layer| is_inner(layer) && wanted(net, layer)) {
                     planes.entry(net.to_string()).or_default().push(polygon);
                 }
                 for fill in zone.find_all("filled_polygon") {
-                    if fill.find_str("layer").is_some_and(is_inner) {
+                    if fill.find_str("layer").is_some_and(|l| is_inner(l) && wanted(net, l)) {
                         let points = polygon_points(fill);
                         if points.len() >= 3 {
                             fills.entry(net.to_string()).or_default().push(points);
@@ -545,16 +558,26 @@ fn collect_pads(tree: &SexpNode) -> Vec<PadInfo> {
         for pad in footprint.find_all("pad") {
             // Paste- or mask-only pads (KiCad's exposed-pad paste windows)
             // carry no copper: neither an obstacle nor a fan-out source.
-            let copper = pad
+            let pad_layers: Vec<&str> = pad
                 .find("layers")
                 .and_then(SexpNode::children)
                 .unwrap_or_default()
                 .iter()
                 .filter_map(SexpNode::as_str)
-                .any(|layer| layer.ends_with(".Cu"));
-            if !copper {
+                .filter(|layer| layer.ends_with(".Cu"))
+                .collect();
+            if pad_layers.is_empty() {
                 continue;
             }
+            // A single-layer pad's copper is on the layer it names (the file
+            // stores it flipped for a back-side part): a card-edge `connect`
+            // finger on B.Cu of a front footprint is a B.Cu pad (Pass 26
+            // review, Low 9). Otherwise the footprint's side.
+            let own_layer: Option<&'static str> = match pad_layers.as_slice() {
+                ["F.Cu"] => Some("F.Cu"),
+                ["B.Cu"] => Some("B.Cu"),
+                _ => None,
+            };
             let Some(bbox) = pad_bbox(pad, fx, fy, rot) else { continue };
             let Some(pad_at) = pad.find("at") else { continue };
             let (Some(px), Some(py)) = (pad_at.get_f64(1), pad_at.get_f64(2)) else { continue };
@@ -574,8 +597,11 @@ fn collect_pads(tree: &SexpNode) -> Vec<PadInfo> {
                 angle: pad_at.get_f64(3).unwrap_or(0.0),
                 size,
                 bbox,
-                smd: kind == "smd",
-                layer: if back { "B.Cu" } else { "F.Cu" },
+                // A `connect` pad (KiCad's edge-connector / contact pad,
+                // e.g. Tag-Connect TC2030) has copper on its own layer and no
+                // drill: a single-layer pad like `smd`, not a through-hole.
+                smd: kind == "smd" || kind == "connect",
+                layer: own_layer.unwrap_or(if back { "B.Cu" } else { "F.Cu" }),
                 footprint_center: (fx, fy),
                 footprint_rotation: rot,
                 uuid: pad.find_str("uuid").or_else(|| pad.find_str("tstamp")).map(str::to_string),
@@ -909,6 +935,9 @@ pub(crate) struct LowInductance {
     pub nets: BTreeMap<String, NetRegime>,
     /// Keyed by ([`pad_identity`], net).
     pub verdicts: BTreeMap<(String, String), JudgeVerdict>,
+    /// Plane nets → their inner plane layers (`plane_status`), set by
+    /// [`plan_with_judge`]: where their vias may land.
+    pub plane_layers: Option<BTreeMap<String, Vec<String>>>,
 }
 
 impl Default for LowInductance {
@@ -921,6 +950,7 @@ impl Default for LowInductance {
             avoid_courtyards: true,
             nets: BTreeMap::new(),
             verdicts: BTreeMap::new(),
+            plane_layers: None,
         }
     }
 }
@@ -1373,7 +1403,7 @@ pub(crate) fn plan_low_inductance(
     li: &LowInductance,
 ) -> FanoutPlan {
     let wanted: BTreeSet<&str> = nets.iter().map(String::as_str).collect();
-    let geometry = BoardGeometry::read(tree);
+    let geometry = BoardGeometry::read_with(tree, li.plane_layers.as_ref());
     let pads = collect_pads(tree);
     let yards_all = courtyards(tree);
     let yards: Vec<&Courtyard> = if li.avoid_courtyards { yards_all.iter().collect() } else { Vec::new() };
@@ -1702,10 +1732,30 @@ pub(crate) fn plan_low_inductance(
                 "end" => "at the pad's end: no legal side site was as good (UG483 p.24 prefers the sides) [docdb xilinx-ug483-7series-pcb]",
                 "corner" => "at the pad's corner, towards the part's other pad: closest legal site to it [docdb learnemc-decoupling-widely-spaced-planes]",
                 "inner" => "towards the part's other pad [docdb learnemc-decoupling-widely-spaced-planes]",
-                _ => "outward from the part, against the pad [docdb xilinx-ug483-7series-pcb]",
+                _ => "outward from the part",
+            };
+            // Review (Low): "against the pad" only when it is (UG483 p.24
+            // "butted directly against the pads"): the drill edge at the hole
+            // gap, plus one search step.
+            let butted = li.hole_gap_mm + options.via_drill_mm / 2.0 - options.via_size_mm / 2.0 + 0.05 + 1e-6;
+            let distance = if site.via_gap <= butted {
+                "butted against the pad, as UG483 p.24 asks [docdb xilinx-ug483-7series-pcb]".to_string()
+            } else {
+                format!(
+                    "not butted against the pad: the nearest legal site is {:.2} mm out (UG483 p.24 asks vias \"butted directly against the pads\" [docdb xilinx-ug483-7series-pcb]; closer sites are blocked)",
+                    site.via_gap
+                )
+            };
+            // The 0.25 mm hole gap: Eurocircuits gives it for tombstoning
+            // (two-terminal parts) and for the soldermask dam that keeps
+            // solder from wicking into the hole (any pad).
+            let hole_why = if pads_of(&pad.reference) == 2 {
+                "per Eurocircuits, against tombstoning [docdb eurocircuits-tombstoning]"
+            } else {
+                "a soldermask dam so solder does not wick into the hole (Eurocircuits states the 0.25 mm on its tombstoning page, where tombstoning itself concerns two-terminal parts) [docdb eurocircuits-tombstoning]"
             };
             decision.reason = format!(
-                "own via {:.2} mm from the pad edge (drill edge {:.2} mm; ≥ {} mm per Eurocircuits [docdb eurocircuits-tombstoning]), {:.2} mm connecting trace (≤ {limit} mm); {why}{}",
+                "own via {:.2} mm from the pad edge (drill edge {:.2} mm; ≥ {} mm: {hole_why}), {:.2} mm connecting trace (≤ {limit} mm); {why}; {distance}{}",
                 site.via_gap,
                 site.hole_gap,
                 li.hole_gap_mm,
@@ -1862,6 +1912,13 @@ pub(crate) fn plan_with_judge(
     }
     let mut li = settings.clone();
     li.absorb(&before);
+    li.plane_layers = Some(
+        crate::tools::plane_status::PlaneNets::read(tree, intent)
+            .nets
+            .into_values()
+            .map(|n| (n.net, n.layers.into_iter().filter(|l| is_inner(l)).collect()))
+            .collect(),
+    );
     (plan_low_inductance(tree, nets, options_for, &li), before)
 }
 
@@ -2704,6 +2761,8 @@ mod low_inductance_tests {
             assert!(d.via_gap_mm.unwrap() < 0.2, "butted against the pad: {d:?}");
             assert!(d.stub_mm.unwrap() < 0.3, "{d:?}");
             assert!(d.reason.contains("eurocircuits-tombstoning") && d.reason.contains("UG483"), "{}", d.reason);
+            // Pass 26 (review Low): the claims match the site and the part.
+            assert!(d.reason.contains("butted against the pad, as UG483") && d.reason.contains("against tombstoning"), "{}", d.reason);
             let v = r.verdict(&d.pad);
             assert_eq!((v.status.as_str(), v.measured["connection"].as_str()), ("pass", Some("via")), "{v:?}");
         }
@@ -2957,6 +3016,32 @@ mod low_inductance_tests {
     }
 
     #[test]
+    fn a_connect_pad_is_single_layer_and_gets_its_own_via() {
+        // Live validation (Pass 25): the Tag-Connect TC2030 footprints on the
+        // module and Ethernet boards have `connect` pads on F.Cu only. They
+        // were read as through-hole ("reaches every layer, the plane
+        // included"), so a ripped GND/+3V3 contact got no via and the judge
+        // never saw it.
+        let tc = "(footprint \"TC2030\" (layer \"F.Cu\") (at 8 8) (property \"Reference\" \"J2\")
+              (pad \"\" np_thru_hole circle (at -2.54 0) (size 0.99 0.99) (drill 0.99) (layers \"*.Cu\" \"*.Mask\"))
+              (pad \"1\" connect circle (at -1.27 0.635) (size 0.79 0.79) (layers \"F.Cu\" \"F.Mask\") (net \"+3V3\"))
+              (pad \"5\" connect circle (at 1.27 -0.635) (size 0.79 0.79) (layers \"F.Cu\" \"F.Mask\") (net \"GND\")))";
+        let text = board(tc);
+        assert!(pad_of(&text, "J2.5").smd && pad_of(&text, "J2.1").smd);
+        let before = plane_verdicts(&konnect_sexp::parse_sexp(&text).unwrap(), &intent(Some(WIDE)));
+        assert!(before.iter().any(|v| v.pad == "J2.5"), "the judge sees the contact: {before:#?}");
+        let r = run(&text, &intent(Some(WIDE)));
+        for pad in ["J2.1", "J2.5"] {
+            assert_eq!(r.decision(pad).action, "via", "{:#?}", r.plan.pads);
+            assert_eq!(r.verdict(pad).status, "pass", "{:?}", r.verdict(pad));
+        }
+        assert_eq!(r.plan.through_hole_pads, 0);
+        // The routability pads read it as a one-layer end too.
+        let copper = copper_pads(&konnect_sexp::parse_sexp(&text).unwrap());
+        assert!(copper.iter().filter(|p| p.reference == "J2" && p.net.is_some()).all(|p| p.smd && p.layer == "F.Cu"));
+    }
+
+    #[test]
     fn a_tie_or_shared_stub_writes_no_via_into_the_self_check_board() {
         let text = board(&beside_ic(false));
         let r = run(&text, &intent(Some(WIDE)));
@@ -3181,7 +3266,7 @@ mod board_validation {
         let model = BoardModel::read(&tree);
         let (report, _) = rt.block_on(crate::tools::pcb_routing::drc_with_project_rules("kicad-cli", board, text, true)).unwrap();
         let airwires = airwires_from_drc(report.unconnected_items.as_deref().unwrap_or(&[]), &model);
-        let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false };
+        let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false };
         let r = analyse(&model, &rules, &airwires, None, &options).unwrap();
         let reasons: Vec<String> = r["reasons"].as_array().into_iter().flatten().map(|x| format!("{}:{}", x["metric"].as_str().unwrap_or(""), x["level"].as_str().unwrap_or(""))).collect();
         format!(

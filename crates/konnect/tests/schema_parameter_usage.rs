@@ -17,11 +17,26 @@ fn tools_dir() -> PathBuf {
 }
 
 fn tool_sources() -> Vec<(PathBuf, String)> {
-    let mut sources = std::fs::read_dir(tools_dir())
+    // Tool modules may be directories (`tools/routability/mod.rs`, Pass 23),
+    // so one level of subdirectories is read too.
+    let entries: Vec<PathBuf> = std::fs::read_dir(tools_dir())
         .expect("read tools source directory")
         .flatten()
         .map(|entry| entry.path())
+        .collect();
+    let mut sources = entries
+        .iter()
+        .flat_map(|path| {
+            if path.is_dir() {
+                std::fs::read_dir(path).into_iter().flatten().flatten().map(|entry| entry.path()).collect::<Vec<_>>()
+            } else {
+                vec![path.clone()]
+            }
+        })
         .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        // A subdirectory's test module (`routability/tests.rs`) is not a
+        // handler; its helper names could shadow real functions.
+        .filter(|path| !(path.file_name().is_some_and(|n| n == "tests.rs") && path.parent() != Some(tools_dir().as_path())))
         .map(|path| {
             let source = std::fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));

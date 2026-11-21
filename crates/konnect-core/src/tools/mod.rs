@@ -38,6 +38,9 @@ pub mod pcb_export;
 pub(crate) mod pcb_footprint_update;
 pub mod pcb_routing;
 pub(crate) mod pcb_sync;
+pub(crate) mod plane_status;
+#[cfg(test)]
+mod tier2_chain_tests;
 pub(crate) mod route_verdict;
 pub(crate) mod routability;
 mod placed_footprint_models;
