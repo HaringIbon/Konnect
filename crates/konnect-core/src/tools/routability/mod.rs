@@ -1799,7 +1799,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             "tool": "fanout_to_plane",
             "count": smd_open.len(),
             "pads": pad_rows(&smd_open),
-            "why": "these nets are left to their planes (export_specctra_dsn drops them from the routing job), so a pad with no way down stays open after routing; a no_site result names what blocks the via",
+            "why": "these nets are left to their planes (export_specctra_dsn drops them from the routing job), so a pad with no way down stays open after routing. For a pad fanout_to_plane already reported no_site, follow its site_advice (a rip-up checked against every site, or a part to move) rather than fanning out again",
         }));
     }
     if !excepted_open.is_empty() {
@@ -1862,6 +1862,23 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             "count": outer_open.len(),
             "pads": pad_rows(&outer_open),
             "why": "these plane nets have no inner plane, only an outer-layer pour, and fanout_to_plane drops vias only to inner planes. Join each pad to the pour with route_path (a short track and a via to the pour's layer), or, if the board has no plane by design, declare the no_plane intent exception with its source (set_design_intent). export_specctra_dsn leaves these pads out of the job; routes that join plane pads by traces are rejected",
+        }));
+    }
+    // Vias of a plane net that its fill does not reach (re-review Low 9).
+    let off_vias: Vec<Value> = model
+        .plane
+        .nets
+        .nets
+        .values()
+        .flat_map(|n| n.off_plane.iter().filter(|d| d.kind == "via").map(move |d| json!({"net": n.net, "at": d.at})))
+        .collect();
+    if !off_vias.is_empty() {
+        needs_action.push(json!({
+            "action": "join_off_plane_vias",
+            "tool": "route_path",
+            "count": off_vias.len(),
+            "vias": off_vias.iter().take(shown).cloned().collect::<Vec<_>>(),
+            "why": "vias of a plane net that its fill does not reach (a void, or off the pour): join each to the plane with a short track to a plane via, move it onto the fill, or delete it (delete_vias) if nothing uses it",
         }));
     }
     if !kept_open.is_empty() {
@@ -1978,7 +1995,11 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             reasons.iter().filter(|r| r.level == "doomed").map(|r| r.detail.clone()).collect::<Vec<_>>().join("; ")
         ),
         "tight" if reasons.iter().all(|r| r.metric == "planes") => actions_first(
-            "Routing itself is near no limit: after these, autoroute (export_specctra_dsn, route_specctra_dsn, apply_specctra_ses accept 'per_net').".to_string(),
+            if e == 0 {
+                "No routing demand is left: after these, check again; there is nothing to autoroute.".to_string()
+            } else {
+                "Routing itself is near no limit: after these, autoroute (export_specctra_dsn, route_specctra_dsn, apply_specctra_ses accept 'per_net'; a whole-board export needs the existing tracks locked: lock_routing, or export a group).".to_string()
+            },
         ),
         "tight" if stalled => actions_first(String::new()),
         "tight" => actions_first(format!(

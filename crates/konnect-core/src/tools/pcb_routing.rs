@@ -1261,7 +1261,9 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             .iter()
             .take(8)
             .map(|p| {
-                let why = if p["state"] == "excepted_unconnected" {
+                let why = if p["decision_reason"].as_str().is_some_and(|r| r.contains("no zone on an inner layer")) {
+                    ": its net has no inner plane, so fanout_to_plane cannot drop it; it is routed as an ordinary net (export_specctra_dsn)".to_string()
+                } else if p["state"] == "excepted_unconnected" {
                     ": an intent exception covers it but it has no copper: route it as the exception says with route_path (the autorouter is not given this net)".to_string()
                 } else if p["connection"] == "off_plane_fill" {
                     ": a through-hole pad the plane's fill does not reach (join it with a track to a plane via)".to_string()
@@ -1304,10 +1306,22 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
     for d in &fanout.pads {
         *decisions.entry(d.action).or_default() += 1;
     }
+    // Legacy mode makes no per-pad decisions: count its fan-outs and skips
+    // (re-review Low 13).
+    if fanout.pads.is_empty() && fanout.mode == "legacy" {
+        decisions.insert("via", fanout.fanouts.iter().filter(|f| f.via).count());
+        decisions.insert("skipped", fanout.skipped.len());
+        decisions.insert("through_hole", fanout.through_hole_pads);
+    }
     let mut out = json!({
         "unconnected_pads": unconnected.len(),
         "needs_action": action_pads.len(),
-        "next_step": next_step,
+        "next_step": if fanout.exclude_pads_unknown.is_empty() {
+            next_step
+        } else {
+            format!("exclude_pads named no pad of the plan: {} (check the name; REF.PAD or REF.PAD@x,y). {next_step}", fanout.exclude_pads_unknown.join(", "))
+        },
+        "exclude_pads_unknown": fanout.exclude_pads_unknown,
         "drc_gate": gate,
         "dry_run": echo.dry_run,
         "board_source": echo.board_source,
@@ -3354,6 +3368,13 @@ fn exclude_from_plan(plan: &mut crate::tools::fanout::FanoutPlan, exclude: &BTre
     if exclude.is_empty() {
         return;
     }
+    // A name that matches no pad of the plan is reported, not ignored: a
+    // typo would fan the pad out (re-review Low 3).
+    plan.exclude_pads_unknown = exclude
+        .iter()
+        .filter(|e| !plan.pads.iter().any(|d| d.pad == **e || unit_key(&d.pad, d.at[0], d.at[1]) == **e))
+        .cloned()
+        .collect();
     let hit = |pad: &str, x: f64, y: f64| exclude.contains(pad) || exclude.contains(&unit_key(pad, x, y));
     plan.fanouts.retain(|f| !hit(&format!("{}.{}", f.reference, f.pad), f.pad_x, f.pad_y));
     for d in plan.pads.iter_mut().filter(|d| hit(&d.pad, d.at[0], d.at[1])) {
@@ -3498,7 +3519,11 @@ fn gated_fanout_commit(
                 anyhow::anyhow!("the change adds DRC errors ({}); one names no fan-out item ({unblamed}), so it cannot be pinned on a pad", describe_new_errors(&added))
             })?;
             let blamed = with_dependents(blamed, shares);
-            if blamed.len() * 2 > units.iter().collect::<BTreeSet<_>>().len().max(1) {
+            // A project rule refusing the whole fan-out shows on many pads; a
+            // small fan-out (fewer than 4 pads, the usual second call) is
+            // always judged pad by pad (re-review Low 2).
+            let pads_in_plan = units.iter().collect::<BTreeSet<_>>().len();
+            if pads_in_plan >= 4 && blamed.len() * 2 > pads_in_plan {
                 anyhow::bail!("the change adds DRC errors on most of the fan-out's pads ({}); a project rule refuses it as a whole", describe_new_errors(&added));
             }
             let drop: Vec<String> = created_ids.iter().zip(units).filter(|(_, pad)| blamed.contains_key(*pad)).map(|(id, _)| id.clone()).collect();
@@ -4480,8 +4505,17 @@ async fn handle_apply_specctra_ses(
         Ok(evidence) => {
             let count = |status: &str| evidence.nets.iter().filter(|o| o.status == status).count();
             let complete = evidence.nets.iter().filter(|o| o.status == "imported" && o.complete == Some(true)).count();
+            let open_nets: Vec<&str> = evidence.nets.iter().filter(|o| o.status != "imported" || o.complete == Some(false)).filter(|o| o.unconnected_after.unwrap_or(0) > 0).map(|o| o.net.as_str()).collect();
             let mut next_step = if evidence.created_count == 0 {
-                "Nothing was imported; see nets[].reason. Re-route those nets (rip_up_nets first if they carry partial copper) or change the placement.".to_string()
+                "Nothing was imported; see nets[].reason. Call check_routability for what to do next (pass its previous rip_up_state as previous_state if it advised a rip-up).".to_string()
+            } else if !open_nets.is_empty() {
+                format!(
+                    "{} net(s) are still open ({}{}): call check_routability for what to do next (with previous_state if it advised this round){}.",
+                    open_nets.len(),
+                    open_nets.iter().take(8).copied().collect::<Vec<_>>().join(", "),
+                    if open_nets.len() > 8 { ", …" } else { "" },
+                    if evidence.refill_zones { "; then refill_zones and save" } else { "; then save" }
+                )
             } else if evidence.refill_zones {
                 "The live board's zones were not refilled; call refill_zones, then save.".to_string()
             } else {
@@ -7406,7 +7440,8 @@ mod fanout_handler_tests {
         };
         let mut plan = FanoutPlan { fanouts: vec![fanout("1", true, false), fanout("2", false, false), fanout("3", true, true)], pads: vec![decision("C1.1"), decision("C1.2")], ..FanoutPlan::default() };
         assert_eq!(fanout_item_units(&plan), vec!["C1.1@0.000,0.000", "C1.1@0.000,0.000", "C1.2@0.000,0.000", "C1.3@0.000,0.000"]);
-        exclude_from_plan(&mut plan, &BTreeSet::from(["C1.1".to_string()]));
+        exclude_from_plan(&mut plan, &BTreeSet::from(["C1.1".to_string(), "NOPE.9".to_string()]));
+        assert_eq!(plan.exclude_pads_unknown, vec!["NOPE.9"], "a typo is reported (Pass 27 Low 3)");
         assert_eq!(plan.fanouts.len(), 2);
         assert_eq!(plan.pads[0].action, "excluded");
         assert!(plan.pads[0].reason.starts_with("excluded by the caller"));

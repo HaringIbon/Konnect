@@ -111,6 +111,9 @@ pub(crate) struct FanoutPlan {
     pub skipped: Vec<SkippedPad>,
     /// Through-hole pads on the nets: they reach every layer already.
     pub through_hole_pads: usize,
+    /// `exclude_pads` entries that named no pad of the plan.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_pads_unknown: Vec<String>,
     /// `legacy` or `low_inductance`.
     pub mode: &'static str,
     /// Low-inductance mode: one decision per pad on the nets, SMD and

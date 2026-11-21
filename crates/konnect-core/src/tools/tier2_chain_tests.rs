@@ -109,7 +109,7 @@ fn ripped_board_fanout_precheck_and_export_agree_on_planes_open_pads_and_demand(
     assert_eq!(pad_set(action["pads"].as_array().unwrap()), open);
     assert_eq!(pre["verdict"], "tight", "{}", pre["recommendation"]);
     let advice = pre["recommendation"].as_str().unwrap();
-    assert!(advice.starts_with(&format!("First connect the {} plane pad(s)", open.len())) && advice.contains("Routing itself is near no limit"), "{advice}");
+    assert!(advice.starts_with(&format!("First connect the {} plane pad(s)", open.len())) && advice.contains("No routing demand is left"), "{advice}");
     let demand: BTreeSet<String> = pre["airwires"]["demand_net_names"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect();
     assert!(demand.is_disjoint(&planes), "plane nets are never demand: {demand:?}");
 

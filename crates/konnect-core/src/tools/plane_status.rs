@@ -176,11 +176,13 @@ pub(crate) fn plane_layers_by_net(
                 .filter(|l| {
                     if covers(l) {
                         any_coverage = true;
+                        let typed_power = layer_kinds.get(l.as_str()).is_some_and(|k| k == "power");
                         reasons.push(match board_area {
                             Some(a) => format!(
-                                "pour on {l} covers {:.0} % of the board (Konnect judgement: at least {:.0} %; set the layer type to power to declare a plane)",
+                                "pour on {l} covers {:.0} % of the board (Konnect judgement: at least {:.0} %{})",
                                 100.0 * area_of(z, l) / a,
-                                PLANE_MIN_COVERAGE * 100.0
+                                PLANE_MIN_COVERAGE * 100.0,
+                                if typed_power || !is_inner(l) { "" } else { "; set the layer type to power to declare it a plane" }
                             ),
                             None => format!("pour on {l} (the board has no outline to measure coverage against)"),
                         });
