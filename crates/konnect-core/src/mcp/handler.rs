@@ -3083,3 +3083,101 @@ mod label_children_dispatch_tests {
         assert!(after(&written, "(at 394.97 69.85 0)").starts_with("(fields_autoplaced)"));
     }
 }
+
+#[cfg(test)]
+mod rip_up_state_dispatch_tests {
+    //! Pass 27 review P1/P2, through the MCP handler (schema validation
+    //! included): the `rip_up_state` one `check_routability` call returns is
+    //! accepted back as `previous_state`, and without it the pre-check reads
+    //! the board's route log of what rip_up_nets and apply_specctra_ses did.
+    use super::*;
+    use crate::tools::ServerConfig;
+
+    const LAYERS: &str = "(layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" power) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user))";
+    const BLOCKERS: &str = "(segment (start 10 2) (end 10 18) (width 0.2) (layer \"F.Cu\") (net \"X\") (uuid \"x1\")) \
+                            (segment (start 11 2) (end 11 18) (width 0.2) (layer \"B.Cu\") (net \"Y\") (uuid \"y1\"))";
+
+    fn part(reference: &str, x: f64, n1: &str, n2: &str) -> String {
+        format!(
+            "(footprint \"R\" (layer \"F.Cu\") (at {x} 10) (property \"Reference\" \"{reference}\") \
+             (pad \"1\" smd rect (at -0.8 0) (size 0.6 0.6) (layers \"F.Cu\") (net \"{n1}\")) \
+             (pad \"2\" smd rect (at 0.8 0) (size 0.6 0.6) (layers \"F.Cu\") (net \"{n2}\")))"
+        )
+    }
+
+    fn board(extra: &str) -> String {
+        format!(
+            "(kicad_pcb (version 20260206) {LAYERS} (gr_rect (start 0 0) (end 20 20) (layer \"Edge.Cuts\")) {}{}{extra})",
+            part("R1", 3.0, "A", "N"),
+            part("R2", 17.0, "N", "B")
+        )
+    }
+
+    async fn handler() -> McpHandler {
+        McpHandler::new(ServerConfig {
+            kicad_cli: String::new(),
+            kicad_binary: String::new(),
+            ipc_address: String::new(),
+            project_dir: None,
+            jlcpcb_db_path: None,
+            auto_load_toolsets: true,
+            eager_toolsets: true,
+        })
+        .await
+        .expect("handler builds")
+    }
+
+    async fn call(handler: &McpHandler, id: u64, args: Value) -> Value {
+        let response = handler
+            .handle_message(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "check_routability", "arguments": args}}))
+            .await
+            .expect("a response");
+        let result = response.result.expect("a tool result");
+        assert_ne!(result["isError"], true, "{result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().expect("text")).expect("JSON")
+    }
+
+    fn actions(out: &Value) -> Vec<String> {
+        out["needs_action"].as_array().unwrap().iter().map(|a| a["action"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn rip_up_state_round_trips_through_the_schema_and_the_route_log_drives_the_next_round() {
+        let handler = handler().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        std::fs::write(&path, board(BLOCKERS)).unwrap();
+        let args = |extra: Value| {
+            let mut a = json!({"board": path.display().to_string(), "airwires": "mst"});
+            if let (Value::Object(m), Value::Object(e)) = (&mut a, extra) {
+                m.extend(e);
+            }
+            a
+        };
+        // Round 1: no memory yet.
+        let first = call(&handler, 1, args(json!({}))).await;
+        assert_eq!(first["rip_up_state"]["source"], "none");
+        assert!(actions(&first).contains(&"rip_up_and_reroute".to_string()));
+        // P1: the returned state is accepted back through the schema.
+        let echoed = call(&handler, 2, args(json!({"previous_state": first["rip_up_state"].clone()}))).await;
+        assert_eq!(echoed["rip_up_state"]["source"], "previous_state");
+        assert_eq!(echoed["rip_up_state"]["round"], 2, "the round advances");
+        // P2: two pre-checks with nothing done in between never say stop.
+        let again = call(&handler, 3, args(json!({}))).await;
+        assert_eq!(again["rip_up_state"]["source"], "route_log");
+        assert!(!actions(&again).contains(&"stop_rip_up".to_string()), "{:?}", actions(&again));
+        // The advice followed, as rip_up_nets and apply_specctra_ses record
+        // it (the same calls their IPC handlers make): X and Y ripped, then
+        // routed again the same way; N still open.
+        std::fs::write(&path, board("")).unwrap();
+        crate::tools::route_log::append(&path, crate::tools::route_log::Event { kind: "rip_up".into(), nets: vec!["X".into(), "Y".into()], ..Default::default() }).unwrap();
+        std::fs::write(&path, board(BLOCKERS)).unwrap();
+        crate::tools::route_log::append(&path, crate::tools::route_log::Event { kind: "import".into(), nets: vec!["X".into(), "Y".into()], open_nets: vec!["N".into()], ..Default::default() }).unwrap();
+        let after = call(&handler, 4, args(json!({}))).await;
+        assert_eq!(after["rip_up_state"]["source"], "route_log");
+        assert_eq!(after["rip_up_state"]["ripped"], json!(["X", "Y"]), "what was ripped, not what was proposed");
+        let names = actions(&after);
+        assert!(names.contains(&"stop_rip_up".to_string()) && !names.contains(&"rip_up_and_reroute".to_string()), "{names:?}");
+        assert!(after["recommendation"].as_str().unwrap().starts_with("Stop ripping up"), "{}", after["recommendation"]);
+    }
+}

@@ -132,7 +132,23 @@ pub fn tools() -> Vec<ToolDef> {
                 "layout_efficiency": { "type": "number", "description": "Holden's E, 0 < E <= 1 (default 0.13, calibrated on the benchmark boards: FORK_CHANGES Pass 23)" },
                 "airwires": { "type": "string", "enum": ["auto", "kicad", "mst"], "default": "auto", "description": "'kicad': KiCad's DRC ratsnest only; 'mst': per-net spanning tree only; 'auto': KiCad, else the tree" },
                 "verbosity": { "type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary: at most 20 pads or airwires per needs_action entry (count gives the total), escape reports only for parts with a reason, no thresholds table; full: all of them" },
-                "previous_state": { "type": "object", "description": "The rip_up_state object the previous check_routability call returned. Pass it back after following its advice: the pre-check then says stop when the open set did not shrink, and never asks again to rip up nets it just had routed" }
+                "previous_state": {
+                    "type": "object",
+                    "description": "Optional override of the rip-up memory: the rip_up_state object a previous call returned. Normally omitted: the pre-check reads what rip_up_nets and apply_specctra_ses actually did from the board's route log (<board>.konnect-route-log.json) and reports it in rip_up_state.source",
+                    "properties": {
+                        "source": { "type": "string" },
+                        "round": { "type": "integer", "minimum": 0 },
+                        "open_nets": { "type": "array", "items": { "type": "string" } },
+                        "blocked_nets": { "type": "array", "items": { "type": "string" } },
+                        "ripped": { "type": "array", "items": { "type": "string" } },
+                        "then_route_group": { "type": "array", "items": { "type": "string" } },
+                        "proposed": { "type": "array", "items": { "type": "string" } },
+                        "rerouted": { "type": "boolean" },
+                        "rerouted_before_this_round": { "type": "boolean" },
+                        "board_unchanged_since_last_precheck": { "type": "boolean" },
+                        "log_note": { "type": "string" }
+                    }
+                }
             },
             "required": ["board"]
         }),
@@ -203,9 +219,13 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
         "full" => true,
         _ => return Ok(refuse("'verbosity' must be 'summary' or 'full'")),
     };
-    let previous = match &args["previous_state"] {
+    let override_state = match &args["previous_state"] {
         Value::Null => None,
-        Value::Object(_) => Some(args["previous_state"].clone()),
+        Value::Object(_) => {
+            let mut state = args["previous_state"].clone();
+            state["source"] = json!("previous_state");
+            Some(state)
+        }
         _ => return Ok(refuse("'previous_state' must be the rip_up_state object a previous check_routability call returned")),
     };
     let source_mode = args["airwires"].as_str().unwrap_or("auto");
@@ -231,6 +251,10 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
         Err(konnect_ipc::IpcFailure::Uncertain(message)) => return Ok(crate::tools::ipc_uncertain_result(&message)),
     };
     let tree = konnect_sexp::parse_sexp(&content)?;
+    // The rip-up memory (Pass 27 review P2): from the board's route log of
+    // what rip_up_nets and apply_specctra_ses did, unless overridden.
+    let board_sha = crate::tools::route_log::sha256_hex(&content);
+    let previous = override_state.or_else(|| crate::tools::route_log::state_since_last_precheck(&crate::tools::route_log::read(&board_path), &board_sha));
     let project = std::fs::read_to_string(board_path.with_extension("kicad_pro"))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok());
@@ -290,6 +314,22 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
         Err(message) => return Ok(refuse(message)),
     };
     report["board_source"] = json!(board_source);
+    // Record this pre-check: the next one compares against it.
+    let state = &report["rip_up_state"];
+    let strings = |v: &Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+    let event = crate::tools::route_log::Event {
+        kind: "precheck".into(),
+        board_sha256: Some(board_sha.clone()),
+        open_nets: strings(&state["open_nets"]),
+        blocked_nets: strings(&state["blocked_nets"]),
+        proposed: strings(&state["proposed"]),
+        earlier: strings(&state["ripped"]),
+        round: state["round"].as_u64().unwrap_or(1),
+        ..Default::default()
+    };
+    if let Err(error) = crate::tools::route_log::append(&board_path, event) {
+        report["rip_up_state"]["log_note"] = json!(format!("the route log could not be written ({error:#}); pass previous_state next time"));
+    }
     if let Some(note) = intent_note {
         report["intent_note"] = json!(note);
     }
@@ -1347,7 +1387,17 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let prev_blocked = prev_list("blocked_nets");
     let prev_round = prev.and_then(|p| p["round"].as_u64()).unwrap_or(0);
     let open_now: BTreeSet<String> = demand.iter().map(|w| w.net.clone()).collect();
-    let stalled = prev.is_some() && !prev_open.is_empty() && open_now.len() >= prev_open.len() && !blocked_nets.is_empty();
+    // A real reroute happened since the last round (an import; a caller's
+    // previous_state without the field is taken as one, since it is passed
+    // after following the advice). Two pre-checks with nothing done in
+    // between never stall (review P2).
+    let rerouted = prev.is_some_and(|p| p["rerouted"].as_bool().unwrap_or(true));
+    // Progress is by sets, not counts: some net closed and none opened.
+    let shrunk = open_now.is_subset(&prev_open) && open_now.len() < prev_open.len();
+    let stalled = rerouted && !prev_open.is_empty() && !shrunk && !blocked_nets.is_empty();
+    let state_source = prev.and_then(|p| p["source"].as_str().map(str::to_string)).unwrap_or_else(|| "none".to_string());
+    let prev_ripped = prev_list("ripped");
+    let prev_blocked = if rerouted { prev_blocked } else { BTreeSet::new() };
     let mut rip_up_candidates: Vec<(String, BTreeSet<String>)> = Vec::new();
     let mut protected_blockers: Vec<Value> = Vec::new();
     let mut recent_blockers: Vec<String> = Vec::new();
@@ -2031,15 +2081,19 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // The response head is fixed (re-review N7, serde_json preserve_order):
     // verdict, recommendation, needs_action, reasons, then the state to pass
     // back, then the evidence.
-    let mut ripped = recently_routed.clone();
-    ripped.extend(rip_up_candidates.iter().map(|(n, _)| n.clone()));
     let next_group: BTreeSet<String> = if rip_up_candidates.is_empty() { BTreeSet::new() } else { group_nets.clone() };
+    let proposed: Vec<String> = rip_up_candidates.iter().map(|(n, _)| n.clone()).collect();
     let rip_up_state = json!({
-        "round": prev_round + 1,
+        "source": state_source,
+        "round": if rerouted || prev.is_none() { prev_round + 1 } else { prev_round.max(1) },
         "open_nets": open_now,
         "blocked_nets": blocked_nets,
-        "ripped": ripped,
+        "ripped": prev_ripped,
+        "proposed": proposed,
         "then_route_group": next_group,
+        // A caller echoing this back says it followed the advice.
+        "rerouted": true,
+        "rerouted_before_this_round": rerouted,
     });
     let escape_flagged: BTreeSet<String> = reasons.iter().filter(|r| r.metric == "escape").filter_map(|r| r.detail.split([':', ' ']).next().map(str::to_string)).collect();
     let escape_json: Vec<Value> = if options.verbose { escape_json } else { escape_json.into_iter().filter(|e| e["reference"].as_str().is_some_and(|r| escape_flagged.contains(r))).collect() };

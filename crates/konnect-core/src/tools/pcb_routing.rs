@@ -2193,7 +2193,17 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
     })
     .await?;
     match result {
-        Ok((nets, selected, kept_locked, walks, deleted)) => Ok(CallToolResult::json(&json!({
+        Ok((nets, selected, kept_locked, walks, deleted)) => {
+            // The route log records what was actually ripped (Pass 27 review
+            // P2): check_routability reads it.
+            let mut log_note = None;
+            if deleted {
+                let ripped: BTreeSet<String> = selected.iter().map(|item| item.net.clone()).collect();
+                if let Err(error) = crate::tools::route_log::append(&board, crate::tools::route_log::Event { kind: "rip_up".into(), nets: ripped.into_iter().collect(), ..Default::default() }) {
+                    log_note = Some(format!("the route log could not be written ({error:#})"));
+                }
+            }
+            Ok(CallToolResult::json(&json!({
             "next_step": if deleted {
                 "Export the nets as a group (export_specctra_dsn with nets) and route them again; refill zones if the board has any; then call check_routability with previous_state if it advised this rip-up."
             } else if dry_run {
@@ -2215,7 +2225,9 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
             },
             "items": if verbose { json!(selected) } else { json!(format!("{} item(s); verbosity 'full' lists each with its KIID", selected.len())) },
             "undo": if deleted { "one KiCad undo step ('Rip up nets')" } else { "nothing changed" },
-        }))),
+            "route_log_note": log_note,
+        })))
+        }
         Err(failure) => Ok(CallToolResult::error_kind(
             ToolErrorKind::HandlerError { reason: failure.message().to_string() },
             format!("rip_up_nets refused: {}", failure.message()),
@@ -4525,8 +4537,20 @@ async fn handle_apply_specctra_ses(
                 next_step.push(' ');
                 next_step.push_str(warning);
             }
+            // The route log records what was actually routed and what is
+            // still open (Pass 27 review P2): check_routability reads it.
+            let imported: Vec<String> = evidence.nets.iter().filter(|o| o.status == "imported").map(|o| o.net.clone()).collect();
+            let still_open: Vec<String> = evidence.nets.iter().filter(|o| o.unconnected_after.unwrap_or(0) > 0).map(|o| o.net.clone()).collect();
+            let log_note = crate::tools::route_log::append(
+                &board,
+                crate::tools::route_log::Event { kind: "import".into(), nets: imported, open_nets: still_open, ..Default::default() },
+            )
+            .err()
+            .map(|error| format!("the route log could not be written ({error:#})"));
             Ok(CallToolResult::json(&json!({
             "success": true,
+            "next_step": next_step,
+            "route_log_note": log_note,
             "method": "strict_atomic_kicad_ipc_import",
             "accept": if accept == Accept::PerNet { "per_net" } else { "all" },
             "board": board,
@@ -4570,8 +4594,7 @@ async fn handle_apply_specctra_ses(
                 "unconnected_items": evidence.unconnected_items,
                 "schematic_parity_violations": evidence.schematic_parity_violations,
                 "zones_refilled": evidence.refill_zones
-            },
-            "next_step": next_step
+            }
         })))
         }
         Err(failure) => {
