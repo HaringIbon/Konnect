@@ -645,9 +645,13 @@ pub(crate) struct PlanePad {
     pub net: String,
     /// `connected` (passes), `fails_rule` (joined to the plane, but against
     /// the own-via rule: a daisy chain, a long stub, a forbidden shared via),
-    /// `unconnected` (no way down to the plane at all), `unverified` or
-    /// `excepted` (an intent exception).
+    /// `unconnected` (no way down to the plane at all), `unverified`,
+    /// `excepted` (an intent exception) or `excepted_unconnected` (excepted,
+    /// with no copper yet: route it as the exception says).
     pub state: &'static str,
+    /// The intent exception that covers the pad: its kind, rule and source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exception: Option<Value>,
     /// The judge's connection kind and status.
     pub connection: String,
     pub judge: String,
@@ -656,8 +660,17 @@ pub(crate) struct PlanePad {
 
 /// A plane pad's state from the judge's status and connection kind.
 pub(crate) fn pad_state(status: &str, connection: &str) -> &'static str {
+    // An exception decides which rule applies, not whether the pad has
+    // copper: an excepted pad with no way to anything is still open (Pass 27,
+    // re-review N2), and its exception says how to route it.
     if status.starts_with("excepted") || connection == "excepted" {
-        "excepted"
+        // `none`: no track, via or pour touches the pad. A pad with copper
+        // but no way down (`no_via`) is what the exception allows.
+        if connection == "none" {
+            "excepted_unconnected"
+        } else {
+            "excepted"
+        }
     } else if matches!(connection, "none" | "no_via" | "pour_island") {
         "unconnected"
     } else if status == "pass" {
@@ -674,8 +687,14 @@ impl PlanePad {
         let connection = v.measured["connection"].as_str().unwrap_or("").to_string();
         let state = pad_state(&v.status, &connection);
         let uuid = v.measured["pad_uuid"].as_str().map(str::to_string);
-        Self { pad: v.pad.clone(), pad_uuid: uuid, at: v.measured["at"].clone(), net: v.net.clone(), state, connection, judge: v.status.clone(), detail: v.detail.clone() }
+        let exception = v.measured.get("exception").cloned();
+        Self { pad: v.pad.clone(), pad_uuid: uuid, at: v.measured["at"].clone(), net: v.net.clone(), state, connection, judge: v.status.clone(), detail: v.detail.clone(), exception }
     }
+}
+
+/// An open pad: no way down, or excepted with no copper yet.
+pub(crate) fn is_open(state: &str) -> bool {
+    state == "unconnected" || state == "excepted_unconnected"
 }
 
 /// The plane nets and every judged pad on them.
@@ -707,6 +726,7 @@ impl PlaneStatus {
                     state: "unconnected",
                     connection: "off_plane_fill".into(),
                     judge: "n/a (through-hole)".into(),
+                    exception: None,
                     detail: format!(
                         "through-hole pad that the {} fill on {} does not reach, directly or through the net's tracks: join it to the plane (a track to a plane via, or a pour that reaches it)",
                         net.net,
@@ -721,7 +741,7 @@ impl PlaneStatus {
     /// Pads of nets the export leaves to their planes that have no way down:
     /// nothing routes them, so they stay open until they are fanned out.
     pub(crate) fn unconnected_left_to_planes(&self) -> Vec<&PlanePad> {
-        self.pads.iter().filter(|p| p.state == "unconnected" && self.nets.not_demand(&p.net)).collect()
+        self.pads.iter().filter(|p| is_open(p.state) && self.nets.not_demand(&p.net)).collect()
     }
 
     /// Plane nets the export keeps in the routing job (mixed-layer pour, no

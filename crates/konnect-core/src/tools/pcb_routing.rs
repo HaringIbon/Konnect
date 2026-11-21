@@ -1221,7 +1221,7 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             }));
         }
     }
-    let unconnected: Vec<&serde_json::Value> = action_pads.iter().filter(|p| p["state"] == "unconnected").collect();
+    let unconnected: Vec<&serde_json::Value> = action_pads.iter().filter(|p| p["state"] == "unconnected" || p["state"] == "excepted_unconnected").collect();
     let left_nets: Vec<String> = after_status.as_ref().map(|st| st.nets.left_to_planes()).unwrap_or_default();
     let open_left: BTreeSet<String> = unconnected.iter().filter_map(|p| p["net"].as_str()).filter(|n| left_nets.iter().any(|l| l == n)).map(str::to_string).collect();
     let refused: Vec<String> = rejected.iter().map(|r| format!("{} ({})", r.pad, r.errors.first().map_or("", |e| e.rule.as_str()))).collect();
@@ -1260,7 +1260,9 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             .iter()
             .take(8)
             .map(|p| {
-                let why = if p["connection"] == "off_plane_fill" {
+                let why = if p["state"] == "excepted_unconnected" {
+                    ": an intent exception covers it but it has no copper: route it as the exception says with route_path (the autorouter is not given this net)".to_string()
+                } else if p["connection"] == "off_plane_fill" {
                     ": a through-hole pad the plane's fill does not reach (join it with a track to a plane via)".to_string()
                 } else {
                     match p["decision"].as_str() {

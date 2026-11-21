@@ -1783,8 +1783,10 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let worst_nets = worst_nets(&demand, &crossing_list, worst_cuts.first().copied(), &congestion);
     // What the AI must act on, first: decision-ready, each with the tool.
     let mut needs_action: Vec<Value> = Vec::new();
+    let (excepted_open, fan_open): (Vec<&&crate::tools::plane_status::PlanePad>, Vec<&&crate::tools::plane_status::PlanePad>) =
+        open_plane_pads.iter().partition(|p| p.state == "excepted_unconnected");
     let (tht_open, smd_open): (Vec<&&crate::tools::plane_status::PlanePad>, Vec<&&crate::tools::plane_status::PlanePad>) =
-        open_plane_pads.iter().partition(|p| p.connection == "off_plane_fill");
+        fan_open.into_iter().partition(|p| p.connection == "off_plane_fill");
     let shown = if options.verbose { usize::MAX } else { ACTION_PADS_SHOWN };
     let pad_rows = |pads: &[&crate::tools::plane_status::PlanePad]| -> Value {
         json!(pads.iter().take(shown).map(|p| json!({"pad": p.pad, "net": p.net, "at": p.at})).collect::<Vec<_>>())
@@ -1798,6 +1800,15 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             "count": smd_open.len(),
             "pads": pad_rows(&smd_open),
             "why": "these nets are left to their planes (export_specctra_dsn drops them from the routing job), so a pad with no way down stays open after routing; a no_site result names what blocks the via",
+        }));
+    }
+    if !excepted_open.is_empty() {
+        needs_action.push(json!({
+            "action": "connect_excepted_pads",
+            "tool": "route_path",
+            "count": excepted_open.len(),
+            "pads": excepted_open.iter().take(shown).map(|p| json!({"pad": p.pad, "net": p.net, "at": p.at, "exception": p.exception})).collect::<Vec<_>>(),
+            "why": "an intent exception covers these pads, so no via is planned, but they have no copper yet; the export leaves their net to its plane, so the autorouter is not given them: route each as its exception says (route_path), then check again",
         }));
     }
     if !rule_failing_plane_pads.is_empty() {
@@ -1922,9 +1933,14 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         let mut first = Vec::new();
         if !open_plane_pads.is_empty() {
             first.push(format!(
-                "First connect the {} plane pad(s) with no way down (needs_action: fan_out_plane_pads{}); no autoroute connects them.",
+                "First connect the {} plane pad(s) with no way down (needs_action: {}); no autoroute connects them.",
                 open_plane_pads.len(),
-                if tht_open.is_empty() { "" } else { ", join_through_hole_pads_to_plane" }
+                [(!smd_open.is_empty(), "fan_out_plane_pads"), (!tht_open.is_empty(), "join_through_hole_pads_to_plane"), (!excepted_open.is_empty(), "connect_excepted_pads")]
+                    .iter()
+                    .filter(|(on, _)| *on)
+                    .map(|(_, a)| *a)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
         for net in &fill_issues {

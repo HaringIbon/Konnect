@@ -437,3 +437,66 @@ fn a_local_power_layer_island_keeps_its_net_routed_in_every_tool() {
     assert_eq!(export.kept_for_partial_planes, vec!["VBUS"]);
     assert_eq!(export.group.as_ref().unwrap().nets, vec!["VBUS"], "VBUS is routed");
 }
+
+/// Pass 27 (re-review N2), following the tools' own advice: the fan-out
+/// leaves C7.1 and U1.9 `no_site` and says an exception is an option; the
+/// AI declares one (`datasheet`, as the reviewer did). The pads must stay
+/// open in every tool, with `route_path` advice (their net is left to its
+/// plane, so the router is not given them). Following that advice (a trace
+/// C7.1 → U1.9) shrinks the open set.
+#[test]
+fn an_excepted_pad_with_no_copper_stays_open_until_routed_as_its_exception_says() {
+    let (dir, path, _, fanned) = fanned_fixture();
+    let mut intent_json: Value = serde_json::from_str(INTENT).unwrap();
+    intent_json["plane_exceptions"] = serde_json::json!([
+        {"kind": "datasheet", "pad": "C7.1", "rule": "VDDA 10 nF joins U1.9 by a short trace on the top layer", "source": "test"},
+        {"kind": "datasheet", "pad": "U1.9", "rule": "VDDA pin fed through the filter trace", "source": "test"}
+    ]);
+    std::fs::write(dir.path().join("stm32_demo_ripped.intent.json"), serde_json::to_string(&intent_json).unwrap()).unwrap();
+    let (intent, _) = crate::tools::design_intent::intent_for_board(&path).unwrap();
+    assert!(!intent.plane_exceptions.is_empty());
+    let tree = konnect_sexp::parse_sexp(&fanned).unwrap();
+    let excepted = set(["C7.1", "U1.9"]);
+    // plane_status: open, as excepted_unconnected.
+    let status = PlaneStatus::read(&tree, &intent);
+    let open: BTreeSet<String> = status.unconnected_left_to_planes().iter().map(|p| p.pad.clone()).collect();
+    assert!(excepted.is_subset(&open), "{open:?}");
+    assert!(status.pads.iter().filter(|p| excepted.contains(&p.pad)).all(|p| p.state == "excepted_unconnected" && p.exception.is_some()));
+    // Fan-out: counted open, named with route_path advice.
+    let settings = LowInductance::default();
+    let classes = crate::tools::pcb_routing::netclass_fanout_options_for_tests(&path);
+    let nets = PlaneNets::read(&tree, &intent).fanout_nets();
+    let (plan, before) = plan_with_judge(&tree, &nets, &classes, false, &settings, &intent);
+    let after = board_with_plan(&fanned, &plan);
+    let echo = crate::tools::pcb_routing::FanoutRequestEcho {
+        dry_run: true, drc_gate: true, lock: true, legacy: false, board_source: "saved_file", settings: &settings, intent: &intent, intent_file: None, verbose: false,
+    };
+    let response = crate::tools::pcb_routing::fanout_response((plan, before, 0, None, Some(after)), &echo);
+    let rows: BTreeSet<String> = response["pads"].as_array().unwrap().iter().filter(|p| p["state"] == "excepted_unconnected").map(|p| p["pad"].as_str().unwrap().to_string()).collect();
+    assert_eq!(rows, excepted);
+    assert!(response["unconnected_pads"].as_u64().unwrap() >= 2);
+    assert!(response["next_step"].as_str().unwrap().contains("route_path"), "{}", response["next_step"]);
+    // Pre-check: one action, route_path.
+    let pre = precheck(&path, &tree, &intent);
+    let action = pre["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "connect_excepted_pads").expect("connect_excepted_pads");
+    assert_eq!(action["tool"], "route_path");
+    let named: BTreeSet<String> = action["pads"].as_array().unwrap().iter().map(|p| p["pad"].as_str().unwrap().to_string()).collect();
+    assert_eq!(named, excepted);
+    // Export: listed, and named in next_step's source.
+    let group = crate::specctra::native::RoutingGroup { nets: BTreeSet::new(), classes: set(["Default"]) };
+    let export = crate::specctra::native::lower_grouped(&path, &fanned, DSN, Some(&group)).unwrap();
+    let listed: BTreeSet<String> = export.plane_pads_unconnected.iter().filter(|p| p.state == "excepted_unconnected").map(|p| p.pad.clone()).collect();
+    assert_eq!(listed, excepted);
+    // Follow the advice: route C7.1 to U1.9 as the exception says.
+    let pads = crate::tools::fanout::copper_pads(&tree);
+    let at = |name: &str| pads.iter().find(|p| format!("{}.{}", p.reference, p.number) == name).map(|p| (p.center, p.layer)).unwrap();
+    let ((a, layer), (b, _)) = (at("C7.1"), at("U1.9"));
+    let track = format!("\t(segment\n\t\t(start {} {})\n\t\t(end {} {})\n\t\t(width 0.2)\n\t\t(layer \"{layer}\")\n\t\t(net \"+3V3\")\n\t\t(uuid \"00000000-0000-0000-0000-00000000e7c0\")\n\t)\n", a.0, a.1, b.0, b.1);
+    let end = fanned.rfind("\n)").unwrap() + 1;
+    let routed = konnect_sexp::parse_sexp(&format!("{}{track}{}", &fanned[..end], &fanned[end..])).unwrap();
+    let again = PlaneStatus::read(&routed, &intent);
+    let still: BTreeSet<String> = again.unconnected_left_to_planes().iter().map(|p| p.pad.clone()).collect();
+    assert!(still.len() < open.len() && still.is_disjoint(&excepted), "open {open:?} → {still:?}");
+    let pre2 = precheck(&path, &routed, &intent);
+    assert!(pre2["needs_action"].as_array().unwrap().iter().all(|a| a["action"] != "connect_excepted_pads"));
+}

@@ -1585,7 +1585,7 @@ mod round_trip_tests {
         let network = root.find("network").unwrap();
         assert!(network.find_all("net").iter().all(|net| !export.left_to_planes.iter().any(|n| net.get(1).and_then(SexpNode::as_str) == Some(n.as_str()))));
         assert!(!export.plane_pads_unconnected.is_empty(), "the fixture's +3V3 pads are not fanned out");
-        assert!(export.plane_pads_unconnected.iter().all(|p| export.left_to_planes.contains(&p.net) && p.state == "unconnected"));
+        assert!(export.plane_pads_unconnected.iter().all(|p| export.left_to_planes.contains(&p.net) && crate::tools::plane_status::is_open(p.state)));
     }
 
     /// Review B4: a net leaves the job only when its solid-plane pour lies
