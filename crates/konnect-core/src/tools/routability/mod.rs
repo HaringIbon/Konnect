@@ -2017,7 +2017,15 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
 
     let group_json = group.map(|g| {
         let plane_in_group: Vec<Value> = g.nets.iter().filter_map(|n| planes.get(n).map(|r| json!({ "net": n, "reason": r }))).collect();
-        json!({ "nets": g.nets, "requested_nets": g.requested_nets, "classes": g.classes, "not_demand": plane_in_group, "note": group_note })
+        // `job_nets`: what export_specctra_dsn puts in the job for this group
+        // (not left to a plane, at least two pads), the same meaning as the
+        // export's group.nets (re-review Low 6); `nets` is every member.
+        let job_nets: Vec<&String> = g
+            .nets
+            .iter()
+            .filter(|n| !planes.contains_key(*n) && model.pads.iter().filter(|p| p.net.as_deref() == Some(n.as_str())).count() >= 2)
+            .collect();
+        json!({ "job_nets": job_nets, "nets": g.nets, "requested_nets": g.requested_nets, "classes": g.classes, "not_demand": plane_in_group, "note": group_note })
     });
     let demand_nets: BTreeSet<&String> = demand.iter().map(|w| &w.net).collect();
     // The response head is fixed (re-review N7, serde_json preserve_order):

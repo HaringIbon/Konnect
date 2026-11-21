@@ -1805,3 +1805,48 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
 | 3 | The island reach was a 1.5 mm constant | It is the judge's limit for the net: the intent's `max_plane_stub_mm` (per net, then board-wide), else the stack-up default (`plane_stub_limit`, the same function `plane_connection` uses). The reason text names the limit used | lib suite (island tests unchanged on the JLC stack-up, 1.5 mm) |
 
 **Tests:** `konnect-core --lib` 2052 passed, 0 failed.
+
+## Pass 27: Tier 2 milestone re-review fixes
+
+**Problem (`reviews/tier2-fable-rereview.md`):** the Tier 2 tools agreed at every step on solid-plane boards, but the chain did not close where the AI follows the tools' own advice:
+- the rip-up advice looped, re-naming nets it had just had routed (N1);
+- a declared intent exception hid an open pad (N2);
+- a mixed-layer plane net was demand 0 in the pre-check, yet a whole net for the router (N3);
+- sub-micron pad snaps counted as routed nets (N4);
+- rule-failing pads were no action (N5);
+- the response head was alphabetical (N7);
+- the fan-out's "free a site" advice freed 2 of 5 pads (N6).
+
+**Rule adopted from the reviewer:** every tool gets a chained test that follows its own advice and asserts that the open set shrinks, or that the tool says stop.
+
+| # | Finding | Fix | Test (follows the advice) |
+|---|---|---|---|
+| N1 | `rip_up_and_reroute` did not converge (live: 23 rip-ups and 3 routes left one more net open); locked nets and the USB pair were named in the prose; two plans in one sentence | `check_routability` returns `rip_up_state` and takes it back as `previous_state`. An airwire gets one rip-up round, then `route_by_hand`. Nets routed in the last round are not proposed again (`recently_routed_blockers`). When the open set did not shrink, the pre-check says **stop** (`stop_rip_up`: `route_path` for the blocked airwires, the parts to move, pin swap later). Locked nets, pair halves (`name_pairs`) and USB nets are never proposed, only listed (`protected_blockers`). One plan: the grouped pass of the worst plus blocked nets leads; rip-up is its stated fallback | `n1_rip_up_advice_followed_converges_or_says_stop` (rip what it names, reroute the same way, call again: stop and no re-naming; reroute that frees the airwire: no stop) |
+| N2 | An excepted pad with no copper dropped out of every open list | `plane_status` state `excepted_unconnected` (an intent exception with connection `none`). It stays open in the fan-out (`unconnected_pads`, `next_step`: route it with `route_path`, the router is not given the net), the pre-check (`connect_excepted_pads`, tool `route_path`, with the exception) and the export (`plane_pads_unconnected`, `next_step`) | `an_excepted_pad_with_no_copper_stays_open_until_routed_as_its_exception_says` (a datasheet exception on C7.1 and U1.9; the trace it asks for shrinks the open set) |
+| N3 | A mixed-layer GND: demand 0, yet 58 connections for the router, 160 mm of GND thrown away by the import | A kept plane net (mixed or outer pour) whose pour already joins every other pad leaves the job (`kept_nets_already_joined`, warning); its open pads stay listed and out of the DSN pins. Airwires on a kept net's open pads are fan-out work | kept-plane chained test (GND on a mixed In1.Cu: out of the job, its open pad listed, a routed join rejected) |
+| N4 | 24 nets "imported, complete" from 0.5 µm pad snaps | `parse_import_plan` drops wires shorter than 10 µm or with no width (`degenerate_wires_dropped`); such a net reads `no_routes`, already connected | `degenerate_session_wires_are_dropped` |
+| N5 | `fails_rule` pads (23 on the saved eth_board) only in a list; demo read "Fine" | `fix_plane_rule_pads` (tool `fanout_to_plane`) and a `tight` reason (`planes.rule_failing_pads`). Plane reasons also apply to a group pre-check, so a group is not `fine` with plane work pending | lib suite |
+| N6 | "Free a site" named 7 blocking nets; ripping all freed 2 pads | Each `no_site` pad carries `site_advice`, found by re-checking every candidate site with its blockers: `rip_up_one_net` (one other net's tracks alone block a site), `move_part` (only bodies block), or `no_single_change`. `next_step` quotes it | `fanout_site_advice_followed_frees_the_pad` (rip the named net, fan out again: the pad gets its via) |
+| N7 | Keys alphabetical; thresholds table 6 kB; `rip_up_nets` one row per item | `serde_json` `preserve_order` (workspace; no test changed). The pre-check leads with `verdict`, `recommendation`, `needs_action`, `reasons`, `rip_up_state`. The thresholds table, and the escape reports of parts with no reason, only with `verbosity: "full"`. `rip_up_nets` lists items only with `verbosity: "full"` (new) and leads with `next_step`; the export's `next_step` follows `success` | lib suite |
+| L1 | `drop_pins` dropped the wrong stacked twin | The DSN pin of the n-th repeat of a number is `REF-PAD@n` (KiCad's order) | `drop_pins_takes_the_right_stacked_twin` |
+| L2 | "More than half" refused 1–3-pad fan-outs whole | Applies only from 4 pads | — |
+| L3 | Unknown `exclude_pads` ignored | `exclude_pads_unknown` and a `next_step` note | exclude test |
+| L4 | "Set the layer type to power" on a power layer | Only on a non-power inner layer | — |
+| L5 | Non-plane `nets` read as plane pads to fan out | They are routed as ordinary nets, and the response says so | — |
+| L6 | `group.nets` meant two things | The pre-check's group gains `job_nets` (the export's meaning) | — |
+| L7 | "Autoroute" with nothing to route | "No routing demand is left"; with demand, names `lock_routing` or a group for a whole-board export | chained test |
+| L8 | Plane-only group error named a field it lacks | Names `fanout_to_plane` and `check_routability` | export tests |
+| L9 | Off-plane vias in prose only | `join_off_plane_vias` | — |
+| L10 | The pre-check sent `no_site` pads back to the fan-out | It points to their `site_advice` | — |
+| L11 | Import `next_step` led with zone refill after a failed route | Leads with the nets still open and `check_routability` | — |
+| L12 | Reach-rule edges | Not changed: a pour over 25 % far from some pads is a real plane, so its far pads are `no_site` with `site_advice`. With no board outline every zone layer still counts as covering (unchanged; reported in `why`) | — |
+| L13 | Legacy mode: empty `decisions` | Counts of fan-outs, skips and through-hole pads | — |
+
+**Tests:** `konnect-core --lib` 2057 passed, 0 failed. Workspace 2769 passed, 1 failed: the environmental `conformance_test` pin-label test. The flaky `schematic_placement_tests` failed in intermediate runs (other tests of that module) and passed on re-run.
+
+**Not done, or not verified:**
+- No live IPC run of Pass 27.
+- The rip-up state is passed by the caller (`previous_state`), not derived from the board: a call without it starts a new round.
+- `site_advice` checks single changes only (one net, or part bodies). Two blocking nets read `no_single_change`. A locked blocking track is not marked.
+- The export does not give an excepted pad's net to the router; it names the pads with `route_path` advice.
+- Pin swap (the Tier 3 alternative in `stop_rip_up`) does not exist yet.

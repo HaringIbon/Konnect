@@ -2673,3 +2673,17 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`check_routability`:** open pads of a plane net with only an outer-layer pour (`kept_no_inner_plane`) are listed under the new `join_outer_plane_pads` action (tool `route_path`, or the `no_plane` intent exception), not `fan_out_kept_plane_net_pads`. An airwire that ends on the copper of a left-out pad group is fan-out work, not demand.
 - **`export_specctra_dsn`:** `next_step` gives the same advice for those pads.
 - **Plane classification:** a power-layer island's reach is the net's `plane_connection` limit (intent `max_plane_stub_mm`, else the stack-up default), no longer a fixed 1.5 mm.
+
+## Unreleased (fork): Tier 2 re-review fixes (Pass 27)
+
+- **All JSON responses keep insertion order** (`serde_json` `preserve_order`): each tool's head keys come first. `check_routability` now leads with `verdict`, `recommendation`, `needs_action`, `reasons`, `rip_up_state`.
+- **`check_routability`:**
+  - New argument `previous_state` (the `rip_up_state` object the previous call returned). New `needs_action` entries: `stop_rip_up`, `route_by_hand`, `blocked_by_protected_or_recent_nets`, `connect_excepted_pads`, `fix_plane_rule_pads`, `join_off_plane_vias`.
+  - `rip_up_and_reroute` gains `fallback_for`, `protected_blockers` (`net`, `protected`: `locked` or `pair`) and `recently_routed_blockers`; its `rip_up_nets[]` entries lose `locked` (locked nets are no longer proposed).
+  - New reason `planes.rule_failing_pads`; plane reasons now also apply to a group pre-check.
+  - `group.job_nets`. The `thresholds` table and the escape reports of parts with no reason come only with `verbosity: "full"`.
+- **`plane_status`:** new pad state `excepted_unconnected`, counted as open by every tool; pad rows carry `exception`.
+- **`fanout_to_plane`:** `pads[].site_advice` (`kind`: `rip_up_one_net` with `nets`, `move_part` with `parts`, or `no_single_change`, plus `text`) for `no_site` pads; `exclude_pads_unknown`; legacy-mode `decisions`; the "more than half" whole refusal applies only from 4 pads.
+- **`export_specctra_dsn`:** `kept_nets_already_joined` (kept plane nets left out of the job because their pour already joins them); excepted open pads in `plane_pads_unconnected` and `next_step`; `next_step` is the second key.
+- **`apply_specctra_ses`:** session wires shorter than 10 µm or with no width are dropped (`degenerate_wires_dropped` in the plan), so a net only they "routed" reads `no_routes`. `next_step` leads with the nets still open.
+- **`rip_up_nets`:** new `verbosity`; `items` is a count unless `"full"`; `next_step` comes first.
