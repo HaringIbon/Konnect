@@ -81,6 +81,15 @@ pub(crate) struct NativeExport {
     /// Nets moved into a class of their own because a `.kicad_dru` width
     /// minimum names them and is wider than their class (Pass 26, M3).
     pub widened_classes: Vec<WidenedClass>,
+    /// Nets left to a solid plane that is split, or has no fill: an open no
+    /// route makes (`join_plane_pieces`, `refill_zones`; review H-A).
+    pub plane_fill_issues: Vec<serde_json::Value>,
+    /// Inner layers typed `signal` in the board that the DSN types `power`
+    /// (they carry a plane), with the other nets' track count there.
+    pub retyped_signal_layers: Vec<serde_json::Value>,
+    /// Open pads of plane nets kept in the job: the router joins them with
+    /// traces; `apply_specctra_ses` accepts that with `plane_rule_warnings`.
+    pub kept_plane_pads_unconnected: Vec<crate::tools::plane_status::PlanePad>,
     pub copper_layers: usize,
     pub power_layers: Vec<String>,
     pub custom_rules: bool,
@@ -233,6 +242,32 @@ pub(crate) fn lower_grouped(
     let kept_for_partial_planes: Vec<String> = Vec::new();
     let plane_pads_unconnected: Vec<crate::tools::plane_status::PlanePad> =
         status.unconnected_left_to_planes().into_iter().cloned().collect();
+    // Plane nets kept in the job (routed as traces): their open pads are
+    // joined by those traces, accepted with a warning (review M-A).
+    let kept = status.kept_in_job();
+    let kept_plane_pads_unconnected: Vec<crate::tools::plane_status::PlanePad> =
+        status.pads.iter().filter(|p| p.state == "unconnected" && kept.contains(&p.net)).cloned().collect();
+    // A split or unfilled solid plane is an open no route makes (review H-A).
+    let plane_fill_issues: Vec<serde_json::Value> = status
+        .nets
+        .nets
+        .values()
+        .filter(|n| n.disposition == Disposition::LeftToPlane)
+        .filter_map(|n| n.fill_issue.as_ref().map(|f| serde_json::json!({"net": n.net, "action": f.action, "pieces": f.pieces, "detail": f.detail})))
+        .collect();
+    // A signal-typed inner layer the DSN types `power` loses its routing
+    // (review M-D): say so, with the other nets' copper on it.
+    let tracks = konnect_sexp::board::tracks(&board).items;
+    let retyped_signal_layers: Vec<serde_json::Value> = status
+        .nets
+        .signal_typed_solid_layers()
+        .into_iter()
+        .map(|layer| {
+            let planes_here: Vec<String> = status.nets.nets.values().filter(|n| n.solid_layers.contains(&layer)).map(|n| n.net.clone()).collect();
+            let other_tracks = tracks.iter().filter(|t| t.layer == layer && t.net.as_ref().is_none_or(|n| !planes_here.contains(n))).count();
+            serde_json::json!({"layer": layer, "plane_nets": planes_here, "other_net_tracks": other_tracks})
+        })
+        .collect();
     let before_planes = dsn.clone();
     let dsn = drop_nets(&dsn, &left_to_planes)?;
     let (dsn, group_report) = match group {
@@ -572,6 +607,9 @@ pub(crate) fn lower_grouped(
         plane_pads_unconnected,
         plane_status: status.json(),
         widened_classes,
+        plane_fill_issues,
+        retyped_signal_layers,
+        kept_plane_pads_unconnected,
         copper_layers,
         power_layers,
         custom_rules,
@@ -1483,8 +1521,11 @@ mod round_trip_tests {
         .unwrap();
         let planes = crate::tools::plane_status::PlaneNets::read(&board, &Default::default());
         assert_eq!(planes.left_to_planes(), vec!["GND"]);
-        // An outer-layer pour is never a solid plane.
-        assert_eq!(planes.with(crate::tools::plane_status::Disposition::KeptForMixedPlane), vec!["+3V3", "+5V"]);
+        // On the mixed layer only its largest pour is a plane (all equal
+        // here: the first, +3V3); an outer-layer pour is never a solid
+        // plane, so +5V is no plane net at all.
+        assert_eq!(planes.with(crate::tools::plane_status::Disposition::KeptForMixedPlane), vec!["+3V3"]);
+        assert!(!planes.is_plane("+5V"));
     }
 
     /// Pass 26 (review H1): a plane net on a solid plane leaves the job even
@@ -1542,12 +1583,12 @@ mod round_trip_tests {
         let void = "(zone (net \"+5V\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 40 0) (xy 40 40) (xy 0 40)))
             (filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 20 0) (xy 20 40) (xy 0 40))))";
         assert!(!fill_joins_every_drop(&synthetic(void, ""), "+5V", &mixed).is_ok());
-        // End to end on the real fixture: +3V3's In2 pour shrunk to a 1 mm
-        // corner is no plane at all (Pass 26: under a quarter of the board),
-        // so +3V3 is routed as an ordinary net. (Before Pass 26 the export
-        // kept a solid-plane net with a partial fill in the job,
-        // `kept_for_partial_planes`; it now leaves the job and the drops its
-        // fill misses are reported, see plane_status's tests.)
+        // End to end on the real fixture: +3V3's In2 pour (a power-typed
+        // layer) shrunk to a 1 mm corner is still its plane (the layer type
+        // is the designer's statement, Pass 26 review M-D). Before Pass 26 the
+        // export kept such a net in the job as traces
+        // (`kept_for_partial_planes`); it now leaves the job, and the
+        // through-hole pads its fill misses are open plane pads.
         let (_dir, path) = board();
         let fanned = board_with_fanned_3v3(BOARD);
         let whole = super::lower(&path, &fanned, DSN).unwrap();
@@ -1555,10 +1596,12 @@ mod round_trip_tests {
         assert!(whole.kept_for_partial_planes.is_empty());
         let shrunk = with_3v3_pour_shrunk(&fanned);
         let partial = super::lower(&path, &shrunk, DSN).unwrap();
-        assert_eq!(partial.left_to_planes, vec!["GND"]);
+        assert_eq!(partial.left_to_planes, vec!["+3V3", "GND"]);
         assert!(partial.kept_for_partial_planes.is_empty());
+        let open: Vec<&crate::tools::plane_status::PlanePad> = partial.plane_pads_unconnected.iter().filter(|p| p.net == "+3V3").collect();
+        assert!(!open.is_empty() && open.iter().all(|p| p.connection == "off_plane_fill"), "{open:?}");
         let root = super::super::parse_dsn_sexp(&partial.bundle.dsn).unwrap();
-        assert!(root.find("network").unwrap().find_all("net").iter().any(|net| net.get(1).and_then(SexpNode::as_str) == Some("+3V3")));
+        assert!(!root.find("network").unwrap().find_all("net").iter().any(|net| net.get(1).and_then(SexpNode::as_str) == Some("+3V3")));
     }
 
     /// Review 3 #8/#9: every drop must reach one joined piece of the solid

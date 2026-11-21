@@ -838,9 +838,30 @@ async fn export_specctra_with_kicad(
     if !native.removed_planes.is_empty() {
         warnings.push(
             "Zones were removed from the routing job (Freerouting cannot route through Specctra \
-             planes). Their nets are routed as ordinary nets; refill zones after the SES import."
+             planes). Nets left to their planes are not in the job; every other zone net is \
+             routed as an ordinary net. Refill zones after the SES import."
                 .to_string(),
         );
+    }
+    for issue in &native.plane_fill_issues {
+        warnings.push(format!(
+            "{} ({}): no route joins it, since the net is not in the routing job.",
+            issue["detail"].as_str().unwrap_or(""),
+            issue["action"].as_str().unwrap_or("")
+        ));
+    }
+    for layer in &native.retyped_signal_layers {
+        warnings.push(format!(
+            "Inner layer {} is typed signal in the board but carries the plane of {}; the DSN types it \
+             power, so the router does not route on it{}. If it is a plane, type it power in Board \
+             Setup; if it is a routing layer with a flood, type it mixed.",
+            layer["layer"].as_str().unwrap_or(""),
+            layer["plane_nets"],
+            match layer["other_net_tracks"].as_u64() {
+                Some(n) if n > 0 => format!(" (it holds {n} track(s) of other nets)"),
+                _ => String::new(),
+            }
+        ));
     }
     if let Some(group) = &native.group {
         warnings.push(format!(
@@ -875,6 +896,29 @@ async fn export_specctra_with_kicad(
                 .to_string(),
         );
     }
+    let next_step: String = {
+                let mut steps: Vec<String> = Vec::new();
+                if !native.plane_pads_unconnected.is_empty() {
+                    steps.push(format!(
+                        "{} plane pad(s) will stay unconnected after routing (plane_status.unconnected_pads): fan them out (fanout_to_plane) before or after routing; the router is not given them.",
+                        native.plane_pads_unconnected.len()
+                    ));
+                }
+                for issue in &native.plane_fill_issues {
+                    steps.push(format!("{} (plane_fill_issues).", issue["detail"].as_str().unwrap_or("")));
+                }
+                if !native.kept_plane_pads_unconnected.is_empty() {
+                    steps.push(format!(
+                        "{} open pad(s) of plane nets kept in the job (kept_plane_pads_unconnected) will be joined by routed traces, not vias of their own: apply_specctra_ses accepts that with plane_rule_warnings; fan them out first to keep the own-via rule.",
+                        native.kept_plane_pads_unconnected.len()
+                    ));
+                }
+                if steps.is_empty() {
+                    "route_specctra_dsn, then apply_specctra_ses (accept 'per_net').".to_string()
+                } else {
+                    format!("route_specctra_dsn, then apply_specctra_ses (accept 'per_net'); also: {}", steps.join(" "))
+                }
+            };
     Ok(CallToolResult::text(
         json!({
             "success": true,
@@ -897,14 +941,10 @@ async fn export_specctra_with_kicad(
             "plane_pads_unconnected": native.plane_pads_unconnected.len(),
             "plane_status": native.plane_status,
             "widened_classes": native.widened_classes,
-            "next_step": if native.plane_pads_unconnected.is_empty() {
-                "route_specctra_dsn, then apply_specctra_ses (accept 'per_net').".to_string()
-            } else {
-                format!(
-                    "{} plane pad(s) will stay unconnected after routing (plane_status.unconnected_pads): fan them out (fanout_to_plane) before or after routing; the router is not given them.",
-                    native.plane_pads_unconnected.len()
-                )
-            },
+            "plane_fill_issues": native.plane_fill_issues,
+            "kept_plane_pads_unconnected": native.kept_plane_pads_unconnected,
+            "retyped_signal_layers": native.retyped_signal_layers,
+            "next_step": next_step,
             "group": native.group,
             "warnings": warnings,
             "capabilities": {

@@ -1029,7 +1029,12 @@ async fn handle_fanout_to_plane(
         }
         if drc_gate {
             let units = fanout_item_units(&fanout);
-            let evidence = gated_fanout_commit(client, document.clone(), &snapshot, items, &units, &board_for_gate, &cli_path, &runtime)?;
+            let shares: Vec<(String, String)> = fanout
+                .fanouts
+                .iter()
+                .filter_map(|f| f.shares_via_of.as_ref().map(|owner| (unit_key(&format!("{}.{}", f.reference, f.pad), f.pad_x, f.pad_y), owner.clone())))
+                .collect();
+            let evidence = gated_fanout_commit(client, document.clone(), &snapshot, items, &units, &shares, &board_for_gate, &cli_path, &runtime)?;
             // The fan-out is committed: a failed read-back loses only the
             // self-check, never the success (review L1).
             let after = client.save_document_to_string_in(document).ok();
@@ -1109,6 +1114,18 @@ fn fanout_ipc_items(
     Ok(items)
 }
 
+/// `text` cut to at most `n` characters, at a word or list boundary.
+fn cut_words(text: &str, n: usize) -> String {
+    if text.chars().count() <= n {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(n).collect();
+    match head.rfind([',', ';', ' ']) {
+        Some(at) if at > n / 2 => format!("{}…", head[..at].trim_end_matches([',', ';', ' '])),
+        _ => format!("{head}…"),
+    }
+}
+
 /// The response, with the judge's self-check on the planned or applied board.
 ///
 /// Action first (Tier 2 review H2): `unconnected_pads` (plane pads with no
@@ -1153,6 +1170,21 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
         _ => row["pad"] == json!(d.pad) && row["at"].as_array().is_some_and(|at| at.len() == 2 && (at[0].as_f64().unwrap_or(f64::NAN) - d.at[0]).abs() < 1e-3 && (at[1].as_f64().unwrap_or(f64::NAN) - d.at[1]).abs() < 1e-3),
     };
     let check_rows: Vec<serde_json::Value> = check["pads"].as_array().cloned().unwrap_or_default();
+    // Pads whose fan-out the DRC gate refused (review Low 1): their row says
+    // so, with the error, instead of the planned decision.
+    let rejected: Vec<&RejectedPad> = gate.as_ref().map(|g| g.rejected_pads.iter().collect()).unwrap_or_default();
+    let refused_of = |pad: &serde_json::Value, at: &serde_json::Value| {
+        rejected.iter().copied().find(|r| {
+            json!(r.pad) == *pad
+                && r.at.is_none_or(|ra| at.as_array().is_some_and(|xy| xy.len() == 2 && (xy[0].as_f64().unwrap_or(f64::NAN) - ra[0]).abs() < 1e-3 && (xy[1].as_f64().unwrap_or(f64::NAN) - ra[1]).abs() < 1e-3))
+        })
+    };
+    let refused_reason = |r: &RejectedPad| {
+        format!(
+            "the DRC gate refused its fan-out ({}); planning it again gives the same via: leave it out with exclude_pads, or remove the cause (move the part or the rule's object) or declare an intent exception",
+            r.errors.iter().map(|e| format!("{}: {}", e.rule, e.description)).collect::<Vec<_>>().join("; ")
+        )
+    };
     let mut action_pads: Vec<serde_json::Value> = Vec::new();
     for row in check_rows.iter().filter(|r| r["status"] != "pass") {
         let decision = fanout.pads.iter().find(|d| same_pad(d, row));
@@ -1160,15 +1192,22 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             .as_ref()
             .and_then(|st| st.pads.iter().find(|p| p.pad == row["pad"].as_str().unwrap_or("") && p.at == row["at"]))
             .map(|p| p.state);
+        let (decision, reason) = match refused_of(&row["pad"], &row["at"]) {
+            Some(r) => (Some("refused_by_drc"), Some(refused_reason(r))),
+            None => (decision.map(|d| d.action), decision.map(|d| d.reason.clone())),
+        };
         action_pads.push(json!({
             "pad": row["pad"], "pad_uuid": row["pad_uuid"], "at": row["at"], "net": row["net"],
             "state": state, "status": row["status"], "connection": row["connection"], "detail": row["detail"],
-            "decision": decision.map(|d| d.action), "decision_reason": decision.map(|d| d.reason.clone()),
+            "decision": decision, "decision_reason": reason,
         }));
     }
+    // A no_site or not_planned pad the judge has no row for (a net it does
+    // not judge, e.g. `nets: ["+5V"]` that is no plane): open, since no via
+    // was placed (review Low 11).
     for d in fanout.pads.iter().filter(|d| matches!(d.action, "no_site" | "not_planned")) {
         if !check_rows.iter().any(|row| same_pad(d, row)) {
-            action_pads.push(json!({ "pad": d.pad, "pad_uuid": d.pad_uuid, "at": d.at, "net": d.net, "decision": d.action, "decision_reason": d.reason }));
+            action_pads.push(json!({ "pad": d.pad, "pad_uuid": d.pad_uuid, "at": d.at, "net": d.net, "state": "unconnected", "decision": d.action, "decision_reason": d.reason }));
         }
     }
     // Through-hole pads the plane's fill does not reach (no fan-out drops a
@@ -1185,15 +1224,36 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
     let unconnected: Vec<&serde_json::Value> = action_pads.iter().filter(|p| p["state"] == "unconnected").collect();
     let left_nets: Vec<String> = after_status.as_ref().map(|st| st.nets.left_to_planes()).unwrap_or_default();
     let open_left: BTreeSet<String> = unconnected.iter().filter_map(|p| p["net"].as_str()).filter(|n| left_nets.iter().any(|l| l == n)).map(str::to_string).collect();
-    let refused: Vec<String> = gate.as_ref().map(|g| g.rejected_pads.iter().map(|r| format!("{} ({})", r.pad, r.errors.first().map_or("", |e| e.rule.as_str()))).collect()).unwrap_or_default();
+    let refused: Vec<String> = rejected.iter().map(|r| format!("{} ({})", r.pad, r.errors.first().map_or("", |e| e.rule.as_str()))).collect();
     let refused_note = if refused.is_empty() {
         String::new()
     } else {
         format!(
-            "The DRC gate refused the fan-out of {} pad(s) ({}): their items were removed and the rest kept; the undo history holds 2 entries from this call, and one Ctrl-Z re-creates the refused items. ",
+            "The DRC gate refused the fan-out of {} pad(s) ({}): their items were removed and the rest kept; the undo history holds 2 entries from this call, and one Ctrl-Z re-creates the refused items. Planning them again gives the same vias: pass them in exclude_pads, or remove the cause. ",
             refused.len(),
             refused.join(", ")
         )
+    };
+    // A split or unfilled plane, and pads landing only on a smaller piece
+    // (review H-A).
+    let fill_note: String = after_status
+        .as_ref()
+        .map(|st| {
+            st.nets
+                .nets
+                .values()
+                .filter(|n| nets.contains(&n.net))
+                .filter_map(|n| n.fill_issue.as_ref())
+                .map(|f| format!("{} ", f.detail.trim_end_matches('.')))
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default();
+    let unverified = action_pads.iter().filter(|p| p["status"] == "unverified" && p["state"] != "unconnected").count();
+    let fill_note = if fill_note.is_empty() {
+        String::new()
+    } else {
+        format!("{}({} pad(s) are unverified, many landing only on a smaller piece). ", fill_note, unverified)
     };
     let next_step = if !unconnected.is_empty() {
         let names: Vec<String> = unconnected
@@ -1203,13 +1263,16 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
                 let why = if p["connection"] == "off_plane_fill" {
                     ": a through-hole pad the plane's fill does not reach (join it with a track to a plane via)".to_string()
                 } else {
-                    p["decision_reason"].as_str().map(|r| r.split("; refused sites: ").nth(1).map(|b| format!(": blocked by {}", b.chars().take(120).collect::<String>())).unwrap_or_default()).unwrap_or_default()
+                    match p["decision"].as_str() {
+                        Some("refused_by_drc") => ": refused by the DRC gate (exclude_pads)".to_string(),
+                        _ => p["decision_reason"].as_str().map(|r| r.split("; refused sites: ").nth(1).map(|b| format!(": blocked by {}", cut_words(b, 140))).unwrap_or_default()).unwrap_or_default(),
+                    }
                 };
                 format!("{} ({}){why}", p["pad"].as_str().unwrap_or(""), p["net"].as_str().unwrap_or(""))
             })
             .collect();
         format!(
-            "{refused_note}{} plane pad(s) still have no way down to their plane: {}{}. {}Free a site (move the part or the blocking track), then run fanout_to_plane again; or declare an intent exception with its source.",
+            "{refused_note}{fill_note}{} plane pad(s) still have no way down to their plane: {}{}. {}Free a site (move the part or the blocking track), then run fanout_to_plane again; or declare an intent exception with its source.",
             unconnected.len(),
             names.join("; "),
             if unconnected.len() > 8 { "; …" } else { "" },
@@ -1224,8 +1287,8 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
         )
     } else if failing > 0 {
         format!("{failing} pad(s) still fail plane_connection: see pads; a no_site decision names what blocks each site (move the part, free the site, or declare an exception with its source)")
-    } else if !refused_note.is_empty() {
-        refused_note.trim_end().to_string()
+    } else if !refused_note.is_empty() || !fill_note.is_empty() {
+        format!("{refused_note}{fill_note}").trim_end().to_string()
     } else if echo.drc_gate && applied {
         "KiCad DRC found no new errors (zones refilled); autoroute the remaining nets.".to_string()
     } else {
@@ -1269,7 +1332,12 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
         out["skipped"] = json!(fanout.skipped);
     } else if let Some(m) = out["self_check"].as_object_mut() {
         m.remove("pads");
-        out["verbosity_note"] = json!("summary: pads lists only the pads that need action; verbosity 'full' adds all_pads, fanouts, skipped and self_check.pads");
+        // The skips that are not a pass (no_site, not_planned, exception,
+        // excluded) stay, so a script reading `skipped` for what is left is
+        // not silently satisfied (review M-C).
+        let open: BTreeSet<String> = fanout.pads.iter().filter(|d| matches!(d.action, "no_site" | "not_planned" | "exception" | "excluded")).map(|d| d.pad.clone()).collect();
+        out["skipped"] = json!(fanout.skipped.iter().filter(|k| open.contains(&format!("{}.{}", k.reference, k.pad))).collect::<Vec<_>>());
+        out["verbosity_note"] = json!("summary: pads lists only the pads that need action and skipped only the skips that are not a pass; verbosity 'full' adds all_pads, fanouts, every skip and self_check.pads");
     }
     out
 }
@@ -3088,6 +3156,11 @@ struct NetOutcome {
     board_length_mm: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     board_vias: Option<usize>,
+    /// A plane net kept in the job (routed as traces): pads that had no way
+    /// down and are now joined by its traces, against the own-via rule
+    /// (accepted; fan them out to fix, Pass 26 review M-A).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    plane_rule_warnings: Vec<String>,
 }
 
 fn round3(value: f64) -> f64 {
@@ -3259,8 +3332,9 @@ fn exclude_from_plan(plan: &mut crate::tools::fanout::FanoutPlan, exclude: &BTre
     if exclude.is_empty() {
         return;
     }
-    plan.fanouts.retain(|f| !exclude.contains(&format!("{}.{}", f.reference, f.pad)));
-    for d in plan.pads.iter_mut().filter(|d| exclude.contains(&d.pad)) {
+    let hit = |pad: &str, x: f64, y: f64| exclude.contains(pad) || exclude.contains(&unit_key(pad, x, y));
+    plan.fanouts.retain(|f| !hit(&format!("{}.{}", f.reference, f.pad), f.pad_x, f.pad_y));
+    for d in plan.pads.iter_mut().filter(|d| hit(&d.pad, d.at[0], d.at[1])) {
         if !matches!(d.action, "kept" | "through_hole" | "exception") {
             d.action = "excluded";
             d.reason = format!("excluded by the caller (exclude_pads); planned: {}", d.reason);
@@ -3275,7 +3349,10 @@ fn exclude_from_plan(plan: &mut crate::tools::fanout::FanoutPlan, exclude: &BTre
 fn fanout_item_units(fanout: &crate::tools::fanout::FanoutPlan) -> Vec<String> {
     let mut units = Vec::new();
     for item in &fanout.fanouts {
-        let pad = format!("{}.{}", item.reference, item.pad);
+        // Pad and centre: stacked pads share a number (USB-C's twin
+        // contacts, SW1.2 ×2), so the name alone would blame both
+        // (review Low 4).
+        let pad = unit_key(&format!("{}.{}", item.reference, item.pad), item.pad_x, item.pad_y);
         if item.via {
             units.push(pad.clone());
         }
@@ -3284,6 +3361,45 @@ fn fanout_item_units(fanout: &crate::tools::fanout::FanoutPlan) -> Vec<String> {
         }
     }
     units
+}
+
+fn unit_key(pad: &str, x: f64, y: f64) -> String {
+    format!("{pad}@{x:.3},{y:.3}")
+}
+
+/// `REF.PAD` and centre of a [`unit_key`].
+fn split_unit_key(key: &str) -> (String, Option<[f64; 2]>) {
+    match key.rsplit_once('@') {
+        Some((pad, at)) => {
+            let xy: Vec<f64> = at.split(',').filter_map(|v| v.parse().ok()).collect();
+            (pad.to_string(), (xy.len() == 2).then(|| [xy[0], xy[1]]))
+        }
+        None => (key.to_string(), None),
+    }
+}
+
+/// Pads whose fan-out depends on a refused pad's: a capacitor's stub to the
+/// IC pin via it shares (`shares_via_of`) goes with that via (review M-B).
+/// `shares` maps a unit key to the `REF.PAD` whose via it shares.
+fn with_dependents(
+    mut blamed: BTreeMap<String, Vec<crate::tools::route_verdict::ErrorBrief>>,
+    shares: &[(String, String)],
+) -> BTreeMap<String, Vec<crate::tools::route_verdict::ErrorBrief>> {
+    loop {
+        let names: BTreeSet<String> = blamed.keys().map(|k| split_unit_key(k).0).collect();
+        let more: Vec<(String, String)> = shares
+            .iter()
+            .filter(|(unit, owner)| !blamed.contains_key(unit) && names.contains(owner))
+            .cloned()
+            .collect();
+        if more.is_empty() {
+            return blamed;
+        }
+        for (unit, owner) in more {
+            let brief = crate::tools::route_verdict::ErrorBrief { rule: "shared_via_removed".into(), description: format!("its stub ends on {owner}'s via, which the gate removed") };
+            blamed.insert(unit, vec![brief]);
+        }
+    }
 }
 
 /// New DRC errors blamed on the pads whose created items (by KIID) they
@@ -3322,6 +3438,7 @@ fn gated_fanout_commit(
     before: &str,
     items: Vec<prost_types::Any>,
     units: &[String],
+    shares: &[(String, String)],
     board: &Path,
     cli_path: &str,
     runtime: &tokio::runtime::Handle,
@@ -3358,6 +3475,7 @@ fn gated_fanout_commit(
             let blamed = blame_fanout_pads(&added, &created_ids, units).map_err(|unblamed| {
                 anyhow::anyhow!("the change adds DRC errors ({}); one names no fan-out item ({unblamed}), so it cannot be pinned on a pad", describe_new_errors(&added))
             })?;
+            let blamed = with_dependents(blamed, shares);
             if blamed.len() * 2 > units.iter().collect::<BTreeSet<_>>().len().max(1) {
                 anyhow::bail!("the change adds DRC errors on most of the fan-out's pads ({}); a project rule refuses it as a whole", describe_new_errors(&added));
             }
@@ -3389,7 +3507,10 @@ fn gated_fanout_commit(
             zones_stale: refill,
             rejected_pads: rejected
                 .iter()
-                .map(|(pad, errors)| RejectedPad { pad: pad.clone(), errors: errors.iter().take(3).cloned().collect() })
+                .map(|(key, errors)| {
+                    let (pad, at) = split_unit_key(key);
+                    RejectedPad { pad, at, errors: errors.iter().take(3).cloned().collect() }
+                })
                 .collect(),
             undo_entries: entries,
         })
@@ -3421,6 +3542,8 @@ fn gated_fanout_commit(
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct RejectedPad {
     pub pad: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<[f64; 2]>,
     pub errors: Vec<crate::tools::route_verdict::ErrorBrief>,
 }
 
@@ -3683,12 +3806,21 @@ struct LiveTrial<'a> {
     /// plane net fail rejects that net (Pass 26).
     intent: &'a crate::tools::design_intent::DesignIntent,
     plane_nets: &'a BTreeSet<String>,
-    plane_before: &'a BTreeMap<String, String>,
+    plane_before: &'a BTreeMap<String, (String, &'static str)>,
+    /// Plane nets the export keeps in the job (routed as traces).
+    kept_planes: &'a BTreeSet<String>,
 }
 
-/// `plane_connection` status per plane pad (keyed by pad identity and net).
-fn plane_verdict_states(tree: &konnect_sexp::SexpNode, intent: &crate::tools::design_intent::DesignIntent) -> BTreeMap<String, String> {
-    crate::tools::design_intent::plane_verdicts(tree, intent).into_iter().map(|v| (plane_verdict_key(&v), v.status)).collect()
+/// `plane_connection` status and pad state per plane pad (keyed by pad
+/// identity and net).
+fn plane_verdict_states(tree: &konnect_sexp::SexpNode, intent: &crate::tools::design_intent::DesignIntent) -> BTreeMap<String, (String, &'static str)> {
+    crate::tools::design_intent::plane_verdicts(tree, intent)
+        .into_iter()
+        .map(|v| {
+            let state = crate::tools::plane_status::pad_state(&v.status, v.measured["connection"].as_str().unwrap_or(""));
+            (plane_verdict_key(&v), (v.status, state))
+        })
+        .collect()
 }
 
 fn plane_verdict_key(v: &crate::tools::design_intent::PlaneVerdict) -> String {
@@ -3697,33 +3829,57 @@ fn plane_verdict_key(v: &crate::tools::design_intent::PlaneVerdict) -> String {
     format!("{}|{}", crate::tools::fanout::pad_identity(&v.pad, v.measured["pad_uuid"].as_str(), centre), v.net)
 }
 
-/// [`new_plane_fails`] of `after` against `before`, for the chained Tier 2 test.
+/// [`plane_judgement`] of `after` against `before`, for the chained Tier 2 test.
 #[cfg(test)]
-pub(crate) fn new_plane_fails_for_tests(
+pub(crate) fn plane_judgement_for_tests(
     before: &konnect_sexp::SexpNode,
     after: &konnect_sexp::SexpNode,
     intent: &crate::tools::design_intent::DesignIntent,
     nets: &BTreeSet<String>,
-) -> BTreeMap<String, Vec<String>> {
-    new_plane_fails(after, intent, &plane_verdict_states(before, intent), nets)
+    kept: &BTreeSet<String>,
+) -> PlaneJudgement {
+    plane_judgement(after, intent, &plane_verdict_states(before, intent), nets, kept)
+}
+
+/// What imported copper did to plane pads (Pass 26 and its review, M-A).
+#[derive(Debug, Default)]
+pub(crate) struct PlaneJudgement {
+    /// Rejecting: a pad that newly fails `plane_connection`, except below.
+    pub fails: BTreeMap<String, Vec<String>>,
+    /// Accepted with a warning: on a plane net the export keeps in the job
+    /// (routed as traces, its pads joined by its own traces, as the export
+    /// says), a pad that had no way down before and is now joined against
+    /// the own-via rule. Rejecting it would drop the routes the job asked
+    /// for; fanning the pad out is the fix.
+    pub warnings: BTreeMap<String, Vec<String>>,
 }
 
 /// Pads of `nets` that fail `plane_connection` on `tree` but did not before:
 /// net → `REF.PAD (connection)`. Imported copper that daisy-chains a plane
 /// net's pads, or leaves a long stub, is not a plane connection (the user's
-/// own-via rule; UG483 p.30).
-pub(crate) fn new_plane_fails(
+/// own-via rule; UG483 p.30). On a net in `kept` (routed as traces), a pad
+/// that was open before is a warning, not a rejection; a pad that was
+/// connected and now fails still rejects.
+pub(crate) fn plane_judgement(
     tree: &konnect_sexp::SexpNode,
     intent: &crate::tools::design_intent::DesignIntent,
-    before: &BTreeMap<String, String>,
+    before: &BTreeMap<String, (String, &'static str)>,
     nets: &BTreeSet<String>,
-) -> BTreeMap<String, Vec<String>> {
-    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    kept: &BTreeSet<String>,
+) -> PlaneJudgement {
+    let mut out = PlaneJudgement::default();
     for v in crate::tools::design_intent::plane_verdicts(tree, intent) {
-        if v.status != "fail" || !nets.contains(&v.net) || before.get(&plane_verdict_key(&v)).is_some_and(|was| was == "fail") {
+        let was = before.get(&plane_verdict_key(&v));
+        if v.status != "fail" || !nets.contains(&v.net) || was.is_some_and(|(status, _)| status == "fail") {
             continue;
         }
-        out.entry(v.net.clone()).or_default().push(format!("{} ({})", v.pad, v.measured["connection"].as_str().unwrap_or("")));
+        let entry = format!("{} ({})", v.pad, v.measured["connection"].as_str().unwrap_or(""));
+        let was_open = was.is_none_or(|(_, state)| *state == "unconnected");
+        if kept.contains(&v.net) && was_open {
+            out.warnings.entry(v.net.clone()).or_default().push(entry);
+        } else {
+            out.fails.entry(v.net.clone()).or_default().push(entry);
+        }
     }
     out
 }
@@ -3768,7 +3924,7 @@ impl crate::tools::route_verdict::Trial for LiveTrial<'_> {
         )?;
         self.last = Some((nets.clone(), report, json));
         let plane_fails = if nets.iter().any(|n| self.plane_nets.contains(n)) {
-            new_plane_fails(&tree, self.intent, self.plane_before, nets)
+            plane_judgement(&tree, self.intent, self.plane_before, nets, self.kept_planes).fails
         } else {
             BTreeMap::new()
         };
@@ -3964,7 +4120,9 @@ async fn handle_apply_specctra_ses(
         ))?;
         let before_tree = konnect_sexp::parse_sexp(&before).context("parse the board before the import")?;
         let before_nets = verdict::item_nets(&before_tree);
-        let plane_nets: BTreeSet<String> = crate::tools::plane_status::PlaneNets::read(&before_tree, &intent).nets.into_keys().collect();
+        let plane_classes = crate::tools::plane_status::PlaneNets::read(&before_tree, &intent);
+        let kept_planes: BTreeSet<String> = plane_classes.nets.values().filter(|n| n.disposition != crate::tools::plane_status::Disposition::LeftToPlane).map(|n| n.net.clone()).collect();
+        let plane_nets: BTreeSet<String> = plane_classes.nets.into_keys().collect();
         let plane_before = plane_verdict_states(&before_tree, &intent);
         let unconnected_before = verdict::unconnected_by_net(&baseline, &before_nets);
         if accept == Accept::PerNet && unconnected_before.is_none() {
@@ -4064,6 +4222,7 @@ async fn handle_apply_specctra_ses(
                     intent: &intent,
                     plane_nets: &plane_nets,
                     plane_before: &plane_before,
+                    kept_planes: &kept_planes,
                 };
                 let decision = match accept {
                     Accept::All => {
@@ -4085,7 +4244,7 @@ async fn handle_apply_specctra_ses(
                         let unconnected = verdict::unconnected_by_net(&report, &before_nets).unwrap_or_default();
                         if with_routes.iter().any(|n| plane_nets.contains(n)) {
                             let tree = konnect_sexp::parse_sexp(&full_text).context("parse the imported board")?;
-                            let fails = new_plane_fails(&tree, &intent, &plane_before, &with_routes);
+                            let fails = plane_judgement(&tree, &intent, &plane_before, &with_routes, &kept_planes).fails;
                             if !fails.is_empty() {
                                 anyhow::bail!(
                                     "the routes join plane pads against the own-via rule ({}); the import was rolled back. \
@@ -4201,6 +4360,11 @@ async fn handle_apply_specctra_ses(
 
         let mut outcomes: BTreeMap<String, NetOutcome> = BTreeMap::new();
         let copper = verdict::copper_by_net(&final_tree);
+        let plane_warnings = if decision.accepted.iter().any(|n| kept_planes.contains(n)) {
+            plane_judgement(&final_tree, &intent, &plane_before, &decision.accepted, &kept_planes).warnings
+        } else {
+            BTreeMap::new()
+        };
         for net in &with_routes {
             let r = routes_of(net);
             let was = unconnected_before.get(net).copied().unwrap_or(0);
@@ -4219,6 +4383,7 @@ async fn handle_apply_specctra_ses(
                 new_drc_errors: Vec::new(),
                 board_length_mm: None,
                 board_vias: None,
+                plane_rule_warnings: Vec::new(),
             };
             let outcome = match decision.rejected.get(net) {
                 Some(rejection) => NetOutcome {
@@ -4238,6 +4403,7 @@ async fn handle_apply_specctra_ses(
                         complete: Some(now == 0),
                         board_length_mm: Some(round3(length)),
                         board_vias: Some(vias),
+                        plane_rule_warnings: plane_warnings.get(net).cloned().unwrap_or_default(),
                         ..base
                     }
                 }
@@ -4272,6 +4438,7 @@ async fn handle_apply_specctra_ses(
                 new_drc_errors: Vec::new(),
                 board_length_mm: None,
                 board_vias: None,
+                plane_rule_warnings: Vec::new(),
             });
         }
 
@@ -7222,11 +7389,17 @@ mod fanout_handler_tests {
             .unwrap()
         };
         let ids: Vec<String> = ["v1", "t1", "v2", "t2"].iter().map(|s| s.to_string()).collect();
-        let units: Vec<String> = ["C1.1", "C1.1", "C2.2", "C2.2"].iter().map(|s| s.to_string()).collect();
+        let units: Vec<String> = ["U1.3@1.000,1.000", "U1.3@1.000,1.000", "C2.2@2.000,2.000", "C2.2@2.000,2.000"].iter().map(|s| s.to_string()).collect();
         let a = violation("hole_clearance", &["t2", "other"]);
         let blamed = blame_fanout_pads(&[&a], &ids, &units).unwrap();
-        assert_eq!(blamed.keys().collect::<Vec<_>>(), vec!["C2.2"]);
-        assert_eq!(blamed["C2.2"][0].rule, "hole_clearance");
+        assert_eq!(blamed.keys().collect::<Vec<_>>(), vec!["C2.2@2.000,2.000"]);
+        assert_eq!(blamed["C2.2@2.000,2.000"][0].rule, "hole_clearance");
+        assert_eq!(split_unit_key("C2.2@2.000,2.000"), ("C2.2".to_string(), Some([2.0, 2.0])));
+        // Review M-B: a capacitor sharing U1.3's via goes with it.
+        let ic = violation("clearance", &["v1"]);
+        let blamed = with_dependents(blame_fanout_pads(&[&ic], &ids, &units).unwrap(), &[("C5.1@3.000,3.000".to_string(), "U1.3".to_string())]);
+        assert_eq!(blamed.keys().cloned().collect::<Vec<_>>(), vec!["C5.1@3.000,3.000".to_string(), "U1.3@1.000,1.000".to_string()]);
+        assert_eq!(blamed["C5.1@3.000,3.000"][0].rule, "shared_via_removed");
         let b = violation("starved_thermal", &["zone-1"]);
         assert!(blame_fanout_pads(&[&a, &b], &ids, &units).unwrap_err().contains("starved_thermal"));
     }
@@ -7243,7 +7416,7 @@ mod fanout_handler_tests {
             via: Some([1.0, 0.0]), placement: Some("side"), stub_mm: Some(0.1), via_gap_mm: None, hole_gap_mm: None, shares_via_of: None, symmetry: None,
         };
         let mut plan = FanoutPlan { fanouts: vec![fanout("1", true, false), fanout("2", false, false), fanout("3", true, true)], pads: vec![decision("C1.1"), decision("C1.2")], ..FanoutPlan::default() };
-        assert_eq!(fanout_item_units(&plan), vec!["C1.1", "C1.1", "C1.2", "C1.3"]);
+        assert_eq!(fanout_item_units(&plan), vec!["C1.1@0.000,0.000", "C1.1@0.000,0.000", "C1.2@0.000,0.000", "C1.3@0.000,0.000"]);
         exclude_from_plan(&mut plan, &BTreeSet::from(["C1.1".to_string()]));
         assert_eq!(plan.fanouts.len(), 2);
         assert_eq!(plan.pads[0].action, "excluded");

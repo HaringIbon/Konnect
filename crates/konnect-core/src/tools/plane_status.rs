@@ -11,11 +11,19 @@
 //! whole of GND and +3V3 to Freerouting. Every one of them now reads
 //! [`PlaneNets`] and, where pads matter, [`PlaneStatus`].
 //!
-//! **Plane layers of a net** (one rule, the judge's Pass 18 coverage rule):
+//! **Plane layers of a net** (one rule; Pass 26 review M-D):
 //! - the intent's `plane_layers` for the net, when it names any;
-//! - else every layer where the net's zone copper (fill, else outline)
-//!   covers [`PLANE_MIN_COVERAGE`] of the board's outline box (a regulator's
-//!   local island is not a plane, whatever the layer's type);
+//! - else every inner layer typed `power` that holds a zone of the net: the
+//!   type is the designer's statement, and KiCad's own Specctra export
+//!   writes such a layer `(type power)`, a plane the router never routes on
+//!   (`kicad-10-0-8-specctra-export`, `LT_POWER: layerType = T_power`;
+//!   `freerouting-2-3-0-structure-java`). Each rail of a split power layer
+//!   is a plane of its net, small or not;
+//! - and every other layer where the net's zone copper (fill, else outline)
+//!   covers [`PLANE_MIN_COVERAGE`] of the board's outline box and, on an inner
+//!   layer, is the largest pour on that layer (Konnect judgement, labelled
+//!   in `why`: a flood on a signal-typed layer is that layer's plane, a
+//!   regulator's local pour is not);
 //! - else, for an intent role `plane` net, every layer it has a zone on.
 //!
 //! A net is a **plane net** when it has a plane layer that is an inner layer,
@@ -42,10 +50,11 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A zone layer is a plane of its net when its copper covers at least this
-/// share of the board's outline box (Konnect judgement, Pass 18: a
-/// regulator's local pour is not a plane), unless the intent names the
-/// net's plane layers.
+/// On a layer not typed `power`, a zone layer is a plane of its net when
+/// its copper covers at least this share of the board's outline box (and,
+/// inner, is the layer's largest pour). Konnect judgement (Pass 18: a
+/// regulator's local pour is not a plane); no source in the doc DB gives a
+/// number, so every reason that uses it says so.
 pub(crate) const PLANE_MIN_COVERAGE: f64 = 0.25;
 
 /// What the routing export does with a plane net.
@@ -82,6 +91,21 @@ pub(crate) struct PlaneNet {
     /// Why the fill could not be checked, or is split (no fill in the file;
     /// pieces no drop joins).
     pub fill_note: Option<String>,
+    /// The same as an action (Pass 26 review H-A): `refill_zones` or
+    /// `join_plane_pieces`.
+    pub fill_issue: Option<FillIssue>,
+}
+
+/// A solid plane that does not join its own drops: an open no autoroute
+/// makes, since the export leaves the net to the plane.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct FillIssue {
+    /// `refill_zones` (no fill in the file) or `join_plane_pieces`.
+    pub action: &'static str,
+    pub detail: String,
+    /// For a split plane: the pieces that carry drops, largest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pieces: Vec<PlanePiece>,
 }
 
 /// A via or through-hole pad of a plane net that its plane does not reach.
@@ -118,9 +142,21 @@ pub(crate) fn plane_layers_by_net(
     zones: &BTreeMap<String, crate::tools::design_intent::ZoneLayers>,
     intent: &DesignIntent,
     board_area: Option<f64>,
-    _layer_kinds: &BTreeMap<String, String>,
+    layer_kinds: &BTreeMap<String, String>,
 ) -> BTreeMap<String, (Vec<String>, String)> {
     let mut out = BTreeMap::new();
+    let area_of = |z: &crate::tools::design_intent::ZoneLayers, l: &str| z.copper(l).iter().map(|p| crate::tools::design_intent::polygon_area(p)).sum::<f64>();
+    // The largest pour on each layer, by net.
+    let mut largest: BTreeMap<String, (f64, String)> = BTreeMap::new();
+    for (net, z) in zones {
+        for l in z.layers() {
+            let a = area_of(z, l);
+            let e = largest.entry(l.clone()).or_insert((0.0, String::new()));
+            if a > e.0 {
+                *e = (a, net.clone());
+            }
+        }
+    }
     for (net, z) in zones {
         let zone_layers: Vec<&String> = z.layers().filter(|l| l.ends_with(".Cu")).collect();
         let role_plane = intent.nets.get(net).is_some_and(|n| n.role == "plane");
@@ -134,14 +170,24 @@ pub(crate) fn plane_layers_by_net(
             let covering: Vec<String> = zone_layers
                 .iter()
                 .filter(|l| {
-                    let covers = board_area.is_none_or(|a| z.copper(l).iter().map(|p| crate::tools::design_intent::polygon_area(p)).sum::<f64>() >= PLANE_MIN_COVERAGE * a);
-                    if covers {
+                    if is_inner(l) && layer_kinds.get(l.as_str()).is_some_and(|k| k == "power") {
+                        reasons.push(format!("zone on {l}, a power-typed layer (KiCad exports it as a plane; the designer's statement)"));
+                        return true;
+                    }
+                    let covers = board_area.is_none_or(|a| area_of(z, l) >= PLANE_MIN_COVERAGE * a);
+                    let largest_here = !is_inner(l) || largest.get(l.as_str()).is_some_and(|(_, n)| n == net);
+                    if covers && largest_here {
                         reasons.push(match board_area {
-                            Some(_) => format!("pour on {l} covers at least {:.0} % of the board", PLANE_MIN_COVERAGE * 100.0),
+                            Some(a) => format!(
+                                "pour on {l} covers {:.0} % of the board{} (Konnect judgement: at least {:.0} %; set the layer type to power to declare a plane)",
+                                100.0 * area_of(z, l) / a,
+                                if is_inner(l) { " and is the layer's largest" } else { "" },
+                                PLANE_MIN_COVERAGE * 100.0
+                            ),
                             None => format!("pour on {l} (the board has no outline to measure coverage against)"),
                         });
                     }
-                    covers
+                    covers && largest_here
                 })
                 .map(|l| l.to_string())
                 .collect();
@@ -172,7 +218,7 @@ impl PlaneNets {
         for (net, (layers, why)) in plane_layers_by_net(&zones, intent, area, &layer_kinds) {
             let mixed = |l: &str| layer_kinds.get(l).is_some_and(|k| k == "mixed");
             let solid: Vec<String> = layers.iter().filter(|l| is_inner(l) && !mixed(l)).cloned().collect();
-            let (mut off_plane, mut fill_note) = (Vec::new(), None);
+            let (mut off_plane, mut fill_note, mut fill_issue) = (Vec::new(), None, None);
             let (disposition, disposition_reason) = if !solid.is_empty() {
                 let reach = plane_reach(tree, &net, &solid);
                 let mut reason = format!("solid plane on {}: left out of the routing job; the refilled plane connects every pad that has a way down", solid.join(", "));
@@ -186,6 +232,15 @@ impl PlaneNets {
                 if let Some(note) = &reach.note {
                     reason.push_str(&format!("; {note}"));
                 }
+                fill_issue = reach.note.as_ref().map(|note| FillIssue {
+                    action: if reach.unfilled { "refill_zones" } else { "join_plane_pieces" },
+                    detail: if reach.unfilled {
+                        format!("{net}: {note}")
+                    } else {
+                        format!("{net}: {note}; join them (a stitching track or via path between the pieces on another layer, or remove the keep-out or void that splits the pour), then refill")
+                    },
+                    pieces: reach.pieces.clone(),
+                });
                 (off_plane, fill_note) = (reach.off, reach.note);
                 (Disposition::LeftToPlane, reason)
             } else if layers.iter().any(|l| is_inner(l) && mixed(l)) {
@@ -197,7 +252,7 @@ impl PlaneNets {
                 (Disposition::KeptNoInnerPlane, "kept in the routing job: it has no inner plane layer".to_string())
             };
             solid_all.extend(solid.iter().cloned());
-            nets.insert(net.clone(), PlaneNet { net, layers, solid_layers: solid, why, disposition, disposition_reason, off_plane, fill_note });
+            nets.insert(net.clone(), PlaneNet { net, layers, solid_layers: solid, why, disposition, disposition_reason, off_plane, fill_note, fill_issue });
         }
         Self { nets, solid_layers: solid_all, layer_kinds }
     }
@@ -242,6 +297,7 @@ impl PlaneNets {
             "disposition_reason": n.disposition_reason,
             "off_plane": n.off_plane,
             "fill_note": n.fill_note,
+            "fill_issue": n.fill_issue,
         })).collect::<Vec<_>>())
     }
 }
@@ -282,6 +338,10 @@ pub(crate) struct Reach {
     pub off: Vec<OffPlaneDrop>,
     /// No fill to check, or a fill in pieces no drop joins.
     pub note: Option<String>,
+    /// The zone has no fill in the file.
+    pub unfilled: bool,
+    /// A split fill: the pieces that carry drops, largest first.
+    pub pieces: Vec<PlanePiece>,
 }
 
 /// The drops (vias, through-hole pads) the solid fill of `net` does not
@@ -333,10 +393,10 @@ pub(crate) fn plane_reach(board: &SexpNode, net: &str, solid: &[String]) -> Reac
         }
     }
     if !unfilled.is_empty() {
-        return Reach { off: Vec::new(), note: Some(format!("its zone on {} has no fill in the file: refill zones, then check again", unfilled.join(", "))) };
+        return Reach { off: Vec::new(), note: Some(format!("its zone on {} has no fill in the file: refill zones, then check again", unfilled.join(", "))), unfilled: true, pieces: Vec::new() };
     }
     if fills.is_empty() {
-        return Reach { off: Vec::new(), note: Some("it has no filled copper on its solid plane layers".to_string()) };
+        return Reach { off: Vec::new(), note: Some("it has no filled copper on its solid plane layers".to_string()), unfilled: true, pieces: Vec::new() };
     }
     let mut parent: Vec<usize> = (0..fills.len()).collect();
     fn root(parent: &mut [usize], mut i: usize) -> usize {
@@ -405,7 +465,37 @@ pub(crate) fn plane_reach(board: &SexpNode, net: &str, solid: &[String]) -> Reac
     for pad in pads.iter().filter(|pad| pad.smd && pad.net.as_deref() == Some(net)) {
         drops.push(Drop { what: None, fills: Vec::new(), at: pad.outline.clone(), reach: 0.0, layers: Some(vec![pad.layer.to_string()]) });
     }
-    let tracks: Vec<konnect_sexp::board::Track> = konnect_sexp::board::tracks(board).items.into_iter().filter(|t| t.net.as_deref() == Some(net)).collect();
+    // The net's tracks and arcs (arcs sampled) as segments.
+    struct Seg {
+        a: (f64, f64),
+        b: (f64, f64),
+        width: f64,
+        layer: String,
+    }
+    let mut tracks: Vec<Seg> = konnect_sexp::board::tracks(board)
+        .items
+        .into_iter()
+        .filter(|t| t.net.as_deref() == Some(net))
+        .map(|t| Seg { a: (t.x1, t.y1), b: (t.x2, t.y2), width: t.width, layer: t.layer })
+        .collect();
+    for arc in board.find_all("arc") {
+        if table.item_net(arc).as_deref() != Some(net) {
+            continue;
+        }
+        let point = |tag: &str| arc.find(tag).and_then(|n| Some((n.get_f64(1)?, n.get_f64(2)?)));
+        let (Some(st), Some(mid), Some(en)) = (point("start"), point("mid"), point("end")) else { continue };
+        let width = arc.find_f64("width").unwrap_or(0.2);
+        let layer = arc.find_str("layer").unwrap_or("").to_string();
+        for w in crate::tools::fanout::sample_arc(st, mid, en, 8).windows(2) {
+            tracks.push(Seg { a: w[0], b: w[1], width, layer: layer.clone() });
+        }
+    }
+    let seg_distance = |p: (f64, f64), a: (f64, f64), b: (f64, f64)| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 == 0.0 { 0.0 } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0) };
+        (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
+    };
     let base = fills.len();
     let node_count = base + drops.len() + tracks.len();
     parent.resize(node_count, 0);
@@ -419,7 +509,7 @@ pub(crate) fn plane_reach(board: &SexpNode, net: &str, solid: &[String]) -> Reac
     }
     let track_node = |t: usize| base + drops.len() + t;
     for (t, track) in tracks.iter().enumerate() {
-        let ends = [(track.x1, track.y1), (track.x2, track.y2)];
+        let ends = [track.a, track.b];
         let half = track.width / 2.0;
         for (d, drop) in drops.iter().enumerate() {
             if drop.layers.as_ref().is_some_and(|ls| !ls.contains(&track.layer)) {
@@ -433,9 +523,10 @@ pub(crate) fn plane_reach(board: &SexpNode, net: &str, solid: &[String]) -> Reac
             if other.layer != track.layer {
                 continue;
             }
+            // End to end, or an end on the other's body (a T-junction).
             let reach = half + other.width / 2.0 + 1e-3;
-            let other_ends = [(other.x1, other.y1), (other.x2, other.y2)];
-            let touches = ends.iter().any(|&e| other_ends.iter().any(|&o| (e.0 - o.0).hypot(e.1 - o.1) <= reach));
+            let touches = ends.iter().any(|&e| seg_distance(e, other.a, other.b) <= reach)
+                || [other.a, other.b].iter().any(|&e| seg_distance(e, track.a, track.b) <= reach);
             if touches {
                 join(&mut parent, track_node(t), track_node(u));
             }
@@ -446,7 +537,28 @@ pub(crate) fn plane_reach(board: &SexpNode, net: &str, solid: &[String]) -> Reac
     let on: Vec<usize> = (0..n_drops).filter(|&d| fill_roots.contains(&root(&mut parent, base + d))).collect();
     let roots: BTreeSet<usize> = on.iter().map(|&d| root(&mut parent, base + d)).collect();
     let note = (roots.len() > 1).then(|| format!("its fill on {} is in {} pieces that no drop or track joins: the plane alone leaves them apart", solid.join(", "), roots.len()));
-    Reach { off, note }
+    // One representative point per piece that carries drops, largest first.
+    let mut piece_drops: BTreeMap<usize, (usize, (f64, f64))> = BTreeMap::new();
+    for &d in &on {
+        let r = root(&mut parent, base + d);
+        let at = drops[d].what.as_ref().map(|w| (w.at[0], w.at[1])).unwrap_or((0.0, 0.0));
+        piece_drops.entry(r).or_insert((0, at)).0 += 1;
+    }
+    let mut pieces: Vec<(usize, (f64, f64))> = piece_drops.into_values().collect();
+    pieces.sort_by(|a, b| b.0.cmp(&a.0));
+    let pieces = if roots.len() > 1 { pieces.into_iter().map(|(n, at)| PlanePiece { drops: n, at: [round3(at.0), round3(at.1)] }).collect() } else { Vec::new() };
+    Reach { off, note, unfilled: false, pieces }
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0 + 0.0
+}
+
+/// A piece of a split plane: how many drops land on it, and one of them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct PlanePiece {
+    pub drops: usize,
+    pub at: [f64; 2],
 }
 
 // ─── Per pad ────────────────────────────────────────────────────────────────
@@ -472,20 +584,25 @@ pub(crate) struct PlanePad {
     pub detail: String,
 }
 
+/// A plane pad's state from the judge's status and connection kind.
+pub(crate) fn pad_state(status: &str, connection: &str) -> &'static str {
+    if status.starts_with("excepted") || connection == "excepted" {
+        "excepted"
+    } else if matches!(connection, "none" | "no_via" | "pour_island") {
+        "unconnected"
+    } else if status == "pass" {
+        "connected"
+    } else if status == "fail" {
+        "fails_rule"
+    } else {
+        "unverified"
+    }
+}
+
 impl PlanePad {
     fn from_verdict(v: &PlaneVerdict) -> Self {
         let connection = v.measured["connection"].as_str().unwrap_or("").to_string();
-        let state = if v.status.starts_with("excepted") || connection == "excepted" {
-            "excepted"
-        } else if matches!(connection.as_str(), "none" | "no_via" | "pour_island") {
-            "unconnected"
-        } else if v.status == "pass" {
-            "connected"
-        } else if v.status == "fail" {
-            "fails_rule"
-        } else {
-            "unverified"
-        };
+        let state = pad_state(&v.status, &connection);
         let uuid = v.measured["pad_uuid"].as_str().map(str::to_string);
         Self { pad: v.pad.clone(), pad_uuid: uuid, at: v.measured["at"].clone(), net: v.net.clone(), state, connection, judge: v.status.clone(), detail: v.detail.clone() }
     }
@@ -535,6 +652,12 @@ impl PlaneStatus {
     /// nothing routes them, so they stay open until they are fanned out.
     pub(crate) fn unconnected_left_to_planes(&self) -> Vec<&PlanePad> {
         self.pads.iter().filter(|p| p.state == "unconnected" && self.nets.not_demand(&p.net)).collect()
+    }
+
+    /// Plane nets the export keeps in the routing job (mixed-layer pour, no
+    /// inner plane): routed as traces.
+    pub(crate) fn kept_in_job(&self) -> BTreeSet<String> {
+        self.nets.nets.values().filter(|n| n.disposition != Disposition::LeftToPlane).map(|n| n.net.clone()).collect()
     }
 
     /// Pads on `nets` (all plane nets when `None`) in `state`.
@@ -601,18 +724,24 @@ mod tests {
         format!("(zone (net \"{net}\") (layer \"{layer}\") (uuid \"z-{net}-{layer}\") (polygon {pts}) {fill})")
     }
 
+    /// Review M-D: a zone on a power-typed layer is the designer's plane
+    /// (KiCad exports the layer as a plane), so each rail of a split power
+    /// layer is a plane net; on a signal-typed layer a local pour is not.
     #[test]
-    fn a_local_island_is_not_a_plane_whatever_the_layer_type() {
-        // Pass 18's judgement, kept: a regulator's local pour is not a plane.
+    fn a_rail_on_a_power_layer_is_a_plane_and_a_local_pour_on_a_signal_layer_is_not() {
         let small = zone("+5V", "In1.Cu", (1.0, 1.0, 6.0, 6.0), true);
-        for kind in ["power", "signal"] {
-            let p = PlaneNets::read(&board(kind, &small, ""), &DesignIntent::default());
-            assert!(!p.is_plane("+5V"), "{kind}: {:?}", p.nets);
-            assert!(p.solid_layers.is_empty());
-        }
-        // A pour over a quarter of the board is.
-        let big = zone("+5V", "In1.Cu", (0.0, 0.0, 20.0, 10.0), true);
-        assert!(PlaneNets::read(&board("power", &big, ""), &DesignIntent::default()).is_plane("+5V"));
+        let p = PlaneNets::read(&board("power", &small, ""), &DesignIntent::default());
+        assert!(p.is_plane("+5V"), "{:?}", p.nets);
+        assert!(p.nets["+5V"].why.contains("power-typed"), "{}", p.nets["+5V"].why);
+        let s = PlaneNets::read(&board("signal", &small, ""), &DesignIntent::default());
+        assert!(!s.is_plane("+5V"), "a local pour on a signal layer is not a plane");
+        // On a signal-typed layer only the largest pour over 25 % counts.
+        let two = format!("{}{}", zone("GND", "In1.Cu", (0.0, 0.0, 30.0, 20.0), true), zone("+5V", "In1.Cu", (30.0, 0.0, 40.0, 20.0), true));
+        let p = PlaneNets::read(&board("signal", &two, ""), &DesignIntent::default());
+        assert!(p.is_plane("GND") && !p.is_plane("+5V"), "{:?}", p.nets.keys().collect::<Vec<_>>());
+        assert!(p.nets["GND"].why.contains("Konnect judgement"), "{}", p.nets["GND"].why);
+        let p = PlaneNets::read(&board("power", &two, ""), &DesignIntent::default());
+        assert!(p.is_plane("GND") && p.is_plane("+5V"), "split power layer: both rails are planes");
     }
 
     #[test]

@@ -546,16 +546,26 @@ fn collect_pads(tree: &SexpNode) -> Vec<PadInfo> {
         for pad in footprint.find_all("pad") {
             // Paste- or mask-only pads (KiCad's exposed-pad paste windows)
             // carry no copper: neither an obstacle nor a fan-out source.
-            let copper = pad
+            let pad_layers: Vec<&str> = pad
                 .find("layers")
                 .and_then(SexpNode::children)
                 .unwrap_or_default()
                 .iter()
                 .filter_map(SexpNode::as_str)
-                .any(|layer| layer.ends_with(".Cu"));
-            if !copper {
+                .filter(|layer| layer.ends_with(".Cu"))
+                .collect();
+            if pad_layers.is_empty() {
                 continue;
             }
+            // A single-layer pad's copper is on the layer it names (the file
+            // stores it flipped for a back-side part): a card-edge `connect`
+            // finger on B.Cu of a front footprint is a B.Cu pad (Pass 26
+            // review, Low 9). Otherwise the footprint's side.
+            let own_layer: Option<&'static str> = match pad_layers.as_slice() {
+                ["F.Cu"] => Some("F.Cu"),
+                ["B.Cu"] => Some("B.Cu"),
+                _ => None,
+            };
             let Some(bbox) = pad_bbox(pad, fx, fy, rot) else { continue };
             let Some(pad_at) = pad.find("at") else { continue };
             let (Some(px), Some(py)) = (pad_at.get_f64(1), pad_at.get_f64(2)) else { continue };
@@ -579,7 +589,7 @@ fn collect_pads(tree: &SexpNode) -> Vec<PadInfo> {
                 // e.g. Tag-Connect TC2030) has copper on its own layer and no
                 // drill: a single-layer pad like `smd`, not a through-hole.
                 smd: kind == "smd" || kind == "connect",
-                layer: if back { "B.Cu" } else { "F.Cu" },
+                layer: own_layer.unwrap_or(if back { "B.Cu" } else { "F.Cu" }),
                 footprint_center: (fx, fy),
                 footprint_rotation: rot,
                 uuid: pad.find_str("uuid").or_else(|| pad.find_str("tstamp")).map(str::to_string),
@@ -3233,7 +3243,7 @@ mod board_validation {
         let model = BoardModel::read(&tree);
         let (report, _) = rt.block_on(crate::tools::pcb_routing::drc_with_project_rules("kicad-cli", board, text, true)).unwrap();
         let airwires = airwires_from_drc(report.unconnected_items.as_deref().unwrap_or(&[]), &model);
-        let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false };
+        let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false };
         let r = analyse(&model, &rules, &airwires, None, &options).unwrap();
         let reasons: Vec<String> = r["reasons"].as_array().into_iter().flatten().map(|x| format!("{}:{}", x["metric"].as_str().unwrap_or(""), x["level"].as_str().unwrap_or(""))).collect();
         format!(
