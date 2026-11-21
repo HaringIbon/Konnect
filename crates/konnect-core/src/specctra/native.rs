@@ -1764,6 +1764,23 @@ mod round_trip_tests {
         assert!(plan.vias.iter().all(|via| via.drill_mm > 0.0 && via.size_mm > via.drill_mm));
     }
 
+    /// Pass 27 (re-review N4): a sub-micron session wire (Freerouting's pad
+    /// snap) is dropped at import, so a net it alone "routes" reads no_routes.
+    #[test]
+    fn degenerate_session_wires_are_dropped() {
+        let (_dir, path) = board();
+        let export = super::lower(&path, BOARD, DSN).unwrap();
+        let ses = job_ses();
+        let base = crate::specctra_ses::parse_import_plan(&path, BOARD, &export.bundle.manifest, &ses).unwrap();
+        // A 0.5 µm stub (5 units at the session's 0.1 µm resolution) on /SDA.
+        let stub = "(net /SDA\n        (wire\n          (path F.Cu 2000\n            1396750 -1076000\n            1396755 -1076000\n          )\n        )\n";
+        let tiny = ses.replacen("(net /SDA\n", stub, 1);
+        assert_ne!(tiny, ses);
+        let plan = crate::specctra_ses::parse_import_plan(&path, BOARD, &export.bundle.manifest, &tiny).unwrap();
+        assert_eq!(plan.tracks.len(), base.tracks.len());
+        assert_eq!(plan.degenerate_wires_dropped, base.degenerate_wires_dropped + 1);
+    }
+
     /// Freerouting 2.3.0 writes KiCad's variant images (`…::1`) under their
     /// base name.
     #[test]
