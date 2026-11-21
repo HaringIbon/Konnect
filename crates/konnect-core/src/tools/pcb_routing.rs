@@ -1335,8 +1335,23 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
         // The skips that are not a pass (no_site, not_planned, exception,
         // excluded) stay, so a script reading `skipped` for what is left is
         // not silently satisfied (review M-C).
-        let open: BTreeSet<String> = fanout.pads.iter().filter(|d| matches!(d.action, "no_site" | "not_planned" | "exception" | "excluded")).map(|d| d.pad.clone()).collect();
-        out["skipped"] = json!(fanout.skipped.iter().filter(|k| open.contains(&format!("{}.{}", k.reference, k.pad))).collect::<Vec<_>>());
+        // A pad that passes after the fan-out (J1.B12 through its stacked
+        // twin's via) is not left; a pad the DRC gate refused is (re-review).
+        let passes = |d: &crate::tools::fanout::PadDecision| check_rows.iter().any(|row| same_pad(d, row) && row["status"] == "pass");
+        let open: BTreeSet<String> = fanout
+            .pads
+            .iter()
+            .filter(|d| matches!(d.action, "no_site" | "not_planned" | "exception" | "excluded") && !passes(d))
+            .map(|d| d.pad.clone())
+            .collect();
+        let mut skipped: Vec<serde_json::Value> =
+            fanout.skipped.iter().filter(|k| open.contains(&format!("{}.{}", k.reference, k.pad))).map(|k| json!(k)).collect();
+        for r in &rejected {
+            let (reference, pad) = r.pad.split_once('.').unwrap_or((r.pad.as_str(), ""));
+            let net = fanout.fanouts.iter().find(|f| f.reference == reference && f.pad == pad).map(|f| f.net.clone()).unwrap_or_default();
+            skipped.push(json!({"reference": reference, "pad": pad, "net": net, "reason": refused_reason(r)}));
+        }
+        out["skipped"] = json!(skipped);
         out["verbosity_note"] = json!("summary: pads lists only the pads that need action and skipped only the skips that are not a pass; verbosity 'full' adds all_pads, fanouts, every skip and self_check.pads");
     }
     out
@@ -3156,11 +3171,6 @@ struct NetOutcome {
     board_length_mm: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     board_vias: Option<usize>,
-    /// A plane net kept in the job (routed as traces): pads that had no way
-    /// down and are now joined by its traces, against the own-via rule
-    /// (accepted; fan them out to fix, Pass 26 review M-A).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    plane_rule_warnings: Vec<String>,
 }
 
 fn round3(value: f64) -> f64 {
@@ -3807,8 +3817,6 @@ struct LiveTrial<'a> {
     intent: &'a crate::tools::design_intent::DesignIntent,
     plane_nets: &'a BTreeSet<String>,
     plane_before: &'a BTreeMap<String, (String, &'static str)>,
-    /// Plane nets the export keeps in the job (routed as traces).
-    kept_planes: &'a BTreeSet<String>,
 }
 
 /// `plane_connection` status and pad state per plane pad (keyed by pad
@@ -3836,50 +3844,29 @@ pub(crate) fn plane_judgement_for_tests(
     after: &konnect_sexp::SexpNode,
     intent: &crate::tools::design_intent::DesignIntent,
     nets: &BTreeSet<String>,
-    kept: &BTreeSet<String>,
-) -> PlaneJudgement {
-    plane_judgement(after, intent, &plane_verdict_states(before, intent), nets, kept)
-}
-
-/// What imported copper did to plane pads (Pass 26 and its review, M-A).
-#[derive(Debug, Default)]
-pub(crate) struct PlaneJudgement {
-    /// Rejecting: a pad that newly fails `plane_connection`, except below.
-    pub fails: BTreeMap<String, Vec<String>>,
-    /// Accepted with a warning: on a plane net the export keeps in the job
-    /// (routed as traces, its pads joined by its own traces, as the export
-    /// says), a pad that had no way down before and is now joined against
-    /// the own-via rule. Rejecting it would drop the routes the job asked
-    /// for; fanning the pad out is the fix.
-    pub warnings: BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    plane_judgement(after, intent, &plane_verdict_states(before, intent), nets)
 }
 
 /// Pads of `nets` that fail `plane_connection` on `tree` but did not before:
 /// net → `REF.PAD (connection)`. Imported copper that daisy-chains a plane
 /// net's pads, or leaves a long stub, is not a plane connection (the user's
-/// own-via rule; UG483 p.30). On a net in `kept` (routed as traces), a pad
-/// that was open before is a warning, not a rejection; a pad that was
-/// connected and now fails still rejects.
+/// own-via rule; UG483 p.30), on every plane net, kept ones included (Pass 26
+/// re-review Q1). A documented intent exception reaches the judge as
+/// `excepted_*`, never `fail`, so it is never rejected here.
 pub(crate) fn plane_judgement(
     tree: &konnect_sexp::SexpNode,
     intent: &crate::tools::design_intent::DesignIntent,
     before: &BTreeMap<String, (String, &'static str)>,
     nets: &BTreeSet<String>,
-    kept: &BTreeSet<String>,
-) -> PlaneJudgement {
-    let mut out = PlaneJudgement::default();
+) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for v in crate::tools::design_intent::plane_verdicts(tree, intent) {
         let was = before.get(&plane_verdict_key(&v));
         if v.status != "fail" || !nets.contains(&v.net) || was.is_some_and(|(status, _)| status == "fail") {
             continue;
         }
-        let entry = format!("{} ({})", v.pad, v.measured["connection"].as_str().unwrap_or(""));
-        let was_open = was.is_none_or(|(_, state)| *state == "unconnected");
-        if kept.contains(&v.net) && was_open {
-            out.warnings.entry(v.net.clone()).or_default().push(entry);
-        } else {
-            out.fails.entry(v.net.clone()).or_default().push(entry);
-        }
+        out.entry(v.net.clone()).or_default().push(format!("{} ({})", v.pad, v.measured["connection"].as_str().unwrap_or("")));
     }
     out
 }
@@ -3924,7 +3911,7 @@ impl crate::tools::route_verdict::Trial for LiveTrial<'_> {
         )?;
         self.last = Some((nets.clone(), report, json));
         let plane_fails = if nets.iter().any(|n| self.plane_nets.contains(n)) {
-            plane_judgement(&tree, self.intent, self.plane_before, nets, self.kept_planes).fails
+            plane_judgement(&tree, self.intent, self.plane_before, nets)
         } else {
             BTreeMap::new()
         };
@@ -4120,9 +4107,7 @@ async fn handle_apply_specctra_ses(
         ))?;
         let before_tree = konnect_sexp::parse_sexp(&before).context("parse the board before the import")?;
         let before_nets = verdict::item_nets(&before_tree);
-        let plane_classes = crate::tools::plane_status::PlaneNets::read(&before_tree, &intent);
-        let kept_planes: BTreeSet<String> = plane_classes.nets.values().filter(|n| n.disposition != crate::tools::plane_status::Disposition::LeftToPlane).map(|n| n.net.clone()).collect();
-        let plane_nets: BTreeSet<String> = plane_classes.nets.into_keys().collect();
+        let plane_nets: BTreeSet<String> = crate::tools::plane_status::PlaneNets::read(&before_tree, &intent).nets.into_keys().collect();
         let plane_before = plane_verdict_states(&before_tree, &intent);
         let unconnected_before = verdict::unconnected_by_net(&baseline, &before_nets);
         if accept == Accept::PerNet && unconnected_before.is_none() {
@@ -4222,7 +4207,6 @@ async fn handle_apply_specctra_ses(
                     intent: &intent,
                     plane_nets: &plane_nets,
                     plane_before: &plane_before,
-                    kept_planes: &kept_planes,
                 };
                 let decision = match accept {
                     Accept::All => {
@@ -4244,7 +4228,7 @@ async fn handle_apply_specctra_ses(
                         let unconnected = verdict::unconnected_by_net(&report, &before_nets).unwrap_or_default();
                         if with_routes.iter().any(|n| plane_nets.contains(n)) {
                             let tree = konnect_sexp::parse_sexp(&full_text).context("parse the imported board")?;
-                            let fails = plane_judgement(&tree, &intent, &plane_before, &with_routes, &kept_planes).fails;
+                            let fails = plane_judgement(&tree, &intent, &plane_before, &with_routes);
                             if !fails.is_empty() {
                                 anyhow::bail!(
                                     "the routes join plane pads against the own-via rule ({}); the import was rolled back. \
@@ -4360,11 +4344,7 @@ async fn handle_apply_specctra_ses(
 
         let mut outcomes: BTreeMap<String, NetOutcome> = BTreeMap::new();
         let copper = verdict::copper_by_net(&final_tree);
-        let plane_warnings = if decision.accepted.iter().any(|n| kept_planes.contains(n)) {
-            plane_judgement(&final_tree, &intent, &plane_before, &decision.accepted, &kept_planes).warnings
-        } else {
-            BTreeMap::new()
-        };
+
         for net in &with_routes {
             let r = routes_of(net);
             let was = unconnected_before.get(net).copied().unwrap_or(0);
@@ -4383,7 +4363,6 @@ async fn handle_apply_specctra_ses(
                 new_drc_errors: Vec::new(),
                 board_length_mm: None,
                 board_vias: None,
-                plane_rule_warnings: Vec::new(),
             };
             let outcome = match decision.rejected.get(net) {
                 Some(rejection) => NetOutcome {
@@ -4403,7 +4382,6 @@ async fn handle_apply_specctra_ses(
                         complete: Some(now == 0),
                         board_length_mm: Some(round3(length)),
                         board_vias: Some(vias),
-                        plane_rule_warnings: plane_warnings.get(net).cloned().unwrap_or_default(),
                         ..base
                     }
                 }
@@ -4438,7 +4416,6 @@ async fn handle_apply_specctra_ses(
                 new_drc_errors: Vec::new(),
                 board_length_mm: None,
                 board_vias: None,
-                plane_rule_warnings: Vec::new(),
             });
         }
 

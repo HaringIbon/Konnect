@@ -1558,8 +1558,8 @@ Also: three MCP dispatch tests used fixed names in the shared temp dir and colli
 
 **Plane layers** (one rule for everyone; as revised by the review, M-D below):
 - the intent's `plane_layers` for the net;
-- else every inner layer typed `power` with a zone of the net;
-- and every other layer where the net's zone copper (fill, else outline) covers ≥ 25 % of the board's outline box and, inner, is the layer's largest pour (Konnect judgement);
+- every layer where the net's zone copper (fill, else outline) covers ≥ 25 % of the board's outline box (Konnect judgement);
+- and every inner layer typed `power` with a zone of the net, when that pour can serve the net's pads (else `kept_partial_plane`, see the re-review fixes);
 - else every zone layer of an intent role `plane` net.
 
 A **plane net** has an inner plane layer, or the role `plane`.
@@ -1775,3 +1775,23 @@ The review verified the M2 gate live (blame, partial delete, re-check, two undo 
 **Tests:** `konnect-core --lib` 2049 passed, 0 failed. Workspace 2761 passed, 1 failed: the environmental `conformance_test` pin-label test. The flaky `schematic_placement_tests` failed in two intermediate full runs (other tests of that module, an IO race) and passed on re-run.
 
 **Still not done:** locked copper is not known to the pre-check's rip-up ranking (rip_up_nets keeps it unless `include_locked`); the split-plane case is in the chained test only synthetically (two rectangles), the real KiCad-refilled split was run through the harness, not committed as a fixture; the 25 % judgement has no source (it now only decides non-power-typed layers).
+
+### Re-review fixes (Opus re-review of 32efda8)
+
+The re-review confirmed H-A, the live gate, M-B, M-C and L1–L13, and found one new high (Q4) and a medium on the M-A semantics (Q1). The user decided Q1: reject.
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| Q4 (High) | A 4 × 3.5 mm VBUS pour on power-typed In2 made VBUS `left_to_plane`: its 6 pads `no_site`, VBUS never routed, pre-check demand 0 | A pour that is a plane only by its power-typed layer is a plane net only if it can serve the net's pads (each within 1.5 mm of its fill, the judge's connecting-trace limit on the benchmark stack-up). Otherwise **`kept_partial_plane`**: in `PlaneNets::partial`, never in `nets`, so every consumer treats it as an ordinary routed net (not judged, not fanned by default, demand, in the export's job, its pour kept), and it is reported with the reason. The layer stays typed power (not routed on) | chained `a_local_power_layer_island_keeps_its_net_routed_in_every_tool` (the reviewer's pour, added to the fixture); `a_power_layer_island_is_a_plane_only_when_it_serves_the_pads`; the export round trip (a 1 mm +3V3 corner far from its pads is routed) |
+| Q4 Low | "Largest pour only" left half of a split signal-typed layer neither routable nor a plane | Every pour over 25 % is a plane; the layer is solid for both nets | `a_rail_on_a_power_layer_is_a_plane_…` |
+| Q1 (decided: reject) | Accept-with-warning let undocumented daisy chains through on kept plane nets | `plane_judgement` rejects every new `fail` on every plane net; documented exceptions reach the judge as `excepted_*` and pass. `plane_rule_warnings` removed, no opt-in. The export leaves a kept net's open pads out of its DSN `(pins …)`, so Freerouting never daisy-chains them, reports them, and its `next_step` says joined pads would be rejected. The pre-check counts their airwires as fan-out work | chained `a_plane_net_kept_in_the_job_leaves_its_open_pads_out_and_rejects_routed_joins` (expects `fails`, the pins absent from the DSN net) |
+| Low | The split airwire counted under both `join_plane_pieces` and `unexplained_airwires` | Counted once (`airwires_between_plane_pieces`) | split test |
+| Low | Rip-up did not know locked nets | `(locked yes)` / bare `locked` read on tracks and arcs; `locked: true`, ranked last | H3 test |
+| Nit | Summary `skipped` listed J1.B12 and not refused pads | Pads that pass after the fan-out are left out; `refused_by_drc` pads added | chained test |
+| Gap | The split test was synthetic with MST airwires | `tests/fixtures/stm32_demo_split.*`: the reviewer's KiCad-refilled split copy and kicad-cli's DRC of it; the test uses KiCad's 6 airwires | `a_split_plane_is_an_action_in_fanout_precheck_and_export` |
+
+Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test build warned).
+
+**Tests:** `konnect-core --lib` 2051 passed, 0 failed. Workspace 2763 passed, 1 failed: the environmental `conformance_test` pin-label test.
+
+**Not done:** the 1.5 mm island reach is a geometric proxy (pad edge to fill), not a full via-site search; a pad that is in reach but has no legal site is still `no_site` after the fan-out and listed as an open plane pad.

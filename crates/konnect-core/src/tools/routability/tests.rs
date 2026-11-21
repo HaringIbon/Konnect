@@ -563,9 +563,11 @@ fn a_mixed_layer_pour_is_blocked_and_its_net_is_demand() {
     let out = analyse(&m, &rules(), &mst_airwires(&m), None, &options()).unwrap();
     assert_eq!(out["rules"]["signal_layers"], json!(["F.Cu", "In1.Cu", "B.Cu"]));
     // Pass 26 (H1): the export keeps a mixed-layer plane net in the routing
-    // job, so its airwires are demand, as the export will route them.
-    assert_eq!(out["airwires"]["plane_net_airwires"], 0);
-    assert_eq!(out["airwires"]["demand"], 2);
+    // job; but its open pads (no via yet) are left out of the job (re-review
+    // Q1), so their airwire is fan-out work, not demand.
+    assert_eq!(out["airwires"]["plane_net_airwires"], 1);
+    assert_eq!(out["airwires"]["demand"], 1);
+    assert!(out["needs_action"].as_array().unwrap().iter().any(|a| a["action"] == "fan_out_kept_plane_net_pads"));
     assert!(out["airwires"]["plane_nets_in_job"]["P"].as_str().unwrap().contains("mixed"), "{}", out["airwires"]);
     let caps = &out["density"]["per_layer_capacity_mm"];
     assert!(caps["In1.Cu"].as_f64().unwrap() < 0.55 * caps["B.Cu"].as_f64().unwrap(), "{caps}");
@@ -1100,7 +1102,14 @@ fn review_h3_an_airwire_blocked_on_every_layer_names_the_nets_to_rip_up() {
     let reason = out["reasons"].as_array().unwrap().iter().find(|r| r["threshold"]["id"] == "crossings.blocked_everywhere").expect("blocked reason");
     assert!(reason["detail"].as_str().unwrap().contains("X, Y"), "{reason}");
     let action = out["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "rip_up_and_reroute").expect("rip-up action");
-    assert_eq!(action["rip_up_nets"], json!([{ "net": "X", "blocks": ["N"], "supply": false }, { "net": "Y", "blocks": ["N"], "supply": false }]));
+    assert_eq!(action["rip_up_nets"], json!([{ "net": "X", "blocks": ["N"], "supply": false, "locked": false }, { "net": "Y", "blocks": ["N"], "supply": false, "locked": false }]));
+    // A locked blocker is flagged and ranked last.
+    let locked_x = blockers.replacen("(net \"X\"))", "(net \"X\") (locked yes) (uuid \"tx\"))", 1);
+    let m2 = model(20.0, 20.0, &format!("{}{}{locked_x}", part("R1", 3.0, 10.0, "A", "N"), part("R2", 17.0, 10.0, "N", "B")));
+    let aw: Vec<Airwire> = mst_airwires(&m2).into_iter().filter(|w| w.net == "N").collect();
+    let out2 = analyse(&m2, &rules(), &aw, None, &options()).unwrap();
+    let a2 = out2["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "rip_up_and_reroute").unwrap();
+    assert_eq!(a2["rip_up_nets"][1], json!({ "net": "X", "blocks": ["N"], "supply": false, "locked": true }), "{a2}");
     assert_eq!(action["then_route_group"], json!(["N", "X", "Y"]));
     assert!(out["recommendation"].as_str().unwrap().starts_with("Rip up X, Y"), "{}", out["recommendation"]);
     // Blocked on one layer only: no such reason.

@@ -1147,7 +1147,7 @@ fn enrich_drc_items(report: &mut DrcReport, board_source: &str) {
 
 /// Split out so it can be tested against a real `kicad-cli` report without
 /// running kicad-cli.
-fn parse_drc_report(raw: &serde_json::Value) -> Result<DrcReport> {
+pub(crate) fn parse_drc_report(raw: &serde_json::Value) -> Result<DrcReport> {
     fn category(raw: &serde_json::Value, key: &str) -> Option<Vec<DrcViolation>> {
         Some(
             raw.get(key)?

@@ -436,7 +436,7 @@ fn validate_dsn_syntax(source: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_dsn_sexp(source: &str) -> Result<SexpNode> {
+pub(crate) fn parse_dsn_sexp(source: &str) -> Result<SexpNode> {
     // Specctra represents the quote delimiter as the bare token
     // `(string_quote ")`. KiCad's S-expression parser correctly treats the
     // opening quote as a string delimiter, so give only this metadata token an

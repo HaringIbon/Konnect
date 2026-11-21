@@ -3011,7 +3011,8 @@ fn plane_connection_checks(
     // shares (`plane_status`, Pass 26 review H1).
     let kinds: BTreeMap<String, String> =
         konnect_sexp::layers::copper(&konnect_sexp::layers::layers(tree)).into_iter().map(|l| (l.name.clone(), l.kind.clone())).collect();
-    let net_planes: BTreeMap<String, Vec<String>> = crate::tools::plane_status::plane_layers_by_net(&zones, intent, board_area, &kinds)
+    let net_planes: BTreeMap<String, Vec<String>> = crate::tools::plane_status::plane_layers_by_net(&zones, intent, board_area, &kinds, pads)
+        .planes
         .into_iter()
         .map(|(net, (layers, _))| (net, layers))
         .collect();

@@ -531,6 +531,14 @@ pub(crate) struct TrackItem {
     pub seg: TrackSeg,
     pub width: f64,
     pub uuid: Option<String>,
+    /// `(locked yes)` (or KiCad ≤ 9's bare `locked`): rip_up_nets keeps it.
+    pub locked: bool,
+}
+
+/// Whether a board item is locked: `(locked yes)` or a bare `locked` atom.
+fn is_locked(node: &SexpNode) -> bool {
+    node.find("locked").is_some_and(|l| l.get(1).and_then(SexpNode::as_str) != Some("no"))
+        || node.children().unwrap_or_default().iter().any(|c| c.as_str() == Some("locked"))
 }
 
 #[derive(Debug, Clone)]
@@ -579,7 +587,8 @@ fn net_of(node: &SexpNode) -> Option<String> {
 }
 
 impl BoardModel {
-    /// The model with an empty design intent (tests, and boards without one).
+    /// The model with an empty design intent (tests).
+    #[cfg(test)]
     pub(crate) fn read(tree: &SexpNode) -> Self {
         Self::read_with_intent(tree, &crate::tools::design_intent::DesignIntent::default())
     }
@@ -592,10 +601,13 @@ impl BoardModel {
             .into_iter()
             .map(|l| (l.name.clone(), l.kind.clone()))
             .collect();
+        let locked_ids: BTreeSet<String> =
+            tree.find_all("segment").into_iter().filter(|n| is_locked(n)).filter_map(|n| n.find_str("uuid").map(str::to_string)).collect();
         let mut tracks: Vec<TrackItem> = konnect_sexp::board::tracks(tree)
             .items
             .into_iter()
             .map(|t| TrackItem {
+                locked: t.uuid.as_ref().is_some_and(|u| locked_ids.contains(u)),
                 seg: TrackSeg { a: (t.x1, t.y1), b: (t.x2, t.y2), layer: t.layer, net: t.net },
                 width: t.width,
                 uuid: t.uuid,
@@ -608,8 +620,9 @@ impl BoardModel {
             let layer = arc.find_str("layer").unwrap_or("").to_string();
             let net = net_of(arc);
             let uuid = arc.find_str("uuid").map(str::to_string);
+            let locked = is_locked(arc);
             for w in crate::tools::fanout::sample_arc(s, m, e, 8).windows(2) {
-                tracks.push(TrackItem { seg: TrackSeg { a: w[0], b: w[1], layer: layer.clone(), net: net.clone() }, width, uuid: uuid.clone() });
+                tracks.push(TrackItem { seg: TrackSeg { a: w[0], b: w[1], layer: layer.clone(), net: net.clone() }, width, uuid: uuid.clone(), locked });
             }
         }
         let vias = konnect_sexp::board::vias(tree)
@@ -703,6 +716,9 @@ pub(crate) fn planes(model: &BoardModel) -> Planes {
         } else {
             kept.insert(net.net.clone(), net.disposition_reason.clone());
         }
+    }
+    for net in p.partial.values() {
+        kept.insert(net.net.clone(), net.disposition_reason.clone());
     }
     let ambiguous = p.signal_typed_solid_layers();
     let layers = p.solid_layers.iter().filter(|l| !ambiguous.contains(*l)).cloned().collect();
@@ -1112,8 +1128,18 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let mut plane_airwires = 0usize;
     let mut outside_group = 0usize;
     let mut demand: Vec<Airwire> = Vec::new();
+    // A kept plane net's open pads are left out of the export's job (they
+    // are fan-out work): their airwires are not demand (re-review Q1).
+    let kept_open_ends: BTreeSet<(String, String)> = model
+        .plane
+        .pads
+        .iter()
+        .filter(|p| p.state == "unconnected" && model.plane.nets.is_plane(&p.net) && !model.plane.nets.not_demand(&p.net))
+        .map(|p| (p.pad.clone(), p.net.clone()))
+        .collect();
+    let kept_open_end = |w: &Airwire| [&w.a, &w.b].iter().any(|e| e.pad.as_ref().is_some_and(|(r, n)| kept_open_ends.contains(&(format!("{r}.{n}"), w.net.clone()))));
     for w in all_airwires {
-        if planes.contains_key(&w.net) {
+        if planes.contains_key(&w.net) || kept_open_end(w) {
             plane_airwires += 1;
         } else if group.is_some_and(|g| !g.nets.contains(&w.net)) {
             outside_group += 1;
@@ -1239,8 +1265,14 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         let name = net.rsplit('/').next().unwrap_or(net).to_ascii_uppercase();
         crate::tools::pcb_routing::ground_like(net) || name.starts_with('+') || ["VBUS", "VCC", "VDD", "VIN", "VBAT"].iter().any(|p| name.starts_with(p))
     };
+    // A net whose copper is locked is ranked last: rip_up_nets keeps
+    // locked copper unless include_locked (re-review Low).
+    let locked_nets: BTreeSet<&str> = model.tracks.iter().filter(|t| t.locked).filter_map(|t| t.seg.net.as_deref()).collect();
+    let locked = |net: &str| locked_nets.contains(net);
     let mut rip_up_candidates: Vec<(String, BTreeSet<String>)> = blockers.into_iter().collect();
-    rip_up_candidates.sort_by(|a, b| supply(&a.0).cmp(&supply(&b.0)).then(b.1.len().cmp(&a.1.len())).then(a.0.cmp(&b.0)));
+    rip_up_candidates.sort_by(|a, b| {
+        locked(&a.0).cmp(&locked(&b.0)).then(supply(&a.0).cmp(&supply(&b.0))).then(b.1.len().cmp(&a.1.len())).then(a.0.cmp(&b.0))
+    });
     rip_up_candidates.truncate(8);
     if blocked_everywhere_count > 0 {
         reasons.push(Reason {
@@ -1594,17 +1626,20 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     } else {
         Vec::new()
     };
-    if group.is_none() && !unexplained.is_empty() {
+    // An airwire on a net whose plane is split is explained by the split
+    // (counted once, under join_plane_pieces; re-review Low).
+    let unexplained_rest: Vec<&&Airwire> = unexplained.iter().filter(|w| !fill_issues.iter().any(|n| n.net == w.net)).collect();
+    if group.is_none() && !unexplained_rest.is_empty() {
         reasons.push(Reason {
             metric: "planes",
             level: "tight",
             threshold: "planes.unexplained_airwires",
             detail: format!(
-                "{} KiCad airwire(s) on plane nets ({}) are explained by no open plane pad: the plane is open between pieces or at a via; see needs_action",
-                unexplained.len(),
-                unexplained.iter().map(|w| w.net.clone()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")
+                "{} KiCad airwire(s) on plane nets ({}) are explained by no open plane pad: the plane is open at a via or across a keep-out; see needs_action",
+                unexplained_rest.len(),
+                unexplained_rest.iter().map(|w| w.net.clone()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")
             ),
-            measured: json!(unexplained.len()),
+            measured: json!(unexplained_rest.len()),
         });
     }
     // Plane nets the export keeps in the job (mixed pour, no inner plane):
@@ -1665,7 +1700,6 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             "why": issue.detail,
         }));
     }
-    let unexplained_rest: Vec<&&Airwire> = unexplained.iter().filter(|w| !fill_issues.iter().any(|n| n.net == w.net)).collect();
     if !unexplained_rest.is_empty() {
         needs_action.push(json!({
             "action": "check_plane_connectivity",
@@ -1681,7 +1715,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             "tool": "fanout_to_plane",
             "count": kept_open.len(),
             "pads": pad_rows(&kept_open),
-            "why": "these plane nets stay in the routing job (a mixed-layer pour, or no inner plane), so the router joins these pads with traces; apply_specctra_ses accepts such a join with a plane_rule_warnings entry, not as the pad's own via; fan them out first to keep the own-via rule",
+            "why": "these plane nets stay in the routing job (a mixed-layer pour, or no inner plane), but export_specctra_dsn leaves these pads out of it: apply_specctra_ses rejects routes that join plane pads by traces (the own-via rule). Fan them out, or declare an intent exception with its source",
         }));
     }
     if !rip_up_candidates.is_empty() {
@@ -1690,9 +1724,9 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         needs_action.push(json!({
             "action": "rip_up_and_reroute",
             "tool": "rip_up_nets",
-            "rip_up_nets": rip_up_candidates.iter().map(|(n, blocks)| json!({"net": n, "blocks": blocks, "supply": supply(n)})).collect::<Vec<_>>(),
+            "rip_up_nets": rip_up_candidates.iter().map(|(n, blocks)| json!({"net": n, "blocks": blocks, "supply": supply(n), "locked": locked(n)})).collect::<Vec<_>>(),
             "then_route_group": group_nets,
-            "why": "these open airwires cross other nets' copper on every routing layer; rip up the blockers, signal nets first (supply: true marks a power or ground trunk: rip it only if the others do not free the airwire; rip_up_nets keeps locked copper unless include_locked), dry run first, and route them in one group (export_specctra_dsn nets: then_route_group, apply_specctra_ses accept 'per_net')",
+            "why": "these open airwires cross other nets' copper on every routing layer; rip up the blockers, signal nets first (supply: true marks a power or ground trunk: rip it only if the others do not free the airwire; locked: true marks a net with locked copper, which rip_up_nets keeps unless include_locked), dry run first, and route them in one group (export_specctra_dsn nets: then_route_group, apply_specctra_ses accept 'per_net')",
         }));
     }
     let actions_first = |rest: String| -> String {
@@ -1768,7 +1802,8 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             "kept_net_unconnected_pads": kept_open.len(),
             "fails_rule_pads": rule_failing_plane_pads.len(),
             "split_or_unfilled": fill_issues.iter().map(|n| n.net.clone()).collect::<Vec<_>>(),
-            "unexplained_airwires": unexplained.len(),
+            "unexplained_airwires": unexplained_rest.len(),
+            "airwires_between_plane_pieces": unexplained.len() - unexplained_rest.len(),
             "pads_needing_action": open_plane_pads.iter().chain(rule_failing_plane_pads.iter()).take(40).collect::<Vec<_>>(),
             "nets": model.plane.nets.json(),
         },

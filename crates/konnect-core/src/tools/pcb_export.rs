@@ -818,6 +818,14 @@ async fn export_specctra_with_kicad(
             if native.plane_pads_unconnected.len() > 12 { ", …" } else { "" }
         ));
     }
+    if !native.kept_for_partial_planes.is_empty() {
+        warnings.push(format!(
+            "Nets {:?} have a local pour on a power-typed layer that cannot serve their pads: they \
+             are routed as ordinary nets on the signal layers, and the pour is kept (see \
+             plane_status.nets[].disposition_reason).",
+            native.kept_for_partial_planes
+        ));
+    }
     if !native.kept_for_mixed_planes.is_empty() {
         warnings.push(format!(
             "Plane nets {:?} have their inner pour on a 'mixed' layer, which the router may \
@@ -909,7 +917,7 @@ async fn export_specctra_with_kicad(
                 }
                 if !native.kept_plane_pads_unconnected.is_empty() {
                     steps.push(format!(
-                        "{} open pad(s) of plane nets kept in the job (kept_plane_pads_unconnected) will be joined by routed traces, not vias of their own: apply_specctra_ses accepts that with plane_rule_warnings; fan them out first to keep the own-via rule.",
+                        "{} open pad(s) of plane nets kept in the job (kept_plane_pads_unconnected) are left out of the routing job: routes that join plane pads by traces are rejected by apply_specctra_ses; fan them out (fanout_to_plane), or declare an intent exception with its source.",
                         native.kept_plane_pads_unconnected.len()
                     ));
                 }

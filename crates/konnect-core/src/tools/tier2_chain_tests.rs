@@ -86,6 +86,10 @@ fn ripped_board_fanout_precheck_and_export_agree_on_planes_open_pads_and_demand(
     let next = response["next_step"].as_str().unwrap();
     assert!(next.contains("export_specctra_dsn leaves") && next.contains("will not connect these pads"), "{next}");
     assert!(response.get("fanouts").is_none() && response["self_check"].get("pads").is_none(), "compact by default (M4)");
+    // Summary `skipped` holds what is left: not J1.B12, which passes through
+    // its stacked twin's via (re-review Low).
+    let skipped: BTreeSet<String> = response["skipped"].as_array().unwrap().iter().map(|k| format!("{}.{}", k["reference"].as_str().unwrap(), k["pad"].as_str().unwrap())).collect();
+    assert!(!skipped.contains("J1.B12") && open.iter().all(|(p, _)| skipped.contains(p)), "{skipped:?}");
 
     // 2. check_routability on the fanned-out board: the same plane nets are
     //    not demand, the same pads are reported open, and the verdict is not
@@ -153,8 +157,7 @@ fn ripped_board_fanout_precheck_and_export_agree_on_planes_open_pads_and_demand(
         .map(|v| (v.pad.clone(), v.status))
         .collect::<std::collections::BTreeMap<_, _>>();
     assert_ne!(before_states.get(&pad).map(String::as_str), Some("fail"), "premise: open, not failing");
-    let judged = crate::tools::pcb_routing::plane_judgement_for_tests(&fanned, &chained, &intent, &set([net.as_str()]), &BTreeSet::new());
-    let fails = &judged.fails;
+    let fails = crate::tools::pcb_routing::plane_judgement_for_tests(&fanned, &chained, &intent, &set([net.as_str()]));
     assert!(fails.get(&net).is_some_and(|p| p.iter().any(|x| x.starts_with(&format!("{pad} ")))), "{pad} daisy-chained to {}.{}: {fails:?}", to.reference, to.number);
 }
 
@@ -285,45 +288,48 @@ fn precheck(path: &std::path::Path, tree: &konnect_sexp::SexpNode, intent: &crat
     analyse(&model, &rules, &mst_airwires(&model), None, &options).unwrap()
 }
 
-fn actions(pre: &Value) -> Vec<String> {
-    pre["needs_action"].as_array().unwrap().iter().map(|a| a["action"].as_str().unwrap().to_string()).collect()
-}
-
-/// Pass 26 review H-A: a GND plane split in two (a keep-out across In1.Cu,
-/// here the fill replaced by two halves 2 mm apart) is an action in every
-/// tool: the fan-out's next_step, the pre-check (`join_plane_pieces`, a
-/// `tight` reason) and the export (`plane_fill_issues`, `next_step`).
+/// Pass 26 review H-A, on the reviewer's real split copy (a keep-out across
+/// In1.Cu, refilled by KiCad) with KiCad's own DRC airwires: the split is
+/// an action in every tool. The pre-check names `join_plane_pieces` with
+/// the KiCad airwire between the pieces, counted once (not again as an
+/// unexplained airwire), and a `tight` reason; the export reports
+/// `plane_fill_issues`; the fan-out's next_step names it.
 #[test]
 fn a_split_plane_is_an_action_in_fanout_precheck_and_export() {
-    let (_dir, path, intent, fanned) = fanned_fixture();
-    // The GND zone's fill, replaced by two halves at x 100.5–129.5 and 131.5–153.
-    let zone_at = fanned.find("\t(zone\n\t\t(net \"GND\")").expect("the GND zone");
-    let fill_at = zone_at + fanned[zone_at..].find("\t\t(filled_polygon").unwrap();
-    let fill_end = fill_at + fanned[fill_at..].find("\n\t\t)\n").unwrap() + "\n\t\t)\n".len();
-    let half = |x0: f64, x1: f64| format!("\t\t(filled_polygon\n\t\t\t(layer \"In1.Cu\")\n\t\t\t(pts\n\t\t\t\t(xy {x0} 100.5) (xy {x1} 100.5) (xy {x1} 157.5) (xy {x0} 157.5)\n\t\t\t)\n\t\t)\n");
-    let split_text = format!("{}{}{}{}", &fanned[..fill_at], half(100.5, 129.5), half(131.5, 153.0), &fanned[fill_end..]);
-    let split = konnect_sexp::parse_sexp(&split_text).unwrap();
+    const SPLIT: &str = include_str!("../../tests/fixtures/stm32_demo_split.kicad_pcb");
+    const SPLIT_DRC: &str = include_str!("../../tests/fixtures/stm32_demo_split.drc.json");
+    let (_dir, path, intent, _) = fanned_fixture();
+    std::fs::write(&path, SPLIT).unwrap();
+    let split = konnect_sexp::parse_sexp(SPLIT).unwrap();
     let status = PlaneStatus::read(&split, &intent);
-    let gnd = &status.nets.nets["GND"];
-    let issue = gnd.fill_issue.as_ref().expect("a fill issue");
+    let issue = status.nets.nets["GND"].fill_issue.as_ref().expect("a fill issue");
     assert_eq!((issue.action, issue.pieces.len()), ("join_plane_pieces", 2), "{issue:?}");
-    // Pre-check: an action and a tight reason.
-    let pre = precheck(&path, &split, &intent);
-    assert!(actions(&pre).contains(&"join_plane_pieces".to_string()), "{:?}", actions(&pre));
+    // Pre-check with KiCad's airwires (6: the 5 open pads and one between the pieces).
+    let report = crate::tools::cli::parse_drc_report(&serde_json::from_str(SPLIT_DRC).unwrap()).unwrap();
+    let model = BoardModel::read_with_intent(&split, &intent);
+    let airwires = crate::tools::routability::airwires_from_drc(report.unconnected_items.as_deref().unwrap(), &model);
+    assert_eq!(airwires.len(), 6);
+    let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false };
+    let pre = analyse(&model, &NetRules::for_board(&path).unwrap(), &airwires, None, &options).unwrap();
+    let join = pre["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "join_plane_pieces").expect("join_plane_pieces");
+    assert_eq!(join["net"], "GND");
+    assert_eq!(join["airwires_between"].as_array().unwrap().len(), 1, "{join}");
     assert!(pre["reasons"].as_array().unwrap().iter().any(|r| r["threshold"]["id"] == "planes.split_or_unfilled"));
+    assert!(!pre["reasons"].as_array().unwrap().iter().any(|r| r["threshold"]["id"] == "planes.unexplained_airwires"), "counted once");
+    assert_eq!((pre["planes"]["unexplained_airwires"].as_u64(), pre["planes"]["airwires_between_plane_pieces"].as_u64()), (Some(0), Some(1)));
+    assert_eq!(pre["planes"]["unconnected_pads"], 5);
     assert!(pre["recommendation"].as_str().unwrap().contains("2 pieces"), "{}", pre["recommendation"]);
-    assert_eq!(pre["planes"]["split_or_unfilled"], serde_json::json!(["GND"]));
-    // Export: the same issue, in next_step's source.
+    // Export: the same issue.
     let group = crate::specctra::native::RoutingGroup { nets: BTreeSet::new(), classes: set(["Default"]) };
-    let export = crate::specctra::native::lower_grouped(&path, &split_text, DSN, Some(&group)).unwrap();
+    let export = crate::specctra::native::lower_grouped(&path, SPLIT, DSN, Some(&group)).unwrap();
     assert!(export.left_to_planes.contains(&"GND".to_string()));
     assert_eq!(export.plane_fill_issues.len(), 1);
     assert_eq!(export.plane_fill_issues[0]["net"], "GND");
-    // Fan-out (planning again on the split board): its next_step names it.
+    // Fan-out on the split board: its next_step names the split.
     let settings = LowInductance::default();
     let classes = crate::tools::pcb_routing::netclass_fanout_options_for_tests(&path);
     let (plan, before) = plan_with_judge(&split, &["GND".to_string(), "+3V3".to_string()], &classes, false, &settings, &intent);
-    let after = board_with_plan(&split_text, &plan);
+    let after = board_with_plan(SPLIT, &plan);
     let echo = crate::tools::pcb_routing::FanoutRequestEcho {
         dry_run: true, drc_gate: true, lock: true, legacy: false, board_source: "saved_file", settings: &settings, intent: &intent, intent_file: None, verbose: false,
     };
@@ -331,12 +337,14 @@ fn a_split_plane_is_an_action_in_fanout_precheck_and_export() {
     assert!(response["next_step"].as_str().unwrap().contains("2 pieces"), "{}", response["next_step"]);
 }
 
-/// Pass 26 review M-A: a plane net the export keeps in the job (here GND
-/// with In1.Cu typed mixed) is demand, its open pads are listed by the
-/// pre-check and the export as joined by traces, and `per_net` accepts a
-/// route that joins such a pad with a warning, not a rejection.
+/// Pass 26 review M-A and re-review Q1: a plane net the export keeps in the
+/// job (here GND with In1.Cu typed mixed) is routed, but its open pads are
+/// listed up front by the pre-check and the export, their pins are left out
+/// of the DSN net (Freerouting never daisy-chains them), their airwires are
+/// fan-out work, not demand, and `per_net` rejects a route that joins one by
+/// traces (the own-via rule).
 #[test]
-fn a_plane_net_kept_in_the_job_lists_its_open_pads_and_its_routed_joins_are_warnings() {
+fn a_plane_net_kept_in_the_job_leaves_its_open_pads_out_and_rejects_routed_joins() {
     let (_dir, path, intent, fanned) = fanned_fixture();
     let mixed_text = fanned.replacen("(4 \"In1.Cu\" power)", "(4 \"In1.Cu\" mixed)", 1);
     assert_ne!(mixed_text, fanned);
@@ -361,6 +369,20 @@ fn a_plane_net_kept_in_the_job_lists_its_open_pads_and_its_routed_joins_are_warn
     assert!(export.group.as_ref().unwrap().nets.contains(&"GND".to_string()));
     let kept: BTreeSet<(String, String)> = export.kept_plane_pads_unconnected.iter().map(|p| (p.pad.clone(), p.net.clone())).collect();
     assert_eq!(kept, gnd_open);
+    let root = crate::specctra::parse_dsn_sexp(&export.bundle.dsn).unwrap();
+    let gnd_pins: Vec<String> = root
+        .find("network")
+        .unwrap()
+        .find_all("net")
+        .into_iter()
+        .find(|n| n.get(1).and_then(konnect_sexp::SexpNode::as_str) == Some("GND"))
+        .and_then(|n| n.find("pins").and_then(konnect_sexp::SexpNode::children).map(|c| c.iter().skip(1).filter_map(konnect_sexp::SexpNode::as_str).map(str::to_string).collect()))
+        .unwrap();
+    for (pad, _) in &gnd_open {
+        assert!(!gnd_pins.contains(&pad.replacen('.', "-", 1)), "{pad} is left out of the DSN net: {gnd_pins:?}");
+    }
+    assert!(gnd_pins.len() > 10, "the rest of GND stays in the job");
+    assert!(export.bundle.dsn.contains("(net GND"));
     // per_net: a route joining the open pad to a neighbour is a warning on
     // a kept net, a rejection on a net left to its plane.
     let (pad, _) = gnd_open.iter().next().unwrap().clone();
@@ -381,10 +403,37 @@ fn a_plane_net_kept_in_the_job_lists_its_open_pads_and_its_routed_joins_are_warn
     );
     let at = mixed_text.rfind("\n)").unwrap() + 1;
     let routed = konnect_sexp::parse_sexp(&format!("{}{track}{}", &mixed_text[..at], &mixed_text[at..])).unwrap();
-    let kept_nets = status.kept_in_job();
-    let judged = crate::tools::pcb_routing::plane_judgement_for_tests(&mixed, &routed, &intent, &set(["GND"]), &kept_nets);
-    assert!(judged.fails.is_empty(), "{:?}", judged.fails);
-    assert!(judged.warnings.get("GND").is_some_and(|w| w.iter().any(|x| x.starts_with(&format!("{pad} ")))), "{:?}", judged.warnings);
-    let strict = crate::tools::pcb_routing::plane_judgement_for_tests(&mixed, &routed, &intent, &set(["GND"]), &BTreeSet::new());
-    assert!(strict.fails.contains_key("GND"));
+    let fails = crate::tools::pcb_routing::plane_judgement_for_tests(&mixed, &routed, &intent, &set(["GND"]));
+    assert!(fails.get("GND").is_some_and(|w| w.iter().any(|x| x.starts_with(&format!("{pad} ")))), "{fails:?}");
+}
+
+/// Pass 26 re-review Q4: a 4 × 3.5 mm VBUS pour on the power-typed In2.Cu
+/// near U2 (the reviewer's case) is a local island that serves few of
+/// VBUS's pads. VBUS stays an ordinary routed net in every tool:
+/// `kept_partial_plane`, not fanned by default, not judged, demand in the
+/// pre-check, in the export's job.
+#[test]
+fn a_local_power_layer_island_keeps_its_net_routed_in_every_tool() {
+    let (_dir, path, intent, fanned) = fanned_fixture();
+    let pts = "(pts (xy 129.5 129.5) (xy 133.5 129.5) (xy 133.5 133) (xy 129.5 133))";
+    let zone = format!(
+        "\t(zone\n\t\t(net \"VBUS\")\n\t\t(layer \"In2.Cu\")\n\t\t(uuid \"00000000-0000-0000-0000-0000000015a0\")\n\t\t(polygon {pts})\n\t\t(filled_polygon (layer \"In2.Cu\") {pts})\n\t)\n"
+    );
+    let at = fanned.rfind("\n)").unwrap() + 1;
+    let island_text = format!("{}{zone}{}", &fanned[..at], &fanned[at..]);
+    let island = konnect_sexp::parse_sexp(&island_text).unwrap();
+    let planes = PlaneNets::read(&island, &intent);
+    assert!(!planes.is_plane("VBUS"), "{:?}", planes.nets.keys().collect::<Vec<_>>());
+    let partial = &planes.partial["VBUS"];
+    assert_eq!(partial.disposition, crate::tools::plane_status::Disposition::KeptPartialPlane);
+    assert!(partial.disposition_reason.contains("local island"), "{}", partial.disposition_reason);
+    assert!(!planes.fanout_nets().contains(&"VBUS".to_string()), "fanout_to_plane does not fan VBUS by default");
+    assert!(crate::tools::design_intent::plane_verdicts(&island, &intent).iter().all(|v| v.net != "VBUS"), "the judge does not judge VBUS");
+    let pre = precheck(&path, &island, &intent);
+    assert!(pre["airwires"]["plane_nets"].get("VBUS").is_none());
+    assert!(pre["airwires"]["plane_nets_in_job"]["VBUS"].as_str().unwrap().contains("local island"), "{}", pre["airwires"]);
+    let group = crate::specctra::native::RoutingGroup { nets: set(["VBUS"]), classes: BTreeSet::new() };
+    let export = crate::specctra::native::lower_grouped(&path, &island_text, DSN, Some(&group)).unwrap();
+    assert_eq!(export.kept_for_partial_planes, vec!["VBUS"]);
+    assert_eq!(export.group.as_ref().unwrap().nets, vec!["VBUS"], "VBUS is routed");
 }

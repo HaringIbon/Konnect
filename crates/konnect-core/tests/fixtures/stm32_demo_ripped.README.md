@@ -16,3 +16,13 @@ plane / B.Cu) as the Tier 2 review's scenario B leaves it.
 - `stm32_demo_ripped.kicad_pro`, `stm32_demo_ripped.kicad_dru`,
   `stm32_demo_ripped.intent.json`: the board's project (net classes), custom
   rules (fab and intent widths) and design intent, unchanged.
+
+# stm32_demo_split
+
+The Pass 26 review's split-plane copy (`reviews/pass26-live-artefacts/split`):
+`stm32_demo_ripped` fanned out as `fanout_to_plane` plans it (scenario B), plus
+a rule area forbidding pour on In1.Cu at x = 130–131 mm, refilled and saved by
+KiCad 10.0.8, so the GND plane is in two pieces.
+`stm32_demo_split.drc.json` is kicad-cli's DRC of it (zones refilled): 6
+unconnected items, the 5 open plane pads and one GND airwire between the
+pieces. The project, rules and intent are `stm32_demo_ripped`'s (identical).
