@@ -1157,3 +1157,32 @@ fn review_m3_one_rule_resolver_reads_assignments_patterns_and_the_dru() {
     assert_eq!(r.dru_width("+5V"), Some((0.4, "power width")));
     assert_eq!((r.rule("/X").1, r.rule("/Y").1, r.rule("/Z").1), (0.3, 0.3, 0.2));
 }
+
+/// Pass 26 final check (Lows): an outer-only plane net (intent role
+/// `plane`, GND poured on B.Cu) cannot be fanned out, so its open pads get
+/// `join_outer_plane_pads` (route_path, or the no_plane exception); and an
+/// airwire that ends on a left-out pad's own track is fan-out work, not
+/// demand.
+#[test]
+fn final_check_outer_only_plane_pads_and_track_ended_airwires() {
+    let intent: crate::tools::design_intent::DesignIntent =
+        serde_json::from_value(json!({"schema": 1, "nets": {"GND": {"role": "plane"}}})).unwrap();
+    let pour = "(zone (net \"GND\") (layers \"B.Cu\") (polygon (pts (xy 0 15) (xy 20 15) (xy 20 20) (xy 0 20))) \
+                (filled_polygon (layer \"B.Cu\") (pts (xy 0 15) (xy 20 15) (xy 20 20) (xy 0 20))))";
+    let stub = "(segment (start 3.2 10) (end 6 10) (width 0.2) (layer \"F.Cu\") (net \"GND\") (uuid \"g1\"))";
+    let text = board_text(20.0, 20.0, &format!("{}{}{pour}{stub}", part("R1", 4.0, 10.0, "GND", "A"), part("R2", 16.0, 10.0, "B", "GND")));
+    let m = BoardModel::read_with_intent(&parse_sexp(&text).unwrap(), &intent);
+    assert_eq!(m.plane.nets.nets["GND"].disposition, crate::tools::plane_status::Disposition::KeptNoInnerPlane);
+    let gnd: Vec<Airwire> = mst_airwires(&m).into_iter().filter(|w| w.net == "GND").collect();
+    assert!(!gnd.is_empty());
+    let out = analyse(&m, &rules(), &gnd, None, &options()).unwrap();
+    let action = out["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "join_outer_plane_pads").expect("outer-plane action");
+    assert_eq!(action["tool"], "route_path");
+    assert!(action["why"].as_str().unwrap().contains("no_plane"));
+    assert!(!out["needs_action"].as_array().unwrap().iter().any(|a| a["action"] == "fan_out_kept_plane_net_pads"));
+    assert_eq!(out["airwires"]["demand"], 0, "GND's airwires are fan-out work: {}", out["airwires"]);
+    // An airwire from R1.1's own stub end (no pad) to the pour.
+    let track_ended = vec![Airwire { net: "GND".into(), a: end(6.0, 10.0, EndLayers::One("F.Cu".into())), b: end(10.0, 17.0, EndLayers::One("B.Cu".into())) }];
+    let out = analyse(&m, &rules(), &track_ended, None, &options()).unwrap();
+    assert_eq!((out["airwires"]["demand"].as_u64(), out["airwires"]["plane_net_airwires"].as_u64()), (Some(0), Some(1)), "{}", out["airwires"]);
+}

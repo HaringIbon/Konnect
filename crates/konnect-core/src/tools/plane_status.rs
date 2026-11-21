@@ -24,8 +24,9 @@
 //!   labelled in `why`; two floods of a split signal-typed layer are both
 //!   planes);
 //! - a pour that is a plane only by its power-typed layer (a local island) is
-//!   a plane net only if it can serve the net's pads, each within
-//!   [`ISLAND_REACH_MM`] of its fill; otherwise the net is
+//!   a plane net only if it can serve the net's pads, each within the
+//!   `plane_connection` connecting-trace limit of its fill (the intent's
+//!   `max_plane_stub_mm`, else the stack-up default); otherwise the net is
 //!   `kept_partial_plane`: routed, its pour kept (Pass 26 re-review Q4);
 //! - else, for an intent role `plane` net, every layer it has a zone on.
 //!
@@ -154,6 +155,7 @@ pub(crate) fn plane_layers_by_net(
     board_area: Option<f64>,
     layer_kinds: &BTreeMap<String, String>,
     pads: &[crate::tools::fanout::CopperPad],
+    default_reach_mm: f64,
 ) -> PlaneLayers {
     let mut out = PlaneLayers::default();
     let area_of = |z: &crate::tools::design_intent::ZoneLayers, l: &str| z.copper(l).iter().map(|p| crate::tools::design_intent::polygon_area(p)).sum::<f64>();
@@ -208,14 +210,17 @@ pub(crate) fn plane_layers_by_net(
         if by_type_only {
             let fills: Vec<&Vec<(f64, f64)>> = layers.iter().filter(|l| is_inner(l)).flat_map(|l| z.copper(l).iter()).collect();
             let net_pads: Vec<&crate::tools::fanout::CopperPad> = pads.iter().filter(|p| p.net.as_deref() == Some(net.as_str())).collect();
+            // The judge's connecting-trace limit for the net: the intent's
+            // (per net, then board-wide), else the stack-up default.
+            let reach = intent.nets.get(net).and_then(|n| n.max_plane_stub_mm).or(intent.max_plane_stub_mm).unwrap_or(default_reach_mm);
             let unserved: Vec<String> = net_pads
                 .iter()
-                .filter(|p| !fills.iter().any(|f| crate::tools::fanout::point_in_polygon(p.center, f) || crate::tools::fanout::polygon_distance(&p.outline, f) <= ISLAND_REACH_MM))
+                .filter(|p| !fills.iter().any(|f| crate::tools::fanout::point_in_polygon(p.center, f) || crate::tools::fanout::polygon_distance(&p.outline, f) <= reach))
                 .map(|p| format!("{}.{}", p.reference, p.number))
                 .collect();
             if !unserved.is_empty() {
                 let reason = format!(
-                    "its pour on {} is a local island (under {:.0} % of the board) that serves {} of its {} pads (within {ISLAND_REACH_MM} mm); the others ({}{}) need routing, so the net stays in the routing job and its pour stays as it is",
+                    "its pour on {} is a local island (under {:.0} % of the board) that serves {} of its {} pads (within {reach} mm, the plane_connection limit); the others ({}{}) need routing, so the net stays in the routing job and its pour stays as it is",
                     layers.iter().filter(|l| is_inner(l)).cloned().collect::<Vec<_>>().join(", "),
                     PLANE_MIN_COVERAGE * 100.0,
                     net_pads.len() - unserved.len(),
@@ -232,9 +237,6 @@ pub(crate) fn plane_layers_by_net(
     out
 }
 
-/// The judge's connecting-trace limit on the benchmark stack-up (1.5 mm, Pass
-/// 18): a pad this close to a local island's fill can drop a via onto it.
-pub(crate) const ISLAND_REACH_MM: f64 = 1.5;
 
 /// Plane layers per net, and the power-layer islands that are not planes.
 #[derive(Debug, Default)]
@@ -258,7 +260,12 @@ impl PlaneNets {
         let mut nets = BTreeMap::new();
         let mut solid_all = BTreeSet::new();
         let pads = crate::tools::fanout::copper_pads(tree);
-        let found = plane_layers_by_net(&zones, intent, area, &layer_kinds, &pads);
+        // The judge's default limit on this stack-up (the reference planes
+        // for its line model: inner layers holding a net zone).
+        let stack = crate::tools::layer_stack::LayerStack::for_board(tree, intent.stackup());
+        let refs: BTreeSet<String> = zones.iter().flat_map(|(_, z)| z.layers().filter(|l| is_inner(l)).cloned().collect::<Vec<_>>()).collect();
+        let (default_reach, _) = crate::tools::design_intent::plane_stub_limit(&stack, &refs);
+        let found = plane_layers_by_net(&zones, intent, area, &layer_kinds, &pads, default_reach);
         let partial: BTreeMap<String, PlaneNet> = found
             .partial
             .into_iter()

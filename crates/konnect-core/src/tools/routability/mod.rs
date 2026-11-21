@@ -1137,7 +1137,49 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         .filter(|p| p.state == "unconnected" && model.plane.nets.is_plane(&p.net) && !model.plane.nets.not_demand(&p.net))
         .map(|p| (p.pad.clone(), p.net.clone()))
         .collect();
-    let kept_open_end = |w: &Airwire| [&w.a, &w.b].iter().any(|e| e.pad.as_ref().is_some_and(|(r, n)| kept_open_ends.contains(&(format!("{r}.{n}"), w.net.clone()))));
+    // The tracks joined to those pads (a dropped group: two open pads tracked
+    // together) leave the job with them; an airwire ending on their copper is
+    // fan-out work too (final check, Low).
+    let mut group_ends: BTreeSet<(i64, i64, String)> = BTreeSet::new();
+    {
+        let key = |p: Pt| ((p.0 * 1000.0).round() as i64, (p.1 * 1000.0).round() as i64);
+        let open_pads: Vec<&CopperPad> = model
+            .pads
+            .iter()
+            .filter(|p| p.net.as_ref().is_some_and(|n| kept_open_ends.contains(&(format!("{}.{}", p.reference, p.number), n.clone()))))
+            .collect();
+        let mut taken = vec![false; model.tracks.len()];
+        let mut frontier: Vec<Pt> = Vec::new();
+        for (i, t) in model.tracks.iter().enumerate() {
+            let Some(net) = &t.seg.net else { continue };
+            let touches = |q: Pt| open_pads.iter().any(|p| p.net.as_ref() == Some(net) && crate::tools::fanout::polygon_distance(&[q, q, q], &p.outline) <= t.width / 2.0 + 1e-3);
+            if touches(t.seg.a) || touches(t.seg.b) {
+                taken[i] = true;
+                frontier.extend([t.seg.a, t.seg.b]);
+            }
+        }
+        while let Some(q) = frontier.pop() {
+            for (i, t) in model.tracks.iter().enumerate() {
+                if !taken[i] && [t.seg.a, t.seg.b].iter().any(|e| (e.0 - q.0).hypot(e.1 - q.1) <= t.width / 2.0 + 1e-3) {
+                    taken[i] = true;
+                    frontier.extend([t.seg.a, t.seg.b]);
+                }
+            }
+        }
+        for t in model.tracks.iter().zip(&taken).filter(|(_, taken)| **taken).map(|(t, _)| t) {
+            for e in [t.seg.a, t.seg.b] {
+                let (x, y) = key(e);
+                group_ends.insert((x, y, t.seg.net.clone().unwrap_or_default()));
+            }
+        }
+    }
+    let on_group = |e: &AirwireEnd, net: &str| {
+        let (x, y) = ((e.at.0 * 1000.0).round() as i64, (e.at.1 * 1000.0).round() as i64);
+        e.pad.is_none() && group_ends.contains(&(x, y, net.to_string()))
+    };
+    let kept_open_end = |w: &Airwire| {
+        [&w.a, &w.b].iter().any(|e| e.pad.as_ref().is_some_and(|(r, n)| kept_open_ends.contains(&(format!("{r}.{n}"), w.net.clone()))) || on_group(e, &w.net))
+    };
     for w in all_airwires {
         if planes.contains_key(&w.net) || kept_open_end(w) {
             plane_airwires += 1;
@@ -1709,6 +1751,20 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             "why": "KiCad reports these plane-net connections open, and no open pad explains them: a via in a pour void, a keep-out across the plane, or pieces the fill check could not see; add a stitching via or track, or fix the keep-out, then refill",
         }));
     }
+    // A kept net with no inner plane (an outer-only pour, e.g. a 2-layer
+    // board's bottom GND): fanout_to_plane drops vias only to inner planes, so
+    // name what works (final check, Low).
+    let no_inner = |net: &str| model.plane.nets.nets.get(net).is_some_and(|n| n.disposition == crate::tools::plane_status::Disposition::KeptNoInnerPlane);
+    let (outer_open, kept_open): (Vec<&crate::tools::plane_status::PlanePad>, Vec<&crate::tools::plane_status::PlanePad>) = kept_open.into_iter().partition(|p| no_inner(&p.net));
+    if !outer_open.is_empty() {
+        needs_action.push(json!({
+            "action": "join_outer_plane_pads",
+            "tool": "route_path",
+            "count": outer_open.len(),
+            "pads": pad_rows(&outer_open),
+            "why": "these plane nets have no inner plane, only an outer-layer pour, and fanout_to_plane drops vias only to inner planes. Join each pad to the pour with route_path (a short track and a via to the pour's layer), or, if the board has no plane by design, declare the no_plane intent exception with its source (set_design_intent). export_specctra_dsn leaves these pads out of the job; routes that join plane pads by traces are rejected",
+        }));
+    }
     if !kept_open.is_empty() {
         needs_action.push(json!({
             "action": "fan_out_kept_plane_net_pads",
@@ -1799,7 +1855,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         },
         "planes": {
             "unconnected_pads": open_plane_pads.len(),
-            "kept_net_unconnected_pads": kept_open.len(),
+            "kept_net_unconnected_pads": kept_open.len() + outer_open.len(),
             "fails_rule_pads": rule_failing_plane_pads.len(),
             "split_or_unfilled": fill_issues.iter().map(|n| n.net.clone()).collect::<Vec<_>>(),
             "unexplained_airwires": unexplained_rest.len(),

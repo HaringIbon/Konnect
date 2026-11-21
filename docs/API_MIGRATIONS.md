@@ -2667,3 +2667,9 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`export_specctra_dsn`:** the open pads of plane nets kept in the job (`kept_plane_pads_unconnected`) are left out of their net's `(pins …)` in the DSN, so the router never joins them by traces; `next_step` says joined plane pads would be rejected, and to fan them out or declare an exception.
 - **`check_routability`:** a kept plane net's open pads' airwires are fan-out work (`plane_net_airwires`), not demand; `fan_out_kept_plane_net_pads` says they are left out of the job. An airwire between plane pieces is counted once, under `join_plane_pieces` (`planes.airwires_between_plane_pieces`); `planes.unexplained_airwires` and its reason count only the rest. `rip_up_nets[]` entries gain `locked` (the net has locked copper), ranked last.
 - **`fanout_to_plane`:** summary `skipped` leaves out pads that pass after the fan-out (a stacked twin's via) and adds the pads the DRC gate refused.
+
+### Pass 26 final check fixes
+
+- **`check_routability`:** open pads of a plane net with only an outer-layer pour (`kept_no_inner_plane`) are listed under the new `join_outer_plane_pads` action (tool `route_path`, or the `no_plane` intent exception), not `fan_out_kept_plane_net_pads`. An airwire that ends on the copper of a left-out pad group is fan-out work, not demand.
+- **`export_specctra_dsn`:** `next_step` gives the same advice for those pads.
+- **Plane classification:** a power-layer island's reach is the net's `plane_connection` limit (intent `max_plane_stub_mm`, else the stack-up default), no longer a fixed 1.5 mm.

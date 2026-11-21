@@ -916,10 +916,27 @@ async fn export_specctra_with_kicad(
                     steps.push(format!("{} (plane_fill_issues).", issue["detail"].as_str().unwrap_or("")));
                 }
                 if !native.kept_plane_pads_unconnected.is_empty() {
-                    steps.push(format!(
-                        "{} open pad(s) of plane nets kept in the job (kept_plane_pads_unconnected) are left out of the routing job: routes that join plane pads by traces are rejected by apply_specctra_ses; fan them out (fanout_to_plane), or declare an intent exception with its source.",
-                        native.kept_plane_pads_unconnected.len()
-                    ));
+                    // Outer-only plane nets cannot be fanned out (final check, Low).
+                    let outer: std::collections::BTreeSet<&str> = native.plane_status["nets"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|n| n["disposition"] == "kept_no_inner_plane")
+                        .filter_map(|n| n["net"].as_str())
+                        .collect();
+                    let (out_pads, in_pads): (Vec<_>, Vec<_>) = native.kept_plane_pads_unconnected.iter().partition(|p| outer.contains(p.net.as_str()));
+                    if !in_pads.is_empty() {
+                        steps.push(format!(
+                            "{} open pad(s) of plane nets kept in the job (kept_plane_pads_unconnected) are left out of the routing job: routes that join plane pads by traces are rejected by apply_specctra_ses; fan them out (fanout_to_plane), or declare an intent exception with its source.",
+                            in_pads.len()
+                        ));
+                    }
+                    if !out_pads.is_empty() {
+                        steps.push(format!(
+                            "{} open pad(s) of plane nets with only an outer-layer pour are left out of the routing job; fanout_to_plane cannot reach an outer pour: join each to the pour with route_path (a track and a via), or declare the no_plane intent exception with its source.",
+                            out_pads.len()
+                        ));
+                    }
                 }
                 if steps.is_empty() {
                     "route_specctra_dsn, then apply_specctra_ses (accept 'per_net').".to_string()

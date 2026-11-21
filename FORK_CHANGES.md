@@ -1795,3 +1795,13 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
 **Tests:** `konnect-core --lib` 2051 passed, 0 failed. Workspace 2763 passed, 1 failed: the environmental `conformance_test` pin-label test.
 
 **Not done:** the 1.5 mm island reach is a geometric proxy (pad edge to fill), not a full via-site search; a pad that is in reach but has no legal site is still `no_site` after the fan-out and listed as an open plane pad.
+
+### Final check fixes (`reviews/pass26-opus-review.md`, "Final check": go, three Lows)
+
+| # | Low | Fix | Test |
+|---|---|---|---|
+| 1 | For an outer-only plane net (`kept_no_inner_plane`, e.g. a 2-layer board's bottom pour), "fan them out (fanout_to_plane)" was a dead end: the fan-out drops vias only to inner planes | Pre-check: their open pads get `join_outer_plane_pads` (tool `route_path`: a short track and a via to the pour's layer, or the `no_plane` intent exception with its source), not `fan_out_kept_plane_net_pads`. The export's `next_step` says the same | `final_check_outer_only_plane_pads_and_track_ended_airwires` |
+| 2 | A KiCad airwire ending on the track of a left-out pad group (not on the pad) was counted as demand | The tracks joined to a kept net's open pads (a walk over their copper) leave the job with them; an airwire ending on their copper is fan-out work | same test |
+| 3 | The island reach was a 1.5 mm constant | It is the judge's limit for the net: the intent's `max_plane_stub_mm` (per net, then board-wide), else the stack-up default (`plane_stub_limit`, the same function `plane_connection` uses). The reason text names the limit used | lib suite (island tests unchanged on the JLC stack-up, 1.5 mm) |
+
+**Tests:** `konnect-core --lib` 2052 passed, 0 failed.

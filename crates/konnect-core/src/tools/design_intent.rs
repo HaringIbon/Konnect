@@ -642,7 +642,7 @@ impl DesignIntent {
         Ok(())
     }
 
-    fn stackup(&self) -> Stackup {
+    pub(crate) fn stackup(&self) -> Stackup {
         self.stackup.unwrap_or_default()
     }
 }
@@ -3011,14 +3011,14 @@ fn plane_connection_checks(
     // shares (`plane_status`, Pass 26 review H1).
     let kinds: BTreeMap<String, String> =
         konnect_sexp::layers::copper(&konnect_sexp::layers::layers(tree)).into_iter().map(|l| (l.name.clone(), l.kind.clone())).collect();
-    let net_planes: BTreeMap<String, Vec<String>> = crate::tools::plane_status::plane_layers_by_net(&zones, intent, board_area, &kinds, pads)
+    let (default_limit, default_source) = plane_stub_limit(layers, planes);
+    let net_planes: BTreeMap<String, Vec<String>> = crate::tools::plane_status::plane_layers_by_net(&zones, intent, board_area, &kinds, pads, default_limit)
         .planes
         .into_iter()
         .map(|(net, (layers, _))| (net, layers))
         .collect();
     let plane_nets: Vec<String> = net_planes.keys().cloned().collect();
     let stack_known = layers.source == "board stackup" || intent.stackup.is_some();
-    let (default_limit, default_source) = plane_stub_limit(layers, planes);
     let empty = NetCopper { segments: vec![], has_zone: false };
     let cx = ExceptCtx { tree, pads, copper, vias, layers, planes, zones: &zones, plane_nets: &plane_nets, near_mm: intent.max_plane_stub_mm.unwrap_or(default_limit) };
     let (excepted, mut checks) = evaluate_plane_exceptions(intent, &cx);
