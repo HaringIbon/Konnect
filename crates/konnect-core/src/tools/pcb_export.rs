@@ -802,9 +802,9 @@ async fn export_specctra_with_kicad(
     let mut warnings = Vec::new();
     if !native.left_to_planes.is_empty() {
         warnings.push(format!(
-            "Plane nets {:?} are on solid plane layers and were left out of the routing job; the \
+            "Plane nets {} are on solid plane layers and were left out of the routing job; the \
              refilled planes connect every pad that has a via or pour down to them.",
-            native.left_to_planes
+            serde_json::to_string(&native.left_to_planes).unwrap_or_default()
         ));
     }
     let fan_open: Vec<&crate::tools::plane_status::PlanePad> = native.plane_pads_unconnected.iter().filter(|p| !crate::tools::plane_status::is_excepted_open(p.state)).collect();
@@ -822,29 +822,32 @@ async fn export_specctra_with_kicad(
     }
     if !native.kept_for_partial_planes.is_empty() {
         warnings.push(format!(
-            "Nets {:?} have a local pour on a power-typed layer that cannot serve their pads: they \
+            "Nets {} have a local pour on a power-typed layer that cannot serve their pads: they \
              are routed as ordinary nets on the signal layers, and the pour is kept (see \
              plane_status.nets[].disposition_reason).",
-            native.kept_for_partial_planes
+            serde_json::to_string(&native.kept_for_partial_planes).unwrap_or_default()
         ));
     }
     if !native.kept_nets_already_joined.is_empty() {
         warnings.push(format!(
-            "Plane nets {:?} are kept for a mixed or outer pour, but the pour already joins all their \
+            "Plane nets {} are kept for a mixed or outer pour, but the pour already joins all their \
              other pads, so they are left out of this job: the router would lay the whole net over \
              the pour. If a route cuts the pour, apply_specctra_ses sees the net open and rejects that route.",
-            native.kept_nets_already_joined
+            serde_json::to_string(&native.kept_nets_already_joined).unwrap_or_default()
         ));
     }
-    if !native.kept_for_mixed_planes.is_empty() {
+    // Pass 28, Low 5: a net already joined by its pour left the job; only
+    // the others are said to stay in it.
+    let mixed_in_job: Vec<&String> = native.kept_for_mixed_planes.iter().filter(|n| !native.kept_nets_already_joined.contains(n)).collect();
+    if !mixed_in_job.is_empty() {
         warnings.push(format!(
-            "Plane nets {:?} have their inner pour on a 'mixed' layer, which the router may \
+            "Plane nets {} have their inner pour on a 'mixed' layer, which the router may \
              cross; they stay in the routing job and are routed as traces so the pads stay \
              connected even where other routes split the pour.",
-            native.kept_for_mixed_planes
+            serde_json::to_string(&mixed_in_job).unwrap_or_default()
         ));
     }
-    if !native.kept_for_mixed_planes.is_empty() {
+    if !mixed_in_job.is_empty() {
         warnings.push(
             "Kept plane nets are joined by router traces where routes cut their pour. After \
              the import and a zone refill, run check_design_intent: its plane check counts the \

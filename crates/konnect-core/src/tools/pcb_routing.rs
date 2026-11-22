@@ -1192,6 +1192,11 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             .as_ref()
             .and_then(|st| st.pads.iter().find(|p| p.pad == row["pad"].as_str().unwrap_or("") && p.at == row["at"]))
             .map(|p| p.state);
+        // Pass 28, Low 7: an excepted pad whose copper reaches its net is
+        // closed: no action.
+        if state == Some("excepted") {
+            continue;
+        }
         let advice = decision.and_then(|d| d.site_advice.clone());
         let (decision, reason) = match refused_of(&row["pad"], &row["at"]) {
             Some(r) => (Some("refused_by_drc"), Some(refused_reason(r))),
@@ -1282,7 +1287,7 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             })
             .collect();
         format!(
-            "{refused_note}{fill_note}{} plane pad(s) still have no way down to their plane: {}{}. {}Each pad's site_advice says the smallest change that frees a site (a rip-up checked against every site, or a part to move); after it, run fanout_to_plane again; or declare an intent exception with its source and route the pad with route_path.",
+            "{refused_note}{fill_note}{} plane pad(s) still have no way down to their plane: {}{}. {}{}",
             unconnected.len(),
             names.join("; "),
             if unconnected.len() > 8 { "; …" } else { "" },
@@ -1293,8 +1298,16 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
                     "export_specctra_dsn leaves {} to the plane (out of the routing job), so the autorouter will not connect these pads. ",
                     open_left.iter().cloned().collect::<Vec<_>>().join(", ")
                 )
+            },
+            // Pass 28, Low 6: the site_advice sentence only when a listed pad has one.
+            if unconnected.iter().any(|p| p["site_advice"].is_object()) {
+                "Each pad's site_advice says the smallest change that frees a site (a rip-up checked against every site, or a part to move); after it, run fanout_to_plane again; or declare an intent exception with its source and route the pad with route_path."
+            } else {
+                ""
             }
         )
+        .trim_end()
+        .to_string()
     } else if failing > 0 {
         format!("{failing} pad(s) still fail plane_connection: see pads; a no_site decision names what blocks each site (move the part, free the site, or declare an exception with its source)")
     } else if !refused_note.is_empty() || !fill_note.is_empty() {
@@ -3267,6 +3280,8 @@ struct ApplyEvidence {
     board_after_sha256: Option<String>,
     /// The checkpoint of the board before the import, when it changed it.
     checkpoint: Option<String>,
+    /// Session wires dropped as pad snaps (shorter than 10 µm, or no width).
+    degenerate_wires_dropped: usize,
 }
 
 /// DRC of `source` with the project's own rules: KiCad reads the
@@ -4538,6 +4553,7 @@ async fn handle_apply_specctra_ses(
             undo: verdict::undo_plan(decision.accepted.len(), with_routes.len()),
             groups: groups_used,
             board_after_sha256: client.save_document_to_string_in(document.clone()).ok().map(|t| crate::tools::route_log::sha256_hex(&t)),
+            degenerate_wires_dropped: plan.degenerate_wires_dropped,
             // The board before the import, as a checkpoint (Pass 28, F2).
             checkpoint: if kept_ids.is_empty() { None } else { crate::tools::board_history::write_checkpoint(&board_for_ipc, &before, "before-import", "live").ok() },
         })
@@ -4568,6 +4584,17 @@ async fn handle_apply_specctra_ses(
                 next_step.push(' ');
                 next_step.push_str(warning);
             }
+            if evidence.degenerate_wires_dropped > 0 {
+                next_step.push_str(&format!(
+                    " {} session wire(s) shorter than 10 µm (the router's pad snaps, not routes) were dropped.",
+                    evidence.degenerate_wires_dropped
+                ));
+            }
+            // Pass 28, Low 4: nets the session had nothing for and that were
+            // already connected are a count and their names, not a row each.
+            let (already, rows): (Vec<&NetOutcome>, Vec<&NetOutcome>) =
+                evidence.nets.iter().partition(|o| o.status == "no_routes" && o.unconnected_before.unwrap_or(1) == 0 && o.unconnected_after.unwrap_or(0) == 0);
+            let already_names: Vec<&str> = already.iter().map(|o| o.net.as_str()).collect();
             // The route log records what was actually routed and what is
             // still open (Pass 27 review P2): check_routability reads it.
             let imported: Vec<String> = evidence.nets.iter().filter(|o| o.status == "imported").map(|o| o.net.clone()).collect();
@@ -4619,10 +4646,12 @@ async fn handle_apply_specctra_ses(
                 "nets_without_routes": count("no_routes"),
                 "rounds": evidence.rounds,
                 "trial_drcs": evidence.trials,
+                "degenerate_wires_dropped": evidence.degenerate_wires_dropped,
                 "verified_by": "KiCad DRC of the board with the routes (unconnected items per net), not the router's log"
             },
             "groups": evidence.groups,
-            "nets": evidence.nets,
+            "nets": rows,
+            "already_connected_without_routes": {"count": already_names.len(), "nets": already_names},
             "unconnected_by_net": evidence.unconnected_by_net,
             "drc": {
                 // Errors and unconnected items only: warnings (silkscreen,

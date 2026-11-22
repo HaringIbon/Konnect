@@ -540,7 +540,7 @@ fn an_excepted_pad_stays_open_until_its_copper_reaches_the_plane() {
     let echo = crate::tools::pcb_routing::FanoutRequestEcho {
         dry_run: true, drc_gate: true, lock: true, legacy: false, board_source: "saved_file", settings: &settings, intent: &intent, intent_file: None, verbose: false,
     };
-    let response = crate::tools::pcb_routing::fanout_response((plan, before, 0, None, Some(after)), &echo);
+    let response = crate::tools::pcb_routing::fanout_response((plan.clone(), before.clone(), 0, None, Some(after)), &echo);
     let rows: BTreeSet<String> = response["pads"].as_array().unwrap().iter().filter(|p| p["state"] == "excepted_unconnected").map(|p| p["pad"].as_str().unwrap().to_string()).collect();
     assert_eq!(rows, excepted);
     assert!(response["unconnected_pads"].as_u64().unwrap() >= 2);
@@ -621,6 +621,11 @@ fn an_excepted_pad_stays_open_until_its_copper_reaches_the_plane() {
     assert!(open_after.len() < open.len() && open_after.is_disjoint(&excepted), "open {open:?} → {open_after:?}");
     let pre2 = precheck(&path, &joined, &intent);
     assert!(pre2["needs_action"].as_array().unwrap().iter().all(|a| a["action"] != "connect_excepted_pads"));
+    // Pass 28, Low 7: the fan-out's report of the joined board needs no
+    // action for the closed excepted pads.
+    let report = crate::tools::pcb_routing::fanout_response((plan, before, 0, None, Some(joined_text.clone())), &echo);
+    let rows: BTreeSet<String> = report["pads"].as_array().unwrap().iter().map(|p| p["pad"].as_str().unwrap().to_string()).collect();
+    assert!(rows.is_disjoint(&excepted), "{rows:?}");
 }
 
 /// The board text without the top-level tracks, arcs and vias of `net`.
