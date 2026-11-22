@@ -1900,7 +1900,7 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
 | Low | Group and whole-board pre-checks mixed | Pre-checks are logged with `scope` (`board`, or `group:nets=…;classes=…`) and compared only with the same scope. Staleness and rip/import events count across scopes | `group_and_board_prechecks_compare_like_with_like`; dispatch test |
 | Low | An island's KiCad airwire reported twice (`connect_excepted_pads` and `check_plane_connectivity`) | An airwire end on an excepted island's copper (its pad centres, track ends, vias) is explained by that island | N2 chained test, with the airwire anchored at the island's track end and no pad named, as the live run had it |
 
-**Tests:** `konnect-core --lib` 2072 passed, 0 failed. Workspace (`--no-fail-fast`) 2779 passed, 1 failed: the environmental `conformance_test` pin-label test.
+**Tests:** `konnect-core --lib` 2067 passed, 0 failed. Workspace (`--no-fail-fast`) 2779 passed, 1 failed: the environmental `conformance_test` pin-label test.
 
 **Not done, or not verified:**
 - No live IPC run of the re-review fixes.
