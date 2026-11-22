@@ -2695,3 +2695,11 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
   - `fanout_to_plane` `site_advice` (`rip_up_one_net`) gains `net_sites`, `parts`, `reroute_blocked`, and `cost` when ripping would leave the net blocked; such advice may become `move_part` with an `alternative`. The two-net text reads "either … or …".
   - `export_specctra_dsn`: new `nets_to_route`; with none, `next_step` leads with the actions. A kept plane net with a through-hole pad off its pour is no longer in `kept_nets_already_joined`.
   - `server_stats.per_tool` keys are sorted by tool name.
+- **Pass 27 re-review fixes:**
+  - The route log moves to `<board dir>/.konnect/route-log/<board stem>.json`, with `.konnect/route-log/.gitignore` (`*`). The old `<board>.konnect-route-log.json` is no longer read.
+  - `check_routability` never changes the board; it writes only that log (description updated).
+  - `rip_up_state` gains `scope`, `log`, `stale_note` (when `source` is the new `route_log_stale`) and `calls_since` (in the log's state). `round` goes up once per reroute. Group and whole-board pre-checks keep separate rounds. The `previous_state` schema accepts the new fields.
+  - New `needs_action` entry `undo_last_round` (`open_nets_before`, `open_nets_now`, `newly_open`, `undo_entries`, `calls_since_last_check`, tool `restore_checkpoint`). It comes first when a reroute left more nets open; the recommendation then leads with "Undo the last round first".
+  - Route-log events carry `board_sha256` after `rip_up_nets` and `apply_specctra_ses`, plus `undo_entries` and `undo_last_entry`. Other board-changing tool calls on a board with a log add `tool` events.
+  - A KiCad airwire ending on an excepted island's copper is no longer also counted under `check_plane_connectivity`.
+  - The `next_step` of `apply_specctra_ses` and `rip_up_nets`, and the pre-check's fallback sentence, no longer mention `previous_state`.

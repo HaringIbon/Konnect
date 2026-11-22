@@ -1881,3 +1881,29 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
 - The route log is keyed by the board's path, and each pre-check stores the board's SHA-256 (`board_unchanged_since_last_precheck`). An edit made outside the tools (e.g. by hand in KiCad) is not an event: only an import counts as a reroute.
 - P3 tests straight airwires against tracks and vias, as the pre-check does. Pads and part bodies are not obstacles in that test.
 - `nets_to_route` judges copper geometry: pads, tracks, arcs, vias and fills. A net that only KiCad's zone refill would join reads as demand.
+
+### Pass 27 re-review fixes
+
+**Problem (`reviews/pass27-opus-review.md`, "Re-review", go):**
+- the route log lived beside the user's board, not git-ignored, while the tool description said "read-only" (R1);
+- a stale or foreign log was never acted on, and appends were unlocked (R2);
+- a round that made things worse ended in hand routing, not an undo (R3);
+- four Lows.
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| R1 | `<board>.konnect-route-log.json` beside the board, untracked in the user's repo; "read-only" | `<board dir>/.konnect/route-log/<stem>.json`, beside `.konnect/checkpoints/`. Konnect wrote no `.gitignore` for `.konnect/` before. The tool now ensures `.konnect/route-log/.gitignore` (`*`, which ignores itself too), so nothing shows untracked. The user's `.gitignore`, and `.konnect/project.json`, checkpoints and baselines stay as they were. The description says the tool never changes the board and writes only this log | `the_log_lives_in_dot_konnect_ignored_and_keeps_the_last_events`; dispatch test: only `.konnect/` appears beside the board |
+| R2 | Only pre-checks carried a hash, and a mismatch was not acted on. Read-modify-write had no lock | `rip_up_nets` and `apply_specctra_ses` log the board's hash after their commit (SHA-256 of the whitespace-normalised text, so KiCad's live text and the saved file of one state agree). The dispatcher logs a `tool` event for any other successful call that may change a board that already has a log (no dry run, no read-only name prefix), so Konnect's own edits are explained. When the board differs from the last logged hash and no call after it explains that, the pre-check starts fresh: `source: "route_log_stale"`, `stale_note`, round 1. Appends hold an advisory lock file (create-new, retried for 3 s, a lock older than 10 s is broken), then write atomically | `a_board_no_logged_call_explains_makes_the_log_stale`, `only_board_changing_calls_are_noted`, `concurrent_appends_lose_no_event`; dispatch test: board replaced behind the log, so stale with no stop; a logged `route_path` explains a change |
+| R3 | 3 → 6 open nets, and the only advice was to hand-route 6 | When a reroute leaves more nets open than before, `undo_last_round` comes first. It names the KiCad undo entries the logged calls added (`calls_since_last_check`, `undo_entries`), or `restore_checkpoint` to a `checkpoint_board` taken before the round, plus `newly_open`. The recommendation leads with "Undo the last round first"; hand routing comes after the undo | `a_round_that_made_it_worse_is_undone_before_hand_routing` (MCP handler: 1 → 2 open nets, 3 undo entries named) |
+| Low | `previous_state` advice in the fallback sentence and in `apply_specctra_ses`/`rip_up_nets` `next_step` | Removed: the texts say the route log remembers the round. `previous_state` remains in the log-write-failure note only | dispatch test |
+| Low | `round` counted twice per reroute | The log gives the last pre-check's round; the pre-check adds one per reroute | dispatch test |
+| Low | Group and whole-board pre-checks mixed | Pre-checks are logged with `scope` (`board`, or `group:nets=…;classes=…`) and compared only with the same scope. Staleness and rip/import events count across scopes | `group_and_board_prechecks_compare_like_with_like`; dispatch test |
+| Low | An island's KiCad airwire reported twice (`connect_excepted_pads` and `check_plane_connectivity`) | An airwire end on an excepted island's copper (its pad centres, track ends, vias) is explained by that island | N2 chained test, with the airwire anchored at the island's track end and no pad named, as the live run had it |
+
+**Tests:** `konnect-core --lib` 2072 passed, 0 failed. Workspace (`--no-fail-fast`) 2779 passed, 1 failed: the environmental `conformance_test` pin-label test.
+
+**Not done, or not verified:**
+- No live IPC run of the re-review fixes.
+- The `tool` events depend on the tool's name and `dry_run`. A read-only tool whose name has none of the read-only prefixes still logs an event, and such an event explains any later hand edit up to the next pre-check. Errors go that way, never toward a false stale.
+- Live and saved hashes of one state are assumed equal after whitespace normalisation (KiCad's one serialiser). If they ever differ, a pre-check that reads the saved file after an IPC event reads the log as stale, and the memory starts fresh.
+- Logs at the old place (`<board>.konnect-route-log.json`) are not read or removed.
