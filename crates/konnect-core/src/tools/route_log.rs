@@ -90,15 +90,87 @@ fn log_dir(board: &Path) -> PathBuf {
     board.parent().unwrap_or(Path::new(".")).join(".konnect").join("route-log")
 }
 
-/// SHA-256 of the board text with whitespace collapsed: the saved file and
-/// KiCad's live serialisation of one state hash the same.
+/// SHA-256 of the board's canonical token form (Pass 28, F3): parentheses,
+/// quoted strings and atoms as tokens, so layout differences vanish (the
+/// saved file writes `0)` and `)` on two lines where KiCad's live text writes
+/// `0))`), and without the `(version …)`, `(generator …)` and
+/// `(generator_version …)` that KiCad's live text repeats inside every
+/// footprint and the file writes only at the top. The saved file and the
+/// live text of one state hash the same (tested on a real pair).
 pub(crate) fn sha256_hex(text: &str) -> String {
     let mut hasher = Sha256::new();
-    for word in text.split_whitespace() {
-        hasher.update(word.as_bytes());
-        hasher.update(b" ");
+    for token in canonical_tokens(text) {
+        hasher.update(token.as_bytes());
+        hasher.update(b"\n");
     }
     format!("{:x}", hasher.finalize())
+}
+
+fn canonical_tokens(text: &str) -> Vec<&str> {
+    // Tokenise.
+    let bytes = text.as_bytes();
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b')' => {
+                tokens.push(&text[i..i + 1]);
+                i += 1;
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += if bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                i = (i + 1).min(bytes.len());
+                tokens.push(&text[start..i]);
+            }
+            c if c.is_ascii_whitespace() => i += 1,
+            _ => {
+                let start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'(' | b')' | b'"') {
+                    i += 1;
+                }
+                tokens.push(&text[start..i]);
+            }
+        }
+    }
+    // Drop the live-only per-footprint header lists.
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut heads: Vec<&str> = Vec::new();
+    let mut k = 0;
+    while k < tokens.len() {
+        match tokens[k] {
+            "(" => {
+                let head = tokens.get(k + 1).copied().unwrap_or("");
+                if heads.last() == Some(&"footprint") && matches!(head, "version" | "generator" | "generator_version") {
+                    let mut depth = 0usize;
+                    while k < tokens.len() {
+                        match tokens[k] {
+                            "(" => depth += 1,
+                            ")" => depth -= 1,
+                            _ => {}
+                        }
+                        k += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                heads.push(head);
+                out.push("(");
+            }
+            ")" => {
+                heads.pop();
+                out.push(")");
+            }
+            t => out.push(t),
+        }
+        k += 1;
+    }
+    out
 }
 
 pub(crate) fn read(board: &Path) -> Vec<Event> {
@@ -255,6 +327,25 @@ mod tests {
 
     fn pre(sha: &str, scope: Option<&str>) -> Event {
         Event { kind: "precheck".into(), open_nets: vec!["N".into()], blocked_nets: vec!["N".into()], proposed: vec!["X".into(), "Y".into()], round: 1, board_sha256: Some(sha.into()), scope: scope.map(str::to_string), ..Event::default() }
+    }
+
+    #[test]
+    fn the_saved_file_and_kicads_live_text_of_one_state_hash_the_same() {
+        // A real pair from the Fable review's live run (the same state as the
+        // saved file and as KiCad's SaveDocumentToString), cut to three
+        // footprints and two segments: they differ in layout (`0)` / `)` on
+        // two lines against `0))`) and in the live per-footprint
+        // version/generator lists.
+        const SAVED: &str = include_str!("../../tests/fixtures/live_vs_saved_saved.kicad_pcb");
+        const LIVE: &str = include_str!("../../tests/fixtures/live_vs_saved_live.kicad_pcb");
+        assert_ne!(SAVED, LIVE);
+        let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_ne!(words(SAVED), words(LIVE), "the Pass 27 hash told them apart");
+        assert_eq!(sha256_hex(SAVED), sha256_hex(LIVE));
+        // A real change still changes it, and the top-level version counts.
+        assert_ne!(sha256_hex(SAVED), sha256_hex(&SAVED.replacen("(width 0.2)", "(width 0.25)", 1)));
+        assert_ne!(sha256_hex("(kicad_pcb (version 1))"), sha256_hex("(kicad_pcb (version 2))"));
+        assert_eq!(sha256_hex("(a (footprint \"x\" (version 1) (generator \"pcbnew\") (at 0 0)))"), sha256_hex("(a\n\t(footprint \"x\"\n\t\t(at 0 0)\n\t)\n)"));
     }
 
     #[test]
