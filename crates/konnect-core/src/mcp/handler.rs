@@ -297,7 +297,11 @@ impl McpHandler {
         // A call that may have changed a board with a route log is logged,
         // so check_routability does not read the change as a stale log.
         if !result.is_error {
-            crate::tools::route_log::note_tool_call(&params.name, &args);
+            let body = serde_json::to_value(&result)
+                .ok()
+                .and_then(|v| v["content"][0]["text"].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()))
+                .unwrap_or(Value::Null);
+            crate::tools::route_log::note_tool_call(&self.ctx, &params.name, &args, &body).await;
         }
         let dur_ms = started.elapsed().as_millis() as u64;
         let result_bytes = result_content_bytes(&result);
@@ -3223,7 +3227,15 @@ mod rip_up_state_dispatch_tests {
         assert!(!actions(&stale).contains(&"stop_rip_up".to_string()), "{:?}", actions(&stale));
         // A Konnect call between pre-checks explains a change: not stale.
         std::fs::write(&path, board(BLOCKERS).replace("(start 10 2)", "(start 10 3)")).unwrap();
-        crate::tools::route_log::note_tool_call("route_path", &json!({"board": path.display().to_string()}));
+        crate::tools::route_log::note_tool_call(&handler.ctx, "route_path", &json!({"board": path.display().to_string()}), &json!({"undo": "one KiCad undo step ('Route path')"})).await;
+        let logged = crate::tools::route_log::read(&path);
+        let last = logged.last().unwrap();
+        assert_eq!((last.kind.as_str(), last.undo_entries), ("tool", Some(1)));
+        assert_eq!(last.board_sha256.as_deref(), Some(crate::tools::route_log::sha256_hex(&std::fs::read_to_string(&path).unwrap()).as_str()), "Low 1: the hash after the call");
+        // A read-only tool, or a call that changed nothing, adds no event.
+        crate::tools::route_log::note_tool_call(&handler.ctx, "render_board_png", &json!({"board": path.display().to_string()}), &json!({})).await;
+        crate::tools::route_log::note_tool_call(&handler.ctx, "route_path", &json!({"board": path.display().to_string()}), &json!({})).await;
+        assert_eq!(crate::tools::route_log::read(&path).len(), logged.len());
         let explained = call(&handler, 6, args(json!({}))).await;
         assert_eq!(explained["rip_up_state"]["source"], "route_log");
         // Group and whole-board pre-checks keep separate rounds.
@@ -3241,31 +3253,53 @@ mod rip_up_state_dispatch_tests {
         let args = json!({"board": path.display().to_string(), "airwires": "mst"});
         let first = call(&handler, 1, args.clone()).await;
         assert_eq!(first["rip_up_state"]["open_nets"], json!(["N"]));
-        // The round: X and Y ripped, rerouted so that they now block a second
-        // net M as well (two more parts on M across the blockers).
+        // The round: X and Y ripped (rip_up_nets checkpoints the board first),
+        // rerouted so that they now block a second net M as well (two more
+        // parts on M across the blockers), then a zone refill.
+        let before = crate::tools::board_history::write_checkpoint(&path, &board(BLOCKERS), "before-rip-up", "live").unwrap();
         std::fs::write(&path, board("")).unwrap();
         log_event(&path, "rip_up", &["X", "Y"], &[], 1);
+        {
+            let mut events = crate::tools::route_log::read(&path);
+            events.last_mut().unwrap().checkpoint = Some(before.clone());
+            std::fs::write(crate::tools::route_log::log_path(&path), serde_json::to_string(&events).unwrap()).unwrap();
+        }
         let worse = board(&format!("{BLOCKERS} {} {}", part("R3", 3.0, "C", "M").replace("(at 3 10)", "(at 3 14)"), part("R4", 17.0, "M", "D").replace("(at 17 10)", "(at 17 14)")));
         std::fs::write(&path, &worse).unwrap();
         log_event(&path, "import", &["X", "Y"], &["M", "N"], 2);
+        std::fs::write(&path, format!("{worse} ")).unwrap();
+        crate::tools::route_log::append(&path, crate::tools::route_log::Event { kind: "tool".into(), tool: Some("refill_zones".into()), undo_entries: Some(1), board_sha256: Some(crate::tools::route_log::sha256_hex(&worse.replace("(uuid \"y1\")", "(uuid \"y1\") (filled)"))), ..Default::default() }).unwrap();
+        std::fs::write(&path, worse.replace("(uuid \"y1\")", "(uuid \"y1\") (filled)")).unwrap();
         let out = call(&handler, 2, args).await;
         assert_eq!(out["rip_up_state"]["open_nets"], json!(["M", "N"]));
         let names = actions(&out);
         let undo = names.iter().position(|a| a == "undo_last_round").unwrap_or_else(|| panic!("{names:?}"));
         assert!(names.iter().position(|a| a == "stop_rip_up").is_none_or(|stop| undo < stop), "{names:?}");
         let action = out["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "undo_last_round").unwrap();
-        assert_eq!((action["open_nets_before"].as_u64(), action["open_nets_now"].as_u64(), action["undo_entries"].as_u64()), (Some(1), Some(2), Some(3)));
+        // F2: the count includes the refill (4, not 3), and the path is one
+        // the AI can take: restore_checkpoint with the checkpoint the rip-up
+        // took; the user's Ctrl-Z is the named alternative.
+        assert_eq!((action["open_nets_before"].as_u64(), action["open_nets_now"].as_u64(), action["undo_entries"].as_u64()), (Some(1), Some(2), Some(4)));
         assert_eq!(action["newly_open"], json!(["M"]));
-        assert!(action["why"].as_str().unwrap().contains("restore_checkpoint"), "{action}");
+        assert_eq!((action["tool"].as_str(), action["checkpoint"].as_str()), (Some("restore_checkpoint"), Some(before.as_str())), "{action}");
+        assert!(action["user_alternative"].as_str().unwrap().contains("Ctrl-Z 4 times"), "{action}");
         let rec = out["recommendation"].as_str().unwrap();
-        assert!(rec.starts_with("Undo the last round first") && rec.contains("3 KiCad undo entries"), "{rec}");
+        assert!(rec.starts_with("Undo the last round first") && rec.contains(&format!("restore_checkpoint with checkpoint '{before}'")), "{rec}");
         let undo_at = rec.find("Undo the last round").unwrap();
         assert!(rec.find("by hand").is_none_or(|hand| hand > undo_at), "{rec}");
-        // Follow it (Pass 28, F1): the round is undone, so the board is back
-        // in the state of the first pre-check. The log rewinds there, not
-        // to "stale", and remembers that ripping X and Y from this state was
-        // tried: no repeat proposal; the advice is stop with alternatives.
-        std::fs::write(&path, board(BLOCKERS)).unwrap();
+        // Follow it (Pass 28, F1/F2): restore_checkpoint, as named, through
+        // the MCP handler (the board is closed here, so the file path). The
+        // board is back in the state of the first pre-check: the log rewinds
+        // there, not to "stale", and remembers that ripping X and Y from
+        // this state was tried: no repeat proposal; the advice is stop.
+        let restore = handler
+            .handle_message(json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "restore_checkpoint", "arguments": {"board": path.display().to_string(), "checkpoint": before}}}))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert_ne!(restore["isError"], true, "{restore}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), board(BLOCKERS));
         for id in [3, 4] {
             let back = call(&handler, id, json!({"board": path.display().to_string(), "airwires": "mst"})).await;
             assert_eq!(back["rip_up_state"]["source"], if id == 3 { "route_log_rewound" } else { "route_log" }, "{}", back["rip_up_state"]);

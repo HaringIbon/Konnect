@@ -4685,6 +4685,22 @@ impl KiCadIpcClient {
         Ok(any)
     }
 
+    /// Reload one open document from its file on disk, discarding unsaved
+    /// editor changes (KiCad 10 `RevertDocument`: the PCB handler clears the
+    /// modified flag, releases the file and reopens it with KICTL_REVERT).
+    /// Source: KiCad 10.0.8 `pcbnew/api/api_handler_pcb.cpp`
+    /// (doc DB `kicad-10-0-8-api-handler-pcb`).
+    pub fn revert_document_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+    ) -> Result<()> {
+        let command = kiapi::common::commands::RevertDocument {
+            document: Some(document),
+        };
+        self.send_command(&command, "kiapi.common.commands.RevertDocument")?;
+        Ok(())
+    }
+
     /// Run an arbitrary tool action in KiCAD (e.g. to trigger a refresh).
     pub fn run_action(&self, action: &str) -> Result<()> {
         let cmd = kiapi::common::commands::RunAction {

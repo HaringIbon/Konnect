@@ -216,13 +216,15 @@ fn lock(path: &Path) -> anyhow::Result<Lock> {
     }
 }
 
-/// Ensure `.konnect/route-log/.gitignore` ignores the directory (itself
-/// included). Only this file inside `.konnect/` is written.
-fn ensure_ignored(dir: &Path) -> anyhow::Result<()> {
+/// Ensure `<dir>/.gitignore` ignores the directory, itself included
+/// (`*`). Only that file is written; the user's own `.gitignore` and the rest
+/// of `.konnect/` are left alone.
+pub(crate) fn ensure_ignored(dir: &Path, what: &str) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("create {}: {e}", dir.display()))?;
     let ignore = dir.join(".gitignore");
     let text = std::fs::read_to_string(&ignore).unwrap_or_default();
     if !text.lines().any(|l| l.trim() == "*") {
-        let body = format!("# Konnect's route logs (check_routability's rip-up memory): local state, never committed.\n*\n{text}");
+        let body = format!("# {what}: local state, never committed.\n*\n{text}");
         konnect_sexp::writer::write_atomic(&ignore, &body).map_err(|e| anyhow::anyhow!("write {}: {e}", ignore.display()))?;
     }
     Ok(())
@@ -237,7 +239,7 @@ pub(crate) fn append(board: &Path, mut event: Event) -> anyhow::Result<()> {
     let path = log_path(board);
     let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     std::fs::create_dir_all(&dir).map_err(|e| anyhow::anyhow!("create {}: {e}", dir.display()))?;
-    ensure_ignored(&dir)?;
+    ensure_ignored(&dir, "Konnect's route logs (check_routability's rip-up memory)")?;
     let _guard = lock(&path)?;
     let mut events = read(board);
     events.push(event);
@@ -247,28 +249,77 @@ pub(crate) fn append(board: &Path, mut event: Event) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Tools that never change a board (by name), and the three that log
-/// themselves: their calls are no `tool` event.
-fn changes_no_board(name: &str) -> bool {
-    matches!(name, "check_routability" | "rip_up_nets" | "apply_specctra_ses" | "run_drc" | "route_specctra_dsn" | "checkpoint_board" | "save_project")
-        || ["get_", "list_", "check_", "export_", "score_", "diff_", "find_", "query_", "validate_", "estimate_", "analyze_", "inspect_", "search_", "read_", "show_", "open_"]
-            .iter()
-            .any(|p| name.starts_with(p))
+/// Tools that take a `board` and never change it (Pass 28, Low 1: an
+/// explicit list, not name prefixes), and the two that log themselves. A
+/// tool missing here is checked after its call: logged only if the board's
+/// hash changed, so a missing entry costs one board read, never a wrong log.
+const NOT_LOGGED: &[&str] = &[
+    "rip_up_nets", "apply_specctra_ses", "check_routability",
+    "audit_manufacturing", "check_clearance", "checkpoint_board", "diff_board", "estimate_cost",
+    "export_3d", "export_dxf", "export_gencad", "export_gerber", "export_ipc2581", "export_manufacturing_package",
+    "export_netlist", "export_odb", "export_pdf", "export_position_file", "export_specctra_dsn", "export_svg",
+    "find_component", "get_board_2d_view", "get_board_extents", "get_board_info", "get_board_stackup",
+    "get_component_list", "get_component_pads", "get_design_rules", "get_layer_list", "get_netclasses",
+    "get_nets_list", "get_pad_position", "get_predefined_sizes", "list_board_footprint_graphics",
+    "plan_bga_fanout", "plan_specctra_ses_import", "query_traces", "render_board_png", "run_design_review",
+    "score_placement", "set_active_layer",
+];
+
+/// KiCad undo entries a call's response says it added: an explicit count
+/// (`undo_entries`, `drc_gate.undo_entries`, `undo.entries_added`), else the
+/// `undo` text ("nothing changed" 0, "one KiCad undo step" or "Ctrl-Z
+/// reverses" 1), else the tool (`refill_zones`: KiCad adds "Fill Zone(s)").
+/// `None` when nothing says (Pass 28, F2).
+pub(crate) fn undo_entries_of(name: &str, result: &Value) -> Option<usize> {
+    for count in [&result["undo_entries"], &result["drc_gate"]["undo_entries"], &result["undo"]["entries_added"]] {
+        if let Some(n) = count.as_u64() {
+            return Some(n as usize);
+        }
+    }
+    if let Some(text) = result["undo"].as_str().map(str::to_ascii_lowercase) {
+        if text.contains("nothing changed") {
+            return Some(0);
+        }
+        if text.contains("one kicad undo step") || text.contains("ctrl-z reverses") {
+            return Some(1);
+        }
+    }
+    if result["drc_gate"].is_object() {
+        return Some(1);
+    }
+    match name {
+        "refill_zones" if result["method"] == "ipc" => Some(1),
+        _ => None,
+    }
 }
 
-/// After a successful tool call: a call that may have changed a board with
-/// a route log is logged as a `tool` event, so the change it made is
-/// explained (not read as a stale log). Dry runs and read-only tools are
-/// not; boards without a log get none.
-pub(crate) fn note_tool_call(name: &str, args: &Value) {
-    if changes_no_board(name) || args["dry_run"].as_bool() == Some(true) {
+/// After a successful tool call on a board that has a route log: the
+/// board's hash after it (the live text when KiCad holds the board, else the
+/// saved file). A call that changed the board is logged as a `tool` event
+/// with that hash and its undo entries, so its change is explained and a
+/// later hand edit is not (Pass 28, Low 1). Unchanged boards, dry runs and
+/// listed read-only tools add nothing.
+pub(crate) async fn note_tool_call(ctx: &crate::tools::ToolContext, name: &str, args: &Value, result: &Value) {
+    if NOT_LOGGED.contains(&name) || args["dry_run"].as_bool() == Some(true) {
         return;
     }
     let Some(board) = args["board"].as_str().filter(|b| b.ends_with(".kicad_pcb")) else { return };
-    let board = Path::new(board);
-    if exists(board) {
-        let _ = append(board, Event { kind: "tool".into(), tool: Some(name.to_string()), ..Default::default() });
+    let board = PathBuf::from(board);
+    if !exists(&board) {
+        return;
     }
+    let live = crate::tools::with_board_ipc_classified(ctx, &board, |client, document| client.save_document_to_string_in(document)).await;
+    let text = match live {
+        Ok(Ok(text)) => Some(text),
+        _ => konnect_sexp::writer::read_consistent(&board).ok(),
+    };
+    let Some(text) = text else { return };
+    let sha = sha256_hex(&text);
+    let events = read(&board);
+    if events.iter().rev().find_map(|e| e.board_sha256.as_deref()) == Some(sha.as_str()) {
+        return;
+    }
+    let _ = append(&board, Event { kind: "tool".into(), tool: Some(name.to_string()), board_sha256: Some(sha), undo_entries: undo_entries_of(name, result), ..Default::default() });
 }
 
 /// The state the pre-check reads, from the events since its last call in
@@ -306,6 +357,13 @@ pub(crate) fn state_since_last_precheck(events: &[Event], board_sha256: &str, sc
     let same_scope = |e: &Event| e.kind == "precheck" && e.scope.as_deref().unwrap_or("board") == scope;
     let last = events.iter().rposition(same_scope)?;
     let p = &events[last];
+    // Back in a state logged before the last pre-check, through a logged
+    // call (restore_checkpoint, or calls that undid the round): rewind too.
+    if p.board_sha256.as_deref() != Some(board_sha256) {
+        if let Some(j) = events[..last].iter().rposition(|e| e.board_sha256.as_deref() == Some(board_sha256)) {
+            return rewound(events, j, scope);
+        }
+    }
     let after = &events[last + 1..];
     let ripped: BTreeSet<String> = after.iter().filter(|e| e.kind == "rip_up").flat_map(|e| e.nets.iter().cloned()).collect();
     let routed: BTreeSet<String> = after.iter().filter(|e| e.kind == "import").flat_map(|e| e.nets.iter().cloned()).collect();
@@ -543,19 +601,23 @@ mod tests {
     }
 
     #[test]
-    fn only_board_changing_calls_are_noted() {
-        let dir = tempfile::tempdir().unwrap();
-        let board = dir.path().join("d.kicad_pcb");
-        std::fs::write(&board, "(kicad_pcb)").unwrap();
-        let args = json!({"board": board.display().to_string()});
-        note_tool_call("fanout_to_plane", &args);
-        assert!(read(&board).is_empty(), "no log yet: nothing is created");
-        append(&board, pre("a", None)).unwrap();
-        note_tool_call("fanout_to_plane", &args);
-        note_tool_call("fanout_to_plane", &json!({"board": board.display().to_string(), "dry_run": true}));
-        note_tool_call("check_design_intent", &args);
-        note_tool_call("run_drc", &args);
-        let tools: Vec<String> = read(&board).iter().filter_map(|e| e.tool.clone()).collect();
-        assert_eq!(tools, vec!["fanout_to_plane"]);
+    fn undo_entries_come_from_what_each_response_says() {
+        assert_eq!(undo_entries_of("rip_up_nets", &json!({"undo": "one KiCad undo step ('Rip up nets')"})), Some(1));
+        assert_eq!(undo_entries_of("x", &json!({"undo": "nothing changed"})), Some(0));
+        assert_eq!(undo_entries_of("apply_specctra_ses", &json!({"undo": {"entries_added": 3, "last_entry": "x"}})), Some(3));
+        assert_eq!(undo_entries_of("fanout_to_plane", &json!({"drc_gate": {"undo_entries": 2}})), Some(2));
+        assert_eq!(undo_entries_of("fanout_to_plane", &json!({"drc_gate": {"ran": true}})), Some(1));
+        assert_eq!(undo_entries_of("refill_zones", &json!({"method": "ipc", "zones_refilled": true})), Some(1), "KiCad adds 'Fill Zone(s)'");
+        assert_eq!(undo_entries_of("move_component", &json!({"success": true})), None);
+    }
+
+    #[test]
+    fn read_only_tools_are_listed_by_name() {
+        for name in ["render_board_png", "plan_specctra_ses_import", "set_active_layer", "plan_bga_fanout", "check_routability"] {
+            assert!(NOT_LOGGED.contains(&name), "{name}");
+        }
+        for name in ["fanout_to_plane", "refill_zones", "route_path", "restore_checkpoint", "run_drc"] {
+            assert!(!NOT_LOGGED.contains(&name), "{name}");
+        }
     }
 }

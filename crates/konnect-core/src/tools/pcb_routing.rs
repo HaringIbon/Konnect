@@ -2184,12 +2184,15 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
             .chain(walks.iter().map(|w| w.net.clone()))
             .collect();
         if dry_run || selected.is_empty() {
-            return Ok((selected_nets, selected, kept_locked, walks, false, None));
+            return Ok((selected_nets, selected, kept_locked, walks, false, None, None));
         }
         let ids: Vec<String> = selected.iter().map(|item| item.uuid.clone()).collect();
         if ids.iter().any(String::is_empty) {
             anyhow::bail!("KiCad returned a track or via without a KIID; nothing was deleted");
         }
+        // The state before the round, as a checkpoint restore_checkpoint can
+        // put back into the open board (Pass 28, F2).
+        let checkpoint = crate::tools::board_history::write_checkpoint(&board_for_walk, &source, "before-rip-up", "live").ok();
         client.run_commit("Rip up nets", |client| client.delete_items_in(document.clone(), ids.clone()))?;
         let left: Vec<String> = copper_records(&client.get_items_of_types_in(document.clone(), &types)?)?
             .into_iter()
@@ -2201,11 +2204,11 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
         }
         // The board's hash after the rip-up, for the route log (re-review R2).
         let after_sha = client.save_document_to_string_in(document.clone()).ok().map(|t| crate::tools::route_log::sha256_hex(&t));
-        Ok((selected_nets, selected, kept_locked, walks, true, after_sha))
+        Ok((selected_nets, selected, kept_locked, walks, true, after_sha, checkpoint))
     })
     .await?;
     match result {
-        Ok((nets, selected, kept_locked, walks, deleted, after_sha)) => {
+        Ok((nets, selected, kept_locked, walks, deleted, after_sha, checkpoint)) => {
             // The route log records what was actually ripped (Pass 27 review
             // P2): check_routability reads it.
             let mut log_note = None;
@@ -2217,6 +2220,7 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
                         board_sha256: after_sha,
                         undo_entries: Some(1),
                         undo_last_entry: Some("Rip up nets".into()),
+                        checkpoint: checkpoint.clone(),
                         ..Default::default()
                     }) {
                     log_note = Some(format!("the route log could not be written ({error:#})"));
@@ -2244,6 +2248,7 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
             },
             "items": if verbose { json!(selected) } else { json!(format!("{} item(s); verbosity 'full' lists each with its KIID", selected.len())) },
             "undo": if deleted { "one KiCad undo step ('Rip up nets')" } else { "nothing changed" },
+            "checkpoint_before": checkpoint,
             "route_log_note": log_note,
         })))
         }
@@ -3260,6 +3265,8 @@ struct ApplyEvidence {
     groups: Vec<serde_json::Value>,
     /// The board's hash after the import, for the route log (re-review R2).
     board_after_sha256: Option<String>,
+    /// The checkpoint of the board before the import, when it changed it.
+    checkpoint: Option<String>,
 }
 
 /// DRC of `source` with the project's own rules: KiCad reads the
@@ -4531,6 +4538,8 @@ async fn handle_apply_specctra_ses(
             undo: verdict::undo_plan(decision.accepted.len(), with_routes.len()),
             groups: groups_used,
             board_after_sha256: client.save_document_to_string_in(document.clone()).ok().map(|t| crate::tools::route_log::sha256_hex(&t)),
+            // The board before the import, as a checkpoint (Pass 28, F2).
+            checkpoint: if kept_ids.is_empty() { None } else { crate::tools::board_history::write_checkpoint(&board_for_ipc, &before, "before-import", "live").ok() },
         })
     })
     .await?;
@@ -4572,6 +4581,7 @@ async fn handle_apply_specctra_ses(
                     board_sha256: evidence.board_after_sha256.clone(),
                     undo_entries: Some(evidence.undo.entries_added),
                     undo_last_entry: Some(evidence.undo.last_entry.clone()),
+                    checkpoint: evidence.checkpoint.clone(),
                     ..Default::default()
                 },
             )
@@ -4581,6 +4591,7 @@ async fn handle_apply_specctra_ses(
             "success": true,
             "next_step": next_step,
             "route_log_note": log_note,
+            "checkpoint_before": evidence.checkpoint,
             "method": "strict_atomic_kicad_ipc_import",
             "accept": if accept == Accept::PerNet { "per_net" } else { "all" },
             "board": board,

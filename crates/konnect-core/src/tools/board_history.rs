@@ -54,9 +54,12 @@ pub(crate) fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "restore_checkpoint",
-            "Write a checkpoint back to the board file. Refused while KiCad holds the board (close \
-             it, or undo in KiCad); the current file is checkpointed first ('pre-restore') so the \
-             restore itself can be undone. Revision-checked write.",
+            "Write a checkpoint back to the board file; the current state is checkpointed first \
+             ('pre-restore') so the restore itself can be undone. While KiCad holds the board, the \
+             board file is written and KiCad reloads it (IPC RevertDocument): unsaved editor \
+             changes are replaced by the checkpoint, KiCad's undo history starts afresh, and only \
+             the board is restored (project, rules and intent files that differ are named; close \
+             the project in KiCad and restore again to restore them). Revision-checked write.",
             json!({
                 "type": "object",
                 "properties": {
@@ -119,9 +122,14 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 80 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-fn write_checkpoint(board: &Path, content: &str, label: &str, source: &str) -> anyhow::Result<String> {
+pub(crate) fn write_checkpoint(board: &Path, content: &str, label: &str, source: &str) -> anyhow::Result<String> {
     let dir = checkpoint_dir(board);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    // Checkpoints are local state: `.konnect/checkpoints/` ignores itself
+    // (Pass 28, Low 9; the route log does the same).
+    if let Some(parent) = dir.parent() {
+        crate::tools::route_log::ensure_ignored(parent, "Konnect's board checkpoints (checkpoint_board, restore_checkpoint)")?;
+    }
     let stamp = chrono_like_stamp();
     let mut id = format!("{stamp}-{}", sanitize(label));
     let mut n = 1;
@@ -497,6 +505,54 @@ async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
         }
         sidecars.push((sidecar_path(&board, suffix), text));
     }
+    // KiCad holds the board: write the board file and have KiCad reload it
+    // (Pass 28, F2: restore without restart).
+    {
+        let restored = restored.clone();
+        let board_for_ipc = board.clone();
+        let live = crate::tools::with_board_ipc_classified(ctx, &board, move |client, document| {
+            let current = client.save_document_to_string_in(document.clone())?;
+            let safety = write_checkpoint(&board_for_ipc, &current, "pre-restore", "live")?;
+            konnect_sexp::writer::write_atomic(&board_for_ipc, &restored).map_err(|e| anyhow::anyhow!("write {}: {e}", board_for_ipc.display()))?;
+            client.revert_document_in(document.clone())?;
+            let after = client.save_document_to_string_in(document)?;
+            Ok((safety, crate::tools::route_log::sha256_hex(&after) == crate::tools::route_log::sha256_hex(&restored)))
+        })
+        .await?;
+        match live {
+            Ok((safety, verified)) => {
+                let not_restored: Vec<String> = sidecars
+                    .iter()
+                    .filter(|(path, text)| std::fs::read_to_string(path).ok().as_deref() != Some(text.as_str()))
+                    .map(|(path, _)| path.display().to_string())
+                    .collect();
+                if !verified {
+                    return Ok(CallToolResult::error_kind(
+                        ToolErrorKind::Conflict { paths: vec![board.display().to_string()] },
+                        format!("checkpoint '{id}' was written to the board file and KiCad was asked to reload it, but KiCad's board does not match the checkpoint afterwards; the state before is checkpoint '{safety}'. Check the board in KiCad (File > Revert reloads the file)"),
+                    ));
+                }
+                return Ok(CallToolResult::json(&json!({
+                    "restored": id,
+                    "method": "live: board file written, KiCad reloaded it (RevertDocument)",
+                    "files": [board.display().to_string()],
+                    "previous_state_checkpoint": safety,
+                    "not_restored": not_restored,
+                    "note": if not_restored.is_empty() {
+                        "KiCad's board now matches the checkpoint; its undo history starts afresh".to_string()
+                    } else {
+                        "KiCad's board now matches the checkpoint; the project files named in not_restored differ from it: close the project in KiCad and call restore_checkpoint again to restore them".to_string()
+                    },
+                })));
+            }
+            Err(konnect_ipc::IpcFailure::Unreachable(_)) => {}
+            Err(konnect_ipc::IpcFailure::Target { error, .. }) if error.proves_not_open() => {}
+            Err(konnect_ipc::IpcFailure::Target { error, .. }) => return Ok(crate::tools::ipc_target_error_result(&error)),
+            Err(konnect_ipc::IpcFailure::Rejected(message)) => return Ok(CallToolResult::error(message)),
+            Err(konnect_ipc::IpcFailure::Recovered(message)) => return Ok(crate::tools::ipc_recovered_result(&message)),
+            Err(konnect_ipc::IpcFailure::Uncertain(message)) => return Ok(crate::tools::ipc_uncertain_result(&message)),
+        }
+    }
     if let Some(refusal) = crate::tools::pcb_board::refuse_if_board_open_in_kicad(ctx, &board, "checkpoint restore").await? {
         return Ok(refusal);
     }
@@ -675,5 +731,98 @@ mod tests {
         assert!(!r.is_error, "{r:?}");
         assert_eq!(std::fs::read_to_string(&board).unwrap(), "(kicad_pcb (version 1))\n");
         assert_eq!(std::fs::read_to_string(&dru).unwrap(), "(version 1)\n", "rules restored with the board");
+    }
+}
+
+#[cfg(test)]
+mod live_restore_tests {
+    //! Pass 28, F2: restore_checkpoint while KiCad holds the board writes the
+    //! board file and has KiCad reload it (RevertDocument), against a mock
+    //! KiCad whose RevertDocument reads the file, as KiCad 10.0.8's does.
+    use super::*;
+    use crate::{mcp::handler::McpHandler, test_support::MockIpcServer, tools::ServerConfig};
+    use konnect_ipc::gen::kiapi;
+    use prost::Message;
+    use std::sync::{Arc, Mutex};
+
+    const BEFORE: &str = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal)) (segment (start 0 0) (end 1 0) (width 0.2) (layer \"F.Cu\") (net \"A\") (uuid \"s1\")))\n";
+    const AFTER: &str = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal)))\n";
+
+    fn response(message: Option<prost_types::Any>) -> kiapi::common::ApiResponse {
+        kiapi::common::ApiResponse {
+            status: Some(kiapi::common::ApiResponseStatus { status: kiapi::common::ApiStatusCode::AsOk as i32, error_message: String::new() }),
+            header: None,
+            message,
+        }
+    }
+
+    fn packed(message: impl Message, name: &str) -> Option<prost_types::Any> {
+        Some(prost_types::Any { type_url: format!("type.googleapis.com/{name}"), value: message.encode_to_vec() })
+    }
+
+    fn mock(board: &Path, live: Arc<Mutex<String>>, commands: Arc<Mutex<Vec<String>>>) -> MockIpcServer {
+        let path = board.to_path_buf();
+        MockIpcServer::spawn("live-restore", move |request| {
+            let command = request.message.unwrap();
+            let name = command.type_url.rsplit('/').next().unwrap().to_string();
+            commands.lock().unwrap().push(name.clone());
+            let document = kiapi::common::types::DocumentSpecifier {
+                r#type: kiapi::common::types::DocumentType::DoctypePcb as i32,
+                identifier: Some(kiapi::common::types::document_specifier::Identifier::BoardFilename(path.file_name().unwrap().to_str().unwrap().into())),
+                project: Some(kiapi::common::types::ProjectSpecifier { name: "b".into(), path: path.parent().unwrap().display().to_string() }),
+            };
+            match name.as_str() {
+                "kiapi.common.commands.GetOpenDocuments" => response(packed(kiapi::common::commands::GetOpenDocumentsResponse { documents: vec![document] }, "kiapi.common.commands.GetOpenDocumentsResponse")),
+                "kiapi.common.commands.SaveDocumentToString" => response(packed(
+                    kiapi::common::commands::SavedDocumentResponse { contents: live.lock().unwrap().clone(), document: Some(document) },
+                    "kiapi.common.commands.SavedDocumentResponse",
+                )),
+                "kiapi.common.commands.RevertDocument" => {
+                    *live.lock().unwrap() = std::fs::read_to_string(&path).unwrap();
+                    response(None)
+                }
+                other => panic!("unexpected IPC command: {other}"),
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_is_restored_into_the_open_board_without_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, BEFORE).unwrap();
+        let id = write_checkpoint(&board, BEFORE, "before-rip-up", "live").unwrap();
+        // The round happened in KiCad, unsaved: the file still holds BEFORE,
+        // KiCad holds AFTER.
+        let live = Arc::new(Mutex::new(AFTER.to_string()));
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let server = mock(&board, live.clone(), commands.clone());
+        let handler = McpHandler::new(ServerConfig {
+            kicad_cli: String::new(),
+            kicad_binary: String::new(),
+            ipc_address: server.address().into(),
+            project_dir: None,
+            jlcpcb_db_path: None,
+            auto_load_toolsets: true,
+            eager_toolsets: true,
+        })
+        .await
+        .unwrap();
+        let result = handler
+            .handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "restore_checkpoint", "arguments": {"board": board.display().to_string(), "checkpoint": id}}}))
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert_ne!(result["isError"], true, "{result}");
+        let body: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(body["method"].as_str().unwrap().contains("RevertDocument"), "{body}");
+        assert_eq!(*live.lock().unwrap(), BEFORE, "KiCad holds the checkpoint");
+        // The state it replaced is a checkpoint of KiCad's live board.
+        let safety = body["previous_state_checkpoint"].as_str().unwrap();
+        assert_eq!(std::fs::read_to_string(checkpoint_dir(&board).join(format!("{safety}.kicad_pcb"))).unwrap(), AFTER);
+        assert!(commands.lock().unwrap().iter().any(|c| c.ends_with("RevertDocument")));
+        // Low 9: checkpoints ignore themselves in git.
+        assert!(std::fs::read_to_string(dir.path().join(".konnect/checkpoints/.gitignore")).unwrap().lines().any(|l| l == "*"));
     }
 }

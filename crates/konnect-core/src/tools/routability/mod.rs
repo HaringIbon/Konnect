@@ -2017,34 +2017,46 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         }
         top_n(&parts, 4)
     };
-    // The undo route of the last round (re-review R3): KiCad undo entries
-    // the logged calls added, or a checkpoint.
+    // The undo route of the last round (re-review R3, Pass 28 F2): the
+    // checkpoint rip_up_nets or apply_specctra_ses took before the round,
+    // which restore_checkpoint puts back into the open board (a tool the AI
+    // can call); else the user's Ctrl-Z, with the count the logged calls
+    // added (refill_zones included), or "at least" when one is not known.
     let calls_since: Vec<Value> = prev.and_then(|p| p["calls_since"].as_array().cloned()).unwrap_or_default();
-    let undo_entries: u64 = calls_since.iter().filter_map(|c| c["undo_entries"].as_u64()).sum();
-    let undo_text = {
-        let changed: Vec<String> = calls_since.iter().filter_map(|c| c["call"].as_str().map(str::to_string)).collect();
-        let others: Vec<&String> = changed.iter().filter(|c| !matches!(c.as_str(), "rip_up_nets" | "apply_specctra_ses")).collect();
-        let mut t = if undo_entries > 0 {
-            format!("undo the {undo_entries} KiCad undo entr{} that rip_up_nets and apply_specctra_ses added since the last check (Ctrl-Z in the PCB editor, newest first)", if undo_entries == 1 { "y" } else { "ies" })
-        } else {
-            "undo the last round's commits in the PCB editor (Ctrl-Z)".to_string()
-        };
-        if !others.is_empty() {
-            t.push_str(&format!(", plus those of {}", others.iter().map(|s| s.as_str()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")));
-        }
-        t.push_str(", or restore_checkpoint to a checkpoint_board taken before the round");
-        t
+    let undo_known: u64 = calls_since.iter().filter_map(|c| c["undo_entries"].as_u64()).sum();
+    let undo_unknown: Vec<String> = calls_since.iter().filter(|c| c["undo_entries"].is_null()).filter_map(|c| c["call"].as_str().map(str::to_string)).collect::<BTreeSet<_>>().into_iter().collect();
+    let oldest_entry = calls_since.iter().find(|c| c["undo_entries"].as_u64().unwrap_or(1) > 0).and_then(|c| c["last_entry"].as_str().map(str::to_string));
+    let checkpoint = calls_since.iter().find_map(|c| c["checkpoint"].as_str().map(str::to_string));
+    let ctrl_z = if undo_unknown.is_empty() {
+        format!(
+            "ask the user to press Ctrl-Z {undo_known} time{} in the KiCad PCB editor{}",
+            if undo_known == 1 { "" } else { "s" },
+            oldest_entry.as_ref().map(|e| format!(" (the last one undoes '{e}')")).unwrap_or_default()
+        )
+    } else {
+        format!(
+            "ask the user to undo in the KiCad PCB editor (Edit > Undo) until {} is undone: at least {undo_known} Ctrl-Z, plus those of {} (not known)",
+            oldest_entry.as_ref().map(|e| format!("'{e}'")).unwrap_or_else(|| "the round".into()),
+            undo_unknown.join(", ")
+        )
+    };
+    let undo_text = match &checkpoint {
+        Some(id) => format!("call restore_checkpoint with checkpoint '{id}' (taken just before the round; it reloads the open board in KiCad, no restart), or {ctrl_z}"),
+        None => format!("no checkpoint was taken before the round, so {ctrl_z}"),
     };
     if worse {
         needs_action.push(json!({
             "action": "undo_last_round",
-            "tool": "restore_checkpoint",
+            "tool": if checkpoint.is_some() { "restore_checkpoint" } else { "the user (Ctrl-Z in KiCad)" },
+            "checkpoint": checkpoint,
+            "user_alternative": ctrl_z,
             "open_nets_before": prev_open.len(),
             "open_nets_now": open_now.len(),
             "newly_open": newly_open,
-            "undo_entries": undo_entries,
+            "undo_entries": undo_known,
+            "undo_entries_unknown_for": undo_unknown,
             "calls_since_last_check": calls_since,
-            "why": format!("the last rip-up and reroute opened more nets than it closed; {undo_text}, back to the {} open net(s), then check again. Route by hand only after that", prev_open.len()),
+            "why": format!("the last round opened more nets than it closed; {undo_text}, back to the {} open net(s), then check again (the route log then knows the board is back and does not propose that round again). Route by hand only after that", prev_open.len()),
         }));
     }
     if stalled {
