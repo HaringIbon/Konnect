@@ -1387,10 +1387,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // Ranked: signal nets before supply nets (review Low 10: ripping +5V to
     // free a signal is a last resort), then by how many open airwires each
     // blocks.
-    let supply = |net: &str| {
-        let name = net.rsplit('/').next().unwrap_or(net).to_ascii_uppercase();
-        crate::tools::pcb_routing::ground_like(net) || name.starts_with('+') || ["VBUS", "VCC", "VDD", "VIN", "VBAT"].iter().any(|p| name.starts_with(p))
-    };
+    let supply = crate::tools::pcb_routing::supply_like;
     // A net whose copper is locked is ranked last: rip_up_nets keeps
     // locked copper unless include_locked (re-review Low).
     let locked_nets: BTreeSet<&str> = model.tracks.iter().filter(|t| t.locked).filter_map(|t| t.seg.net.as_deref()).collect();

@@ -1856,6 +1856,14 @@ fn point_segment_mm(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
 
 /// A ground-like net name: `GND`, `AGND`, `GND_ISO`, `VSS…`, `0V` (after the
 /// sheet path).
+/// A power or ground trunk by name (`check_routability`'s supply rule):
+/// never proposed for a rip-up by the fan-out (Pass 28, F5), last resort in
+/// the pre-check.
+pub(crate) fn supply_like(net: &str) -> bool {
+    let name = net.rsplit('/').next().unwrap_or(net).to_ascii_uppercase();
+    ground_like(net) || name.starts_with('+') || ["VBUS", "VCC", "VDD", "VIN", "VBAT"].iter().any(|p| name.starts_with(p))
+}
+
 pub(crate) fn ground_like(net: &str) -> bool {
     let name = net.rsplit('/').next().unwrap_or(net).to_ascii_uppercase();
     name.contains("GND") || name.starts_with("VSS") || name == "0V"
