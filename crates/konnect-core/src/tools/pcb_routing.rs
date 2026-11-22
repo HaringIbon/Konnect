@@ -2207,7 +2207,7 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
                         kind: "rip_up".into(),
                         nets: ripped.into_iter().collect(),
                         board_sha256: after_sha,
-                        undo_entries: 1,
+                        undo_entries: Some(1),
                         undo_last_entry: Some("Rip up nets".into()),
                         ..Default::default()
                     }) {
@@ -4562,7 +4562,7 @@ async fn handle_apply_specctra_ses(
                     nets: imported,
                     open_nets: still_open,
                     board_sha256: evidence.board_after_sha256.clone(),
-                    undo_entries: evidence.undo.entries_added,
+                    undo_entries: Some(evidence.undo.entries_added),
                     undo_last_entry: Some(evidence.undo.last_entry.clone()),
                     ..Default::default()
                 },

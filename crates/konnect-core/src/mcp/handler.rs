@@ -3157,7 +3157,7 @@ mod rip_up_state_dispatch_tests {
                 nets: nets.iter().map(|s| s.to_string()).collect(),
                 open_nets: open.iter().map(|s| s.to_string()).collect(),
                 board_sha256: Some(crate::tools::route_log::sha256_hex(&text)),
-                undo_entries: undo,
+                undo_entries: Some(undo),
                 undo_last_entry: Some(if kind == "rip_up" { "Rip up nets".into() } else { "Import Freerouting SES".into() }),
                 ..Default::default()
             },
@@ -3261,5 +3261,48 @@ mod rip_up_state_dispatch_tests {
         assert!(rec.starts_with("Undo the last round first") && rec.contains("3 KiCad undo entries"), "{rec}");
         let undo_at = rec.find("Undo the last round").unwrap();
         assert!(rec.find("by hand").is_none_or(|hand| hand > undo_at), "{rec}");
+        // Follow it (Pass 28, F1): the round is undone, so the board is back
+        // in the state of the first pre-check. The log rewinds there, not
+        // to "stale", and remembers that ripping X and Y from this state was
+        // tried: no repeat proposal; the advice is stop with alternatives.
+        std::fs::write(&path, board(BLOCKERS)).unwrap();
+        for id in [3, 4] {
+            let back = call(&handler, id, json!({"board": path.display().to_string(), "airwires": "mst"})).await;
+            assert_eq!(back["rip_up_state"]["source"], if id == 3 { "route_log_rewound" } else { "route_log" }, "{}", back["rip_up_state"]);
+            assert_eq!(back["rip_up_state"]["open_nets"], json!(["N"]));
+            assert_eq!(back["rip_up_state"]["tried"], json!(["X", "Y"]), "kept while the board stays in this state");
+            let names = actions(&back);
+            assert!(!names.contains(&"rip_up_and_reroute".to_string()) && !names.contains(&"undo_last_round".to_string()), "{names:?}");
+            let stop = back["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "stop_rip_up").unwrap_or_else(|| panic!("{names:?}"));
+            assert!(stop["why"].as_str().unwrap().contains("tried and undone") && !stop["route_by_hand"].as_array().unwrap().is_empty(), "{stop}");
+            let rec = back["recommendation"].as_str().unwrap();
+            assert!(rec.starts_with("Stop ripping up") && !rec.contains("rip up X") && !rec.contains("rip up Y"), "{rec}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_grouped_pass_that_ripped_nothing_keeps_the_fallback_it_was_offered() {
+        // Pass 28, F4: the first check offers a grouped pass with a rip-up
+        // fallback; the pass routes nothing (an import, no rip-up). The next
+        // check does not say "stop ripping up": the fallback applies now.
+        let handler = handler().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.kicad_pcb");
+        std::fs::write(&path, board(BLOCKERS)).unwrap();
+        let args = json!({"board": path.display().to_string(), "airwires": "mst"});
+        let first = call(&handler, 1, args.clone()).await;
+        let offered: Vec<String> = first["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "rip_up_and_reroute").unwrap()["rip_up_nets"].as_array().unwrap().iter().map(|n| n["net"].as_str().unwrap().to_string()).collect();
+        assert!(!offered.is_empty());
+        assert!(first["rip_up_state"].get("rerouted").is_none(), "Low 2: no 'rerouted' on a first call");
+        log_event(&path, "import", &[], &["N"], 0);
+        let after = call(&handler, 2, args).await;
+        let names = actions(&after);
+        assert!(!names.contains(&"stop_rip_up".to_string()), "{names:?}");
+        let fallback = after["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "rip_up_and_reroute").unwrap_or_else(|| panic!("{names:?}"));
+        let now: Vec<String> = fallback["rip_up_nets"].as_array().unwrap().iter().map(|n| n["net"].as_str().unwrap().to_string()).collect();
+        assert_eq!(now, offered, "the same fallback");
+        assert!(fallback["fallback_for"].as_str().unwrap().contains("applies now"));
+        let rec = after["recommendation"].as_str().unwrap();
+        assert!(rec.starts_with("The grouped pass left") && rec.contains("nothing was ripped up"), "{rec}");
     }
 }

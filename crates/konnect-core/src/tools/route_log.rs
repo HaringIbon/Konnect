@@ -67,15 +67,20 @@ pub(crate) struct Event {
     pub earlier: Vec<String>,
     #[serde(default)]
     pub round: u64,
-    /// `rip_up`, `import`: KiCad undo entries the call added, and the newest.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub undo_entries: usize,
+    /// KiCad undo entries the call added (`None`: not known), and the
+    /// newest one's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_entries: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undo_last_entry: Option<String>,
-}
-
-fn is_zero(n: &usize) -> bool {
-    *n == 0
+    /// `rip_up`, `import`: the checkpoint (`checkpoint_board` id) taken of
+    /// the board just before the call (Pass 28, F2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<String>,
+    /// `precheck`: nets whose rip-up and reroute were tried from this exact
+    /// board state and did not help (a round undone back to it; Pass 28, F1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tried: Vec<String>,
 }
 
 /// `<board dir>/.konnect/route-log/<stem>.json` (the board path resolved
@@ -273,21 +278,29 @@ pub(crate) fn note_tool_call(name: &str, args: &Value) {
 /// logged state and no logged call explains the change, the memory is
 /// stale: `source: "route_log_stale"` with a note and no memory.
 pub(crate) fn state_since_last_precheck(events: &[Event], board_sha256: &str, scope: &str) -> Option<Value> {
-    // Staleness, from every event (any scope): the latest event with a hash
-    // must match the board, unless a call after it explains the change.
+    // The board's place in the log, from every event (any scope): the latest
+    // event with a hash must match it. If an earlier one does (an undo back
+    // to a logged state), rewind there and keep what was tried after it
+    // (Pass 28, F1). Otherwise a call after the latest hash may explain the
+    // change; else the log is stale.
     if let Some(k) = events.iter().rposition(|e| e.board_sha256.is_some()) {
-        let explained = events[k + 1..].iter().any(|e| e.kind != "precheck");
-        if events[k].board_sha256.as_deref() != Some(board_sha256) && !explained {
-            return Some(json!({
-                "source": "route_log_stale",
-                "round": 0,
-                "rerouted": false,
-                "stale_note": format!(
-                    "the board does not match the route log's last state ({} event, hash {}…) and no logged Konnect call explains the change (a hand edit, a checkout, or another board at this path): the rip-up memory starts fresh",
-                    events[k].kind,
-                    &events[k].board_sha256.as_deref().unwrap_or("")[..12.min(events[k].board_sha256.as_deref().unwrap_or("").len())]
-                ),
-            }));
+        if events[k].board_sha256.as_deref() != Some(board_sha256) {
+            if let Some(j) = events.iter().rposition(|e| e.board_sha256.as_deref() == Some(board_sha256)) {
+                return rewound(events, j, scope);
+            }
+            let explained = k + 1 < events.len();
+            if !explained {
+                let short = &events[k].board_sha256.as_deref().unwrap_or("")[..12.min(events[k].board_sha256.as_deref().unwrap_or("").len())];
+                return Some(json!({
+                    "source": "route_log_stale",
+                    "round": 0,
+                    "rerouted": false,
+                    "stale_note": format!(
+                        "the board matches no state in the route log (the last was after a {} call, hash {short}…) and no logged Konnect call explains the change (a hand edit, a checkout, or another board at this path): the rip-up memory starts fresh",
+                        events[k].tool.as_deref().unwrap_or(match events[k].kind.as_str() { "rip_up" => "rip_up_nets", "import" => "apply_specctra_ses", "precheck" => "check_routability", other => other })
+                    ),
+                }));
+            }
         }
     }
     let same_scope = |e: &Event| e.kind == "precheck" && e.scope.as_deref().unwrap_or("board") == scope;
@@ -299,21 +312,72 @@ pub(crate) fn state_since_last_precheck(events: &[Event], board_sha256: &str, sc
     let rerouted = after.iter().any(|e| e.kind == "import");
     let mut earlier: BTreeSet<String> = p.earlier.iter().cloned().collect();
     earlier.extend(ripped.iter().cloned());
-    let undo: Vec<Value> = after
-        .iter()
-        .filter(|e| matches!(e.kind.as_str(), "rip_up" | "import" | "tool"))
-        .map(|e| json!({"call": e.tool.clone().unwrap_or_else(|| if e.kind == "rip_up" { "rip_up_nets".into() } else if e.kind == "import" { "apply_specctra_ses".into() } else { e.kind.clone() }), "undo_entries": e.undo_entries, "last_entry": e.undo_last_entry}))
-        .collect();
+    let unchanged = p.board_sha256.as_deref() == Some(board_sha256);
     Some(json!({
         "source": "route_log",
         "round": p.round,
         "open_nets": p.open_nets,
         "blocked_nets": p.blocked_nets,
         "ripped": earlier,
+        "ripped_since": ripped,
         "then_route_group": routed,
         "rerouted": rerouted,
-        "calls_since": undo,
-        "board_unchanged_since_last_precheck": p.board_sha256.as_deref() == Some(board_sha256),
+        "calls_since": calls(after),
+        // What was tried from this state stays with it while the board is
+        // in it (F1).
+        "tried": if unchanged { p.tried.clone() } else { Vec::new() },
+        "board_unchanged_since_last_precheck": unchanged,
+    }))
+}
+
+/// The calls after a pre-check that changed the board, with their undo
+/// entries and the checkpoint taken before them.
+fn calls(after: &[Event]) -> Vec<Value> {
+    after
+        .iter()
+        .filter(|e| matches!(e.kind.as_str(), "rip_up" | "import" | "tool"))
+        .map(|e| {
+            let call = e.tool.clone().unwrap_or_else(|| match e.kind.as_str() {
+                "rip_up" => "rip_up_nets".into(),
+                "import" => "apply_specctra_ses".into(),
+                other => other.into(),
+            });
+            json!({"call": call, "undo_entries": e.undo_entries, "last_entry": e.undo_last_entry, "checkpoint": e.checkpoint})
+        })
+        .collect()
+}
+
+/// The board is back in the state of event `j` (an undo, a restore): the
+/// last pre-check of `scope` at or before it gives the open and blocked
+/// nets; every net ripped or imported after it was tried from this state
+/// and is remembered as `tried`, so the same proposal is not made again.
+fn rewound(events: &[Event], j: usize, scope: &str) -> Option<Value> {
+    let same_scope = |e: &Event| e.kind == "precheck" && e.scope.as_deref().unwrap_or("board") == scope;
+    let base = events[..=j].iter().rposition(same_scope);
+    let after = &events[j + 1..];
+    let mut tried: BTreeSet<String> = base.map(|b| events[b].tried.iter().cloned().collect()).unwrap_or_default();
+    tried.extend(after.iter().filter(|e| matches!(e.kind.as_str(), "rip_up" | "import")).flat_map(|e| e.nets.iter().cloned()));
+    let p = base.map(|b| &events[b]);
+    let note = format!(
+        "the board is back in a state the route log knows (after a {} call{}): the round(s) since were undone. {} net(s) ripped or rerouted from this state ({}) are not proposed again",
+        events[j].tool.as_deref().unwrap_or(match events[j].kind.as_str() { "rip_up" => "rip_up_nets", "import" => "apply_specctra_ses", "precheck" => "check_routability", other => other }),
+        if after.is_empty() { String::new() } else { format!("; {} later event(s) undone", after.len()) },
+        tried.len(),
+        tried.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+    );
+    Some(json!({
+        "source": "route_log_rewound",
+        "round": p.map_or(0, |p| p.round),
+        "open_nets": p.map(|p| p.open_nets.clone()).unwrap_or_default(),
+        "blocked_nets": p.map(|p| p.blocked_nets.clone()).unwrap_or_default(),
+        "ripped": p.map(|p| p.earlier.clone()).unwrap_or_default(),
+        "ripped_since": [],
+        "then_route_group": [],
+        "rerouted": false,
+        "calls_since": [],
+        "tried": tried,
+        "rewind_note": note,
+        "board_unchanged_since_last_precheck": p.is_some_and(|p| events[j].board_sha256 == p.board_sha256),
     }))
 }
 
@@ -360,16 +424,17 @@ mod tests {
         // is the last pre-check's; the pre-check adds one per reroute.
         let mut rip = ev("rip_up", &["X"]);
         rip.board_sha256 = Some("b".into());
-        rip.undo_entries = 1;
+        rip.undo_entries = Some(1);
         let mut import = ev("import", &["X"]);
         import.board_sha256 = Some("c".into());
-        import.undo_entries = 2;
+        import.undo_entries = Some(2);
         let s = state_since_last_precheck(&[p, rip, import], "c", "board").unwrap();
         assert_eq!((s["rerouted"].as_bool(), s["round"].as_u64()), (Some(true), Some(1)));
         assert_eq!(s["ripped"], json!(["X"]));
         assert_eq!(s["then_route_group"], json!(["X"]));
         assert_eq!(s["source"], "route_log");
         assert_eq!(s["calls_since"].as_array().unwrap().iter().map(|c| c["undo_entries"].as_u64().unwrap()).sum::<u64>(), 3);
+        assert_eq!(s["ripped_since"], json!(["X"]));
     }
 
     #[test]
@@ -389,6 +454,40 @@ mod tests {
         assert_eq!(state_since_last_precheck(&[p.clone(), rip.clone()], "b", "board").unwrap()["source"], "route_log");
         let fan = Event { kind: "tool".into(), tool: Some("fanout_to_plane".into()), ..Event::default() };
         assert_eq!(state_since_last_precheck(&[p, rip, fan], "z", "board").unwrap()["source"], "route_log", "a Konnect call explains it");
+    }
+
+    #[test]
+    fn an_undo_back_to_a_logged_state_rewinds_and_remembers_what_was_tried() {
+        // precheck at A, rip X+Y (B), import (C), precheck at C, then the user
+        // undoes back to A.
+        let p = pre("a", None);
+        let mut rip = ev("rip_up", &["X", "Y"]);
+        rip.board_sha256 = Some("b".into());
+        let mut import = ev("import", &["X", "Y", "Z"]);
+        import.board_sha256 = Some("c".into());
+        let mut p2 = pre("c", None);
+        p2.round = 2;
+        p2.open_nets = vec!["M".into(), "N".into()];
+        let events = vec![p, rip, import, p2];
+        let s = state_since_last_precheck(&events, "a", "board").unwrap();
+        assert_eq!(s["source"], "route_log_rewound");
+        assert_eq!(s["open_nets"], json!(["N"]), "the state before the round");
+        assert_eq!(s["tried"], json!(["X", "Y", "Z"]));
+        assert_eq!(s["rerouted"], false);
+        assert!(s["rewind_note"].as_str().unwrap().contains("not proposed again"));
+        // The pre-check at the rewound state logs `tried`; the next call in
+        // the same state keeps it, a new state drops it.
+        let mut p3 = pre("a", None);
+        p3.tried = vec!["X".into(), "Y".into(), "Z".into()];
+        let mut events = events;
+        events.push(p3);
+        assert_eq!(state_since_last_precheck(&events, "a", "board").unwrap()["tried"], json!(["X", "Y", "Z"]));
+        // Undo again to A after another round from A: still remembered.
+        let mut rip2 = ev("rip_up", &["W"]);
+        rip2.board_sha256 = Some("d".into());
+        events.push(rip2);
+        let again = state_since_last_precheck(&events, "a", "board").unwrap();
+        assert_eq!(again["tried"], json!(["W", "X", "Y", "Z"]));
     }
 
     #[test]
