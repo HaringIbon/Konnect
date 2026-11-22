@@ -1907,3 +1907,38 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
 - The `tool` events depend on the tool's name and `dry_run`. A read-only tool whose name has none of the read-only prefixes still logs an event, and such an event explains any later hand edit up to the next pre-check. Errors go that way, never toward a false stale.
 - Live and saved hashes of one state are assumed equal after whitespace normalisation (KiCad's one serialiser). If they ever differ, a pre-check that reads the saved file after an IPC event reads the log as stale, and the memory starts fresh.
 - Logs at the old place (`<board>.konnect-route-log.json`) are not read or removed.
+
+## Pass 28: Tier 2 undo-path fixes (Fable review of Pass 27)
+
+**Problem (`reviews/tier2-fable-pass27-review.md`, merge with conditions):**
+- following `undo_last_round` restarted the loop, because the undone board read as a stale log (F1, High);
+- the undo it named was one Ctrl-Z short, and no AI-executable step existed (F2);
+- the live board and the saved file of one state hashed differently (F3);
+- "stop ripping up" fired when nothing had been ripped (F4);
+- `site_advice` proposed ripping plane and supply nets (F5);
+- nine Lows.
+
+| # | Finding | Fix | Test (follows the advice) |
+|---|---|---|---|
+| F1 | After the undo, the board matched no "last" state, so the log went stale and round 1 repeated the 8-net fallback | When the board's hash matches an earlier logged state, the log **rewinds** there (`source: "route_log_rewound"`, `rewind_note`). It does so whether the undo went unlogged (Ctrl-Z) or through a logged call such as `restore_checkpoint`. Every net ripped or rerouted after that state is kept as `tried`. Pre-checks log `tried` with their state. While the board stays in that state, those nets are never proposed again, and with the airwires still blocked the advice is `stop_rip_up` (`route_by_hand`, `move_parts`), whose `why` says the round was tried and undone. A state goes stale only when no logged state matches | MCP handler chain: worse round → `restore_checkpoint` as named → pre-check twice: rewound, `tried: [X, Y]`, no rip-up or undo proposed, stop. Unit tests: an unlogged undo rewinds; a second round from the same state is remembered too |
+| F2 | "Undo 2 entries" (3 were needed: `refill_zones` adds "Fill Zone(s)"); the action's tool `restore_checkpoint` was refused on a live board; no checkpoint existed | **Investigated:** KiCad 10.0.8's IPC API has `RevertDocument`, which reloads the board from disk (the handler releases the file and reopens it with `KICTL_REVERT`). It has no undo command; `RunAction` is documented as not an API. Sources are in the doc DB: `kicad-10-0-8-api-handler-pcb`, `-api-handler-editor`, `-actions`. **Restore without restart:** while KiCad holds the board, `restore_checkpoint` checkpoints the live board (`pre-restore`), writes the checkpoint to the board file, calls `RevertDocument` (new `konnect-ipc` `revert_document_in`) and verifies that the live board matches. Project files that differ are listed in `not_restored`, with the step to restore them. **Checkpoints:** `rip_up_nets` and `apply_specctra_ses` checkpoint the board before they change it (`checkpoint_before`, logged with the event). **Action:** `undo_last_round` names `restore_checkpoint` with that checkpoint, and as `user_alternative` "ask the user to press Ctrl-Z N times", with N summed over the logged calls (refill included). When a call's count is unknown, it says "at least N" and names the call. Without a checkpoint it names only the user's step | Mock-IPC test: the live restore reloads the open board and checkpoints the replaced live state. Chained test: the count includes the refill (4), and the named checkpoint is restored through the MCP handler. `undo_entries_come_from_what_each_response_says` |
+| F3 | Saved and live hashes differed (`0)` and `)` on two lines vs `0))`; per-footprint `version`/`generator` lists in the live text only) | The hash runs over the s-expression tokens, without the footprint-level `version`, `generator` and `generator_version`. On the full saved/live pair from the Fable run, the token streams are identical (121 001 tokens). No other live-only field was found | `the_saved_file_and_kicads_live_text_of_one_state_hash_the_same`: a real pair from the Fable run, cut to three footprints and two segments (`tests/fixtures/live_vs_saved_*.kicad_pcb`) |
+| F4 | A grouped pass that routed nothing and ripped nothing produced "stop ripping up", withdrawing the fallback offered just before | A round counts as a rip-up round only if `rip_up_nets` ripped something since the last check (`ripped_since`). A failed grouped pass keeps the same fallback: "The grouped pass left … open (… nothing was ripped up), so the fallback the last check named applies now", with `fallback_for` saying so. Stop texts name what was ripped | `a_grouped_pass_that_ripped_nothing_keeps_the_fallback_it_was_offered` |
+| F5 | `site_advice` on eth C2.1: rip `+5V` or `GND` | Plane nets (the pad's own and those the plan knows) and supply nets (the pre-check's rule, now `pcb_routing::supply_like`) are listed under `protected_blockers` and never offered. When only they block, the advice is `move_part` or `no_single_change` | Chained fan-out test: no advice names a supply or plane net, and J1.B12 lists VBUS as protected |
+| L1 | `tool` events had no hash, so one of them explained every later edit; read-only tools were logged | The dispatcher logs a `tool` event only when the board's hash changed (live text, else the saved file). The event carries that hash and the undo entries the response states. Read-only tools are an explicit list, not name prefixes. A tool missing from the list costs one board read, never a wrong event | dispatch test; `read_only_tools_are_listed_by_name` |
+| L2 | `rerouted: true` on a first call | Removed from `rip_up_state` | dispatch test |
+| L3 | Dropped pad-snap wires were not reported | `summary.degenerate_wires_dropped` and a `next_step` note | — |
+| L4 | 12.8 kB for "nothing imported" | Nets with no routes that were already connected collapse to `already_connected_without_routes {count, nets}` | — |
+| L5 | "left out of this job" and "stay in the routing job" for the same net | The "stay" warning excludes `kept_nets_already_joined` | — |
+| L6 | The `site_advice` sentence with no `site_advice` | Only when a listed pad has one | — |
+| L7 | `needs_action: 2` for closed excepted pads | Excepted pads whose copper reaches the net are no action | N2 chained test |
+| L8 | Net lists printed as a Rust set | JSON arrays (recommendation, export warnings) | — |
+| L9 | Checkpoints untracked in git | `.konnect/checkpoints/` ignores itself, like `route-log/` | live-restore test |
+
+**Tests:** `konnect-core --lib` 2072 passed, 0 failed. Workspace (`--no-fail-fast`) 2784 passed, 1 failed: the environmental `conformance_test` pin-label test.
+
+**Not done, or not verified:**
+- No live IPC run. The live restore is tested against a mock KiCad whose `RevertDocument` reads the file, as the 10.0.8 source does. Real KiCad may show a dialog during the reload, and its undo history starts afresh after a revert; neither is verified.
+- The live restore writes the board file while KiCad holds the board, by design: the revert reloads it at once. Only the board is restored live.
+- Undo counts come from each response (`undo_entries`, `drc_gate.undo_entries`, `undo.entries_added`, the `undo` text) or from the tool (`refill_zones`). Calls that state nothing are "unknown", and the Ctrl-Z alternative then says "at least".
+- `tried` is kept per board state: a different state (any change) starts without it.
