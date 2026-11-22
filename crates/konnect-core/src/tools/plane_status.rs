@@ -661,6 +661,10 @@ pub(crate) struct PlanePad {
     pub connection: String,
     pub judge: String,
     pub detail: String,
+    /// `excepted_island`: the island's airwire anchors (pad centres, track
+    /// ends, vias), so a KiCad airwire ending there is explained by it.
+    #[serde(skip)]
+    pub island_points: Vec<(f64, f64)>,
 }
 
 /// A plane pad's state from the judge's status and connection kind.
@@ -693,7 +697,7 @@ impl PlanePad {
         let state = pad_state(&v.status, &connection);
         let uuid = v.measured["pad_uuid"].as_str().map(str::to_string);
         let exception = v.measured.get("exception").cloned();
-        Self { pad: v.pad.clone(), pad_uuid: uuid, at: v.measured["at"].clone(), net: v.net.clone(), state, connection, judge: v.status.clone(), detail: v.detail.clone(), exception }
+        Self { pad: v.pad.clone(), pad_uuid: uuid, at: v.measured["at"].clone(), net: v.net.clone(), state, connection, judge: v.status.clone(), detail: v.detail.clone(), exception, island_points: Vec::new() }
     }
 }
 
@@ -719,6 +723,8 @@ pub(crate) struct NetIslands<'a> {
     /// The net's pads, and the piece each lies in.
     pub pads: Vec<&'a crate::tools::fanout::CopperPad>,
     pub pad_root: Vec<usize>,
+    /// Airwire anchor points of the net's copper, with their piece.
+    pub anchors: Vec<((f64, f64), usize)>,
     /// Pieces that hold a zone fill of the net.
     pub fill_roots: BTreeSet<usize>,
 }
@@ -772,21 +778,24 @@ impl<'a> BoardCopper<'a> {
             span: Option<(u32, u32)>,
             fill: bool,
             pad: bool,
+            /// Where KiCad anchors an airwire on it: pad centre, via
+            /// centre, track or arc-segment ends.
+            anchors: Vec<(f64, f64)>,
         }
         let mut items: Vec<Item> = Vec::new();
         let net_pads: Vec<&crate::tools::fanout::CopperPad> = self.pads.iter().filter(|p| p.net.as_deref() == Some(net)).collect();
         for p in &net_pads {
             let span = if p.smd { order(p.layer).map(|o| (o, o)) } else { None };
-            items.push(Item { outline: p.outline.clone(), reach: 0.0, span, fill: false, pad: true });
+            items.push(Item { outline: p.outline.clone(), reach: 0.0, span, fill: false, pad: true, anchors: vec![p.center] });
         }
         for v in self.vias.iter().filter(|v| v.net.as_deref() == Some(net)) {
             let span: Vec<u32> = v.layers.iter().filter_map(|l| order(l)).collect();
             let span = Some((span.iter().min().copied().unwrap_or(0), span.iter().max().copied().unwrap_or(u32::MAX)));
-            items.push(Item { outline: vec![(v.x, v.y); 3], reach: v.size / 2.0, span, fill: false, pad: false });
+            items.push(Item { outline: vec![(v.x, v.y); 3], reach: v.size / 2.0, span, fill: false, pad: false, anchors: vec![(v.x, v.y)] });
         }
         for t in self.tracks.iter().filter(|t| t.net.as_deref() == Some(net)) {
             let (a, b) = ((t.x1, t.y1), (t.x2, t.y2));
-            items.push(Item { outline: vec![a, b, a], reach: t.width / 2.0, span: order(&t.layer).map(|o| (o, o)), fill: false, pad: false });
+            items.push(Item { outline: vec![a, b, a], reach: t.width / 2.0, span: order(&t.layer).map(|o| (o, o)), fill: false, pad: false, anchors: vec![a, b] });
         }
         for arc in self.tree.find_all("arc").into_iter().filter(|a| self.table.item_net(a).as_deref() == Some(net)) {
             let point = |tag: &str| arc.find(tag).and_then(|n| Some((n.get_f64(1)?, n.get_f64(2)?)));
@@ -794,7 +803,7 @@ impl<'a> BoardCopper<'a> {
             let span = arc.find_str("layer").and_then(order).map(|o| (o, o));
             let width = arc.find_f64("width").unwrap_or(0.2);
             for w in crate::tools::fanout::sample_arc(st, mid, en, 8).windows(2) {
-                items.push(Item { outline: vec![w[0], w[1], w[0]], reach: width / 2.0, span, fill: false, pad: false });
+                items.push(Item { outline: vec![w[0], w[1], w[0]], reach: width / 2.0, span, fill: false, pad: false, anchors: vec![w[0], w[1]] });
             }
         }
         for zone in self.zones.iter().filter(|z| z.find("keepout").is_none() && self.table.item_net(z).as_deref() == Some(net)) {
@@ -802,7 +811,7 @@ impl<'a> BoardCopper<'a> {
                 let Some(o) = fill.find_str("layer").and_then(order) else { continue };
                 let pts: Vec<(f64, f64)> = fill.find("pts").map(|pts| pts.find_all("xy").iter().filter_map(|xy| Some((xy.get_f64(1)?, xy.get_f64(2)?))).collect()).unwrap_or_default();
                 if pts.len() >= 3 {
-                    items.push(Item { outline: pts, reach: 0.0, span: Some((o, o)), fill: true, pad: false });
+                    items.push(Item { outline: pts, reach: 0.0, span: Some((o, o)), fill: true, pad: false, anchors: Vec::new() });
                 }
             }
         }
@@ -825,7 +834,11 @@ impl<'a> BoardCopper<'a> {
         }
         let pad_root: Vec<usize> = (0..items.len()).filter(|&i| items[i].pad).map(|i| root(&mut parent, i)).collect();
         let fill_roots: BTreeSet<usize> = (0..items.len()).filter(|&i| items[i].fill).map(|i| root(&mut parent, i)).collect();
-        NetIslands { pads: net_pads, pad_root, fill_roots }
+        let anchors: Vec<((f64, f64), usize)> = (0..items.len()).flat_map(|i| {
+            let r = root(&mut parent, i);
+            items[i].anchors.iter().map(move |a| (*a, r)).collect::<Vec<_>>()
+        }).collect();
+        NetIslands { pads: net_pads, pad_root, fill_roots, anchors }
     }
 }
 
@@ -850,7 +863,7 @@ fn mark_excepted_islands(tree: &SexpNode, pads: &mut [PlanePad]) {
     }
     let copper = BoardCopper::read(tree);
     for net in nets {
-        let NetIslands { pads: net_pads, pad_root, fill_roots } = copper.islands(&net);
+        let NetIslands { pads: net_pads, pad_root, fill_roots, anchors } = copper.islands(&net);
         let mut anchored = fill_roots;
         let find = |p: &PlanePad| -> Option<usize> {
             let at = (p.at[0].as_f64()?, p.at[1].as_f64()?);
@@ -875,6 +888,7 @@ fn mark_excepted_islands(tree: &SexpNode, pads: &mut [PlanePad]) {
             }
             let with: Vec<&str> = (0..net_pads.len()).filter(|&j| j != k && pad_root[j] == pad_root[k]).map(|j| names[j].as_str()).collect();
             p.state = "excepted_island";
+            p.island_points = anchors.iter().filter(|(_, r)| *r == pad_root[k]).map(|(a, _)| *a).collect();
             p.detail = format!(
                 "{}; its copper reaches no fill of {net} and no joined pad{}: an isolated island, still open: route it on to the plane or the net as its exception says",
                 p.detail.trim_end_matches('.'),
@@ -915,6 +929,7 @@ impl PlaneStatus {
                     connection: "off_plane_fill".into(),
                     judge: "n/a (through-hole)".into(),
                     exception: None,
+                    island_points: Vec::new(),
                     detail: format!(
                         "through-hole pad that the {} fill on {} does not reach, directly or through the net's tracks: join it to the plane (a track to a plane via, or a pour that reaches it)",
                         net.net,

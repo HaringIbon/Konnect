@@ -595,6 +595,17 @@ fn an_excepted_pad_stays_open_until_its_copper_reaches_the_plane() {
     let pre_kicad = analyse(&model, &NetRules::for_board(&path).unwrap(), &kicad, None, &options).unwrap();
     assert_eq!(island_action(&pre_kicad), excepted, "KiCad airwires");
     assert_eq!(pre_kicad["planes"]["unexplained_airwires"], 0, "{}", pre_kicad["planes"]);
+    // As the live run saw it (re-review Low): KiCad's airwire anchored at the
+    // island's track end on C7.1, with no pad named. Reported once, under
+    // connect_excepted_pads, not again as check_plane_connectivity.
+    let anchored = vec![Airwire {
+        net: "+3V3".into(),
+        a: AirwireEnd { at: a, layers: EndLayers::One(layer.to_string()), pad: None },
+        b: AirwireEnd { at: (via.x, via.y), layers: EndLayers::All, pad: None },
+    }];
+    let pre_live = analyse(&model, &NetRules::for_board(&path).unwrap(), &anchored, None, &options).unwrap();
+    assert_eq!(island_action(&pre_live), excepted);
+    assert!(pre_live["needs_action"].as_array().unwrap().iter().all(|x| x["action"] != "check_plane_connectivity"), "{}", pre_live["needs_action"]);
     // Export: listed as islands.
     std::fs::write(&path, &island_text).unwrap();
     let export = crate::specctra::native::lower_grouped(&path, &island_text, DSN, Some(&group)).unwrap();

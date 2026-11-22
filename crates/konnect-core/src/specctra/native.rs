@@ -1429,7 +1429,7 @@ mod tests {
         let pads = crate::tools::fanout::copper_pads(&board);
         let open = crate::tools::plane_status::PlanePad {
             pad: "SW2.2".into(), pad_uuid: None, at: serde_json::json!([12.0, 10.0]), net: "GND".into(), state: "unconnected",
-            connection: "none".into(), judge: "unverified".into(), detail: String::new(), exception: None,
+            connection: "none".into(), judge: "unverified".into(), detail: String::new(), exception: None, island_points: Vec::new(),
         };
         let dsn = "(pcb x\n  (network\n    (net GND\n      (pins SW2-2 SW2-2@1 C1-1)\n    )\n  )\n)\n";
         let out = super::drop_pins(dsn, &[open.clone()], &pads).unwrap();

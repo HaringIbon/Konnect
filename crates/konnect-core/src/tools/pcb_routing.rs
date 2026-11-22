@@ -2176,7 +2176,7 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
             .chain(walks.iter().map(|w| w.net.clone()))
             .collect();
         if dry_run || selected.is_empty() {
-            return Ok((selected_nets, selected, kept_locked, walks, false));
+            return Ok((selected_nets, selected, kept_locked, walks, false, None));
         }
         let ids: Vec<String> = selected.iter().map(|item| item.uuid.clone()).collect();
         if ids.iter().any(String::is_empty) {
@@ -2191,23 +2191,32 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
         if !left.is_empty() {
             anyhow::bail!("{} item(s) still present after the rip-up: {}", left.len(), left.join(", "));
         }
-        Ok((selected_nets, selected, kept_locked, walks, true))
+        // The board's hash after the rip-up, for the route log (re-review R2).
+        let after_sha = client.save_document_to_string_in(document.clone()).ok().map(|t| crate::tools::route_log::sha256_hex(&t));
+        Ok((selected_nets, selected, kept_locked, walks, true, after_sha))
     })
     .await?;
     match result {
-        Ok((nets, selected, kept_locked, walks, deleted)) => {
+        Ok((nets, selected, kept_locked, walks, deleted, after_sha)) => {
             // The route log records what was actually ripped (Pass 27 review
             // P2): check_routability reads it.
             let mut log_note = None;
             if deleted {
                 let ripped: BTreeSet<String> = selected.iter().map(|item| item.net.clone()).collect();
-                if let Err(error) = crate::tools::route_log::append(&board, crate::tools::route_log::Event { kind: "rip_up".into(), nets: ripped.into_iter().collect(), ..Default::default() }) {
+                if let Err(error) = crate::tools::route_log::append(&board, crate::tools::route_log::Event {
+                        kind: "rip_up".into(),
+                        nets: ripped.into_iter().collect(),
+                        board_sha256: after_sha,
+                        undo_entries: 1,
+                        undo_last_entry: Some("Rip up nets".into()),
+                        ..Default::default()
+                    }) {
                     log_note = Some(format!("the route log could not be written ({error:#})"));
                 }
             }
             Ok(CallToolResult::json(&json!({
             "next_step": if deleted {
-                "Export the nets as a group (export_specctra_dsn with nets) and route them again; refill zones if the board has any; then call check_routability with previous_state if it advised this rip-up."
+                "Export the nets as a group (export_specctra_dsn with nets) and route them again; refill zones if the board has any; then call check_routability (it reads this rip-up from the route log)."
             } else if dry_run {
                 "Dry run: call again with dry_run false to delete."
             } else {
@@ -3241,6 +3250,8 @@ struct ApplyEvidence {
     trials: usize,
     undo: crate::tools::route_verdict::UndoPlan,
     groups: Vec<serde_json::Value>,
+    /// The board's hash after the import, for the route log (re-review R2).
+    board_after_sha256: Option<String>,
 }
 
 /// DRC of `source` with the project's own rules: KiCad reads the
@@ -4511,6 +4522,7 @@ async fn handle_apply_specctra_ses(
             trials: decision.trials,
             undo: verdict::undo_plan(decision.accepted.len(), with_routes.len()),
             groups: groups_used,
+            board_after_sha256: client.save_document_to_string_in(document.clone()).ok().map(|t| crate::tools::route_log::sha256_hex(&t)),
         })
     })
     .await?;
@@ -4521,10 +4533,10 @@ async fn handle_apply_specctra_ses(
             let complete = evidence.nets.iter().filter(|o| o.status == "imported" && o.complete == Some(true)).count();
             let open_nets: Vec<&str> = evidence.nets.iter().filter(|o| o.status != "imported" || o.complete == Some(false)).filter(|o| o.unconnected_after.unwrap_or(0) > 0).map(|o| o.net.as_str()).collect();
             let mut next_step = if evidence.created_count == 0 {
-                "Nothing was imported; see nets[].reason. Call check_routability for what to do next (pass its previous rip_up_state as previous_state if it advised a rip-up).".to_string()
+                "Nothing was imported; see nets[].reason. Call check_routability for what to do next (it reads this import from the route log).".to_string()
             } else if !open_nets.is_empty() {
                 format!(
-                    "{} net(s) are still open ({}{}): call check_routability for what to do next (with previous_state if it advised this round){}.",
+                    "{} net(s) are still open ({}{}): call check_routability for what to do next (it reads this round from the route log){}.",
                     open_nets.len(),
                     open_nets.iter().take(8).copied().collect::<Vec<_>>().join(", "),
                     if open_nets.len() > 8 { ", …" } else { "" },
@@ -4545,7 +4557,15 @@ async fn handle_apply_specctra_ses(
             let still_open: Vec<String> = evidence.nets.iter().filter(|o| o.unconnected_after.unwrap_or(0) > 0).map(|o| o.net.clone()).collect();
             let log_note = crate::tools::route_log::append(
                 &board,
-                crate::tools::route_log::Event { kind: "import".into(), nets: imported, open_nets: still_open, ..Default::default() },
+                crate::tools::route_log::Event {
+                    kind: "import".into(),
+                    nets: imported,
+                    open_nets: still_open,
+                    board_sha256: evidence.board_after_sha256.clone(),
+                    undo_entries: evidence.undo.entries_added,
+                    undo_last_entry: Some(evidence.undo.last_entry.clone()),
+                    ..Default::default()
+                },
             )
             .err()
             .map(|error| format!("the route log could not be written ({error:#})"));
