@@ -1568,6 +1568,7 @@ pub fn tools() -> Vec<ToolDef> {
                         "additionalProperties": false
                     },
                     "include_locked": { "type": "boolean", "default": false },
+                    "verbosity": { "type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary: counts and length per net; full: also every item with its KIID" },
                     "dry_run": { "type": "boolean", "default": true }
                 },
                 "required": ["board"]

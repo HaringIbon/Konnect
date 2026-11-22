@@ -294,6 +294,11 @@ impl McpHandler {
             error_kind
         };
 
+        // A call that may have changed a board with a route log is logged,
+        // so check_routability does not read the change as a stale log.
+        if !result.is_error {
+            crate::tools::route_log::note_tool_call(&params.name, &args);
+        }
         let dur_ms = started.elapsed().as_millis() as u64;
         let result_bytes = result_content_bytes(&result);
 
@@ -3081,5 +3086,180 @@ mod label_children_dispatch_tests {
         assert!(!written.contains("fields_autoplaced yes"), "{written}");
         assert!(after(&written, "(at 187.96 275.59 0)").starts_with("(fields_autoplaced)"));
         assert!(after(&written, "(at 394.97 69.85 0)").starts_with("(fields_autoplaced)"));
+    }
+}
+
+#[cfg(test)]
+mod rip_up_state_dispatch_tests {
+    //! Pass 27 review P1/P2, through the MCP handler (schema validation
+    //! included): the `rip_up_state` one `check_routability` call returns is
+    //! accepted back as `previous_state`, and without it the pre-check reads
+    //! the board's route log of what rip_up_nets and apply_specctra_ses did.
+    use super::*;
+    use crate::tools::ServerConfig;
+
+    const LAYERS: &str = "(layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" power) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user))";
+    const BLOCKERS: &str = "(segment (start 10 2) (end 10 18) (width 0.2) (layer \"F.Cu\") (net \"X\") (uuid \"x1\")) \
+                            (segment (start 11 2) (end 11 18) (width 0.2) (layer \"B.Cu\") (net \"Y\") (uuid \"y1\"))";
+
+    fn part(reference: &str, x: f64, n1: &str, n2: &str) -> String {
+        format!(
+            "(footprint \"R\" (layer \"F.Cu\") (at {x} 10) (property \"Reference\" \"{reference}\") \
+             (pad \"1\" smd rect (at -0.8 0) (size 0.6 0.6) (layers \"F.Cu\") (net \"{n1}\")) \
+             (pad \"2\" smd rect (at 0.8 0) (size 0.6 0.6) (layers \"F.Cu\") (net \"{n2}\")))"
+        )
+    }
+
+    fn board(extra: &str) -> String {
+        format!(
+            "(kicad_pcb (version 20260206) {LAYERS} (gr_rect (start 0 0) (end 20 20) (layer \"Edge.Cuts\")) {}{}{extra})",
+            part("R1", 3.0, "A", "N"),
+            part("R2", 17.0, "N", "B")
+        )
+    }
+
+    async fn handler() -> McpHandler {
+        McpHandler::new(ServerConfig {
+            kicad_cli: String::new(),
+            kicad_binary: String::new(),
+            ipc_address: String::new(),
+            project_dir: None,
+            jlcpcb_db_path: None,
+            auto_load_toolsets: true,
+            eager_toolsets: true,
+        })
+        .await
+        .expect("handler builds")
+    }
+
+    async fn call(handler: &McpHandler, id: u64, args: Value) -> Value {
+        let response = handler
+            .handle_message(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "check_routability", "arguments": args}}))
+            .await
+            .expect("a response");
+        let result = response.result.expect("a tool result");
+        assert_ne!(result["isError"], true, "{result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().expect("text")).expect("JSON")
+    }
+
+    fn actions(out: &Value) -> Vec<String> {
+        out["needs_action"].as_array().unwrap().iter().map(|a| a["action"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn log_event(path: &std::path::Path, kind: &str, nets: &[&str], open: &[&str], undo: usize) {
+        // As rip_up_nets and apply_specctra_ses log it: the nets, the board's
+        // hash after the commit, and the undo entries the call added.
+        let text = std::fs::read_to_string(path).unwrap();
+        crate::tools::route_log::append(
+            path,
+            crate::tools::route_log::Event {
+                kind: kind.into(),
+                nets: nets.iter().map(|s| s.to_string()).collect(),
+                open_nets: open.iter().map(|s| s.to_string()).collect(),
+                board_sha256: Some(crate::tools::route_log::sha256_hex(&text)),
+                undo_entries: undo,
+                undo_last_entry: Some(if kind == "rip_up" { "Rip up nets".into() } else { "Import Freerouting SES".into() }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rip_up_state_round_trips_through_the_schema_and_the_route_log_drives_the_next_round() {
+        let handler = handler().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        std::fs::write(&path, board(BLOCKERS)).unwrap();
+        let args = |extra: Value| {
+            let mut a = json!({"board": path.display().to_string(), "airwires": "mst"});
+            if let (Value::Object(m), Value::Object(e)) = (&mut a, extra) {
+                m.extend(e);
+            }
+            a
+        };
+        // Round 1: no memory yet.
+        let first = call(&handler, 1, args(json!({}))).await;
+        assert_eq!(first["rip_up_state"]["source"], "none");
+        assert_eq!(first["rip_up_state"]["round"], 1);
+        assert!(actions(&first).contains(&"rip_up_and_reroute".to_string()));
+        // R1: the log lives in .konnect/route-log/, git-ignored by its own
+        // .gitignore; nothing is written beside the board.
+        let root = dir.path().canonicalize().unwrap();
+        assert!(root.join(".konnect/route-log/b.json").is_file());
+        assert_eq!(std::fs::read_to_string(root.join(".konnect/route-log/.gitignore")).unwrap().lines().filter(|l| *l == "*").count(), 1);
+        assert_eq!(std::fs::read_dir(&root).unwrap().filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().to_string()).collect::<std::collections::BTreeSet<_>>(), ["b.kicad_pcb".to_string(), ".konnect".to_string()].into_iter().collect());
+        assert_eq!(first["rip_up_state"]["log"], json!(root.join(".konnect/route-log/b.json")));
+        // P1: the returned state is accepted back through the schema.
+        let echoed = call(&handler, 2, args(json!({"previous_state": first["rip_up_state"].clone()}))).await;
+        assert_eq!(echoed["rip_up_state"]["source"], "previous_state");
+        assert_eq!(echoed["rip_up_state"]["round"], 2, "the round advances");
+        // P2: two pre-checks with nothing done in between never say stop.
+        let again = call(&handler, 3, args(json!({}))).await;
+        assert_eq!(again["rip_up_state"]["source"], "route_log");
+        assert!(!actions(&again).contains(&"stop_rip_up".to_string()), "{:?}", actions(&again));
+        let round_before = again["rip_up_state"]["round"].as_u64().unwrap();
+        // The advice followed, as the tools log it: X and Y ripped, then
+        // routed again the same way; N still open.
+        std::fs::write(&path, board("")).unwrap();
+        log_event(&path, "rip_up", &["X", "Y"], &[], 1);
+        std::fs::write(&path, board(BLOCKERS)).unwrap();
+        log_event(&path, "import", &["X", "Y"], &["N"], 3);
+        let after = call(&handler, 4, args(json!({}))).await;
+        assert_eq!(after["rip_up_state"]["source"], "route_log");
+        assert_eq!(after["rip_up_state"]["round"].as_u64().unwrap(), round_before + 1, "once per reroute");
+        assert_eq!(after["rip_up_state"]["ripped"], json!(["X", "Y"]), "what was ripped, not what was proposed");
+        let names = actions(&after);
+        assert!(names.contains(&"stop_rip_up".to_string()) && !names.contains(&"rip_up_and_reroute".to_string()), "{names:?}");
+        assert!(after["recommendation"].as_str().unwrap().starts_with("Stop ripping up"), "{}", after["recommendation"]);
+        assert!(!after["recommendation"].as_str().unwrap().contains("previous_state"));
+        // R2: the board replaced behind the log's back (a checkout, a hand
+        // edit): no logged call explains it, so the memory starts fresh.
+        std::fs::write(&path, board(BLOCKERS).replace("(start 10 2)", "(start 10 1)")).unwrap();
+        let stale = call(&handler, 5, args(json!({}))).await;
+        assert_eq!(stale["rip_up_state"]["source"], "route_log_stale");
+        assert!(stale["rip_up_state"]["stale_note"].as_str().unwrap().contains("starts fresh"));
+        assert_eq!(stale["rip_up_state"]["round"], 1);
+        assert!(!actions(&stale).contains(&"stop_rip_up".to_string()), "{:?}", actions(&stale));
+        // A Konnect call between pre-checks explains a change: not stale.
+        std::fs::write(&path, board(BLOCKERS).replace("(start 10 2)", "(start 10 3)")).unwrap();
+        crate::tools::route_log::note_tool_call("route_path", &json!({"board": path.display().to_string()}));
+        let explained = call(&handler, 6, args(json!({}))).await;
+        assert_eq!(explained["rip_up_state"]["source"], "route_log");
+        // Group and whole-board pre-checks keep separate rounds.
+        let grouped = call(&handler, 7, args(json!({"nets": ["N"]}))).await;
+        assert_eq!(grouped["rip_up_state"]["scope"], "group:nets=N;classes=");
+        assert_eq!(grouped["rip_up_state"]["source"], "none", "no earlier pre-check of this group");
+    }
+
+    #[tokio::test]
+    async fn a_round_that_made_it_worse_is_undone_before_hand_routing() {
+        let handler = handler().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("w.kicad_pcb");
+        std::fs::write(&path, board(BLOCKERS)).unwrap();
+        let args = json!({"board": path.display().to_string(), "airwires": "mst"});
+        let first = call(&handler, 1, args.clone()).await;
+        assert_eq!(first["rip_up_state"]["open_nets"], json!(["N"]));
+        // The round: X and Y ripped, rerouted so that they now block a second
+        // net M as well (two more parts on M across the blockers).
+        std::fs::write(&path, board("")).unwrap();
+        log_event(&path, "rip_up", &["X", "Y"], &[], 1);
+        let worse = board(&format!("{BLOCKERS} {} {}", part("R3", 3.0, "C", "M").replace("(at 3 10)", "(at 3 14)"), part("R4", 17.0, "M", "D").replace("(at 17 10)", "(at 17 14)")));
+        std::fs::write(&path, &worse).unwrap();
+        log_event(&path, "import", &["X", "Y"], &["M", "N"], 2);
+        let out = call(&handler, 2, args).await;
+        assert_eq!(out["rip_up_state"]["open_nets"], json!(["M", "N"]));
+        let names = actions(&out);
+        let undo = names.iter().position(|a| a == "undo_last_round").unwrap_or_else(|| panic!("{names:?}"));
+        assert!(names.iter().position(|a| a == "stop_rip_up").is_none_or(|stop| undo < stop), "{names:?}");
+        let action = out["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "undo_last_round").unwrap();
+        assert_eq!((action["open_nets_before"].as_u64(), action["open_nets_now"].as_u64(), action["undo_entries"].as_u64()), (Some(1), Some(2), Some(3)));
+        assert_eq!(action["newly_open"], json!(["M"]));
+        assert!(action["why"].as_str().unwrap().contains("restore_checkpoint"), "{action}");
+        let rec = out["recommendation"].as_str().unwrap();
+        assert!(rec.starts_with("Undo the last round first") && rec.contains("3 KiCad undo entries"), "{rec}");
+        let undo_at = rec.find("Undo the last round").unwrap();
+        assert!(rec.find("by hand").is_none_or(|hand| hand > undo_at), "{rec}");
     }
 }

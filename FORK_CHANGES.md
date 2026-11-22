@@ -1805,3 +1805,105 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
 | 3 | The island reach was a 1.5 mm constant | It is the judge's limit for the net: the intent's `max_plane_stub_mm` (per net, then board-wide), else the stack-up default (`plane_stub_limit`, the same function `plane_connection` uses). The reason text names the limit used | lib suite (island tests unchanged on the JLC stack-up, 1.5 mm) |
 
 **Tests:** `konnect-core --lib` 2052 passed, 0 failed.
+
+## Pass 27: Tier 2 milestone re-review fixes
+
+**Problem (`reviews/tier2-fable-rereview.md`):** the Tier 2 tools agreed at every step on solid-plane boards, but the chain did not close where the AI follows the tools' own advice:
+- the rip-up advice looped, re-naming nets it had just had routed (N1);
+- a declared intent exception hid an open pad (N2);
+- a mixed-layer plane net was demand 0 in the pre-check, yet a whole net for the router (N3);
+- sub-micron pad snaps counted as routed nets (N4);
+- rule-failing pads were no action (N5);
+- the response head was alphabetical (N7);
+- the fan-out's "free a site" advice freed 2 of 5 pads (N6).
+
+**Rule adopted from the reviewer:** every tool gets a chained test that follows its own advice and asserts that the open set shrinks, or that the tool says stop.
+
+| # | Finding | Fix | Test (follows the advice) |
+|---|---|---|---|
+| N1 | `rip_up_and_reroute` did not converge (live: 23 rip-ups and 3 routes left one more net open); locked nets and the USB pair were named in the prose; two plans in one sentence | `check_routability` returns `rip_up_state` and takes it back as `previous_state`. An airwire gets one rip-up round, then `route_by_hand`. Nets routed in the last round are not proposed again (`recently_routed_blockers`). When the open set did not shrink, the pre-check says **stop** (`stop_rip_up`: `route_path` for the blocked airwires, the parts to move, pin swap later). Locked nets, pair halves (`name_pairs`) and USB nets are never proposed, only listed (`protected_blockers`). One plan: the grouped pass of the worst plus blocked nets leads; rip-up is its stated fallback | `n1_rip_up_advice_followed_converges_or_says_stop` (rip what it names, reroute the same way, call again: stop and no re-naming; reroute that frees the airwire: no stop) |
+| N2 | An excepted pad with no copper dropped out of every open list | `plane_status` state `excepted_unconnected` (an intent exception with connection `none`). It stays open in the fan-out (`unconnected_pads`, `next_step`: route it with `route_path`, the router is not given the net), the pre-check (`connect_excepted_pads`, tool `route_path`, with the exception) and the export (`plane_pads_unconnected`, `next_step`) | `an_excepted_pad_with_no_copper_stays_open_until_routed_as_its_exception_says` (a datasheet exception on C7.1 and U1.9; the trace it asks for shrinks the open set) |
+| N3 | A mixed-layer GND: demand 0, yet 58 connections for the router, 160 mm of GND thrown away by the import | A kept plane net (mixed or outer pour) whose pour already joins every other pad leaves the job (`kept_nets_already_joined`, warning); its open pads stay listed and out of the DSN pins. Airwires on a kept net's open pads are fan-out work | kept-plane chained test (GND on a mixed In1.Cu: out of the job, its open pad listed, a routed join rejected) |
+| N4 | 24 nets "imported, complete" from 0.5 µm pad snaps | `parse_import_plan` drops wires shorter than 10 µm or with no width (`degenerate_wires_dropped`); such a net reads `no_routes`, already connected | `degenerate_session_wires_are_dropped` |
+| N5 | `fails_rule` pads (23 on the saved eth_board) only in a list; demo read "Fine" | `fix_plane_rule_pads` (tool `fanout_to_plane`) and a `tight` reason (`planes.rule_failing_pads`). Plane reasons also apply to a group pre-check, so a group is not `fine` with plane work pending | lib suite |
+| N6 | "Free a site" named 7 blocking nets; ripping all freed 2 pads | Each `no_site` pad carries `site_advice`, found by re-checking every candidate site with its blockers: `rip_up_one_net` (one other net's tracks alone block a site), `move_part` (only bodies block), or `no_single_change`. `next_step` quotes it | `fanout_site_advice_followed_frees_the_pad` (rip the named net, fan out again: the pad gets its via) |
+| N7 | Keys alphabetical; thresholds table 6 kB; `rip_up_nets` one row per item | `serde_json` `preserve_order` (workspace; no test changed). The pre-check leads with `verdict`, `recommendation`, `needs_action`, `reasons`, `rip_up_state`. The thresholds table, and the escape reports of parts with no reason, only with `verbosity: "full"`. `rip_up_nets` lists items only with `verbosity: "full"` (new) and leads with `next_step`; the export's `next_step` follows `success` | lib suite |
+| L1 | `drop_pins` dropped the wrong stacked twin | The DSN pin of the n-th repeat of a number is `REF-PAD@n` (KiCad's order) | `drop_pins_takes_the_right_stacked_twin` |
+| L2 | "More than half" refused 1–3-pad fan-outs whole | Applies only from 4 pads | — |
+| L3 | Unknown `exclude_pads` ignored | `exclude_pads_unknown` and a `next_step` note | exclude test |
+| L4 | "Set the layer type to power" on a power layer | Only on a non-power inner layer | — |
+| L5 | Non-plane `nets` read as plane pads to fan out | They are routed as ordinary nets, and the response says so | — |
+| L6 | `group.nets` meant two things | The pre-check's group gains `job_nets` (the export's meaning) | — |
+| L7 | "Autoroute" with nothing to route | "No routing demand is left"; with demand, names `lock_routing` or a group for a whole-board export | chained test |
+| L8 | Plane-only group error named a field it lacks | Names `fanout_to_plane` and `check_routability` | export tests |
+| L9 | Off-plane vias in prose only | `join_off_plane_vias` | — |
+| L10 | The pre-check sent `no_site` pads back to the fan-out | It points to their `site_advice` | — |
+| L11 | Import `next_step` led with zone refill after a failed route | Leads with the nets still open and `check_routability` | — |
+| L12 | Reach-rule edges | Not changed: a pour over 25 % far from some pads is a real plane, so its far pads are `no_site` with `site_advice`. With no board outline every zone layer still counts as covering (unchanged; reported in `why`) | — |
+| L13 | Legacy mode: empty `decisions` | Counts of fan-outs, skips and through-hole pads | — |
+
+**Tests:** `konnect-core --lib` 2057 passed, 0 failed. Workspace 2769 passed, 1 failed: the environmental `conformance_test` pin-label test. The flaky `schematic_placement_tests` failed in intermediate runs (other tests of that module) and passed on re-run.
+
+**Not done, or not verified:**
+- No live IPC run of Pass 27.
+- The rip-up state is passed by the caller (`previous_state`), not derived from the board: a call without it starts a new round.
+- `site_advice` checks single changes only (one net, or part bodies). Two blocking nets read `no_single_change`. A locked blocking track is not marked.
+- The export does not give an excepted pad's net to the router; it names the pads with `route_path` advice.
+- Pin swap (the Tier 3 alternative in `stop_rip_up`) does not exist yet.
+
+### Pass 27 review fixes
+
+**Problem (`reviews/pass27-opus-review.md`, no-go):**
+- the server refused `previous_state` (P1);
+- the rip-up memory was echoed by the caller and its stall test compared counts (P2);
+- `site_advice` could trade a plane pad for a blocked signal net (P3);
+- an excepted pad joined only to another excepted pad counted as closed (P4);
+- the N3 coverage of a kept net that stays in the job was lost;
+- six Lows.
+
+| # | Finding | Fix | Test (follows the advice) |
+|---|---|---|---|
+| P1 | `previous_state` was `{"type": "object"}` with no properties; `close_input_schema` adds `additionalProperties: false`, so only `{}` passed validation | The schema declares every `rip_up_state` field. Audit: no tool input is a closed object with no declared fields (`previous_state` was the only one) | `no_tool_input_is_a_closed_object_with_no_declared_fields`; dispatch test through `McpHandler` (schema validation included): the returned `rip_up_state` is accepted back and the round advances |
+| P2 | Caller-echoed state; "stalled" by counts; two calls with nothing between could say stop | A route log `<board>.konnect-route-log.json` (last 50 events, atomic writes) records facts: `check_routability` its pre-checks (open and blocked nets, proposals, round, board SHA-256), `rip_up_nets` the nets it actually ripped, `apply_specctra_ses` the nets imported and still open. The pre-check reads it automatically; `previous_state` is an optional override. `rip_up_state.source` says `route_log`, `previous_state` or `none`; `ripped` is what was ripped, `proposed` what is proposed. Stalled means a real reroute (an import) happened, and the open set is not a strict subset of the last one | `rip_up_state_round_trips_through_the_schema_and_the_route_log_drives_the_next_round` (MCP handler: round 1, echo accepted, no stop without a reroute, then rip and import recorded as the tools record them: stop); `route_log` unit tests |
+| P3 | A rip-up advised to free a plane pad could leave the ripped net blocked on every layer | Before `rip_up_one_net`, the ripped net's spanning-tree airwires are tested on the post-rip board with the plan's new stubs and vias, by the pre-check's blocked-on-every-layer test (`crossings::track_blocks`). Blocked nets are dropped from the advice (`reroute_blocked`). When all are blocked: `move_part` if a part body alone blocks a site (the rip-up as `alternative` with its `cost`), else the advice names the trade and both options (rip and `route_path`, or move the part) | `fanout_site_advice_followed_frees_the_pad` follows every rip-up advice: the pad is freed, and the advice carries a `cost` exactly when the pre-check then finds the ripped net blocked |
+| P4 | C7.1 → U1.9 (both excepted) counted as closed with no way to the plane | An `excepted` pad is closed only when its copper (tracks, arcs, vias and the pads they touch, layer by layer: `plane_status::BoardCopper::islands`) reaches a fill of its net, a joined pad (`connected`, `fails_rule`), or every pad of the net. Otherwise `excepted_island`: open in the fan-out, the pre-check (`connect_excepted_pads`, `isolated: true`) and the export | `an_excepted_pad_stays_open_until_its_copper_reaches_the_plane`: C7.1 → U1.9 alone stays open with mst and KiCad airwires (the KiCad airwire is explained, not a plane open); C7.1 → U1.9 → plane closes |
+| N3 cov. | No chained test kept a net in the job with its open pins removed | — | `a_kept_plane_net_with_a_pad_off_its_pour_stays_in_the_job_without_its_open_pins` (J3.3 on GND off the mixed pour: GND stays in the job, J3-3 is a DSN pin, the open SMD pads' pins are not) |
+| Low | `kept_nets_already_joined` saw only judged SMD pads: a through-hole pad off the pour left the job while the pre-check counted it | A through-hole pad that the net's copper does not join to a fill keeps the net in the job (`through_hole_pads_off_fill`), so it is demand in both tools | the N3 coverage test |
+| Low | The export's `next_step` said "route" with no demand | New `nets_to_route` (job nets whose pins the copper does not yet join). When it is empty, `next_step` leads with the actions | the first chained test: `nets_to_route` equals the pre-check's demand; kept-plane test: a group of joined nets has none |
+| Low | "moving A alone" for two nets | "moving either A or B alone frees a site" | — |
+| Low | `apply_specctra_ses` `next_step` at the tail | Right after `success`; `route_log_note` follows | — |
+| Low | `server_stats.per_tool` from a `HashMap` (key order varies under `preserve_order`) | `BTreeMap`. Audit: no other `HashMap`/`HashSet` reaches a JSON response | `per_tool_stats_track_errors` asserts the order |
+
+**Tests:** `konnect-core --lib` 2062 passed, 0 failed. Workspace (`--no-fail-fast`) 2774 passed, 1 failed: the environmental `conformance_test` pin-label test.
+
+**Not done, or not verified:**
+- No live IPC run of the review fixes. The route-log writes in `rip_up_nets` and `apply_specctra_ses` run only on their IPC paths. The dispatch test appends the same events those handlers append.
+- The route log is keyed by the board's path, and each pre-check stores the board's SHA-256 (`board_unchanged_since_last_precheck`). An edit made outside the tools (e.g. by hand in KiCad) is not an event: only an import counts as a reroute.
+- P3 tests straight airwires against tracks and vias, as the pre-check does. Pads and part bodies are not obstacles in that test.
+- `nets_to_route` judges copper geometry: pads, tracks, arcs, vias and fills. A net that only KiCad's zone refill would join reads as demand.
+
+### Pass 27 re-review fixes
+
+**Problem (`reviews/pass27-opus-review.md`, "Re-review", go):**
+- the route log lived beside the user's board, not git-ignored, while the tool description said "read-only" (R1);
+- a stale or foreign log was never acted on, and appends were unlocked (R2);
+- a round that made things worse ended in hand routing, not an undo (R3);
+- four Lows.
+
+| # | Finding | Fix | Test |
+|---|---|---|---|
+| R1 | `<board>.konnect-route-log.json` beside the board, untracked in the user's repo; "read-only" | `<board dir>/.konnect/route-log/<stem>.json`, beside `.konnect/checkpoints/`. Konnect wrote no `.gitignore` for `.konnect/` before. The tool now ensures `.konnect/route-log/.gitignore` (`*`, which ignores itself too), so nothing shows untracked. The user's `.gitignore`, and `.konnect/project.json`, checkpoints and baselines stay as they were. The description says the tool never changes the board and writes only this log | `the_log_lives_in_dot_konnect_ignored_and_keeps_the_last_events`; dispatch test: only `.konnect/` appears beside the board |
+| R2 | Only pre-checks carried a hash, and a mismatch was not acted on. Read-modify-write had no lock | `rip_up_nets` and `apply_specctra_ses` log the board's hash after their commit (SHA-256 of the whitespace-normalised text, so KiCad's live text and the saved file of one state agree). The dispatcher logs a `tool` event for any other successful call that may change a board that already has a log (no dry run, no read-only name prefix), so Konnect's own edits are explained. When the board differs from the last logged hash and no call after it explains that, the pre-check starts fresh: `source: "route_log_stale"`, `stale_note`, round 1. Appends hold an advisory lock file (create-new, retried for 3 s, a lock older than 10 s is broken), then write atomically | `a_board_no_logged_call_explains_makes_the_log_stale`, `only_board_changing_calls_are_noted`, `concurrent_appends_lose_no_event`; dispatch test: board replaced behind the log, so stale with no stop; a logged `route_path` explains a change |
+| R3 | 3 → 6 open nets, and the only advice was to hand-route 6 | When a reroute leaves more nets open than before, `undo_last_round` comes first. It names the KiCad undo entries the logged calls added (`calls_since_last_check`, `undo_entries`), or `restore_checkpoint` to a `checkpoint_board` taken before the round, plus `newly_open`. The recommendation leads with "Undo the last round first"; hand routing comes after the undo | `a_round_that_made_it_worse_is_undone_before_hand_routing` (MCP handler: 1 → 2 open nets, 3 undo entries named) |
+| Low | `previous_state` advice in the fallback sentence and in `apply_specctra_ses`/`rip_up_nets` `next_step` | Removed: the texts say the route log remembers the round. `previous_state` remains in the log-write-failure note only | dispatch test |
+| Low | `round` counted twice per reroute | The log gives the last pre-check's round; the pre-check adds one per reroute | dispatch test |
+| Low | Group and whole-board pre-checks mixed | Pre-checks are logged with `scope` (`board`, or `group:nets=…;classes=…`) and compared only with the same scope. Staleness and rip/import events count across scopes | `group_and_board_prechecks_compare_like_with_like`; dispatch test |
+| Low | An island's KiCad airwire reported twice (`connect_excepted_pads` and `check_plane_connectivity`) | An airwire end on an excepted island's copper (its pad centres, track ends, vias) is explained by that island | N2 chained test, with the airwire anchored at the island's track end and no pad named, as the live run had it |
+
+**Tests:** `konnect-core --lib` 2067 passed, 0 failed. Workspace (`--no-fail-fast`) 2779 passed, 1 failed: the environmental `conformance_test` pin-label test.
+
+**Not done, or not verified:**
+- No live IPC run of the re-review fixes.
+- The `tool` events depend on the tool's name and `dry_run`. A read-only tool whose name has none of the read-only prefixes still logs an event, and such an event explains any later hand edit up to the next pre-check. Errors go that way, never toward a false stale.
+- Live and saved hashes of one state are assumed equal after whitespace normalisation (KiCad's one serialiser). If they ever differ, a pre-check that reads the saved file after an IPC event reads the log as stale, and the memory starts fresh.
+- Logs at the old place (`<board>.konnect-route-log.json`) are not read or removed.

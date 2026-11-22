@@ -176,11 +176,13 @@ pub(crate) fn plane_layers_by_net(
                 .filter(|l| {
                     if covers(l) {
                         any_coverage = true;
+                        let typed_power = layer_kinds.get(l.as_str()).is_some_and(|k| k == "power");
                         reasons.push(match board_area {
                             Some(a) => format!(
-                                "pour on {l} covers {:.0} % of the board (Konnect judgement: at least {:.0} %; set the layer type to power to declare a plane)",
+                                "pour on {l} covers {:.0} % of the board (Konnect judgement: at least {:.0} %{})",
                                 100.0 * area_of(z, l) / a,
-                                PLANE_MIN_COVERAGE * 100.0
+                                PLANE_MIN_COVERAGE * 100.0,
+                                if typed_power || !is_inner(l) { "" } else { "; set the layer type to power to declare it a plane" }
                             ),
                             None => format!("pour on {l} (the board has no outline to measure coverage against)"),
                         });
@@ -645,19 +647,39 @@ pub(crate) struct PlanePad {
     pub net: String,
     /// `connected` (passes), `fails_rule` (joined to the plane, but against
     /// the own-via rule: a daisy chain, a long stub, a forbidden shared via),
-    /// `unconnected` (no way down to the plane at all), `unverified` or
-    /// `excepted` (an intent exception).
+    /// `unconnected` (no way down to the plane at all), `unverified`,
+    /// `excepted` (an intent exception, and its copper reaches the plane
+    /// fill or the rest of the net), `excepted_unconnected` (excepted, with
+    /// no copper yet: route it as the exception says) or `excepted_island`
+    /// (excepted, with copper that reaches nothing else of the net: an
+    /// isolated island, still open; Pass 27 review P4).
     pub state: &'static str,
+    /// The intent exception that covers the pad: its kind, rule and source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exception: Option<Value>,
     /// The judge's connection kind and status.
     pub connection: String,
     pub judge: String,
     pub detail: String,
+    /// `excepted_island`: the island's airwire anchors (pad centres, track
+    /// ends, vias), so a KiCad airwire ending there is explained by it.
+    #[serde(skip)]
+    pub island_points: Vec<(f64, f64)>,
 }
 
 /// A plane pad's state from the judge's status and connection kind.
 pub(crate) fn pad_state(status: &str, connection: &str) -> &'static str {
+    // An exception decides which rule applies, not whether the pad has
+    // copper: an excepted pad with no way to anything is still open (Pass 27,
+    // re-review N2), and its exception says how to route it.
     if status.starts_with("excepted") || connection == "excepted" {
-        "excepted"
+        // `none`: no track, via or pour touches the pad. A pad with copper
+        // but no way down (`no_via`) is what the exception allows.
+        if connection == "none" {
+            "excepted_unconnected"
+        } else {
+            "excepted"
+        }
     } else if matches!(connection, "none" | "no_via" | "pour_island") {
         "unconnected"
     } else if status == "pass" {
@@ -674,7 +696,205 @@ impl PlanePad {
         let connection = v.measured["connection"].as_str().unwrap_or("").to_string();
         let state = pad_state(&v.status, &connection);
         let uuid = v.measured["pad_uuid"].as_str().map(str::to_string);
-        Self { pad: v.pad.clone(), pad_uuid: uuid, at: v.measured["at"].clone(), net: v.net.clone(), state, connection, judge: v.status.clone(), detail: v.detail.clone() }
+        let exception = v.measured.get("exception").cloned();
+        Self { pad: v.pad.clone(), pad_uuid: uuid, at: v.measured["at"].clone(), net: v.net.clone(), state, connection, judge: v.status.clone(), detail: v.detail.clone(), exception, island_points: Vec::new() }
+    }
+}
+
+/// An open pad: no way down, or excepted with no copper yet, or excepted
+/// with copper that reaches nothing else of its net.
+pub(crate) fn is_open(state: &str) -> bool {
+    state == "unconnected" || is_excepted_open(state)
+}
+
+/// An excepted pad that is still open: routed as its exception says.
+pub(crate) fn is_excepted_open(state: &str) -> bool {
+    state == "excepted_unconnected" || state == "excepted_island"
+}
+
+/// Pass 27 review P4: an exception says which rule applies, not that the pad
+/// is joined. An `excepted` pad whose copper (its tracks, arcs, vias and the
+/// pads they touch, layer by layer) reaches no fill of its net, no pad that
+/// is itself joined (`connected`, `fails_rule`), and not every pad of the
+/// net, is an isolated island: `excepted_island`, open.
+/// A net's copper in connected pieces: its pads, vias, tracks, arcs and
+/// zone fills, joined where they touch on a shared layer (Pass 27 review).
+pub(crate) struct NetIslands<'a> {
+    /// The net's pads, and the piece each lies in.
+    pub pads: Vec<&'a crate::tools::fanout::CopperPad>,
+    pub pad_root: Vec<usize>,
+    /// Airwire anchor points of the net's copper, with their piece.
+    pub anchors: Vec<((f64, f64), usize)>,
+    /// Pieces that hold a zone fill of the net.
+    pub fill_roots: BTreeSet<usize>,
+}
+
+/// The board's copper, read once, for [`BoardCopper::islands`].
+pub(crate) struct BoardCopper<'a> {
+    tree: &'a SexpNode,
+    table: konnect_sexp::board::NetTable,
+    pads: Vec<crate::tools::fanout::CopperPad>,
+    tracks: Vec<konnect_sexp::board::Track>,
+    vias: Vec<konnect_sexp::board::Via>,
+    zones: Vec<&'a SexpNode>,
+}
+
+impl<'a> BoardCopper<'a> {
+    pub(crate) fn read(tree: &'a SexpNode) -> Self {
+        let mut zones: Vec<&SexpNode> = tree.find_all("zone");
+        for footprint in konnect_sexp::board::footprints(tree) {
+            zones.extend(footprint.find_all("zone"));
+        }
+        Self {
+            tree,
+            table: konnect_sexp::board::net_table(tree),
+            pads: crate::tools::fanout::copper_pads(tree),
+            tracks: konnect_sexp::board::tracks(tree).items,
+            vias: konnect_sexp::board::vias(tree).items,
+            zones,
+        }
+    }
+
+    pub(crate) fn islands(&self, net: &str) -> NetIslands<'_> {
+        use crate::tools::fanout::polygon_distance;
+        let order = |layer: &str| -> Option<u32> {
+            match layer {
+                "F.Cu" => Some(0),
+                "B.Cu" => Some(u32::MAX),
+                _ => layer.strip_prefix("In")?.strip_suffix(".Cu")?.parse().ok(),
+            }
+        };
+        fn root(parent: &mut [usize], mut i: usize) -> usize {
+            while parent[i] != i {
+                parent[i] = parent[parent[i]];
+                i = parent[i];
+            }
+            i
+        }
+        // Items: outline, reach, layer span (None = every layer).
+        struct Item {
+            outline: Vec<(f64, f64)>,
+            reach: f64,
+            span: Option<(u32, u32)>,
+            fill: bool,
+            pad: bool,
+            /// Where KiCad anchors an airwire on it: pad centre, via
+            /// centre, track or arc-segment ends.
+            anchors: Vec<(f64, f64)>,
+        }
+        let mut items: Vec<Item> = Vec::new();
+        let net_pads: Vec<&crate::tools::fanout::CopperPad> = self.pads.iter().filter(|p| p.net.as_deref() == Some(net)).collect();
+        for p in &net_pads {
+            let span = if p.smd { order(p.layer).map(|o| (o, o)) } else { None };
+            items.push(Item { outline: p.outline.clone(), reach: 0.0, span, fill: false, pad: true, anchors: vec![p.center] });
+        }
+        for v in self.vias.iter().filter(|v| v.net.as_deref() == Some(net)) {
+            let span: Vec<u32> = v.layers.iter().filter_map(|l| order(l)).collect();
+            let span = Some((span.iter().min().copied().unwrap_or(0), span.iter().max().copied().unwrap_or(u32::MAX)));
+            items.push(Item { outline: vec![(v.x, v.y); 3], reach: v.size / 2.0, span, fill: false, pad: false, anchors: vec![(v.x, v.y)] });
+        }
+        for t in self.tracks.iter().filter(|t| t.net.as_deref() == Some(net)) {
+            let (a, b) = ((t.x1, t.y1), (t.x2, t.y2));
+            items.push(Item { outline: vec![a, b, a], reach: t.width / 2.0, span: order(&t.layer).map(|o| (o, o)), fill: false, pad: false, anchors: vec![a, b] });
+        }
+        for arc in self.tree.find_all("arc").into_iter().filter(|a| self.table.item_net(a).as_deref() == Some(net)) {
+            let point = |tag: &str| arc.find(tag).and_then(|n| Some((n.get_f64(1)?, n.get_f64(2)?)));
+            let (Some(st), Some(mid), Some(en)) = (point("start"), point("mid"), point("end")) else { continue };
+            let span = arc.find_str("layer").and_then(order).map(|o| (o, o));
+            let width = arc.find_f64("width").unwrap_or(0.2);
+            for w in crate::tools::fanout::sample_arc(st, mid, en, 8).windows(2) {
+                items.push(Item { outline: vec![w[0], w[1], w[0]], reach: width / 2.0, span, fill: false, pad: false, anchors: vec![w[0], w[1]] });
+            }
+        }
+        for zone in self.zones.iter().filter(|z| z.find("keepout").is_none() && self.table.item_net(z).as_deref() == Some(net)) {
+            for fill in zone.find_all("filled_polygon") {
+                let Some(o) = fill.find_str("layer").and_then(order) else { continue };
+                let pts: Vec<(f64, f64)> = fill.find("pts").map(|pts| pts.find_all("xy").iter().filter_map(|xy| Some((xy.get_f64(1)?, xy.get_f64(2)?))).collect()).unwrap_or_default();
+                if pts.len() >= 3 {
+                    items.push(Item { outline: pts, reach: 0.0, span: Some((o, o)), fill: true, pad: false, anchors: Vec::new() });
+                }
+            }
+        }
+        let overlaps = |a: Option<(u32, u32)>, b: Option<(u32, u32)>| match (a, b) {
+            (Some((a0, a1)), Some((b0, b1))) => a0 <= b1 && b0 <= a1,
+            _ => true,
+        };
+        let mut parent: Vec<usize> = (0..items.len()).collect();
+        for i in 0..items.len() {
+            for j in i + 1..items.len() {
+                let (a, b) = (&items[i], &items[j]);
+                if (a.fill && b.fill) || (a.pad && b.pad) || !overlaps(a.span, b.span) {
+                    continue;
+                }
+                if polygon_distance(&a.outline, &b.outline) <= a.reach + b.reach + 1e-3 {
+                    let (ra, rb) = (root(&mut parent, i), root(&mut parent, j));
+                    parent[ra] = rb;
+                }
+            }
+        }
+        let pad_root: Vec<usize> = (0..items.len()).filter(|&i| items[i].pad).map(|i| root(&mut parent, i)).collect();
+        let fill_roots: BTreeSet<usize> = (0..items.len()).filter(|&i| items[i].fill).map(|i| root(&mut parent, i)).collect();
+        let anchors: Vec<((f64, f64), usize)> = (0..items.len()).flat_map(|i| {
+            let r = root(&mut parent, i);
+            items[i].anchors.iter().map(move |a| (*a, r)).collect::<Vec<_>>()
+        }).collect();
+        NetIslands { pads: net_pads, pad_root, fill_roots, anchors }
+    }
+}
+
+/// Through-hole pads of `net` its copper does not join to one of its fills
+/// (`REF.PAD`): a kept plane net with one is not "already joined" (review
+/// Low: the export and the pre-check then agree that it is routing demand).
+pub(crate) fn through_hole_pads_off_fill(copper: &BoardCopper, net: &str) -> Vec<String> {
+    let islands = copper.islands(net);
+    islands
+        .pads
+        .iter()
+        .zip(&islands.pad_root)
+        .filter(|(p, r)| !p.smd && !islands.fill_roots.contains(r))
+        .map(|(p, _)| format!("{}.{}", p.reference, p.number))
+        .collect()
+}
+
+fn mark_excepted_islands(tree: &SexpNode, pads: &mut [PlanePad]) {
+    let nets: BTreeSet<String> = pads.iter().filter(|p| p.state == "excepted").map(|p| p.net.clone()).collect();
+    if nets.is_empty() {
+        return;
+    }
+    let copper = BoardCopper::read(tree);
+    for net in nets {
+        let NetIslands { pads: net_pads, pad_root, fill_roots, anchors } = copper.islands(&net);
+        let mut anchored = fill_roots;
+        let find = |p: &PlanePad| -> Option<usize> {
+            let at = (p.at[0].as_f64()?, p.at[1].as_f64()?);
+            net_pads
+                .iter()
+                .position(|c| p.pad_uuid.is_some() && c.uuid == p.pad_uuid)
+                .or_else(|| net_pads.iter().position(|c| format!("{}.{}", c.reference, c.number) == p.pad && (c.center.0 - at.0).hypot(c.center.1 - at.1) < 0.01))
+        };
+        for p in pads.iter().filter(|p| p.net == net && matches!(p.state, "connected" | "fails_rule")) {
+            if let Some(k) = find(p) {
+                anchored.insert(pad_root[k]);
+            }
+        }
+        if pad_root.len() > 1 && pad_root.iter().all(|r| *r == pad_root[0]) {
+            anchored.insert(pad_root[0]);
+        }
+        let names: Vec<String> = net_pads.iter().map(|c| format!("{}.{}", c.reference, c.number)).collect();
+        for p in pads.iter_mut().filter(|p| p.net == net && p.state == "excepted") {
+            let Some(k) = find(p) else { continue };
+            if anchored.contains(&pad_root[k]) {
+                continue;
+            }
+            let with: Vec<&str> = (0..net_pads.len()).filter(|&j| j != k && pad_root[j] == pad_root[k]).map(|j| names[j].as_str()).collect();
+            p.state = "excepted_island";
+            p.island_points = anchors.iter().filter(|(_, r)| *r == pad_root[k]).map(|(a, _)| *a).collect();
+            p.detail = format!(
+                "{}; its copper reaches no fill of {net} and no joined pad{}: an isolated island, still open: route it on to the plane or the net as its exception says",
+                p.detail.trim_end_matches('.'),
+                if with.is_empty() { String::new() } else { format!(" (it joins only {})", with.join(", ")) }
+            );
+        }
     }
 }
 
@@ -690,11 +910,12 @@ impl PlaneStatus {
     /// `check_design_intent` runs it.
     pub(crate) fn read(tree: &SexpNode, intent: &DesignIntent) -> Self {
         let verdicts = crate::tools::design_intent::plane_verdicts(tree, intent);
-        Self::from_verdicts(PlaneNets::read(tree, intent), &verdicts)
+        Self::from_verdicts(tree, PlaneNets::read(tree, intent), &verdicts)
     }
 
-    pub(crate) fn from_verdicts(nets: PlaneNets, verdicts: &[PlaneVerdict]) -> Self {
+    pub(crate) fn from_verdicts(tree: &SexpNode, nets: PlaneNets, verdicts: &[PlaneVerdict]) -> Self {
         let mut pads: Vec<PlanePad> = verdicts.iter().filter(|v| nets.is_plane(&v.net)).map(PlanePad::from_verdict).collect();
+        mark_excepted_islands(tree, &mut pads);
         // Through-hole pads the plane does not reach: as open as an SMD pad
         // with no via, and no fan-out drops a via for them.
         for net in nets.nets.values() {
@@ -707,6 +928,8 @@ impl PlaneStatus {
                     state: "unconnected",
                     connection: "off_plane_fill".into(),
                     judge: "n/a (through-hole)".into(),
+                    exception: None,
+                    island_points: Vec::new(),
                     detail: format!(
                         "through-hole pad that the {} fill on {} does not reach, directly or through the net's tracks: join it to the plane (a track to a plane via, or a pour that reaches it)",
                         net.net,
@@ -721,7 +944,7 @@ impl PlaneStatus {
     /// Pads of nets the export leaves to their planes that have no way down:
     /// nothing routes them, so they stay open until they are fanned out.
     pub(crate) fn unconnected_left_to_planes(&self) -> Vec<&PlanePad> {
-        self.pads.iter().filter(|p| p.state == "unconnected" && self.nets.not_demand(&p.net)).collect()
+        self.pads.iter().filter(|p| is_open(p.state) && self.nets.not_demand(&p.net)).collect()
     }
 
     /// Plane nets the export keeps in the routing job (mixed-layer pour, no

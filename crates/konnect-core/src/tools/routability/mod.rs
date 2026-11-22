@@ -1,4 +1,5 @@
-//! `check_routability` (Pass 23): a read-only pre-check that says, before a
+//! `check_routability` (Pass 23): a pre-check (it never changes the board;
+//! it writes only its route log, `tools::route_log`) that says, before a
 //! ten-minute autoroute, whether a placement is `doomed`, `tight` or `fine`,
 //! with the numbers, places and nets behind each reason.
 //!
@@ -79,6 +80,7 @@ pub(crate) const THRESHOLDS: &[Threshold] = &[
     Threshold { id: "crossings.blocked_everywhere", rule: "open airwires whose straight line crosses other nets' existing copper on every routing layer", level: "tight", value: 0.0, kind: "judgement", source: "Konnect judgement (Tier 2 review H3: on the module board the two such airwires, /NRF_TX and /SWDIO, failed three grouped Freerouting retries); not calibrated: the 16 calibration runs were on ripped boards" },
     Threshold { id: "planes.split_or_unfilled", rule: "a solid plane in pieces that no drop or track joins, or with no fill in the file: the export leaves its net to the plane, so no autoroute joins the pieces", level: "tight", value: 0.0, kind: "judgement", source: "Konnect judgement (Pass 26 review H-A): a fact about the board, not an estimate" },
     Threshold { id: "planes.unexplained_airwires", rule: "KiCad airwires on nets left to their planes that no open plane pad explains (a via in a void, plane pieces)", level: "tight", value: 0.0, kind: "judgement", source: "Konnect judgement (Pass 26 review H-A): KiCad's DRC ratsnest is the reference" },
+    Threshold { id: "planes.rule_failing_pads", rule: "plane pads joined to their plane against the own-via rule (a daisy chain, a long stub, a forbidden shared via)", level: "tight", value: 0.0, kind: "judgement", source: "the user's own-via rule; xilinx-ug483-7series-pcb p.30; Pass 27 (re-review N5)" },
     Threshold { id: "planes.unconnected_pads", rule: "pads of nets left to their planes with no way down: the export does not route them, so no autoroute connects them", level: "tight", value: 0.0, kind: "judgement", source: "Konnect judgement (Tier 2 review H1/H2); the own-via rule: xilinx-ug483-7series-pcb p.30, learnemc-decoupling-widely-spaced-planes" },
     Threshold { id: "escape.ambiguous_layers", rule: "the escape fits only if inner layers typed signal but poured over half the board are routed on", level: "tight", value: 0.0, kind: "judgement", source: "Konnect judgement: doom proofs read such a layer as routable, advisory metrics as a plane" },
     Threshold { id: "escape.neck_down", rule: "the escape fits the board's signal layers only with traces necked to the fab minimum in the breakout", level: "tight", value: 0.0, kind: "judgement", source: "Konnect judgement; neck-down in the breakout is allowed by xilinx-ug1099-bga-design-rules" },
@@ -101,8 +103,11 @@ fn threshold_json(t: &Threshold) -> Value {
 pub fn tools() -> Vec<ToolDef> {
     vec![tool!(
         "check_routability",
-        "Routability pre-check before autorouting (read-only, seconds instead of a 10-minute \
-         route). Verdict 'doomed' | 'tight' | 'fine' with needs_action first (plane pads to fan \
+        "Routability pre-check before autorouting (seconds instead of a 10-minute route). It \
+         never changes the board; it writes only its route log, \
+         <board dir>/.konnect/route-log/<board>.json (git-ignored by its own .gitignore), \
+         where rip_up_nets and apply_specctra_ses record what they ripped and routed, so the \
+         next pre-check knows the last rip-up round (rip_up_state.source). Verdict 'doomed' | 'tight' | 'fine' with needs_action first (plane pads to fan \
          out, nets to rip up, each with the tool), then reasons, each naming the threshold and \
          whether it is sourced or a judgement, plus the numbers, coordinates and nets behind \
          it: airwire crossings (DSatur layer and via estimate, worst net pairs, airwires \
@@ -130,7 +135,28 @@ pub fn tools() -> Vec<ToolDef> {
                 "cell_mm": { "type": "number", "default": 1.0, "description": "Congestion grid cell size, 0.25 to 5 mm" },
                 "layout_efficiency": { "type": "number", "description": "Holden's E, 0 < E <= 1 (default 0.13, calibrated on the benchmark boards: FORK_CHANGES Pass 23)" },
                 "airwires": { "type": "string", "enum": ["auto", "kicad", "mst"], "default": "auto", "description": "'kicad': KiCad's DRC ratsnest only; 'mst': per-net spanning tree only; 'auto': KiCad, else the tree" },
-                "verbosity": { "type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary: at most 20 pads or airwires per needs_action entry (count gives the total); full: all of them" }
+                "verbosity": { "type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary: at most 20 pads or airwires per needs_action entry (count gives the total), escape reports only for parts with a reason, no thresholds table; full: all of them" },
+                "previous_state": {
+                    "type": "object",
+                    "description": "Optional override of the rip-up memory: the rip_up_state object a previous call returned. Normally omitted: the pre-check reads what rip_up_nets and apply_specctra_ses actually did from the board's route log (<board>.konnect-route-log.json) and reports it in rip_up_state.source",
+                    "properties": {
+                        "source": { "type": "string" },
+                        "round": { "type": "integer", "minimum": 0 },
+                        "open_nets": { "type": "array", "items": { "type": "string" } },
+                        "blocked_nets": { "type": "array", "items": { "type": "string" } },
+                        "ripped": { "type": "array", "items": { "type": "string" } },
+                        "then_route_group": { "type": "array", "items": { "type": "string" } },
+                        "proposed": { "type": "array", "items": { "type": "string" } },
+                        "rerouted": { "type": "boolean" },
+                        "rerouted_before_this_round": { "type": "boolean" },
+                        "board_unchanged_since_last_precheck": { "type": "boolean" },
+                        "log_note": { "type": "string" },
+                        "stale_note": { "type": "string" },
+                        "scope": { "type": "string" },
+                        "log": { "type": "string" },
+                        "calls_since": { "type": "array", "items": { "type": "object", "properties": { "call": { "type": "string" }, "undo_entries": { "type": "integer" }, "last_entry": { "type": ["string", "null"] } } } }
+                    }
+                }
             },
             "required": ["board"]
         }),
@@ -201,6 +227,15 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
         "full" => true,
         _ => return Ok(refuse("'verbosity' must be 'summary' or 'full'")),
     };
+    let override_state = match &args["previous_state"] {
+        Value::Null => None,
+        Value::Object(_) => {
+            let mut state = args["previous_state"].clone();
+            state["source"] = json!("previous_state");
+            Some(state)
+        }
+        _ => return Ok(refuse("'previous_state' must be the rip_up_state object a previous check_routability call returned")),
+    };
     let source_mode = args["airwires"].as_str().unwrap_or("auto");
     if !matches!(source_mode, "auto" | "kicad" | "mst") {
         return Ok(refuse("'airwires' must be 'auto', 'kicad' or 'mst'"));
@@ -224,6 +259,22 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
         Err(konnect_ipc::IpcFailure::Uncertain(message)) => return Ok(crate::tools::ipc_uncertain_result(&message)),
     };
     let tree = konnect_sexp::parse_sexp(&content)?;
+    // The rip-up memory (Pass 27 review P2): from the board's route log of
+    // what rip_up_nets and apply_specctra_ses did, unless overridden.
+    let board_sha = crate::tools::route_log::sha256_hex(&content);
+    // Group and whole-board pre-checks are compared like with like.
+    let scope = match (&nets, &classes) {
+        (None, None) => "board".to_string(),
+        (n, c) => {
+            let sorted = |v: &Option<Vec<String>>| -> String {
+                let mut v = v.clone().unwrap_or_default();
+                v.sort();
+                v.join(",")
+            };
+            format!("group:nets={};classes={}", sorted(n), sorted(c))
+        }
+    };
+    let previous = override_state.or_else(|| crate::tools::route_log::state_since_last_precheck(&crate::tools::route_log::read(&board_path), &board_sha, &scope));
     let project = std::fs::read_to_string(board_path.with_extension("kicad_pro"))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok());
@@ -276,12 +327,32 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
         efficiency_given: efficiency.is_some(),
         kicad_airwires: airwire_source == "kicad_drc",
         verbose,
+        previous,
     };
     let mut report = match analyse(&model, &rules, &airwires, group.as_ref(), &options) {
         Ok(r) => r,
         Err(message) => return Ok(refuse(message)),
     };
     report["board_source"] = json!(board_source);
+    report["rip_up_state"]["scope"] = json!(scope);
+    report["rip_up_state"]["log"] = json!(crate::tools::route_log::log_path(&board_path));
+    // Record this pre-check: the next one compares against it.
+    let state = &report["rip_up_state"];
+    let strings = |v: &Value| -> Vec<String> { v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+    let event = crate::tools::route_log::Event {
+        kind: "precheck".into(),
+        board_sha256: Some(board_sha.clone()),
+        scope: Some(scope.clone()),
+        open_nets: strings(&state["open_nets"]),
+        blocked_nets: strings(&state["blocked_nets"]),
+        proposed: strings(&state["proposed"]),
+        earlier: strings(&state["ripped"]),
+        round: state["round"].as_u64().unwrap_or(1),
+        ..Default::default()
+    };
+    if let Err(error) = crate::tools::route_log::append(&board_path, event) {
+        report["rip_up_state"]["log_note"] = json!(format!("the route log could not be written ({error:#}); pass previous_state next time"));
+    }
     if let Some(note) = intent_note {
         report["intent_note"] = json!(note);
     }
@@ -970,6 +1041,9 @@ pub(crate) struct Options {
     /// `verbosity: "full"`: every pad in `needs_action`; else at most
     /// [`ACTION_PADS_SHOWN`] per action (review Low 3).
     pub verbose: bool,
+    /// The `rip_up_state` the previous call returned (Pass 27, N1): what the
+    /// last round advised and what was open, so the advice converges.
+    pub previous: Option<Value>,
 }
 
 /// Pads listed per `needs_action` entry unless `verbosity: "full"`.
@@ -1311,20 +1385,86 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // locked copper unless include_locked (re-review Low).
     let locked_nets: BTreeSet<&str> = model.tracks.iter().filter(|t| t.locked).filter_map(|t| t.seg.net.as_deref()).collect();
     let locked = |net: &str| locked_nets.contains(net);
-    let mut rip_up_candidates: Vec<(String, BTreeSet<String>)> = blockers.into_iter().collect();
-    rip_up_candidates.sort_by(|a, b| {
-        locked(&a.0).cmp(&locked(&b.0)).then(supply(&a.0).cmp(&supply(&b.0))).then(b.1.len().cmp(&a.1.len())).then(a.0.cmp(&b.0))
-    });
+    // Pass 27 (N1): the advice must converge. Protected blockers (locked
+    // copper, a differential pair half, a USB net) are never proposed, only
+    // listed; nets the last round had routed are not proposed again; an
+    // airwire gets one rip-up round; and when the open set did not shrink
+    // since the last call (`previous_state`), the pre-check says stop.
+    let pair_nets: BTreeSet<String> = crate::tools::route_verdict::name_pairs(&model.nets).into_iter().flatten().collect();
+    let protected = |net: &str| -> Option<&'static str> {
+        if locked(net) {
+            Some("locked")
+        } else if pair_nets.contains(net) || net.to_ascii_uppercase().contains("USB") {
+            Some("pair")
+        } else {
+            None
+        }
+    };
+    let prev = options.previous.as_ref();
+    let prev_list = |key: &str| -> BTreeSet<String> {
+        prev.and_then(|p| p[key].as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
+    };
+    let prev_open = prev_list("open_nets");
+    let mut recently_routed = prev_list("ripped");
+    recently_routed.extend(prev_list("then_route_group"));
+    let prev_blocked = prev_list("blocked_nets");
+    let prev_round = prev.and_then(|p| p["round"].as_u64()).unwrap_or(0);
+    let open_now: BTreeSet<String> = demand.iter().map(|w| w.net.clone()).collect();
+    // A real reroute happened since the last round (an import; a caller's
+    // previous_state without the field is taken as one, since it is passed
+    // after following the advice). Two pre-checks with nothing done in
+    // between never stall (review P2).
+    let rerouted = prev.is_some_and(|p| p["rerouted"].as_bool().unwrap_or(true));
+    // Progress is by sets, not counts: some net closed and none opened.
+    let shrunk = open_now.is_subset(&prev_open) && open_now.len() < prev_open.len();
+    let stalled = rerouted && !prev_open.is_empty() && !shrunk && !blocked_nets.is_empty();
+    // A round that made it worse: more nets open after the reroute than
+    // before (re-review R3). Undo it before anything else.
+    let newly_open: BTreeSet<String> = open_now.difference(&prev_open).cloned().collect();
+    let worse = rerouted && !prev_open.is_empty() && open_now.len() > prev_open.len();
+    let state_source = prev.and_then(|p| p["source"].as_str().map(str::to_string)).unwrap_or_else(|| "none".to_string());
+    let stale = state_source == "route_log_stale";
+    let prev_ripped = prev_list("ripped");
+    let prev_blocked = if rerouted { prev_blocked } else { BTreeSet::new() };
+    let mut rip_up_candidates: Vec<(String, BTreeSet<String>)> = Vec::new();
+    let mut protected_blockers: Vec<Value> = Vec::new();
+    let mut recent_blockers: Vec<String> = Vec::new();
+    for (net, blocks) in blockers {
+        if let Some(why) = protected(&net) {
+            protected_blockers.push(json!({"net": net, "protected": why, "blocks": blocks}));
+            continue;
+        }
+        if recently_routed.contains(&net) {
+            recent_blockers.push(net);
+            continue;
+        }
+        // One rip-up round per airwire.
+        let fresh: BTreeSet<String> = blocks.into_iter().filter(|b| !prev_blocked.contains(b)).collect();
+        if !fresh.is_empty() {
+            rip_up_candidates.push((net, fresh));
+        }
+    }
+    rip_up_candidates.sort_by(|a, b| supply(&a.0).cmp(&supply(&b.0)).then(b.1.len().cmp(&a.1.len())).then(a.0.cmp(&b.0)));
     rip_up_candidates.truncate(8);
+    if stalled {
+        rip_up_candidates.clear();
+    }
+    let hand_route: Vec<&Airwire> = demand.iter().zip(&blocks).filter(|(w, b)| b.iter().all(|&n| n > 0) && (stalled || prev_blocked.contains(&w.net))).map(|(w, _)| w).collect();
     if blocked_everywhere_count > 0 {
         reasons.push(Reason {
             metric: "crossings",
             level: "tight",
             threshold: "crossings.blocked_everywhere",
             detail: format!(
-                "{blocked_everywhere_count} open airwire(s) ({}) cross other nets' existing copper on every routing layer; a router must detour round it, so rip up the blocking nets ({}) and route them together with these",
+                "{blocked_everywhere_count} open airwire(s) ({}) cross other nets' existing copper on every routing layer; a router must detour round it{}",
                 blocked_nets.iter().take(6).cloned().collect::<Vec<_>>().join(", "),
-                if rip_up_candidates.is_empty() { "none outside the plane nets".to_string() } else { rip_up_candidates.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>().join(", ") }
+                if stalled {
+                    "; the last rip-up round did not shrink the open set: stop ripping up (needs_action[stop_rip_up])".to_string()
+                } else if rip_up_candidates.is_empty() {
+                    "; no blocker is left to rip up (locked, a protected pair, or routed in the last round): see needs_action".to_string()
+                } else {
+                    format!("; if a grouped pass does not route them, rip up {} (fallback)", rip_up_candidates.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>().join(", "))
+                }
             ),
             measured: json!(blocked_everywhere_count),
         });
@@ -1629,7 +1769,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
 
     // Plane opens no autoroute makes (whole board only: a group pre-check is
     // about the group's routes; they are still reported).
-    if group.is_none() && !open_plane_pads.is_empty() {
+    if !open_plane_pads.is_empty() {
         reasons.push(Reason {
             metric: "planes",
             level: "tight",
@@ -1645,7 +1785,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     }
     let fill_issues: Vec<&crate::tools::plane_status::PlaneNet> =
         model.plane.nets.nets.values().filter(|n| model.plane.nets.not_demand(&n.net) && n.fill_issue.is_some()).collect();
-    if group.is_none() && !fill_issues.is_empty() {
+    if !fill_issues.is_empty() {
         reasons.push(Reason {
             metric: "planes",
             level: "tight",
@@ -1662,7 +1802,13 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             .iter()
             .filter(|w| model.plane.nets.not_demand(&w.net))
             .filter(|w| {
-                ![&w.a, &w.b].iter().any(|e| e.pad.as_ref().is_some_and(|(r, n)| open_names.contains(&(format!("{r}.{n}"), w.net.clone()))))
+                ![&w.a, &w.b].iter().any(|e| {
+                    e.pad.as_ref().is_some_and(|(r, n)| open_names.contains(&(format!("{r}.{n}"), w.net.clone())))
+                        // An end on an excepted island's copper (a track end,
+                        // its pad centre): that island explains it, counted
+                        // once under connect_excepted_pads (re-review Low).
+                        || open_plane_pads.iter().any(|p| p.net == w.net && p.island_points.iter().any(|q| (q.0 - e.at.0).hypot(q.1 - e.at.1) < 0.01))
+                })
             })
             .collect()
     } else {
@@ -1671,7 +1817,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // An airwire on a net whose plane is split is explained by the split
     // (counted once, under join_plane_pieces; re-review Low).
     let unexplained_rest: Vec<&&Airwire> = unexplained.iter().filter(|w| !fill_issues.iter().any(|n| n.net == w.net)).collect();
-    if group.is_none() && !unexplained_rest.is_empty() {
+    if !unexplained_rest.is_empty() {
         reasons.push(Reason {
             metric: "planes",
             level: "tight",
@@ -1693,6 +1839,23 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         .filter(|p| p.state == "unconnected" && model.plane.nets.is_plane(&p.net) && !model.plane.nets.not_demand(&p.net))
         .collect();
 
+    // Pads joined against the own-via rule (re-review N5): fanout_to_plane
+    // gives them a via of their own.
+    if !rule_failing_plane_pads.is_empty() {
+        reasons.push(Reason {
+            metric: "planes",
+            level: "tight",
+            threshold: "planes.rule_failing_pads",
+            detail: format!(
+                "{} plane pad(s) are joined to their plane against the own-via rule ({}{}): fanout_to_plane gives each a via of its own",
+                rule_failing_plane_pads.len(),
+                rule_failing_plane_pads.iter().take(8).map(|p| format!("{} ({})", p.pad, p.connection)).collect::<Vec<_>>().join(", "),
+                if rule_failing_plane_pads.len() > 8 { ", …" } else { "" }
+            ),
+            measured: json!(rule_failing_plane_pads.len()),
+        });
+    }
+
     // Verdict.
     let verdict = if reasons.iter().any(|r| r.level == "doomed") {
         "doomed"
@@ -1704,8 +1867,10 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let worst_nets = worst_nets(&demand, &crossing_list, worst_cuts.first().copied(), &congestion);
     // What the AI must act on, first: decision-ready, each with the tool.
     let mut needs_action: Vec<Value> = Vec::new();
+    let (excepted_open, fan_open): (Vec<&&crate::tools::plane_status::PlanePad>, Vec<&&crate::tools::plane_status::PlanePad>) =
+        open_plane_pads.iter().partition(|p| crate::tools::plane_status::is_excepted_open(p.state));
     let (tht_open, smd_open): (Vec<&&crate::tools::plane_status::PlanePad>, Vec<&&crate::tools::plane_status::PlanePad>) =
-        open_plane_pads.iter().partition(|p| p.connection == "off_plane_fill");
+        fan_open.into_iter().partition(|p| p.connection == "off_plane_fill");
     let shown = if options.verbose { usize::MAX } else { ACTION_PADS_SHOWN };
     let pad_rows = |pads: &[&crate::tools::plane_status::PlanePad]| -> Value {
         json!(pads.iter().take(shown).map(|p| json!({"pad": p.pad, "net": p.net, "at": p.at})).collect::<Vec<_>>())
@@ -1718,7 +1883,25 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             "tool": "fanout_to_plane",
             "count": smd_open.len(),
             "pads": pad_rows(&smd_open),
-            "why": "these nets are left to their planes (export_specctra_dsn drops them from the routing job), so a pad with no way down stays open after routing; a no_site result names what blocks the via",
+            "why": "these nets are left to their planes (export_specctra_dsn drops them from the routing job), so a pad with no way down stays open after routing. For a pad fanout_to_plane already reported no_site, follow its site_advice (a rip-up checked against every site, or a part to move) rather than fanning out again",
+        }));
+    }
+    if !excepted_open.is_empty() {
+        needs_action.push(json!({
+            "action": "connect_excepted_pads",
+            "tool": "route_path",
+            "count": excepted_open.len(),
+            "pads": excepted_open.iter().take(shown).map(|p| json!({"pad": p.pad, "net": p.net, "at": p.at, "state": p.state, "isolated": p.state == "excepted_island", "exception": p.exception})).collect::<Vec<_>>(),
+            "why": "an intent exception covers these pads, so no via is planned, but they have no copper yet (excepted_unconnected) or their copper is an isolated island that reaches no plane fill or joined pad of the net (excepted_island); the export leaves their net to its plane, so the autorouter is not given them: route each on as its exception says (route_path), then check again",
+        }));
+    }
+    if !rule_failing_plane_pads.is_empty() {
+        needs_action.push(json!({
+            "action": "fix_plane_rule_pads",
+            "tool": "fanout_to_plane",
+            "count": rule_failing_plane_pads.len(),
+            "pads": rule_failing_plane_pads.iter().take(shown).map(|p| json!({"pad": p.pad, "net": p.net, "at": p.at, "connection": p.connection})).collect::<Vec<_>>(),
+            "why": "joined to the plane against the own-via rule (a daisy chain, a long stub, a forbidden shared via): fanout_to_plane plans a via of its own for each; a pad it reports no_site needs a part move or an intent exception with its source",
         }));
     }
     if !tht_open.is_empty() {
@@ -1765,6 +1948,23 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             "why": "these plane nets have no inner plane, only an outer-layer pour, and fanout_to_plane drops vias only to inner planes. Join each pad to the pour with route_path (a short track and a via to the pour's layer), or, if the board has no plane by design, declare the no_plane intent exception with its source (set_design_intent). export_specctra_dsn leaves these pads out of the job; routes that join plane pads by traces are rejected",
         }));
     }
+    // Vias of a plane net that its fill does not reach (re-review Low 9).
+    let off_vias: Vec<Value> = model
+        .plane
+        .nets
+        .nets
+        .values()
+        .flat_map(|n| n.off_plane.iter().filter(|d| d.kind == "via").map(move |d| json!({"net": n.net, "at": d.at})))
+        .collect();
+    if !off_vias.is_empty() {
+        needs_action.push(json!({
+            "action": "join_off_plane_vias",
+            "tool": "route_path",
+            "count": off_vias.len(),
+            "vias": off_vias.iter().take(shown).cloned().collect::<Vec<_>>(),
+            "why": "vias of a plane net that its fill does not reach (a void, or off the pour): join each to the plane with a short track to a plane via, move it onto the fill, or delete it (delete_vias) if nothing uses it",
+        }));
+    }
     if !kept_open.is_empty() {
         needs_action.push(json!({
             "action": "fan_out_kept_plane_net_pads",
@@ -1774,24 +1974,104 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             "why": "these plane nets stay in the routing job (a mixed-layer pour, or no inner plane), but export_specctra_dsn leaves these pads out of it: apply_specctra_ses rejects routes that join plane pads by traces (the own-via rule). Fan them out, or declare an intent exception with its source",
         }));
     }
-    if !rip_up_candidates.is_empty() {
-        let mut group_nets: BTreeSet<String> = blocked_nets.clone();
-        group_nets.extend(rip_up_candidates.iter().map(|(n, _)| n.clone()));
+    let mut group_nets: BTreeSet<String> = blocked_nets.clone();
+    group_nets.extend(rip_up_candidates.iter().map(|(n, _)| n.clone()));
+    let part_moves: Vec<Value> = {
+        let mut parts: BTreeMap<String, usize> = BTreeMap::new();
+        for w in &hand_route {
+            for e in [&w.a, &w.b] {
+                if let Some((r, _)) = &e.pad {
+                    *parts.entry(r.clone()).or_default() += by_part.get(r).copied().unwrap_or(0) + 1;
+                }
+            }
+        }
+        top_n(&parts, 4)
+    };
+    // The undo route of the last round (re-review R3): KiCad undo entries
+    // the logged calls added, or a checkpoint.
+    let calls_since: Vec<Value> = prev.and_then(|p| p["calls_since"].as_array().cloned()).unwrap_or_default();
+    let undo_entries: u64 = calls_since.iter().filter_map(|c| c["undo_entries"].as_u64()).sum();
+    let undo_text = {
+        let changed: Vec<String> = calls_since.iter().filter_map(|c| c["call"].as_str().map(str::to_string)).collect();
+        let others: Vec<&String> = changed.iter().filter(|c| !matches!(c.as_str(), "rip_up_nets" | "apply_specctra_ses")).collect();
+        let mut t = if undo_entries > 0 {
+            format!("undo the {undo_entries} KiCad undo entr{} that rip_up_nets and apply_specctra_ses added since the last check (Ctrl-Z in the PCB editor, newest first)", if undo_entries == 1 { "y" } else { "ies" })
+        } else {
+            "undo the last round's commits in the PCB editor (Ctrl-Z)".to_string()
+        };
+        if !others.is_empty() {
+            t.push_str(&format!(", plus those of {}", others.iter().map(|s| s.as_str()).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")));
+        }
+        t.push_str(", or restore_checkpoint to a checkpoint_board taken before the round");
+        t
+    };
+    if worse {
         needs_action.push(json!({
-            "action": "rip_up_and_reroute",
-            "tool": "rip_up_nets",
-            "rip_up_nets": rip_up_candidates.iter().map(|(n, blocks)| json!({"net": n, "blocks": blocks, "supply": supply(n), "locked": locked(n)})).collect::<Vec<_>>(),
-            "then_route_group": group_nets,
-            "why": "these open airwires cross other nets' copper on every routing layer; rip up the blockers, signal nets first (supply: true marks a power or ground trunk: rip it only if the others do not free the airwire; locked: true marks a net with locked copper, which rip_up_nets keeps unless include_locked), dry run first, and route them in one group (export_specctra_dsn nets: then_route_group, apply_specctra_ses accept 'per_net')",
+            "action": "undo_last_round",
+            "tool": "restore_checkpoint",
+            "open_nets_before": prev_open.len(),
+            "open_nets_now": open_now.len(),
+            "newly_open": newly_open,
+            "undo_entries": undo_entries,
+            "calls_since_last_check": calls_since,
+            "why": format!("the last rip-up and reroute opened more nets than it closed; {undo_text}, back to the {} open net(s), then check again. Route by hand only after that", prev_open.len()),
         }));
+    }
+    if stalled {
+        needs_action.push(json!({
+            "action": "stop_rip_up",
+            "tool": "route_path",
+            "open_nets_before": prev_open.len(),
+            "open_nets_now": open_now.len(),
+            "route_by_hand": hand_route.iter().take(shown).map(|w| airwire_json(w)).collect::<Vec<_>>(),
+            "move_parts": part_moves,
+            "pin_swap": "not available yet (Tier 3)",
+            "why": "the last rip-up and reroute did not shrink the open set; another round would rip up nets that were just routed. Route these airwires by hand with route_path, or move one of the parts named, then check again",
+        }));
+    } else {
+        if !hand_route.is_empty() {
+            needs_action.push(json!({
+                "action": "route_by_hand",
+                "tool": "route_path",
+                "airwires": hand_route.iter().take(shown).map(|w| airwire_json(w)).collect::<Vec<_>>(),
+                "move_parts": part_moves,
+                "why": "these airwires already had their rip-up round; route them by hand with route_path, or move a part",
+            }));
+        }
+        if !rip_up_candidates.is_empty() {
+            needs_action.push(json!({
+                "action": "rip_up_and_reroute",
+                "tool": "rip_up_nets",
+                "fallback_for": "the grouped pass in the recommendation: use it only if that pass leaves these airwires open",
+                "rip_up_nets": rip_up_candidates.iter().map(|(n, blocks)| json!({"net": n, "blocks": blocks, "supply": supply(n)})).collect::<Vec<_>>(),
+                "then_route_group": group_nets,
+                "protected_blockers": protected_blockers,
+                "recently_routed_blockers": recent_blockers,
+                "why": "these open airwires cross other nets' copper on every routing layer; rip up the blockers (supply: true marks a power or ground trunk: last resort), dry run first, route then_route_group in one grouped pass, then call check_routability again: it reads what rip_up_nets and apply_specctra_ses did from the board's route log, so the next advice knows this round",
+            }));
+        } else if !blocked_nets.is_empty() && hand_route.is_empty() {
+            needs_action.push(json!({
+                "action": "blocked_by_protected_or_recent_nets",
+                "tool": "route_path",
+                "airwires": demand.iter().zip(&blocks).filter(|(_, b)| b.iter().all(|&n| n > 0)).take(shown).map(|(w, _)| airwire_json(w)).collect::<Vec<_>>(),
+                "protected_blockers": protected_blockers,
+                "recently_routed_blockers": recent_blockers,
+                "why": "every net that blocks these airwires is locked, a protected pair, or was routed in the last round; route them by hand with route_path, or move a part",
+            }));
+        }
     }
     let actions_first = |rest: String| -> String {
         let mut first = Vec::new();
         if !open_plane_pads.is_empty() {
             first.push(format!(
-                "First connect the {} plane pad(s) with no way down (needs_action: fan_out_plane_pads{}); no autoroute connects them.",
+                "First connect the {} plane pad(s) with no way down (needs_action: {}); no autoroute connects them.",
                 open_plane_pads.len(),
-                if tht_open.is_empty() { "" } else { ", join_through_hole_pads_to_plane" }
+                [(!smd_open.is_empty(), "fan_out_plane_pads"), (!tht_open.is_empty(), "join_through_hole_pads_to_plane"), (!excepted_open.is_empty(), "connect_excepted_pads")]
+                    .iter()
+                    .filter(|(on, _)| *on)
+                    .map(|(_, a)| *a)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
         for net in &fill_issues {
@@ -1802,29 +2082,55 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         if !unexplained_rest.is_empty() {
             first.push(format!("{} KiCad airwire(s) on plane nets have no open pad behind them (needs_action[check_plane_connectivity]).", unexplained_rest.len()));
         }
-        if !rip_up_candidates.is_empty() {
+        if worse {
             first.push(format!(
-                "Rip up {} and route them together with {} (needs_action[rip_up_and_reroute]): those airwires are blocked on every layer.",
-                rip_up_candidates.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>().join(", "),
-                blocked_nets.iter().cloned().collect::<Vec<_>>().join(", ")
+                "Undo the last round first: it made things worse ({} open nets before, {} now; newly open: {}): {undo_text} (needs_action[undo_last_round]).",
+                prev_open.len(),
+                open_now.len(),
+                newly_open.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
             ));
         }
-        if first.is_empty() { rest } else { format!("{} {rest}", first.join(" ")) }
+        if stalled {
+            first.push(format!(
+                "Stop ripping up: the last round did not shrink the open set ({} open nets before, {} now); {}route the blocked airwires by hand with route_path or move a part (needs_action[stop_rip_up]).",
+                prev_open.len(),
+                open_now.len(),
+                if worse { "after the undo, " } else { "" }
+            ));
+        }
+        if !rule_failing_plane_pads.is_empty() {
+            first.push(format!("Fix the {} plane pad(s) joined against the own-via rule (needs_action[fix_plane_rule_pads]).", rule_failing_plane_pads.len()));
+        }
+        let mut text = if first.is_empty() { rest } else { format!("{} {rest}", first.join(" ")) };
+        if !rip_up_candidates.is_empty() {
+            text.push_str(&format!(
+                " If that pass leaves the airwires blocked on every layer ({}) open, the fallback is to rip up {} and route them together (needs_action[rip_up_and_reroute]); then call again (the route log remembers the round).",
+                blocked_nets.iter().cloned().collect::<Vec<_>>().join(", "),
+                rip_up_candidates.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        text
     };
-    let recommendation = match verdict {
+    let tiebreak_group: BTreeSet<String> = worst_nets.iter().cloned().chain(blocked_nets.iter().cloned()).collect();
+    let recommendation: String = match verdict {
         "doomed" => format!(
             "Do not autoroute yet: a doomed reason is a proof (a full-board cut or a pin escape that cannot fit, with existing copper kept), so no router can finish. Act on the named place first ({}), then check again.",
             reasons.iter().filter(|r| r.level == "doomed").map(|r| r.detail.clone()).collect::<Vec<_>>().join("; ")
         ),
         "tight" if reasons.iter().all(|r| r.metric == "planes") => actions_first(
-            "Routing itself is near no limit: after these, autoroute (export_specctra_dsn, route_specctra_dsn, apply_specctra_ses accept 'per_net').".to_string(),
+            if e == 0 {
+                "No routing demand is left: after these, check again; there is nothing to autoroute.".to_string()
+            } else {
+                "Routing itself is near no limit: after these, autoroute (export_specctra_dsn, route_specctra_dsn, apply_specctra_ses accept 'per_net'; a whole-board export needs the existing tracks locked: lock_routing, or export a group).".to_string()
+            },
         ),
+        "tight" if stalled || worse => actions_first(String::new()),
         "tight" => actions_first(format!(
-            "Tight, not proven either way: estimators miss what a real router sees (kim-iccad11-simplr), so the tiebreaker is a short time-boxed Freerouting pass of the worst nets first: export_specctra_dsn with nets {:?}, route_specctra_dsn with about 10-20 passes, apply_specctra_ses accept 'per_net'. If they route, route the rest; if not, act on the reasons ({}). Tight is the usual verdict for a real board; it does not predict how many nets stay open (calibrated in-sample on 5 designs, FORK_CHANGES Pass 23/26).",
-            worst_nets,
+            "Tight, not proven either way: estimators miss what a real router sees (kim-iccad11-simplr), so the tiebreaker is a short time-boxed Freerouting pass of these nets first: export_specctra_dsn with nets {:?}, route_specctra_dsn with about 10-20 passes, apply_specctra_ses accept 'per_net'. If they route, route the rest; if not, act on the reasons ({}). Tight is the usual verdict for a real board; it does not predict how many nets stay open (calibrated in-sample on 5 designs, FORK_CHANGES Pass 23/26).",
+            tiebreak_group,
             reasons.iter().map(|r| r.metric).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")
         )),
-        _ if group_note.is_some() => format!("Fine: {}.", group_note.clone().unwrap_or_default()),
+        _ if group_note.is_some() => format!("Fine: nothing left to route in this group ({} net(s) already connected).", group.map_or(0, |g| g.nets.len())),
         _ if !open_plane_pads.is_empty() => format!(
             "Fine for this group's routes; note that {} plane pad(s) elsewhere have no way down (needs_action).",
             open_plane_pads.len()
@@ -1834,14 +2140,47 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
 
     let group_json = group.map(|g| {
         let plane_in_group: Vec<Value> = g.nets.iter().filter_map(|n| planes.get(n).map(|r| json!({ "net": n, "reason": r }))).collect();
-        json!({ "nets": g.nets, "requested_nets": g.requested_nets, "classes": g.classes, "not_demand": plane_in_group, "note": group_note })
+        // `job_nets`: what export_specctra_dsn puts in the job for this group
+        // (not left to a plane, at least two pads), the same meaning as the
+        // export's group.nets (re-review Low 6); `nets` is every member.
+        let job_nets: Vec<&String> = g
+            .nets
+            .iter()
+            .filter(|n| !planes.contains_key(*n) && model.pads.iter().filter(|p| p.net.as_deref() == Some(n.as_str())).count() >= 2)
+            .collect();
+        json!({ "job_nets": job_nets, "nets": g.nets, "requested_nets": g.requested_nets, "classes": g.classes, "not_demand": plane_in_group, "note": group_note })
     });
     let demand_nets: BTreeSet<&String> = demand.iter().map(|w| &w.net).collect();
+    // The response head is fixed (re-review N7, serde_json preserve_order):
+    // verdict, recommendation, needs_action, reasons, then the state to pass
+    // back, then the evidence.
+    let next_group: BTreeSet<String> = if rip_up_candidates.is_empty() { BTreeSet::new() } else { group_nets.clone() };
+    let proposed: Vec<String> = rip_up_candidates.iter().map(|(n, _)| n.clone()).collect();
+    let rip_up_state = json!({
+        "source": state_source,
+        // Once per reroute (re-review Low): the log gives the last round.
+        "round": if prev.is_none() || stale { 1 } else if rerouted { prev_round + 1 } else { prev_round.max(1) },
+        "open_nets": open_now,
+        "blocked_nets": blocked_nets,
+        "ripped": prev_ripped,
+        "proposed": proposed,
+        "then_route_group": next_group,
+        // A caller echoing this back says it followed the advice.
+        "rerouted": true,
+        "rerouted_before_this_round": rerouted,
+    });
+    let mut rip_up_state = rip_up_state;
+    if let Some(note) = prev.and_then(|p| p["stale_note"].as_str()) {
+        rip_up_state["stale_note"] = json!(note);
+    }
+    let escape_flagged: BTreeSet<String> = reasons.iter().filter(|r| r.metric == "escape").filter_map(|r| r.detail.split([':', ' ']).next().map(str::to_string)).collect();
+    let escape_json: Vec<Value> = if options.verbose { escape_json } else { escape_json.into_iter().filter(|e| e["reference"].as_str().is_some_and(|r| escape_flagged.contains(r))).collect() };
     let mut out = json!({
         "verdict": verdict,
+        "recommendation": recommendation,
         "needs_action": needs_action,
         "reasons": reasons.iter().map(Reason::json).collect::<Vec<_>>(),
-        "recommendation": recommendation,
+        "rip_up_state": rip_up_state,
         "airwires": {
             "total": all_airwires.len(),
             "demand": e,
@@ -1896,8 +2235,12 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         "density": density,
         "pin_density": pin_density,
         "rotation_hints": rotation_hints,
-        "thresholds": THRESHOLDS.iter().map(threshold_json).collect::<Vec<_>>(),
     });
+    if options.verbose {
+        out["thresholds"] = json!(THRESHOLDS.iter().map(threshold_json).collect::<Vec<_>>());
+    } else {
+        out["verbosity_note"] = json!("summary: escape only for parts with a reason, no thresholds table (each reason carries its own threshold); verbosity 'full' for all");
+    }
     if let Some(g) = group_json {
         out["group"] = g;
     }

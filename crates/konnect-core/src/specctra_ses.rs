@@ -35,10 +35,19 @@ pub(crate) struct SesImportPlan {
     /// layer, width and endpoints). Freerouting 2.1 writes some wires twice;
     /// the copper is identical, so the repeat is dropped, not created.
     pub duplicate_wires_dropped: usize,
+    /// Wires shorter than [`MIN_WIRE_MM`] (Freerouting's pad snaps: 0.5 µm
+    /// stubs on nets that were already connected) or with no width. They
+    /// add no copper that joins anything, and counted as routes they made a
+    /// connected net read "imported, complete" (Pass 27, re-review N4).
+    pub degenerate_wires_dropped: usize,
     pub tracks: Vec<SesTrack>,
     pub arcs: Vec<SesArc>,
     pub vias: Vec<SesVia>,
 }
+
+/// Session wires shorter than this are dropped at import (10 µm: far below
+/// any track width, so they join nothing a neighbouring segment does not).
+pub(crate) const MIN_WIRE_MM: f64 = 0.01;
 
 /// One net's share of an import plan.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -274,11 +283,15 @@ pub(crate) fn parse_import_plan(
         route_resolution,
         &manifest,
     )?;
-    let (tracks, arcs, vias, duplicate_wires_dropped) = parse_network(
+    let (mut tracks, mut arcs, vias, duplicate_wires_dropped) = parse_network(
         one_child(routes, "network_out")?,
         route_resolution,
         &manifest,
     )?;
+    let before = tracks.len() + arcs.len();
+    tracks.retain(|t| t.width_mm > 1e-6 && (t.x2_mm - t.x1_mm).hypot(t.y2_mm - t.y1_mm) >= MIN_WIRE_MM);
+    arcs.retain(|a| a.width_mm > 1e-6 && (a.end_x_mm - a.start_x_mm).hypot(a.end_y_mm - a.start_y_mm).max((a.mid_x_mm - a.start_x_mm).hypot(a.mid_y_mm - a.start_y_mm)) >= MIN_WIRE_MM);
+    let degenerate_wires_dropped = before - tracks.len() - arcs.len();
     // An empty session is a result, not a malformed file: a grouped job whose
     // nets the router could not route at all comes back with no wire. The
     // apply refuses it in `accept: "all"` and reports every net `no_routes`
@@ -305,6 +318,7 @@ pub(crate) fn parse_import_plan(
         job_nets: manifest.nets.iter().map(|net| net.name.clone()).collect(),
         refill_zones: manifest.supported_profile.copper_zones,
         duplicate_wires_dropped,
+        degenerate_wires_dropped,
         tracks,
         arcs,
         vias,

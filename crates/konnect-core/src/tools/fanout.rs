@@ -111,6 +111,9 @@ pub(crate) struct FanoutPlan {
     pub skipped: Vec<SkippedPad>,
     /// Through-hole pads on the nets: they reach every layer already.
     pub through_hole_pads: usize,
+    /// `exclude_pads` entries that named no pad of the plan.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_pads_unknown: Vec<String>,
     /// `legacy` or `low_inductance`.
     pub mode: &'static str,
     /// Low-inductance mode: one decision per pad on the nets, SMD and
@@ -154,6 +157,12 @@ pub(crate) struct PadDecision {
     /// Two-pad parts: how the part's other pad was treated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry: Option<String>,
+    /// For `no_site`: the smallest change that makes a site legal, found by
+    /// re-checking every candidate site with each blocker taken away
+    /// (Pass 27, re-review N6): `rip_up_one_net` (`nets`), `move_part`
+    /// (`parts`: only part bodies block), or `no_single_change`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_advice: Option<serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -1347,6 +1356,214 @@ fn li_site(
     best
 }
 
+/// The smallest change that makes one via site of a `no_site` pad legal.
+/// Every candidate site that only other copper or part bodies refuse is
+/// re-checked against each obstacle: a site that one other net's tracks
+/// alone block is freed by moving that net; a site that only part bodies
+/// block is freed by moving the part. Sites off the plane fill, in a
+/// keep-out or past the limit are not candidates (no rip-up frees them).
+#[allow(clippy::too_many_arguments)]
+fn site_advice(
+    pad: &PadInfo,
+    net: &str,
+    part: &PartContext,
+    obstacles: &[&Obstacle],
+    geometry: &BoardGeometry,
+    options: &FanoutOptions,
+    li: &LowInductance,
+    limit: f64,
+    yards: &[&Courtyard],
+) -> serde_json::Value {
+    let via_r = options.via_size_mm / 2.0;
+    let drill_r = options.via_drill_mm / 2.0;
+    let r0 = (li.hole_gap_mm + drill_r).max(via_r);
+    let step = 0.05;
+    let mut by_net: BTreeMap<String, usize> = BTreeMap::new();
+    let mut net_site: BTreeMap<String, Point> = BTreeMap::new();
+    let mut by_part: BTreeMap<String, usize> = BTreeMap::new();
+    let mut candidates = 0usize;
+    let mut k = 0;
+    loop {
+        let r = r0 + step * k as f64;
+        k += 1;
+        if r - via_r > limit + 1e-9 {
+            break;
+        }
+        for site in ring_points(pad, r, step) {
+            let centre = (site.0 - pad.center.0).hypot(site.1 - pad.center.1);
+            if centre > options.max_stub_mm + 1e-9
+                || under_own_body(pad, site, via_r, part)
+                || !geometry.inside_board(site, options.edge_clearance_mm + via_r)
+                || !geometry.reaches_plane_with(net, site, via_r)
+                || !geometry.via_allowed(site, via_r)
+                || !geometry.track_allowed(pad.center, site, part.half_w, pad.layer)
+                || (centre - exit_distance(pad, site) - via_r).max(0.0) > limit + 1e-9
+            {
+                continue;
+            }
+            candidates += 1;
+            let bodies: BTreeSet<&str> = yards
+                .iter()
+                .filter(|y| y.reference != pad.reference && (y.back == (pad.layer == "B.Cu")) && y.circle_reaches_body(site, via_r, y.margin))
+                .map(|y| y.reference.as_str())
+                .collect();
+            let hits: Vec<&&Obstacle> = obstacles.iter().filter(|o| !site_is_clear(site, pad, net, std::slice::from_ref(**o), via_r, part.half_w, options.clearance_mm, true)).collect();
+            let track_nets: BTreeSet<String> = hits.iter().filter_map(|o| match o {
+                Obstacle::Segment { net: Some(n), .. } => Some(n.clone()),
+                _ => None,
+            }).collect();
+            let others = hits.iter().filter(|o| !matches!(o, Obstacle::Segment { net: Some(_), .. })).count();
+            if bodies.is_empty() && others == 0 && track_nets.len() == 1 {
+                let n = track_nets.into_iter().next().unwrap_or_default();
+                net_site.entry(n.clone()).or_insert(site);
+                *by_net.entry(n).or_default() += 1;
+            } else if hits.is_empty() && !bodies.is_empty() {
+                for b in bodies {
+                    *by_part.entry(b.to_string()).or_default() += 1;
+                }
+            }
+        }
+    }
+    let ranked = |m: &BTreeMap<String, usize>| {
+        let mut v: Vec<(&String, &usize)> = m.iter().collect();
+        v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        v.into_iter().take(3).map(|(n, _)| n.clone()).collect::<Vec<_>>()
+    };
+    if !by_net.is_empty() {
+        let nets = ranked(&by_net);
+        let sites: BTreeMap<&String, [f64; 2]> = nets.iter().filter_map(|n| net_site.get(n).map(|p| (n, [round4(p.0), round4(p.1)]))).collect();
+        serde_json::json!({
+            "kind": "rip_up_one_net",
+            "nets": nets,
+            "net_sites": sites,
+            "parts": ranked(&by_part),
+            "text": rip_text(&nets),
+        })
+    } else if !by_part.is_empty() {
+        let parts = ranked(&by_part);
+        serde_json::json!({
+            "kind": "move_part",
+            "parts": parts,
+            "text": format!("only part bodies block its sites: move {} (or this part); no rip-up frees one", parts.join(" or ")),
+        })
+    } else {
+        serde_json::json!({
+            "kind": "no_single_change",
+            "candidate_sites": candidates,
+            "text": if candidates == 0 {
+                "no site within the limit lands on the plane: move the part, or declare an intent exception with its source".to_string()
+            } else {
+                "every site is blocked by more than one net, a pad or a via: no single rip-up frees one; move the part, or declare an intent exception with its source".to_string()
+            },
+        })
+    }
+}
+
+fn rip_text(nets: &[String]) -> String {
+    match nets {
+        [one] => format!("moving {one} alone frees a site (rip_up_nets nets: [\"{one}\"], then fan out again)"),
+        many => format!(
+            "moving either {} alone frees a site (rip_up_nets with one of them, then fan out again)",
+            many.join(" or ")
+        ),
+    }
+}
+
+/// Pass 27 review P3: a rip-up that frees a plane pad must leave the ripped
+/// net routable. Its airwires (a spanning tree over its pads) are tested on
+/// the board without its copper and with the new via, by the pre-check's
+/// own blocked-on-every-layer test (`crossings::track_blocks`). Nets that
+/// would come back blocked everywhere are dropped from the advice; when all
+/// are, a part move is preferred, else the advice says what it costs.
+fn check_rip_advice(tree: &SexpNode, pads: &[PadInfo], plane_net: &str, advice: &mut serde_json::Value, via_r: f64, routing_layers: &[String], planned: &[PlannedFanout]) {
+    use crate::tools::routability::crossings::{track_blocks, Airwire, AirwireEnd, EndLayers, TrackSeg};
+    if advice["kind"] != "rip_up_one_net" {
+        return;
+    }
+    let nets: Vec<String> = advice["nets"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    // The board as it will be: its tracks, plus this plan's own stubs and
+    // vias (a via spans every routing layer).
+    let mut all_tracks: Vec<TrackSeg> = konnect_sexp::board::tracks(tree).items.into_iter().map(|t| TrackSeg { a: (t.x1, t.y1), b: (t.x2, t.y2), layer: t.layer, net: t.net }).collect();
+    for f in planned {
+        if !f.in_pad {
+            all_tracks.push(TrackSeg { a: (f.pad_x, f.pad_y), b: (f.via_x, f.via_y), layer: f.layer.clone(), net: Some(f.net.clone()) });
+        }
+        if f.via {
+            let r = f.via_size_mm / 2.0;
+            for layer in routing_layers {
+                for (dx, dy) in [(r, 0.0), (0.0, r)] {
+                    all_tracks.push(TrackSeg { a: (f.via_x - dx, f.via_y - dy), b: (f.via_x + dx, f.via_y + dy), layer: layer.clone(), net: Some(f.net.clone()) });
+                }
+            }
+        }
+    }
+    let mut routable = Vec::new();
+    let mut blocked = Vec::new();
+    for net in &nets {
+        let mut tracks: Vec<TrackSeg> = all_tracks.iter().filter(|t| t.net.as_deref() != Some(net.as_str())).cloned().collect();
+        if let Some(site) = advice["net_sites"][net].as_array().filter(|a| a.len() == 2).map(|a| (a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0))) {
+            for layer in routing_layers {
+                for (dx, dy) in [(via_r, 0.0), (0.0, via_r)] {
+                    tracks.push(TrackSeg { a: (site.0 - dx, site.1 - dy), b: (site.0 + dx, site.1 + dy), layer: layer.clone(), net: Some(plane_net.to_string()) });
+                }
+            }
+        }
+        // Prim's spanning tree over the net's pads.
+        let ends: Vec<AirwireEnd> = pads
+            .iter()
+            .filter(|p| p.net.as_deref() == Some(net.as_str()))
+            .map(|p| AirwireEnd { at: p.center, layers: if p.smd { EndLayers::One(p.layer.to_string()) } else { EndLayers::All }, pad: Some((p.reference.clone(), p.number.clone())) })
+            .collect();
+        let mut airwires = Vec::new();
+        if ends.len() >= 2 {
+            let mut inside = vec![false; ends.len()];
+            inside[0] = true;
+            for _ in 1..ends.len() {
+                let mut best: Option<(usize, usize, f64)> = None;
+                for i in (0..ends.len()).filter(|&i| inside[i]) {
+                    for j in (0..ends.len()).filter(|&j| !inside[j]) {
+                        let d = (ends[i].at.0 - ends[j].at.0).hypot(ends[i].at.1 - ends[j].at.1);
+                        if best.is_none_or(|b| d < b.2) {
+                            best = Some((i, j, d));
+                        }
+                    }
+                }
+                let Some((i, j, _)) = best else { break };
+                inside[j] = true;
+                airwires.push(Airwire { net: net.clone(), a: ends[i].clone(), b: ends[j].clone() });
+            }
+        }
+        let blocks = track_blocks(&airwires, &tracks, routing_layers);
+        if blocks.iter().any(|b| !b.is_empty() && b.iter().all(|&n| n > 0)) {
+            blocked.push(net.clone());
+        } else {
+            routable.push(net.clone());
+        }
+    }
+    advice["reroute_blocked"] = serde_json::json!(blocked);
+    if !routable.is_empty() {
+        advice["nets"] = serde_json::json!(routable);
+        advice["text"] = serde_json::json!(rip_text(&routable));
+        return;
+    }
+    let parts: Vec<String> = advice["parts"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let cost = format!(
+        "ripping {} frees a site, but that net would then be blocked by other copper on every layer: it trades this plane pad for an open signal net",
+        nets.join(" or ")
+    );
+    if parts.is_empty() {
+        advice["text"] = serde_json::json!(format!("{cost}. Options: rip it anyway and route it by hand (route_path), or move this part; no single part body move frees a site"));
+        advice["cost"] = serde_json::json!(cost);
+    } else {
+        *advice = serde_json::json!({
+            "kind": "move_part",
+            "parts": parts,
+            "text": format!("move {} (only its body blocks some sites); {cost}", parts.join(" or ")),
+            "alternative": {"kind": "rip_up_one_net", "nets": nets, "cost": cost},
+        });
+    }
+}
+
 /// Distance from `p` to the pad's rotated rectangle (0 inside).
 fn point_rect_distance_rot(p: Point, pad: &PadInfo) -> f64 {
     point_polygon_distance(p, &pad.corners())
@@ -1477,6 +1694,7 @@ pub(crate) fn plan_low_inductance(
             hole_gap_mm: None,
             shares_via_of: None,
             symmetry: None,
+            site_advice: None,
         };
         let skip = |reason: &str| SkippedPad { reference: pad.reference.clone(), pad: pad.number.clone(), net: net.to_string(), reason: reason.to_string() };
         if !pad.smd {
@@ -1786,6 +2004,7 @@ pub(crate) fn plan_low_inductance(
             result.pads.push(decision);
             continue;
         }
+        decision.site_advice = Some(site_advice(pad, net, &part, &near, &geometry, &options, li, limit, &yards_near));
         decision.reason = format!(
             "no via site against the pad within {limit} mm (pad edge to via edge) clears other copper, keep-outs{} and lands on the plane; refused sites: {}{}",
             if li.avoid_courtyards { ", other parts' bodies" } else { "" },
@@ -1794,6 +2013,19 @@ pub(crate) fn plan_low_inductance(
         );
         result.skipped.push(skip(&decision.reason));
         result.pads.push(decision);
+    }
+
+    // Rip-up advice must leave the ripped net routable (review P3).
+    let routing_layers: Vec<String> = konnect_sexp::layers::copper(&konnect_sexp::layers::layers(tree))
+        .into_iter()
+        .filter(|l| l.kind != "power" && !li.plane_layers.as_ref().is_some_and(|m| m.values().any(|ls| ls.contains(&l.name))))
+        .map(|l| l.name.clone())
+        .collect();
+    for d in result.pads.iter_mut().filter(|d| d.action == "no_site") {
+        if let Some(advice) = d.site_advice.as_mut() {
+            let via_r = options_for(&d.net).via_size_mm / 2.0;
+            check_rip_advice(tree, &pads, &d.net, advice, via_r, &routing_layers, &result.fanouts);
+        }
     }
 
     // Two-pad parts: report how the other pad was treated (tombstoning symmetry).
@@ -3266,7 +3498,7 @@ mod board_validation {
         let model = BoardModel::read(&tree);
         let (report, _) = rt.block_on(crate::tools::pcb_routing::drc_with_project_rules("kicad-cli", board, text, true)).unwrap();
         let airwires = airwires_from_drc(report.unconnected_items.as_deref().unwrap_or(&[]), &model);
-        let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false };
+        let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false, previous: None };
         let r = analyse(&model, &rules, &airwires, None, &options).unwrap();
         let reasons: Vec<String> = r["reasons"].as_array().into_iter().flatten().map(|x| format!("{}:{}", x["metric"].as_str().unwrap_or(""), x["level"].as_str().unwrap_or(""))).collect();
         format!(

@@ -2673,3 +2673,33 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`check_routability`:** open pads of a plane net with only an outer-layer pour (`kept_no_inner_plane`) are listed under the new `join_outer_plane_pads` action (tool `route_path`, or the `no_plane` intent exception), not `fan_out_kept_plane_net_pads`. An airwire that ends on the copper of a left-out pad group is fan-out work, not demand.
 - **`export_specctra_dsn`:** `next_step` gives the same advice for those pads.
 - **Plane classification:** a power-layer island's reach is the net's `plane_connection` limit (intent `max_plane_stub_mm`, else the stack-up default), no longer a fixed 1.5 mm.
+
+## Unreleased (fork): Tier 2 re-review fixes (Pass 27)
+
+- **All JSON responses keep insertion order** (`serde_json` `preserve_order`): each tool's head keys come first. `check_routability` now leads with `verdict`, `recommendation`, `needs_action`, `reasons`, `rip_up_state`.
+- **`check_routability`:**
+  - New argument `previous_state` (the `rip_up_state` object the previous call returned). New `needs_action` entries: `stop_rip_up`, `route_by_hand`, `blocked_by_protected_or_recent_nets`, `connect_excepted_pads`, `fix_plane_rule_pads`, `join_off_plane_vias`.
+  - `rip_up_and_reroute` gains `fallback_for`, `protected_blockers` (`net`, `protected`: `locked` or `pair`) and `recently_routed_blockers`; its `rip_up_nets[]` entries lose `locked` (locked nets are no longer proposed).
+  - New reason `planes.rule_failing_pads`; plane reasons now also apply to a group pre-check.
+  - `group.job_nets`. The `thresholds` table and the escape reports of parts with no reason come only with `verbosity: "full"`.
+- **`plane_status`:** new pad state `excepted_unconnected`, counted as open by every tool; pad rows carry `exception`.
+- **`fanout_to_plane`:** `pads[].site_advice` (`kind`: `rip_up_one_net` with `nets`, `move_part` with `parts`, or `no_single_change`, plus `text`) for `no_site` pads; `exclude_pads_unknown`; legacy-mode `decisions`; the "more than half" whole refusal applies only from 4 pads.
+- **`export_specctra_dsn`:** `kept_nets_already_joined` (kept plane nets left out of the job because their pour already joins them); excepted open pads in `plane_pads_unconnected` and `next_step`; `next_step` is the second key.
+- **`apply_specctra_ses`:** session wires shorter than 10 µm or with no width are dropped (`degenerate_wires_dropped` in the plan), so a net only they "routed" reads `no_routes`. `next_step` leads with the nets still open.
+- **`rip_up_nets`:** new `verbosity`; `items` is a count unless `"full"`; `next_step` comes first.
+- **Pass 27 review fixes:**
+  - `check_routability.previous_state` now declares its fields and is accepted (before, schema validation refused anything but `{}`). It is optional: the pre-check reads the board's route log `<board>.konnect-route-log.json` (new sidecar file, written by `check_routability`, `rip_up_nets` and `apply_specctra_ses`).
+  - `rip_up_state` gains `source` (`route_log`, `previous_state` or `none`), `proposed`, `rerouted` and `rerouted_before_this_round`. `ripped` now means nets actually ripped, not proposed. `stop_rip_up` needs an import since the last pre-check and an open set that is not a strict subset of the last one.
+  - `rip_up_nets` and `apply_specctra_ses` gain `route_log_note` (set only when the log could not be written). `apply_specctra_ses` `next_step` moves right after `success`.
+  - `plane_status`: new pad state `excepted_island` (excepted, with copper that reaches no fill or joined pad of its net), counted as open. `connect_excepted_pads` pads gain `state` and `isolated`.
+  - `fanout_to_plane` `site_advice` (`rip_up_one_net`) gains `net_sites`, `parts`, `reroute_blocked`, and `cost` when ripping would leave the net blocked; such advice may become `move_part` with an `alternative`. The two-net text reads "either … or …".
+  - `export_specctra_dsn`: new `nets_to_route`; with none, `next_step` leads with the actions. A kept plane net with a through-hole pad off its pour is no longer in `kept_nets_already_joined`.
+  - `server_stats.per_tool` keys are sorted by tool name.
+- **Pass 27 re-review fixes:**
+  - The route log moves to `<board dir>/.konnect/route-log/<board stem>.json`, with `.konnect/route-log/.gitignore` (`*`). The old `<board>.konnect-route-log.json` is no longer read.
+  - `check_routability` never changes the board; it writes only that log (description updated).
+  - `rip_up_state` gains `scope`, `log`, `stale_note` (when `source` is the new `route_log_stale`) and `calls_since` (in the log's state). `round` goes up once per reroute. Group and whole-board pre-checks keep separate rounds. The `previous_state` schema accepts the new fields.
+  - New `needs_action` entry `undo_last_round` (`open_nets_before`, `open_nets_now`, `newly_open`, `undo_entries`, `calls_since_last_check`, tool `restore_checkpoint`). It comes first when a reroute left more nets open; the recommendation then leads with "Undo the last round first".
+  - Route-log events carry `board_sha256` after `rip_up_nets` and `apply_specctra_ses`, plus `undo_entries` and `undo_last_entry`. Other board-changing tool calls on a board with a log add `tool` events.
+  - A KiCad airwire ending on an excepted island's copper is no longer also counted under `check_plane_connectivity`.
+  - The `next_step` of `apply_specctra_ses` and `rip_up_nets`, and the pre-check's fallback sentence, no longer mention `previous_state`.

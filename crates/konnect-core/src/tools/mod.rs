@@ -39,6 +39,7 @@ pub(crate) mod pcb_footprint_update;
 pub mod pcb_routing;
 pub(crate) mod pcb_sync;
 pub(crate) mod plane_status;
+pub(crate) mod route_log;
 #[cfg(test)]
 mod tier2_chain_tests;
 pub(crate) mod route_verdict;
@@ -3011,5 +3012,54 @@ mod ipc_failure_evidence_tests {
         });
         assert_eq!(evidence["kind"], "request_failed");
         assert_eq!(evidence["message"], "AS_NOT_READY");
+    }
+}
+
+#[cfg(test)]
+mod closed_empty_object_audit {
+    //! Pass 27 review P1: `close_input_schema` closes every object schema, so
+    //! an object input that declares no properties (`{"type": "object"}`)
+    //! accepts only `{}`. Every such input must declare its fields or opt in
+    //! with `additionalProperties`.
+    use serde_json::Value;
+
+    fn walk(name: &str, path: &str, schema: &Value, out: &mut Vec<String>) {
+        let Some(object) = schema.as_object() else { return };
+        let is_object = object.get("type").is_some_and(|t| t == "object");
+        let closed = object.get("additionalProperties") == Some(&Value::Bool(false));
+        let declared = object.get("properties").and_then(Value::as_object).is_some_and(|p| !p.is_empty()) || object.contains_key("patternProperties");
+        if is_object && closed && !declared && !path.is_empty() {
+            out.push(format!("{name}{path}"));
+        }
+        for keyword in ["properties", "patternProperties"] {
+            if let Some(children) = object.get(keyword).and_then(Value::as_object) {
+                for (key, child) in children {
+                    walk(name, &format!("{path}.{key}"), child, out);
+                }
+            }
+        }
+        for keyword in ["items", "additionalProperties"] {
+            if let Some(child) = object.get(keyword) {
+                walk(name, &format!("{path}[{keyword}]"), child, out);
+            }
+        }
+        for keyword in ["allOf", "anyOf", "oneOf"] {
+            if let Some(children) = object.get(keyword).and_then(Value::as_array) {
+                for (i, child) in children.iter().enumerate() {
+                    walk(name, &format!("{path}{{{keyword}{i}}}"), child, out);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_tool_input_is_a_closed_object_with_no_declared_fields() {
+        let mut bad = Vec::new();
+        for toolset in crate::router::registry::ALL_TOOLSETS {
+            for tool in crate::router::registry::tools_for(toolset.name).unwrap_or_default() {
+                walk(&tool.name, "", &tool.input_schema, &mut bad);
+            }
+        }
+        assert!(bad.is_empty(), "closed object inputs with no declared fields (they accept only {{}}): {bad:#?}");
     }
 }

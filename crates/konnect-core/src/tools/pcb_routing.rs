@@ -1141,7 +1141,7 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
     let after_tree = after.as_deref().and_then(|text| konnect_sexp::parse_sexp(text).ok());
     let after_verdicts = after_tree.as_ref().map(|tree| crate::tools::design_intent::plane_verdicts(tree, echo.intent));
     let after_status = after_tree.as_ref().zip(after_verdicts.as_deref()).map(|(tree, v)| {
-        crate::tools::plane_status::PlaneStatus::from_verdicts(crate::tools::plane_status::PlaneNets::read(tree, echo.intent), v)
+        crate::tools::plane_status::PlaneStatus::from_verdicts(tree, crate::tools::plane_status::PlaneNets::read(tree, echo.intent), v)
     });
     let stage = if echo.dry_run && !fanout.fanouts.is_empty() {
         "planned (dry run: the plan's items added to the board text, zones not refilled)"
@@ -1192,6 +1192,7 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             .as_ref()
             .and_then(|st| st.pads.iter().find(|p| p.pad == row["pad"].as_str().unwrap_or("") && p.at == row["at"]))
             .map(|p| p.state);
+        let advice = decision.and_then(|d| d.site_advice.clone());
         let (decision, reason) = match refused_of(&row["pad"], &row["at"]) {
             Some(r) => (Some("refused_by_drc"), Some(refused_reason(r))),
             None => (decision.map(|d| d.action), decision.map(|d| d.reason.clone())),
@@ -1199,7 +1200,7 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
         action_pads.push(json!({
             "pad": row["pad"], "pad_uuid": row["pad_uuid"], "at": row["at"], "net": row["net"],
             "state": state, "status": row["status"], "connection": row["connection"], "detail": row["detail"],
-            "decision": decision, "decision_reason": reason,
+            "decision": decision, "decision_reason": reason, "site_advice": advice,
         }));
     }
     // A no_site or not_planned pad the judge has no row for (a net it does
@@ -1207,7 +1208,7 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
     // was placed (review Low 11).
     for d in fanout.pads.iter().filter(|d| matches!(d.action, "no_site" | "not_planned")) {
         if !check_rows.iter().any(|row| same_pad(d, row)) {
-            action_pads.push(json!({ "pad": d.pad, "pad_uuid": d.pad_uuid, "at": d.at, "net": d.net, "state": "unconnected", "decision": d.action, "decision_reason": d.reason }));
+            action_pads.push(json!({ "pad": d.pad, "pad_uuid": d.pad_uuid, "at": d.at, "net": d.net, "state": "unconnected", "decision": d.action, "decision_reason": d.reason, "site_advice": d.site_advice }));
         }
     }
     // Through-hole pads the plane's fill does not reach (no fan-out drops a
@@ -1221,7 +1222,7 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             }));
         }
     }
-    let unconnected: Vec<&serde_json::Value> = action_pads.iter().filter(|p| p["state"] == "unconnected").collect();
+    let unconnected: Vec<&serde_json::Value> = action_pads.iter().filter(|p| p["state"] == "unconnected" || p["state"].as_str().is_some_and(crate::tools::plane_status::is_excepted_open)).collect();
     let left_nets: Vec<String> = after_status.as_ref().map(|st| st.nets.left_to_planes()).unwrap_or_default();
     let open_left: BTreeSet<String> = unconnected.iter().filter_map(|p| p["net"].as_str()).filter(|n| left_nets.iter().any(|l| l == n)).map(str::to_string).collect();
     let refused: Vec<String> = rejected.iter().map(|r| format!("{} ({})", r.pad, r.errors.first().map_or("", |e| e.rule.as_str()))).collect();
@@ -1260,19 +1261,28 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             .iter()
             .take(8)
             .map(|p| {
-                let why = if p["connection"] == "off_plane_fill" {
+                let why = if p["decision_reason"].as_str().is_some_and(|r| r.contains("no zone on an inner layer")) {
+                    ": its net has no inner plane, so fanout_to_plane cannot drop it; it is routed as an ordinary net (export_specctra_dsn)".to_string()
+                } else if p["state"] == "excepted_unconnected" {
+                    ": an intent exception covers it but it has no copper: route it as the exception says with route_path (the autorouter is not given this net)".to_string()
+                } else if p["state"] == "excepted_island" {
+                    ": an intent exception covers it, but its copper is an isolated island (it reaches no plane fill or joined pad): route it on as the exception says with route_path (the autorouter is not given this net)".to_string()
+                } else if p["connection"] == "off_plane_fill" {
                     ": a through-hole pad the plane's fill does not reach (join it with a track to a plane via)".to_string()
                 } else {
                     match p["decision"].as_str() {
                         Some("refused_by_drc") => ": refused by the DRC gate (exclude_pads)".to_string(),
-                        _ => p["decision_reason"].as_str().map(|r| r.split("; refused sites: ").nth(1).map(|b| format!(": blocked by {}", cut_words(b, 140))).unwrap_or_default()).unwrap_or_default(),
+                        _ => match p["site_advice"]["text"].as_str() {
+                            Some(advice) => format!(": {advice}"),
+                            None => p["decision_reason"].as_str().map(|r| r.split("; refused sites: ").nth(1).map(|b| format!(": blocked by {}", cut_words(b, 140))).unwrap_or_default()).unwrap_or_default(),
+                        },
                     }
                 };
                 format!("{} ({}){why}", p["pad"].as_str().unwrap_or(""), p["net"].as_str().unwrap_or(""))
             })
             .collect();
         format!(
-            "{refused_note}{fill_note}{} plane pad(s) still have no way down to their plane: {}{}. {}Free a site (move the part or the blocking track), then run fanout_to_plane again; or declare an intent exception with its source.",
+            "{refused_note}{fill_note}{} plane pad(s) still have no way down to their plane: {}{}. {}Each pad's site_advice says the smallest change that frees a site (a rip-up checked against every site, or a part to move); after it, run fanout_to_plane again; or declare an intent exception with its source and route the pad with route_path.",
             unconnected.len(),
             names.join("; "),
             if unconnected.len() > 8 { "; …" } else { "" },
@@ -1298,10 +1308,22 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
     for d in &fanout.pads {
         *decisions.entry(d.action).or_default() += 1;
     }
+    // Legacy mode makes no per-pad decisions: count its fan-outs and skips
+    // (re-review Low 13).
+    if fanout.pads.is_empty() && fanout.mode == "legacy" {
+        decisions.insert("via", fanout.fanouts.iter().filter(|f| f.via).count());
+        decisions.insert("skipped", fanout.skipped.len());
+        decisions.insert("through_hole", fanout.through_hole_pads);
+    }
     let mut out = json!({
         "unconnected_pads": unconnected.len(),
         "needs_action": action_pads.len(),
-        "next_step": next_step,
+        "next_step": if fanout.exclude_pads_unknown.is_empty() {
+            next_step
+        } else {
+            format!("exclude_pads named no pad of the plan: {} (check the name; REF.PAD or REF.PAD@x,y). {next_step}", fanout.exclude_pads_unknown.join(", "))
+        },
+        "exclude_pads_unknown": fanout.exclude_pads_unknown,
         "drc_gate": gate,
         "dry_run": echo.dry_run,
         "board_source": echo.board_source,
@@ -2061,6 +2083,12 @@ fn copper_widths(tree: &konnect_sexp::SexpNode) -> std::collections::HashMap<Str
 pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
     use konnect_ipc::gen::kiapi::common::types::KiCadObjectType as ObjectType;
     let board = get_path(args, "board")?;
+    // Items (one row per KIID) only on request (Pass 27, re-review N7).
+    let verbose = match args["verbosity"].as_str().unwrap_or("summary") {
+        "summary" => false,
+        "full" => true,
+        _ => return Ok(invalid_specctra_argument("verbosity", "must be 'summary' or 'full'")),
+    };
     let names = |field: &str| -> Result<Vec<String>, CallToolResult> {
         let value = &args[field];
         if value.is_null() {
@@ -2148,7 +2176,7 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
             .chain(walks.iter().map(|w| w.net.clone()))
             .collect();
         if dry_run || selected.is_empty() {
-            return Ok((selected_nets, selected, kept_locked, walks, false));
+            return Ok((selected_nets, selected, kept_locked, walks, false, None));
         }
         let ids: Vec<String> = selected.iter().map(|item| item.uuid.clone()).collect();
         if ids.iter().any(String::is_empty) {
@@ -2163,11 +2191,37 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
         if !left.is_empty() {
             anyhow::bail!("{} item(s) still present after the rip-up: {}", left.len(), left.join(", "));
         }
-        Ok((selected_nets, selected, kept_locked, walks, true))
+        // The board's hash after the rip-up, for the route log (re-review R2).
+        let after_sha = client.save_document_to_string_in(document.clone()).ok().map(|t| crate::tools::route_log::sha256_hex(&t));
+        Ok((selected_nets, selected, kept_locked, walks, true, after_sha))
     })
     .await?;
     match result {
-        Ok((nets, selected, kept_locked, walks, deleted)) => Ok(CallToolResult::json(&json!({
+        Ok((nets, selected, kept_locked, walks, deleted, after_sha)) => {
+            // The route log records what was actually ripped (Pass 27 review
+            // P2): check_routability reads it.
+            let mut log_note = None;
+            if deleted {
+                let ripped: BTreeSet<String> = selected.iter().map(|item| item.net.clone()).collect();
+                if let Err(error) = crate::tools::route_log::append(&board, crate::tools::route_log::Event {
+                        kind: "rip_up".into(),
+                        nets: ripped.into_iter().collect(),
+                        board_sha256: after_sha,
+                        undo_entries: 1,
+                        undo_last_entry: Some("Rip up nets".into()),
+                        ..Default::default()
+                    }) {
+                    log_note = Some(format!("the route log could not be written ({error:#})"));
+                }
+            }
+            Ok(CallToolResult::json(&json!({
+            "next_step": if deleted {
+                "Export the nets as a group (export_specctra_dsn with nets) and route them again; refill zones if the board has any; then call check_routability (it reads this rip-up from the route log)."
+            } else if dry_run {
+                "Dry run: call again with dry_run false to delete."
+            } else {
+                "Nothing matched."
+            },
             "dry_run": dry_run,
             "deleted": deleted,
             "nets": nets,
@@ -2180,16 +2234,11 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
                 "by_net": rip_up_summary(&kept_locked),
                 "note": "locked copper (hand routes, fan-out) is kept unless include_locked is true"
             },
-            "items": selected,
+            "items": if verbose { json!(selected) } else { json!(format!("{} item(s); verbosity 'full' lists each with its KIID", selected.len())) },
             "undo": if deleted { "one KiCad undo step ('Rip up nets')" } else { "nothing changed" },
-            "next_step": if deleted {
-                "Export the nets as a group (export_specctra_dsn with nets) and route them again; refill zones if the board has any."
-            } else if dry_run {
-                "Dry run: call again with dry_run false to delete."
-            } else {
-                "Nothing matched."
-            },
-        }))),
+            "route_log_note": log_note,
+        })))
+        }
         Err(failure) => Ok(CallToolResult::error_kind(
             ToolErrorKind::HandlerError { reason: failure.message().to_string() },
             format!("rip_up_nets refused: {}", failure.message()),
@@ -3201,6 +3250,8 @@ struct ApplyEvidence {
     trials: usize,
     undo: crate::tools::route_verdict::UndoPlan,
     groups: Vec<serde_json::Value>,
+    /// The board's hash after the import, for the route log (re-review R2).
+    board_after_sha256: Option<String>,
 }
 
 /// DRC of `source` with the project's own rules: KiCad reads the
@@ -3342,6 +3393,13 @@ fn exclude_from_plan(plan: &mut crate::tools::fanout::FanoutPlan, exclude: &BTre
     if exclude.is_empty() {
         return;
     }
+    // A name that matches no pad of the plan is reported, not ignored: a
+    // typo would fan the pad out (re-review Low 3).
+    plan.exclude_pads_unknown = exclude
+        .iter()
+        .filter(|e| !plan.pads.iter().any(|d| d.pad == **e || unit_key(&d.pad, d.at[0], d.at[1]) == **e))
+        .cloned()
+        .collect();
     let hit = |pad: &str, x: f64, y: f64| exclude.contains(pad) || exclude.contains(&unit_key(pad, x, y));
     plan.fanouts.retain(|f| !hit(&format!("{}.{}", f.reference, f.pad), f.pad_x, f.pad_y));
     for d in plan.pads.iter_mut().filter(|d| hit(&d.pad, d.at[0], d.at[1])) {
@@ -3486,7 +3544,11 @@ fn gated_fanout_commit(
                 anyhow::anyhow!("the change adds DRC errors ({}); one names no fan-out item ({unblamed}), so it cannot be pinned on a pad", describe_new_errors(&added))
             })?;
             let blamed = with_dependents(blamed, shares);
-            if blamed.len() * 2 > units.iter().collect::<BTreeSet<_>>().len().max(1) {
+            // A project rule refusing the whole fan-out shows on many pads; a
+            // small fan-out (fewer than 4 pads, the usual second call) is
+            // always judged pad by pad (re-review Low 2).
+            let pads_in_plan = units.iter().collect::<BTreeSet<_>>().len();
+            if pads_in_plan >= 4 && blamed.len() * 2 > pads_in_plan {
                 anyhow::bail!("the change adds DRC errors on most of the fan-out's pads ({}); a project rule refuses it as a whole", describe_new_errors(&added));
             }
             let drop: Vec<String> = created_ids.iter().zip(units).filter(|(_, pad)| blamed.contains_key(*pad)).map(|(id, _)| id.clone()).collect();
@@ -4460,6 +4522,7 @@ async fn handle_apply_specctra_ses(
             trials: decision.trials,
             undo: verdict::undo_plan(decision.accepted.len(), with_routes.len()),
             groups: groups_used,
+            board_after_sha256: client.save_document_to_string_in(document.clone()).ok().map(|t| crate::tools::route_log::sha256_hex(&t)),
         })
     })
     .await?;
@@ -4468,8 +4531,17 @@ async fn handle_apply_specctra_ses(
         Ok(evidence) => {
             let count = |status: &str| evidence.nets.iter().filter(|o| o.status == status).count();
             let complete = evidence.nets.iter().filter(|o| o.status == "imported" && o.complete == Some(true)).count();
+            let open_nets: Vec<&str> = evidence.nets.iter().filter(|o| o.status != "imported" || o.complete == Some(false)).filter(|o| o.unconnected_after.unwrap_or(0) > 0).map(|o| o.net.as_str()).collect();
             let mut next_step = if evidence.created_count == 0 {
-                "Nothing was imported; see nets[].reason. Re-route those nets (rip_up_nets first if they carry partial copper) or change the placement.".to_string()
+                "Nothing was imported; see nets[].reason. Call check_routability for what to do next (it reads this import from the route log).".to_string()
+            } else if !open_nets.is_empty() {
+                format!(
+                    "{} net(s) are still open ({}{}): call check_routability for what to do next (it reads this round from the route log){}.",
+                    open_nets.len(),
+                    open_nets.iter().take(8).copied().collect::<Vec<_>>().join(", "),
+                    if open_nets.len() > 8 { ", …" } else { "" },
+                    if evidence.refill_zones { "; then refill_zones and save" } else { "; then save" }
+                )
             } else if evidence.refill_zones {
                 "The live board's zones were not refilled; call refill_zones, then save.".to_string()
             } else {
@@ -4479,8 +4551,28 @@ async fn handle_apply_specctra_ses(
                 next_step.push(' ');
                 next_step.push_str(warning);
             }
+            // The route log records what was actually routed and what is
+            // still open (Pass 27 review P2): check_routability reads it.
+            let imported: Vec<String> = evidence.nets.iter().filter(|o| o.status == "imported").map(|o| o.net.clone()).collect();
+            let still_open: Vec<String> = evidence.nets.iter().filter(|o| o.unconnected_after.unwrap_or(0) > 0).map(|o| o.net.clone()).collect();
+            let log_note = crate::tools::route_log::append(
+                &board,
+                crate::tools::route_log::Event {
+                    kind: "import".into(),
+                    nets: imported,
+                    open_nets: still_open,
+                    board_sha256: evidence.board_after_sha256.clone(),
+                    undo_entries: evidence.undo.entries_added,
+                    undo_last_entry: Some(evidence.undo.last_entry.clone()),
+                    ..Default::default()
+                },
+            )
+            .err()
+            .map(|error| format!("the route log could not be written ({error:#})"));
             Ok(CallToolResult::json(&json!({
             "success": true,
+            "next_step": next_step,
+            "route_log_note": log_note,
             "method": "strict_atomic_kicad_ipc_import",
             "accept": if accept == Accept::PerNet { "per_net" } else { "all" },
             "board": board,
@@ -4524,8 +4616,7 @@ async fn handle_apply_specctra_ses(
                 "unconnected_items": evidence.unconnected_items,
                 "schematic_parity_violations": evidence.schematic_parity_violations,
                 "zones_refilled": evidence.refill_zones
-            },
-            "next_step": next_step
+            }
         })))
         }
         Err(failure) => {
@@ -7390,11 +7481,12 @@ mod fanout_handler_tests {
         };
         let decision = |pad: &str| PadDecision {
             pad: pad.into(), pad_uuid: None, at: [0.0, 0.0], net: "GND".into(), layer: "F.Cu".into(), action: "via", reason: "own via".into(), source: None,
-            via: Some([1.0, 0.0]), placement: Some("side"), stub_mm: Some(0.1), via_gap_mm: None, hole_gap_mm: None, shares_via_of: None, symmetry: None,
+            via: Some([1.0, 0.0]), placement: Some("side"), stub_mm: Some(0.1), via_gap_mm: None, hole_gap_mm: None, shares_via_of: None, symmetry: None, site_advice: None,
         };
         let mut plan = FanoutPlan { fanouts: vec![fanout("1", true, false), fanout("2", false, false), fanout("3", true, true)], pads: vec![decision("C1.1"), decision("C1.2")], ..FanoutPlan::default() };
         assert_eq!(fanout_item_units(&plan), vec!["C1.1@0.000,0.000", "C1.1@0.000,0.000", "C1.2@0.000,0.000", "C1.3@0.000,0.000"]);
-        exclude_from_plan(&mut plan, &BTreeSet::from(["C1.1".to_string()]));
+        exclude_from_plan(&mut plan, &BTreeSet::from(["C1.1".to_string(), "NOPE.9".to_string()]));
+        assert_eq!(plan.exclude_pads_unknown, vec!["NOPE.9"], "a typo is reported (Pass 27 Low 3)");
         assert_eq!(plan.fanouts.len(), 2);
         assert_eq!(plan.pads[0].action, "excluded");
         assert!(plan.pads[0].reason.starts_with("excluded by the caller"));

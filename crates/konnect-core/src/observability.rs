@@ -230,7 +230,8 @@ impl CallObserver {
 
     /// Snapshot of current stats for the `server_stats` meta-tool.
     pub async fn snapshot(&self) -> StatsSnapshot {
-        let per_tool = self.inner.per_tool.lock().await.clone();
+        // Sorted by tool name: the JSON is deterministic (Pass 27 review Low).
+        let per_tool: std::collections::BTreeMap<String, ToolStats> = self.inner.per_tool.lock().await.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let uptime_ms = self.inner.started_instant.elapsed().as_millis() as u64;
         StatsSnapshot {
             started_at_ms: self.inner.started_at_ms,
@@ -259,7 +260,7 @@ pub struct StatsSnapshot {
     pub uncertain_calls: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_path: Option<String>,
-    pub per_tool: HashMap<String, ToolStats>,
+    pub per_tool: std::collections::BTreeMap<String, ToolStats>,
 }
 
 // ─── Path helpers ────────────────────────────────────────────────────────────
@@ -370,6 +371,11 @@ mod tests {
 
         let rt = snap.per_tool.get("route_trace").unwrap();
         assert_eq!(rt.errors, 1);
+        // Deterministic JSON under preserve_order: tools sorted by name.
+        obs.record(sample_record("a_first", CallStatus::Ok)).await;
+        let json = serde_json::to_value(obs.snapshot().await).unwrap();
+        let keys: Vec<&String> = json["per_tool"].as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["a_first", "add_wire", "route_trace"]);
     }
 
     #[tokio::test]
