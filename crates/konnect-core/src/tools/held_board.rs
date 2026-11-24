@@ -111,13 +111,21 @@ mod tests {
         let mut files = Vec::new();
         rust_files(crates, &mut files);
         assert!(files.len() > 50, "the workspace sources were found: {}", files.len());
-        let writer = concat!("replace_board_held_by_", "connected_kicad(");
-        let method = concat!(".replace_file_past_", "lock(");
+        // Bare names, not `name(`: an alias (`use … as w`), a function
+        // pointer or `name (` would otherwise slip past (final-check Low).
+        // Comment lines are skipped so docs may name the functions.
+        let writer = concat!("replace_board_held_by_", "connected_kicad");
+        let method = concat!("replace_file_past_", "lock");
         let count = |needle: &str| -> Vec<(String, usize)> {
             let mut hits: Vec<(String, usize)> = files
                 .iter()
                 .filter_map(|f| {
-                    let n = std::fs::read_to_string(f).unwrap_or_default().matches(needle).count();
+                    let n: usize = std::fs::read_to_string(f)
+                        .unwrap_or_default()
+                        .lines()
+                        .filter(|l| !l.trim_start().starts_with("//"))
+                        .map(|l| l.matches(needle).count())
+                        .sum();
                     (n > 0).then(|| (f.strip_prefix(crates).unwrap().display().to_string(), n))
                 })
                 .collect();
@@ -127,11 +135,18 @@ mod tests {
         let writer_hits = count(writer);
         assert!(
             writer_hits.iter().all(|(f, _)| f == "konnect-sexp/src/writer.rs" || f == "konnect-core/src/tools/held_board.rs"),
-            "only the writer (its definition and tests) and HeldBoard may call it: {writer_hits:?}"
+            "only the writer (its definition and tests) and HeldBoard may name it: {writer_hits:?}"
         );
         assert!(writer_hits.iter().any(|(f, n)| f == "konnect-core/src/tools/held_board.rs" && *n == 1), "{writer_hits:?}");
-        // restore_checkpoint: the checkpoint before RevertDocument, and the
-        // previous bytes back after a failed reload.
-        assert_eq!(count(method), vec![("konnect-core/src/tools/board_history.rs".to_string(), 2)]);
+        // HeldBoard's definition, and restore_checkpoint's two calls: the
+        // checkpoint before RevertDocument, and the previous bytes back after
+        // a failed reload.
+        assert_eq!(
+            count(method),
+            vec![
+                ("konnect-core/src/tools/board_history.rs".to_string(), 2),
+                ("konnect-core/src/tools/held_board.rs".to_string(), 1),
+            ]
+        );
     }
 }
