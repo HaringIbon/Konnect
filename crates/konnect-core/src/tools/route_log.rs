@@ -375,19 +375,19 @@ pub(crate) fn state_since_last_precheck(events: &[Event], board_sha256: &str, sc
         }
     }
     let last = events.iter().rposition(same_scope(scope))?;
-    let p = &events[last];
-    if p.board_sha256.as_deref() != Some(board_sha256) {
-        // Back in a state logged before the last pre-check, through a logged
-        // call (restore_checkpoint, or calls that undid the round): rewind.
-        // But a rip-up or import after the pre-check can reproduce a state
-        // logged earlier too (a rip-up creates no new UUIDs, so ripping the
-        // same nets from the same state hashes as before): when the newest
-        // event carrying the board's hash is such a forward step, it is
-        // that step, not an undo (Pass 28 review M4).
-        let newest = events.iter().rposition(|e| e.board_sha256.as_deref() == Some(board_sha256));
-        let forward = newest.is_some_and(|m| m > last && matches!(events[m].kind.as_str(), "rip_up" | "import"));
-        if !forward {
-            if let Some(j) = events[..last].iter().rposition(|e| e.board_sha256.as_deref() == Some(board_sha256)) {
+    // The call that left the board as it is decides (Pass 28 review M4).
+    // A rip-up or import after the pre-check is a forward step, even when
+    // it reproduces a state logged earlier (a rip-up creates no new UUIDs,
+    // so ripping the same nets from the same state hashes as before). A
+    // tool call (restore_checkpoint, a move back) that returned the board
+    // to a state logged before it, with other states in between, is an
+    // undo back there, also when that state is the last pre-check's own.
+    if let Some(m) = events.iter().rposition(|e| e.board_sha256.as_deref() == Some(board_sha256)).filter(|&m| m > last) {
+        if matches!(events[m].kind.as_str(), "rip_up" | "import") {
+            return Some(forward_state(events, last, board_sha256));
+        }
+        if let Some(j) = events[..m].iter().rposition(|e| e.board_sha256.as_deref() == Some(board_sha256)) {
+            if events[j + 1..m].iter().any(|e| e.board_sha256.is_some() && e.board_sha256.as_deref() != Some(board_sha256)) {
                 return rewound(events, j, scope);
             }
         }
@@ -728,6 +728,26 @@ mod tests {
         let note = s["rewind_note"].as_str().unwrap();
         assert!(note.contains("the 1 later call(s) that changed it (refill_zones) were undone"), "{note}");
         assert!(s.get("tried_basis").is_none());
+    }
+
+    #[test]
+    fn a_restore_back_to_the_last_prechecks_own_state_is_an_undo() {
+        // Live re-run (Pass 28 review fixes, e5): check at A, rip W, save,
+        // restore to A, check. The board is the last pre-check's own state,
+        // but the rip-up was undone: it is not "ripped since", and W joins
+        // what was tried from A.
+        let mut p = pre("a", None);
+        p.tried = vec!["X".into()];
+        let events = vec![p, hashed(ev("rip_up", &["W"]), "b"), tool("restore_checkpoint", "a")];
+        let s = state_since_last_precheck(&events, "a", "board").unwrap();
+        assert_eq!(s["source"], "route_log_rewound", "{s}");
+        assert_eq!(s["ripped_since"], json!([]));
+        assert_eq!(s["tried"], json!(["W", "X"]));
+        assert!(s["rewind_note"].as_str().unwrap().contains("the 1 later call(s) that changed it (rip_up_nets) were undone"), "{s}");
+        // A grouped pass that imported nothing leaves the hash as it was:
+        // nothing left this state, so it is no undo (F4 still applies).
+        let events = vec![pre("a", None), hashed(ev("import", &[]), "a")];
+        assert_eq!(state_since_last_precheck(&events, "a", "board").unwrap()["source"], "route_log");
     }
 
     #[test]
