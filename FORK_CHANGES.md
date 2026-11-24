@@ -1980,5 +1980,30 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
 
 **Known limits:**
 - A forward step into a state logged earlier (the M4 case) does not inherit what was tried from that state then. It is read as the step just done, so the grouped pass may be proposed again from it.
-- `tried_basis` leaves out zones and other nets' parts and copper (see M3). An edit there can still change a round's outcome without releasing the memory. The advice then errs towards stop.
+- `tried_basis` leaves out zones, keep-outs, other nets' parts and copper, and the rules files (see M3; re-review R4). The `.kicad_dru` and `.kicad_pro` are not in the board hash either, which predates M3. An edit there can still change a round's outcome without releasing the memory. The advice then errs towards stop, with route-by-hand and move-part advice, never towards a destructive action. The reverse also happens: hand-routing one blocked airwire changes that net's copper and the open set, so the fallback may be proposed again; that costs at most one round.
+- The live restore proves that the connected KiCad holds the board, not that only it does (re-review R5). If the user forced a second KiCad past KiCad's own "file is locked" prompt, that instance keeps its stale board and could save over a restore. That is KiCad's own two-instance hazard; documented in `tools/held_board.rs`, no code.
 - In the first live run, `ripped` in later states still carried 8 nets from one pre-check that a binary without the e5 fix had logged. The clean re-run on the final binary shows `ripped: []` there.
+
+## Pass 28 re-review fixes (Opus re-review of the Pass 28 review fixes)
+
+**Problem (`reviews/pass28-opus-rereview.md`, go once R1 is fixed):**
+- R1 (Medium): with a symlinked board path, the identity check compared resolved paths, but the write used the path as given. The rename replaced the link with a regular file, the real board stayed unwritten, and KiCad reloaded its old saved state. The message said the saved board was unchanged.
+- R2: `replace_board_held_by_connected_kicad` is public, and its IPC proof was a parameter that was never checked.
+- R3: a failed write-back claimed "the board file now holds the checkpoint" without checking.
+- R4, R5: documentation only.
+
+| # | Fix | Test |
+|---|---|---|
+| R1 | `restore_checkpoint` resolves the board path once (`canonicalize`). It reads, writes, writes back, guards and names that file, on both the live path and the file path. Project files are taken beside the resolved board. Checkpoints stay keyed by the path as given, as `checkpoint_board`, `rip_up_nets` and `apply_specctra_ses` store them. A path that cannot be resolved is `file_not_found` | `a_board_named_through_a_symlink_is_restored_into_the_real_file` (mock KiCad with its lock, then the file path): the link stays a link, the real board holds the checkpoint, KiCad reloaded it, the response names the real file. Live: restored through `link/ln.kicad_pcb`, see below |
+| R2 | New `tools::held_board::HeldBoard`. Its fields are private, and it is built only inside `with_held_board_ipc_classified`, after `with_bound_board_ipc_classified` bound the board. It carries the resolved path and the document. `HeldBoard::replace_file_past_lock(expected, content)` is the one write past KiCad's lock, and it takes no path. The `konnect-sexp` function stays `pub` (crate boundary); a source test pins its call sites (only `held_board.rs`, plus the writer's own definition and tests) and the two `replace_file_past_lock` calls in `board_history.rs` | `the_write_past_kicads_lock_has_exactly_its_known_call_sites` |
+| R3 | When the write-back fails, the board file is re-read and hashed. The message says whether it holds its previous bytes, the checkpoint (with its sha256), or neither (with its sha256, e.g. a save in KiCad in between: "read it before saving anything") | `a_failed_write_back_reports_what_the_file_really_holds` (a mock KiCad that saves over the file, then answers AS_BUSY) |
+| R4, R5 | Known limits above | — |
+
+**Tests:** `konnect-core --lib` 2084 passed, 0 failed. `schematic_placement_tests::native_placement_…` failed once (known flaky) and passed alone three times and in a full rerun. Workspace (`--no-fail-fast`) 2797 passed, 1 failed: the environmental `conformance_test` pin-label test.
+
+**Live (KiCad 10.0.8 pcbnew on Xvfb, debug build at `9321a20`; `reviews/pass28-fix-artefacts/rereview/`):**
+- **Through the symlink:** `checkpoint_board` via `link/ln.kicad_pcb`, then a rip-up and save, then `restore_checkpoint` via the link.
+  - The real board went from `88b01f28…` to the checkpoint `b08321c4…` in 0.7 s, and the link stayed a symbolic link.
+  - The lock kept its bytes, inode and size.
+  - KiCad's board matched the checkpoint.
+- **Through the real path:** the same restore works (0.7 s).

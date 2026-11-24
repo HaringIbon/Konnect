@@ -2739,3 +2739,12 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
   - The `previous_state` description names `.konnect/route-log/`.
 - **Route log:** `precheck` events may carry `tried_basis` (internal).
 - **`konnect-sexp`:** new `writer::replace_board_held_by_connected_kicad`, for `restore_checkpoint` only.
+
+## Unreleased (fork): Pass 28 re-review fixes
+
+- **`restore_checkpoint`:**
+  - The board path is resolved once. A symlinked `board` now restores the real file and keeps the link; `files` names the resolved file.
+  - Project files are taken beside the resolved board. Checkpoints are still looked up beside the path as given.
+  - A `board` that cannot be resolved is `file_not_found`.
+  - If writing the previous file back fails, the error reports what the file really holds (re-read, with its sha256) instead of assuming the checkpoint.
+- **`konnect-sexp`:** `writer::replace_board_held_by_connected_kicad` is unchanged in signature. Its only allowed caller is konnect-core's `HeldBoard`; a test pins the call sites.
