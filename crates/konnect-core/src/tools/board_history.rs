@@ -649,7 +649,7 @@ fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], d
                 PutBack::Untouched => "the board file was not changed (it already held the checkpoint's bytes)",
             };
             let retry = if busy { "; KiCad was busy (an interactive tool or a dialog): finish or cancel that in KiCad, then call restore_checkpoint again" } else { "" };
-            let message = format!("Checkpoint '{id}' was not restored: {what}. {disk}. {editor}. {before}{retry}.");
+            let message = format!("Checkpoint '{id}' was not restored: {what}. {}. {}. {}{retry}.", sentence(disk), sentence(editor), sentence(&before));
             if uncertain {
                 CallToolResult::error_kind(
                     ToolErrorKind::IpcOutcomeUnknown { board_state: "unknown".into(), retry_safe: false, reason: message.clone() },
@@ -661,7 +661,8 @@ fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], d
         }
         Err(error) => {
             let message = format!(
-                "Checkpoint '{id}' was not restored: {what}. The board file now holds the checkpoint, and writing the previous file back failed ({error}); {editor}. {before}: restore_checkpoint with that checkpoint, or File > Save in KiCad, puts a known state back on disk."
+                "Checkpoint '{id}' was not restored: {what}. The board file now holds the checkpoint, and writing the previous file back failed ({error}); {editor}. {}: restore_checkpoint with that checkpoint, or File > Save in KiCad, puts a known state back on disk.",
+                sentence(&before)
             );
             CallToolResult::error_kind(
                 ToolErrorKind::MutationOutcomeUncertain { operation: "restore_checkpoint".into(), path, reason: message.clone() },
@@ -669,6 +670,12 @@ fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], d
             )
         }
     }
+}
+
+/// A clause as a sentence: its first letter upper case.
+fn sentence(clause: &str) -> String {
+    let mut chars = clause.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
@@ -1103,7 +1110,7 @@ mod live_restore_tests {
             let message = text(&result);
             assert_eq!(std::fs::read_to_string(&board).unwrap(), SAVED, "the saved board is put back");
             assert!(lock_of(&board).exists());
-            assert!(message.contains("was not restored") && message.contains("put back to what it held before"), "{message}");
+            assert!(message.contains("was not restored") && message.contains("The board file was put back to what it held before"), "{message}");
             let ids: Vec<String> = list(&board).into_iter().map(|(i, _)| i).collect();
             let live_cp = ids.iter().find(|i| i.ends_with("pre-restore")).unwrap();
             let saved_cp = ids.iter().find(|i| i.ends_with("pre-restore-saved")).unwrap();
