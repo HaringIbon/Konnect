@@ -328,6 +328,12 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
         proposed: strings(&state["proposed"]),
         earlier: strings(&state["ripped"]),
         tried: strings(&state["tried"]),
+        // Review M3: what that memory depends on, for the next pre-check.
+        tried_basis: {
+            let set = |key: &str| -> BTreeSet<String> { strings(&state[key]).into_iter().collect() };
+            let tried = set("tried");
+            if tried.is_empty() { BTreeMap::new() } else { tried_basis(&model, &tried, &set("open_nets"), &set("blocked_nets")) }
+        },
         round: state["round"].as_u64().unwrap_or(1),
         ..Default::default()
     };
@@ -349,7 +355,7 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
 fn previous_state_schema() -> Value {
     json!({
                     "type": "object",
-                    "description": "Optional override of the rip-up memory: the rip_up_state object a previous call returned. Normally omitted: the pre-check reads what rip_up_nets and apply_specctra_ses actually did from the board's route log (<board>.konnect-route-log.json) and reports it in rip_up_state.source",
+                    "description": "Optional override of the rip-up memory: the rip_up_state object a previous call returned. Normally omitted: the pre-check reads what rip_up_nets and apply_specctra_ses actually did from the board's route log (.konnect/route-log/<board stem>.json beside the board) and reports it in rip_up_state.source",
                     "properties": {
                         "source": { "type": "string" },
                         "round": { "type": "integer", "minimum": 0 },
@@ -364,6 +370,7 @@ fn previous_state_schema() -> Value {
                         "log_note": { "type": "string" },
                         "stale_note": { "type": "string" },
                         "rewind_note": { "type": "string" },
+                        "tried_note": { "type": "string" },
                         "tried": { "type": "array", "items": { "type": "string" } },
                         "ripped_since": { "type": "array", "items": { "type": "string" } },
                         "scope": { "type": "string" },
@@ -1141,6 +1148,96 @@ fn obstacles_for(model: &BoardModel, layers: &[String], blocked: &BTreeSet<Strin
 
 /// The whole pre-check on a parsed board and its airwires. Pure: the tests
 /// call it with synthetic boards and airwires.
+/// What a `tried` memory depends on (Pass 28 review M3): the open and
+/// blocked nets, and for each open, blocked or tried net a digest of its
+/// copper (tracks, arcs as segments, vias; rounded to 0.1 µm) and the place
+/// and layer of each of its pads (`pad:<ref>.<number>`). Logged with the
+/// pre-check; the next pre-check compares it to decide whether an edit since
+/// (a hand route, a moved part) could change how the tried round turns out.
+///
+/// Deliberately not in it: parts and copper of other nets. They act on the
+/// round only as obstacles, and through the blocked set when they do so on
+/// every layer; counting them would release the memory on any edit, which
+/// is the M3 failure (a mounting hole moved 0.1 mm brought the undone round
+/// back). Zones are left out too: plane nets are not demand, and their fill
+/// changes with every refill.
+pub(crate) fn tried_basis(model: &BoardModel, tried: &BTreeSet<String>, open: &BTreeSet<String>, blocked: &BTreeSet<String>) -> BTreeMap<String, String> {
+    use sha2::{Digest, Sha256};
+    let nets: BTreeSet<&String> = tried.iter().chain(open).chain(blocked).collect();
+    let q = |v: f64| format!("{:.4}", v);
+    let mut out = BTreeMap::new();
+    out.insert("open".to_string(), open.iter().cloned().collect::<Vec<_>>().join("\n"));
+    out.insert("blocked".to_string(), blocked.iter().cloned().collect::<Vec<_>>().join("\n"));
+    for net in &nets {
+        let mut items: Vec<String> = model
+            .tracks
+            .iter()
+            .filter(|t| t.seg.net.as_deref() == Some(net.as_str()))
+            .map(|t| {
+                // A segment is the same whichever end KiCad writes first.
+                let (a, b) = ((q(t.seg.a.0), q(t.seg.a.1)), (q(t.seg.b.0), q(t.seg.b.1)));
+                let (a, b) = if a <= b { (a, b) } else { (b, a) };
+                format!("t {} {} {} {} {} {}", t.seg.layer, a.0, a.1, b.0, b.1, q(t.width))
+            })
+            .chain(model.vias.iter().filter(|v| v.net.as_deref() == Some(net.as_str())).map(|v| format!("v {} {} {}", q(v.at.0), q(v.at.1), q(v.size))))
+            .collect();
+        items.sort();
+        let digest = Sha256::digest(items.join("\n").as_bytes());
+        out.insert(format!("copper:{net}"), digest.iter().take(8).map(|b| format!("{b:02x}")).collect());
+    }
+    for pad in model.pads.iter().filter(|p| p.net.as_ref().is_some_and(|n| nets.contains(n))) {
+        out.insert(format!("pad:{}.{}", pad.reference, pad.number), format!("{} {} {} {}", q(pad.center.0), q(pad.center.1), pad.layer, pad.net.as_deref().unwrap_or("")));
+    }
+    out
+}
+
+/// `tried` as the pre-check uses it: as given, unless the route log carried
+/// it across an edit with its basis (M3); then kept only while the basis
+/// holds. The note says which, naming what changed.
+fn carried_tried(model: &BoardModel, prev: Option<&Value>, tried: BTreeSet<String>, open: &BTreeSet<String>, blocked: &BTreeSet<String>) -> (BTreeSet<String>, Option<String>) {
+    // Only the route log's own note: an echoed previous_state's is old.
+    let note = prev.filter(|p| p["source"].as_str().is_some_and(|s| s.starts_with("route_log"))).and_then(|p| p["tried_note"].as_str()).map(str::to_string);
+    let Some(basis) = prev.and_then(|p| p.get("tried_basis")).and_then(Value::as_object) else {
+        return (tried, note);
+    };
+    if tried.is_empty() {
+        return (tried, note);
+    }
+    let by = prev.and_then(|p| p["tried_changed_by"].as_str()).unwrap_or("calls since");
+    let list = tried.iter().cloned().collect::<Vec<_>>().join(", ");
+    if basis.is_empty() {
+        return (BTreeSet::new(), Some(format!("the nets tried from the last checked state ({list}) may be proposed again: the board changed since ({by}) and the route log has no record of what that memory depends on (logged before Pass 28 review)")));
+    }
+    let now = tried_basis(model, &tried, open, blocked);
+    let keys: BTreeSet<&String> = basis.keys().chain(now.keys()).collect();
+    let mut changes: Vec<String> = Vec::new();
+    let mut parts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for key in keys {
+        if basis.get(key.as_str()).and_then(Value::as_str) == now.get(key.as_str()).map(String::as_str) {
+            continue;
+        }
+        if key == "open" {
+            changes.push("the open nets changed".into());
+        } else if key == "blocked" {
+            changes.push("the nets blocked on every layer changed".into());
+        } else if let Some(net) = key.strip_prefix("copper:") {
+            changes.push(format!("the copper of {net} changed"));
+        } else if let Some(pad) = key.strip_prefix("pad:") {
+            let reference = pad.rsplit_once('.').map_or(pad, |(r, _)| r).to_string();
+            let net = now.get(key.as_str()).map(String::as_str).or(basis.get(key.as_str()).and_then(Value::as_str)).and_then(|v| v.rsplit(' ').next()).unwrap_or("").to_string();
+            parts.entry(reference).or_default().insert(net);
+        }
+    }
+    for (reference, nets) in parts {
+        changes.push(format!("{reference} moved, rotated, flipped, added or removed (pads on {})", nets.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    if changes.is_empty() {
+        (tried, Some(format!("the board changed since the last check ({by}), but not the open or blocked nets, nor the copper or pads of the open, blocked or tried nets: the nets tried from that state ({list}) are still not proposed again")))
+    } else {
+        (BTreeSet::new(), Some(format!("the nets tried from the last checked state ({list}) may be proposed again: since then {} ({by}), which can change how that rip-up and reroute turns out", changes.join("; "))))
+    }
+}
+
 pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airwire], group: Option<&Group>, options: &Options) -> Result<Value, String> {
     if !model.outline.has_edges() {
         return Err("the board has no Edge.Cuts outline: capacity cannot be measured".into());
@@ -1435,7 +1532,10 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // Pass 28, F1: back in a board state from which a rip-up round was
     // tried and undone: those nets are not proposed again, and with the
     // airwires still blocked the advice is stop.
-    let tried = prev_list("tried");
+    //
+    // Review M3: the route log carries `tried` across edits that are not a
+    // new round, with its basis; it holds while the basis does.
+    let (tried, tried_note) = carried_tried(model, prev, prev_list("tried"), &open_now, &blocked_nets);
     let back_at_tried_state = !tried.is_empty() && !blocked_nets.is_empty();
     let stalled = (rip_round_done && !prev_open.is_empty() && !shrunk && !blocked_nets.is_empty()) || back_at_tried_state;
     let list = |s: &BTreeSet<String>| -> String { s.iter().take(8).cloned().collect::<Vec<_>>().join(", ") };
@@ -2221,10 +2321,15 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         "proposed": proposed,
         "then_route_group": next_group,
         "rerouted_before_this_round": rerouted,
-        // Nets tried from this exact board state (F1): kept with the state.
+        // Nets tried from this board state (F1), kept while what decides
+        // their outcome is unchanged (M3; tried_note says when it moved).
         "tried": tried,
     });
     let mut rip_up_state = rip_up_state;
+    // Review M3: why `tried` was kept across an edit, or released.
+    if let Some(note) = tried_note {
+        rip_up_state["tried_note"] = json!(note);
+    }
     for key in ["stale_note", "rewind_note"] {
         if let Some(note) = prev.and_then(|p| p[key].as_str()) {
             rip_up_state[key] = json!(note);

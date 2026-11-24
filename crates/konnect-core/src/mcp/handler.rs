@@ -3339,4 +3339,177 @@ mod rip_up_state_dispatch_tests {
         let rec = after["recommendation"].as_str().unwrap();
         assert!(rec.starts_with("The grouped pass left") && rec.contains("nothing was ripped up"), "{rec}");
     }
+
+    /// The tracks of a board text as KiCad's GetItems lists them.
+    fn tracks_of(text: &str) -> Vec<prost_types::Any> {
+        let tree = konnect_sexp::parse_sexp(text).unwrap();
+        tree.find_all("segment")
+            .iter()
+            .map(|seg| {
+                let xy = |k: &str| {
+                    let n = seg.find(k).unwrap();
+                    (n.get_f64(1).unwrap(), n.get_f64(2).unwrap())
+                };
+                let word = |k: &str| seg.find(k).and_then(|n| n.get(1)).and_then(konnect_sexp::SexpNode::as_str).unwrap().to_string();
+                let ((x1, y1), (x2, y2)) = (xy("start"), xy("end"));
+                let width = seg.find("width").and_then(|n| n.get_f64(1)).unwrap();
+                let mut track = konnect_ipc::builders::build_track(&word("net"), 1, &word("layer"), width, x1, y1, x2, y2);
+                track.id = Some(konnect_ipc::gen::kiapi::common::types::Kiid { value: word("uuid") });
+                konnect_ipc::builders::pack_any(&track, "kiapi.board.types.Track")
+            })
+            .collect()
+    }
+
+    /// A KiCad holding `path` whose board is `live`: SaveDocumentToString,
+    /// GetItems (tracks), a commit with DeleteItems (rip_up_nets), and
+    /// RevertDocument reading the file, as KiCad 10.0.8 does.
+    fn kicad(path: &std::path::Path, live: std::sync::Arc<std::sync::Mutex<String>>) -> crate::test_support::MockIpcServer {
+        use konnect_ipc::gen::kiapi;
+        use prost::Message;
+        let file = path.to_path_buf();
+        crate::tools::pcb_board::board_mock::spawn_kicad_holding_board(path, move |command| {
+            use konnect_ipc::builders::pack_any as pack;
+            let name = command.type_url.rsplit('.').next().unwrap();
+            match name {
+                "SaveDocumentToString" => Some(pack(&kiapi::common::commands::SavedDocumentResponse { contents: live.lock().unwrap().clone(), document: None }, "kiapi.common.commands.SavedDocumentResponse")),
+                "GetItems" => Some(pack(&kiapi::common::commands::GetItemsResponse { header: None, status: kiapi::common::types::ItemRequestStatus::IrsOk as i32, items: tracks_of(&live.lock().unwrap()) }, "kiapi.common.commands.GetItemsResponse")),
+                "BeginCommit" => Some(pack(&kiapi::common::commands::BeginCommitResponse { id: Some(kiapi::common::types::Kiid { value: "commit-1".into() }) }, "kiapi.common.commands.BeginCommitResponse")),
+                "EndCommit" => Some(pack(&kiapi::common::commands::EndCommitResponse {}, "kiapi.common.commands.EndCommitResponse")),
+                "DeleteItems" => {
+                    let request = kiapi::common::commands::DeleteItems::decode(command.value.as_slice()).unwrap();
+                    let mut text = live.lock().unwrap();
+                    for id in request.item_ids {
+                        let tag = format!("(uuid \"{}\"))", id.value);
+                        let at = text.find(&tag).unwrap();
+                        let start = text[..at].rfind("(segment").unwrap();
+                        text.replace_range(start..at + tag.len(), "");
+                    }
+                    Some(pack(&kiapi::common::commands::DeleteItemsResponse { header: None, status: kiapi::common::types::ItemRequestStatus::IrsOk as i32, deleted_items: vec![] }, "kiapi.common.commands.DeleteItemsResponse"))
+                }
+                "RevertDocument" => {
+                    *live.lock().unwrap() = std::fs::read_to_string(&file).unwrap();
+                    None
+                }
+                other => panic!("unexpected IPC command {other}"),
+            }
+        })
+    }
+
+    async fn tool(handler: &McpHandler, id: u64, name: &str, args: Value) -> Value {
+        let result = handler
+            .handle_message(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}}))
+            .await
+            .expect("a response")
+            .result
+            .expect("a tool result");
+        assert_ne!(result["isError"], true, "{name}: {result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().expect("text")).expect("JSON")
+    }
+
+    #[tokio::test]
+    async fn the_undo_path_works_on_a_board_kicad_holds_and_its_memory_stays_true() {
+        // Pass 28 review, chained through the MCP handler against a mock
+        // KiCad that holds the board (its lock file present):
+        // check_routability -> rip_up_nets -> import -> check_routability
+        // (undo_last_round) -> restore_checkpoint (H1) -> check_routability
+        // (rewound, stop) -> the same rip-up again (M4) -> restore -> an
+        // unrelated edit, then one that matters (M3).
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        let r9 = part("R9", 10.0, "P", "Q").replace("(at 10 10)", "(at 10 17)");
+        let start = board(&format!("{BLOCKERS} {r9}"));
+        std::fs::write(&path, &start).unwrap();
+        let lock = dir.path().join("~b.kicad_pcb.lck");
+        std::fs::write(&lock, "{\"hostname\":\"mock\",\"username\":\"kicad\"}").unwrap();
+        let live = Arc::new(Mutex::new(start.clone()));
+        let server = kicad(&path, live.clone());
+        let handler = McpHandler::new(ServerConfig {
+            kicad_cli: String::new(),
+            kicad_binary: String::new(),
+            ipc_address: server.address().into(),
+            project_dir: None,
+            jlcpcb_db_path: None,
+            auto_load_toolsets: true,
+            eager_toolsets: true,
+        })
+        .await
+        .unwrap();
+        let board_arg = path.display().to_string();
+        let check = |id: u64| {
+            let h = &handler;
+            let args = json!({"board": board_arg, "airwires": "mst"});
+            async move { tool(h, id, "check_routability", args).await }
+        };
+        let first = check(1).await;
+        assert_eq!(first["board_source"], "ipc");
+        assert!(actions(&first).contains(&"rip_up_and_reroute".to_string()), "{:?}", actions(&first));
+        // The rip-up, through rip_up_nets: it checkpoints KiCad's board.
+        let rip = tool(&handler, 2, "rip_up_nets", json!({"board": board_arg, "nets": ["X", "Y"], "dry_run": false})).await;
+        assert_eq!(rip["deleted"], true, "{rip}");
+        let before = rip["checkpoint_before"].as_str().unwrap().to_string();
+        // The import, as apply_specctra_ses logs it: X and Y back, and a
+        // second net M left open (the round made it worse).
+        let worse = board(&format!("{BLOCKERS} {r9} {} {}", part("R3", 3.0, "C", "M").replace("(at 3 10)", "(at 3 14)"), part("R4", 17.0, "M", "D").replace("(at 17 10)", "(at 17 14)")));
+        *live.lock().unwrap() = worse.clone();
+        crate::tools::route_log::append(&path, crate::tools::route_log::Event { kind: "import".into(), nets: vec!["X".into(), "Y".into()], open_nets: vec!["M".into(), "N".into()], board_sha256: Some(crate::tools::route_log::sha256_hex(&worse)), undo_entries: Some(1), undo_last_entry: Some("Import Freerouting SES".into()), ..Default::default() }).unwrap();
+        let after = check(3).await;
+        let undo = after["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "undo_last_round").unwrap_or_else(|| panic!("{:?}", actions(&after)));
+        assert_eq!((undo["tool"].as_str(), undo["checkpoint"].as_str()), (Some("restore_checkpoint"), Some(before.as_str())));
+        // H1: restore as named, with KiCad holding the board and its lock.
+        let restored = tool(&handler, 4, "restore_checkpoint", json!({"board": board_arg, "checkpoint": before})).await;
+        assert!(restored["method"].as_str().unwrap().contains("RevertDocument"), "{restored}");
+        assert_eq!(*live.lock().unwrap(), start, "KiCad reloaded the checkpoint");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "{\"hostname\":\"mock\",\"username\":\"kicad\"}", "the lock is left alone");
+        let back = check(5).await;
+        assert_eq!(back["rip_up_state"]["source"], "route_log_rewound", "{}", back["rip_up_state"]);
+        assert_eq!(back["rip_up_state"]["tried"], json!(["X", "Y"]));
+        let note = back["rip_up_state"]["rewind_note"].as_str().unwrap();
+        assert!(note.contains("the 2 later call(s) that changed it (rip_up_nets, apply_specctra_ses) were undone"), "{note}");
+        assert!(actions(&back).contains(&"stop_rip_up".to_string()) && !actions(&back).contains(&"rip_up_and_reroute".to_string()), "{:?}", actions(&back));
+        // M4: the same rip-up again from here reproduces the old rip-up's
+        // board exactly. It is that rip-up, not an undo.
+        let again = tool(&handler, 6, "rip_up_nets", json!({"board": board_arg, "nets": ["X", "Y"], "dry_run": false})).await;
+        assert_eq!(again["deleted"], true);
+        let forward = check(7).await;
+        let state = &forward["rip_up_state"];
+        assert_eq!(state["source"], "route_log", "{state}");
+        assert!(state.get("rewind_note").is_none(), "{state}");
+        assert_eq!(state["tried"], json!([]));
+        assert!(state["tried_note"].as_str().unwrap().contains("rip_up_nets changed the board since"), "{state}");
+        // Back to the start again.
+        let id = again["checkpoint_before"].as_str().unwrap().to_string();
+        tool(&handler, 8, "restore_checkpoint", json!({"board": board_arg, "checkpoint": id})).await;
+        let rewound = check(9).await;
+        assert_eq!(rewound["rip_up_state"]["tried"], json!(["X", "Y"]), "{}", rewound["rip_up_state"]);
+        // M3: an unrelated part (no pad on N, X or Y) moved by 0.1 mm, through
+        // a logged call: the memory holds, and says why.
+        let moved = start.replace("(at 10 17)", "(at 10.1 17)");
+        *live.lock().unwrap() = moved.clone();
+        crate::tools::route_log::note_tool_call(&handler.ctx, "move_component", &json!({"board": board_arg}), &json!({"moved": "R9"})).await;
+        let kept = check(10).await;
+        let state = kept["rip_up_state"].clone();
+        assert_eq!(state["tried"], json!(["X", "Y"]), "{state}");
+        assert!(state["tried_note"].as_str().unwrap().contains("still not proposed again") && state["tried_note"].as_str().unwrap().contains("move_component"), "{state}");
+        assert!(actions(&kept).contains(&"stop_rip_up".to_string()), "{:?}", actions(&kept));
+        assert!(!kept.to_string().contains("tried_basis") && !kept.to_string().contains("tried_changed_by"), "internal keys stay internal");
+        // The output state, tried_note included, is accepted back.
+        let echoed = tool(&handler, 11, "check_routability", json!({"board": board_arg, "airwires": "mst", "previous_state": state})).await;
+        assert_eq!(echoed["rip_up_state"]["source"], "previous_state");
+        // Moved again by hand in KiCad, no call logged (stale): still holds.
+        *live.lock().unwrap() = start.replace("(at 10 17)", "(at 10.2 17)");
+        let by_hand = check(12).await;
+        assert_eq!(by_hand["rip_up_state"]["source"], "route_log_stale");
+        assert_eq!(by_hand["rip_up_state"]["tried"], json!(["X", "Y"]), "{}", by_hand["rip_up_state"]);
+        // R2 has a pad on the blocked net N: that can change the outcome, so
+        // the round may be proposed again, and the response says so.
+        *live.lock().unwrap() = start.replace("(at 10 17)", "(at 10.2 17)").replace("(at 17 10)", "(at 17.1 10)");
+        crate::tools::route_log::note_tool_call(&handler.ctx, "move_component", &json!({"board": board_arg}), &json!({"moved": "R2"})).await;
+        let released = check(13).await;
+        let state = &released["rip_up_state"];
+        assert_eq!(state["tried"], json!([]), "{state}");
+        let note = state["tried_note"].as_str().unwrap();
+        assert!(note.contains("may be proposed again") && note.contains("R2 moved"), "{note}");
+        assert!(actions(&released).contains(&"rip_up_and_reroute".to_string()), "{:?}", actions(&released));
+    }
 }
