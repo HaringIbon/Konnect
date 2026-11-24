@@ -492,9 +492,16 @@ enum LiveOutcome {
     /// The board file was (or may have been) written, then the restore
     /// failed at `stage`; `put_back` says whether the previous file bytes
     /// were written back (review M1).
-    Failed { stage: FailStage, put_back: Result<PutBack, String> },
+    Failed { stage: FailStage, put_back: Result<PutBack, PutBackFailed> },
 }
 
+/// Writing the previous bytes back failed (re-review R3): the error, and
+/// what the board file was found to hold afterwards (re-read and hashed,
+/// never assumed).
+struct PutBackFailed {
+    error: String,
+    disk: String,
+}
 
 enum FailStage {
     /// The write past the lock reported an error, and the file changed.
@@ -514,6 +521,19 @@ enum PutBack {
     Written,
     /// The file was never changed (it already held the checkpoint's bytes).
     Untouched,
+}
+
+/// What the board file holds, re-read and hashed (re-review R3).
+fn disk_state(file: &Path, saved: &str, restored: &str) -> String {
+    match std::fs::read_to_string(file) {
+        Ok(now) if now == saved => "the board file holds its previous bytes after all".to_string(),
+        Ok(now) if now == restored => format!("the board file holds the checkpoint (sha256 {})", &sha256(&now)[..12]),
+        Ok(now) => format!(
+            "the board file holds neither its previous bytes nor the checkpoint (sha256 {}; e.g. a save in KiCad in between): read it before saving anything",
+            &sha256(&now)[..12]
+        ),
+        Err(e) => format!("the board file cannot be read ({e})"),
+    }
 }
 
 /// Inside the IPC call that bound the board in the connected KiCad (`held`:
@@ -542,13 +562,13 @@ fn restore_into_open_board(
     } else {
         None
     };
-    let put_back = |written: bool| -> Result<PutBack, String> {
+    let put_back = |written: bool| -> Result<PutBack, PutBackFailed> {
         if !written {
             return Ok(PutBack::Untouched);
         }
         held.replace_file_past_lock(restored, &saved)
             .map(|()| PutBack::Written)
-            .map_err(|e| format!("{e:#}"))
+            .map_err(|e| PutBackFailed { error: format!("{e:#}"), disk: disk_state(file, &saved, restored) })
     };
     let finish = |outcome| Ok(LiveRestore { live_before: live_before.clone(), saved_before: saved_before.clone(), outcome });
     let written = saved != restored;
@@ -639,9 +659,10 @@ fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], d
                 CallToolResult::error_kind(ToolErrorKind::HandlerError { reason: message.clone() }, message)
             }
         }
-        Err(error) => {
+        Err(PutBackFailed { error, disk }) => {
             let message = format!(
-                "Checkpoint '{id}' was not restored: {what}. The board file now holds the checkpoint, and writing the previous file back failed ({error}); {editor}. {}: restore_checkpoint with that checkpoint, or File > Save in KiCad, puts a known state back on disk.",
+                "Checkpoint '{id}' was not restored: {what}. Writing the previous board file back failed ({error}); {disk}. {}. {}: restore_checkpoint with that checkpoint, or File > Save in KiCad, puts a known state back on disk.",
+                sentence(editor),
                 sentence(&before)
             );
             CallToolResult::error_kind(
@@ -950,6 +971,9 @@ mod live_restore_tests {
         Busy,
         /// Reloads, but its board then differs from the file.
         LoadsSomethingElse,
+        /// Saves its own board over the file, then answers AS_BUSY: the
+        /// write-back's revision check then fails (re-review R3).
+        SavesThenBusy,
     }
 
     fn status(code: kiapi::common::ApiStatusCode, error: &str) -> kiapi::common::ApiResponse {
@@ -990,6 +1014,10 @@ mod live_restore_tests {
                         response(None)
                     }
                     Revert::Busy => status(kiapi::common::ApiStatusCode::AsBusy, "KiCad is busy and cannot respond to API requests right now"),
+                    Revert::SavesThenBusy => {
+                        std::fs::write(&path, KICAD_SAVE).unwrap();
+                        status(kiapi::common::ApiStatusCode::AsBusy, "KiCad is busy and cannot respond to API requests right now")
+                    }
                     Revert::LoadsSomethingElse => {
                         *live.lock().unwrap() = "(kicad_pcb (version 20260206) (generator \"pcbnew\"))\n".into();
                         response(None)
@@ -999,6 +1027,8 @@ mod live_restore_tests {
             }
         })
     }
+
+    const KICAD_SAVE: &str = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (gr_text \"saved by KiCad\"))\n";
 
     fn lock_of(board: &Path) -> PathBuf {
         board.with_file_name(format!("~{}.lck", board.file_name().unwrap().to_string_lossy()))
@@ -1162,6 +1192,29 @@ mod live_restore_tests {
         assert_ne!(result["isError"], true, "{result}");
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read_to_string(&real).unwrap(), BEFORE);
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_back_reports_what_the_file_really_holds() {
+        // Re-review R3: KiCad saved over the file between the restore's write
+        // and the write-back, so the revision-checked write-back refuses. The
+        // message must not claim the file holds the checkpoint.
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, BEFORE).unwrap();
+        let id = write_checkpoint(&board, BEFORE, "before-rip-up", "live").unwrap();
+        std::fs::write(&board, AFTER).unwrap();
+        let live = Arc::new(Mutex::new(AFTER.to_string()));
+        let server = mock_with(&board, live, Arc::new(Mutex::new(Vec::new())), Revert::SavesThenBusy);
+        let handler = handler_at(server.address()).await;
+        let result = restore(&handler, &board, &id).await;
+        assert_eq!(result["isError"], true, "{result}");
+        let message = text(&result);
+        assert!(!message.contains("now holds the checkpoint"), "{message}");
+        let short = &sha256(KICAD_SAVE)[..12];
+        assert!(message.contains("holds neither its previous bytes nor the checkpoint") && message.contains(short), "{message}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), KICAD_SAVE, "KiCad's save is left as it is");
+        assert!(message.contains("mutation_outcome_uncertain") || result.to_string().contains("mutation_outcome_uncertain"), "{result}");
     }
 
     #[tokio::test]
