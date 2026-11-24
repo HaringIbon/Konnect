@@ -1423,6 +1423,13 @@ mod tests {
             registered.get("plan_bga_fanout"),
             Some(&konnect_core::tools::BoardAccess::ApplyModeDependent)
         );
+        // Pass 28 review L1: restore_checkpoint reloads the open board, so
+        // it gets the fallback hook, never pre-pcb-closed's "ask the user to
+        // close that board".
+        assert_eq!(
+            registered.get("restore_checkpoint"),
+            Some(&konnect_core::tools::BoardAccess::LivePreferredWithFallback)
+        );
     }
 
     #[test]

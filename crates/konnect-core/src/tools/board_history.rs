@@ -73,7 +73,11 @@ pub(crate) fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_restore(args, ctx).await }
         )
-        .with_board_access(BoardAccess::ClosedBoardOnly),
+        // Review L1: live first (KiCad reloads the open board), the file
+        // restore only when no KiCad holds it. `konnect install` builds its
+        // Claude Code hooks from this: `pre-pcb-closed` would tell the AI to
+        // have the user close the board this call reloads.
+        .with_board_access(BoardAccess::LivePreferredWithFallback),
     ]
 }
 
@@ -1140,5 +1144,13 @@ mod live_restore_tests {
         let result = restore(&handler, &board, &id).await;
         assert_ne!(result["isError"], true, "{result}");
         assert_eq!(std::fs::read_to_string(&board).unwrap(), BEFORE);
+    }
+
+    #[test]
+    fn restore_checkpoint_is_not_a_closed_board_tool() {
+        // L1: `konnect install` builds the Claude Code hooks from this; the
+        // pre-pcb-closed hook would have the user close the board it reloads.
+        let tool = tools().into_iter().find(|t| t.name == "restore_checkpoint").unwrap();
+        assert_eq!(tool.board_access, BoardAccess::LivePreferredWithFallback);
     }
 }
