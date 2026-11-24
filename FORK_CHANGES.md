@@ -1965,9 +1965,9 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
 
 **Chained test, through the MCP handler (dispatch and schema validation), with a mock KiCad that holds the board and its lock:** `the_undo_path_works_on_a_board_kicad_holds_and_its_memory_stays_true`. The sequence is `check_routability` → `rip_up_nets` (real handler: GetItems, a commit, DeleteItems) → import (logged as `apply_specctra_ses` logs it) → `check_routability` (`undo_last_round`) → `restore_checkpoint` → `check_routability` (rewound, stop) → the same rip-up (M4) → restore → M3 edits.
 
-**Tests:** see `reviews/pass28-fix-report.md` for the counts at the final commit.
+**Tests:** `konnect-core --lib` 2081 passed, 0 failed (2072 before; +9). Workspace (`--no-fail-fast`) 2794 passed, 1 failed: the environmental `conformance_test` pin-label test. Details are in `reviews/pass28-fix-report.md`.
 
-**Live re-run (KiCad 10.0.8 pcbnew on Xvfb, Freerouting 2.3.0, debug build; `reviews/pass28-fix-artefacts/`):** a worse round (3 → 6 open nets), then `restore_checkpoint` as named, with pcbnew holding the board and its lock: restored in 0.8 s, then rewind and stop. A real write past the lock: the saved file `f29bda3d…` became the checkpoint `b08321c4…`, and the lock's bytes and inode were unchanged. A busy KiCad (interactive router) gives AS_BUSY, and the file is put back (`8abe67bb…` before and after). With the project manager alone, the file restore works. A fake lock with no PCB editor is still refused. M3 and M4 were run as above.
+**Live re-run (KiCad 10.0.8 pcbnew on Xvfb, Freerouting 2.3.0, debug build; `reviews/pass28-fix-artefacts/`):** a worse round (3 → 6 open nets), then `restore_checkpoint` as named, with pcbnew holding the board and its lock: restored in 0.7–0.8 s, then rewind and stop. A real write past the lock: the saved file (`f29bda3d…`, and `82924e11…` on the final binary) became the checkpoint `b08321c4…`. The lock's bytes and inode were unchanged; only its mtime moves, because KiCad re-locks the board in the revert. A busy KiCad (interactive router) gives AS_BUSY, and the file is put back (`8abe67bb…` before and after). With the project manager alone, the file restore works. A fake lock with no PCB editor is still refused. M3 and M4 were run as above.
 
 **Deferred (Pass 28 review Lows, not fixed here):**
 - L2: the fan-out ignores the route log (`fanout_to_plane` may re-propose a tried rip-up).
@@ -1981,4 +1981,4 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
 **Known limits:**
 - A forward step into a state logged earlier (the M4 case) does not inherit what was tried from that state then. It is read as the step just done, so the grouped pass may be proposed again from it.
 - `tried_basis` leaves out zones and other nets' parts and copper (see M3). An edit there can still change a round's outcome without releasing the memory. The advice then errs towards stop.
-- In the live re-run, `ripped` in later states still carries 8 nets from one pre-check that the pre-fix binary logged (before the e5 fix).
+- In the first live run, `ripped` in later states still carried 8 nets from one pre-check that a binary without the e5 fix had logged. The clean re-run on the final binary shows `ripped: []` there.
