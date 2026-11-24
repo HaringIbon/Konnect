@@ -495,6 +495,7 @@ enum LiveOutcome {
     Failed { stage: FailStage, put_back: Result<PutBack, String> },
 }
 
+
 enum FailStage {
     /// The write past the lock reported an error, and the file changed.
     Write(String),
@@ -515,52 +516,29 @@ enum PutBack {
     Untouched,
 }
 
-/// **The one place Konnect writes a board file past KiCad's editor lock**
-/// (`~<board>.kicad_pcb.lck`; Pass 28 review H1, a safety exception the user
-/// approved for this case only). Every other write refuses while the lock
-/// exists, and so does `restore_checkpoint` whenever KiCad is not proven to
-/// hold the board (unreachable, no PCB editor, another board open): those
-/// take the file path, whose guards refuse a locked board as before.
-///
-/// `_held` is the proof: the `DocumentSpecifier` that
-/// `with_bound_board_ipc_classified` hands over only after the connected
-/// KiCad's `GetOpenDocuments` named exactly one document whose path is this
-/// board (`select_requested_board`, path identity). So the lock is that
-/// KiCad's own lock on this board, and it is about to reload the file:
-/// - before `RevertDocument`, to write the checkpoint KiCad then reloads;
-/// - after a failed reload, to write the previous bytes back (review M1).
-///
-/// The lock file itself is never read, moved, deleted or rewritten, and the
-/// write is revision-checked (`expected`).
-fn write_past_lock_for_reload(
-    _held: &konnect_ipc::gen::kiapi::common::types::DocumentSpecifier,
-    board: &Path,
-    expected: &str,
-    content: &str,
-) -> anyhow::Result<()> {
-    konnect_sexp::writer::replace_board_held_by_connected_kicad(board, expected, content)
-        .map_err(|e| anyhow::anyhow!("write {}: {e}", board.display()))
-}
-
-/// Inside the IPC call that bound `board` in the connected KiCad: checkpoint
-/// the live board and (when it differs) the saved file, write the
-/// checkpoint to the board file, have KiCad reload it, verify. Any failure
-/// after the write puts the previous file bytes back (review M1). Errors
-/// returned as `Err` happened before anything was written.
+/// Inside the IPC call that bound the board in the connected KiCad (`held`:
+/// the proof and the resolved file, re-review R1/R2): checkpoint the live
+/// board and (when it differs) the saved file, write the checkpoint to the
+/// board file past KiCad's own lock (`HeldBoard::replace_file_past_lock`,
+/// the one such write), have KiCad reload it, verify. Any failure after the
+/// write puts the previous file bytes back (review M1). Errors returned as
+/// `Err` happened before anything was written. Checkpoints are kept under
+/// `requested`, where restore_checkpoint finds them.
 fn restore_into_open_board(
     client: &konnect_ipc::client::KiCadIpcClient,
-    document: konnect_ipc::gen::kiapi::common::types::DocumentSpecifier,
-    board: &Path,
+    held: crate::tools::held_board::HeldBoard,
+    requested: &Path,
     restored: &str,
 ) -> anyhow::Result<LiveRestore> {
     use crate::tools::route_log::sha256_hex;
-    let live_text = client.save_document_to_string_in(document.clone())?;
-    let saved = konnect_sexp::writer::read_consistent(board).map_err(|e| anyhow::anyhow!("read {}: {e}", board.display()))?;
-    let live_before = write_checkpoint(board, &live_text, "pre-restore", "live")?;
+    let file = held.path();
+    let live_text = client.save_document_to_string_in(held.document())?;
+    let saved = konnect_sexp::writer::read_consistent(file).map_err(|e| anyhow::anyhow!("read {}: {e}", file.display()))?;
+    let live_before = write_checkpoint(requested, &live_text, "pre-restore", "live")?;
     // The saved file is kept too when it holds another state than KiCad's
     // board (an unsaved round), so even a failed put-back loses nothing.
     let saved_before = if sha256_hex(&saved) != sha256_hex(&live_text) {
-        Some(write_checkpoint(board, &saved, "pre-restore-saved", "saved file")?)
+        Some(write_checkpoint(requested, &saved, "pre-restore-saved", "saved file")?)
     } else {
         None
     };
@@ -568,26 +546,28 @@ fn restore_into_open_board(
         if !written {
             return Ok(PutBack::Untouched);
         }
-        write_past_lock_for_reload(&document, board, restored, &saved).map(|()| PutBack::Written).map_err(|e| format!("{e:#}"))
+        held.replace_file_past_lock(restored, &saved)
+            .map(|()| PutBack::Written)
+            .map_err(|e| format!("{e:#}"))
     };
     let finish = |outcome| Ok(LiveRestore { live_before: live_before.clone(), saved_before: saved_before.clone(), outcome });
     let written = saved != restored;
     if written {
-        if let Err(error) = write_past_lock_for_reload(&document, board, &saved, restored) {
+        if let Err(error) = held.replace_file_past_lock(&saved, restored) {
             // Refused before the rename (a conflict, a scratch-file error):
             // nothing was written, a plain refusal.
-            if std::fs::read_to_string(board).ok().as_deref() == Some(saved.as_str()) {
+            if std::fs::read_to_string(file).ok().as_deref() == Some(saved.as_str()) {
                 return Err(error);
             }
             return finish(LiveOutcome::Failed { stage: FailStage::Write(format!("{error:#}")), put_back: put_back(true) });
         }
     }
-    if let Err(error) = client.revert_document_in(document.clone()) {
+    if let Err(error) = client.revert_document_in(held.document()) {
         let busy = konnect_ipc::ApiStatusError::from_error(&error)
             .is_some_and(|s| s.code == konnect_ipc::gen::kiapi::common::ApiStatusCode::AsBusy as i32);
         return finish(LiveOutcome::Failed { stage: FailStage::Reload { busy, failure: konnect_ipc::IpcFailure::from_error(error) }, put_back: put_back(written) });
     }
-    match client.save_document_to_string_in(document.clone()) {
+    match client.save_document_to_string_in(held.document()) {
         Ok(after) if sha256_hex(&after) == sha256_hex(restored) => finish(LiveOutcome::Restored),
         Ok(_) => finish(LiveOutcome::Failed { stage: FailStage::Mismatch, put_back: put_back(written) }),
         Err(error) => finish(LiveOutcome::Failed { stage: FailStage::Readback(konnect_ipc::IpcFailure::from_error(error)), put_back: put_back(written) }),
@@ -679,6 +659,11 @@ fn sentence(clause: &str) -> String {
 }
 
 async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
+    // `board`: the path as given, which keys the checkpoints (as
+    // checkpoint_board, rip_up_nets and apply_specctra_ses store them).
+    // `file`: that path resolved once, the board file this call reads,
+    // writes, guards and names (re-review R1: written through a symlink, the
+    // rename replaced the link and left the real board unwritten).
     let board = get_path(args, "board")?;
     let id = args["checkpoint"].as_str().unwrap_or_default().to_string();
     let refuse = |reason: String| {
@@ -705,6 +690,15 @@ async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
     if !konnect_sexp::parse_sexp(&restored).map(|t| t.head() == Some("kicad_pcb")).unwrap_or(false) {
         return Ok(refuse("it does not parse as a KiCad board".into()));
     }
+    let file = match board.canonicalize() {
+        Ok(file) => file,
+        Err(e) => {
+            return Ok(CallToolResult::error_kind(
+                ToolErrorKind::FileNotFound { path: board.display().to_string() },
+                format!("Board file {} cannot be resolved: {e}", board.display()),
+            ))
+        }
+    };
     let mut sidecars: Vec<(PathBuf, String)> = Vec::new();
     for suffix in SIDECARS {
         let Some(recorded) = meta["sidecars"][suffix].as_str() else { continue };
@@ -713,19 +707,19 @@ async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
         if sha256(&text) != recorded {
             return Ok(refuse(format!("its {suffix} does not match the recorded sha256")));
         }
-        sidecars.push((sidecar_path(&board, suffix), text));
+        sidecars.push((sidecar_path(&file, suffix), text));
     }
     // KiCad holds the board: write the board file and have KiCad reload it
     // (Pass 28, F2: restore without restart; review H1, M1, M2).
     {
         let restored = restored.clone();
-        let board_for_ipc = board.clone();
-        let live = crate::tools::with_bound_board_ipc_classified(ctx, &board, move |client, document| {
-            restore_into_open_board(client, document, &board_for_ipc, &restored)
+        let requested = board.clone();
+        let live = crate::tools::held_board::with_held_board_ipc_classified(ctx, &file, move |client, held| {
+            restore_into_open_board(client, held, &requested, &restored)
         })
         .await?;
         match live {
-            Ok(crate::tools::BoardBinding::Bound(outcome)) => return Ok(live_restore_result(&board, &id, &sidecars, outcome)),
+            Ok(crate::tools::BoardBinding::Bound(outcome)) => return Ok(live_restore_result(&file, &id, &sidecars, outcome)),
             // Review M2: KiCad runs without a PCB editor (the project manager
             // alone answers AS_UNHANDLED) or cannot name its documents: no
             // editor holds the board, so the file restore below applies, as
@@ -740,21 +734,21 @@ async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
             Err(konnect_ipc::IpcFailure::Uncertain(message)) => return Ok(crate::tools::ipc_uncertain_result(&message)),
         }
     }
-    if let Some(refusal) = crate::tools::pcb_board::refuse_if_board_open_in_kicad(ctx, &board, "checkpoint restore").await? {
+    if let Some(refusal) = crate::tools::pcb_board::refuse_if_board_open_in_kicad(ctx, &file, "checkpoint restore").await? {
         return Ok(refusal);
     }
-    if let Some(refusal) = crate::tools::pcb_board::refuse_if_project_locked_by_kicad(&sidecar_path(&board, "kicad_pro"), "checkpoint restore") {
+    if let Some(refusal) = crate::tools::pcb_board::refuse_if_project_locked_by_kicad(&sidecar_path(&file, "kicad_pro"), "checkpoint restore") {
         return Ok(refusal);
     }
-    let current = konnect_sexp::writer::read_consistent(&board)?;
+    let current = konnect_sexp::writer::read_consistent(&file)?;
     let safety = write_checkpoint(&board, &current, "pre-restore", "saved file")?;
     // Files already equal to the checkpoint are left alone: the journal
     // refuses a no-op transition, and there is nothing to write.
     let mut transitions = Vec::new();
     let mut restored_files = Vec::new();
     if current != restored {
-        transitions.push(konnect_sexp::transaction::FileTransition::replace(&board, current, restored));
-        restored_files.push(board.display().to_string());
+        transitions.push(konnect_sexp::transaction::FileTransition::replace(&file, current, restored));
+        restored_files.push(file.display().to_string());
     }
     for (path, text) in sidecars {
         match std::fs::read_to_string(&path) {
@@ -772,7 +766,7 @@ async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
             "note": "the board and its project files already match this checkpoint",
         })));
     }
-    let journal_dir = board.parent().unwrap_or(Path::new("."));
+    let journal_dir = file.parent().unwrap_or(Path::new("."));
     match konnect_sexp::transaction::try_commit_file_transaction(journal_dir, transitions) {
         Ok(_) => Ok(CallToolResult::json(&json!({
             "restored": id,
@@ -1125,6 +1119,49 @@ mod live_restore_tests {
                 _ => assert!(message.contains("does not match the checkpoint") && message.contains("do not save it unchecked"), "{message}"),
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_board_named_through_a_symlink_is_restored_into_the_real_file() {
+        // Re-review R1: the binding proves the *resolved* path; the write went
+        // to the path as given, so the rename replaced the link with a regular
+        // file, the real board stayed unwritten, and KiCad reloaded its old
+        // saved state. Now the resolved file is read, written and reloaded.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("real")).unwrap();
+        std::fs::create_dir_all(dir.path().join("link")).unwrap();
+        let real = dir.path().join("real/b.kicad_pcb");
+        let link = dir.path().join("link/ln.kicad_pcb");
+        std::fs::write(&real, BEFORE).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let id = write_checkpoint(&link, BEFORE, "before-rip-up", "live").unwrap();
+        std::fs::write(&real, AFTER).unwrap();
+        let live = Arc::new(Mutex::new(AFTER.to_string()));
+        let server = mock(&real, live.clone(), Arc::new(Mutex::new(Vec::new())));
+        let lock = std::fs::read(lock_of(&real)).unwrap();
+        let handler = handler_at(server.address()).await;
+        let result = restore(&handler, &link, &id).await;
+        assert_ne!(result["isError"], true, "{result}");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is still a link");
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), BEFORE, "the real board was written");
+        assert_eq!(*live.lock().unwrap(), BEFORE, "KiCad reloaded the checkpoint");
+        assert_eq!(std::fs::read(lock_of(&real)).unwrap(), lock);
+        let body: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(body["files"], json!([real.canonicalize().unwrap().display().to_string()]), "the file named is the one written");
+        // The state it replaced is kept where the link's checkpoints are.
+        let safety = body["previous_state_checkpoint"].as_str().unwrap();
+        assert!(checkpoint_dir(&link).join(format!("{safety}.kicad_pcb")).is_file());
+
+        // The file path (no KiCad) through the same link: also the real file.
+        drop(server);
+        std::fs::remove_file(lock_of(&real)).unwrap();
+        std::fs::write(&real, AFTER).unwrap();
+        let offline = handler_at("ipc:///nonexistent/konnect-test.sock").await;
+        let result = restore(&offline, &link, &id).await;
+        assert_ne!(result["isError"], true, "{result}");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), BEFORE);
     }
 
     #[tokio::test]

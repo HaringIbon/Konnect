@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod board_extents_tests;
 pub(crate) mod board_history;
+pub(crate) mod held_board;
 #[cfg(test)]
 mod board_layer_refusal_tests;
 mod board_session;

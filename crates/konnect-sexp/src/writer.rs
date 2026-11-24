@@ -132,10 +132,12 @@ fn write_atomic_unlocked_with(
 /// lock refusal every other design-document write keeps (Pass 28 review H1,
 /// approved by the user for this case only).
 ///
-/// Its only caller is `restore_checkpoint` in konnect-core, and only inside
-/// the IPC call that has just bound this very board path in the connected
-/// KiCad (`with_bound_board_ipc_classified`: `GetOpenDocuments` named one
-/// document whose path is this file). Then the lock is KiCad's own lock on
+/// Its only caller is konnect-core's `HeldBoard::replace_file_past_lock`
+/// (`tools/held_board.rs`; a source test pins the call sites, re-review R2),
+/// used by `restore_checkpoint` only inside the IPC call that has just bound
+/// this very board in the connected KiCad (`GetOpenDocuments` named one
+/// document whose resolved path is this file; `path` is that resolved path,
+/// never a symlink, re-review R1). Then the lock is KiCad's own lock on
 /// this board, and the write is followed at once by `RevertDocument`, which
 /// makes that KiCad reload the file: KiCad 10.0.8's `handleRevertDocument`
 /// calls `ReleaseFile()` and `OpenProjectFiles(…, KICTL_REVERT)`, which
