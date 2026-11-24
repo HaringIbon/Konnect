@@ -119,6 +119,74 @@ fn write_atomic_unlocked_with(
     before_replace: impl FnOnce(),
 ) -> Result<(), SexpError> {
     ensure_kicad_design_document_is_closed(path)?;
+    replace_through_scratch(path, content, || {
+        before_replace();
+        // A lock may have appeared while the scratch file was being written.
+        // Recheck at the last refusal point before replacing the document.
+        ensure_kicad_design_document_is_closed(path)
+    })
+}
+
+/// Replace a board file that the connected KiCad itself holds, writing past
+/// KiCad's sibling editor lock `~<file>.lck` — the **one** exception to the
+/// lock refusal every other design-document write keeps (Pass 28 review H1,
+/// approved by the user for this case only).
+///
+/// Its only caller is `restore_checkpoint` in konnect-core, and only inside
+/// the IPC call that has just bound this very board path in the connected
+/// KiCad (`with_bound_board_ipc_classified`: `GetOpenDocuments` named one
+/// document whose path is this file). Then the lock is KiCad's own lock on
+/// this board, and the write is followed at once by `RevertDocument`, which
+/// makes that KiCad reload the file: KiCad 10.0.8's `handleRevertDocument`
+/// calls `ReleaseFile()` and `OpenProjectFiles(…, KICTL_REVERT)`, which
+/// re-locks it (doc DB `kicad-10-0-8-api-handler-pcb`, lines 275-293). On
+/// a reload failure the same caller writes the previous bytes back the same
+/// way, so the saved board is never silently replaced (review M1).
+///
+/// - Only `.kicad_pcb` files; anything else is refused.
+/// - The lock file is never read, moved, deleted or rewritten: only the
+///   board file is replaced (a sibling scratch file renamed over it).
+/// - Revision-checked under Konnect's own advisory document lock: the file
+///   must still hold `expected`, else [`SexpError::Conflict`] and nothing is
+///   written; the readback must equal `content`.
+pub fn replace_board_held_by_connected_kicad(
+    path: &Path,
+    expected: &str,
+    content: &str,
+) -> Result<(), SexpError> {
+    let is_board = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("kicad_pcb"));
+    if !is_board {
+        return Err(SexpError::InvalidValue(format!(
+            "only a .kicad_pcb file the connected KiCad holds may be written past its lock: {}",
+            path.display()
+        )));
+    }
+    let lock = open_document_lock(path)?;
+    <std::fs::File as FileExt>::lock(&lock)?;
+    if read_string_unlocked(path)? != expected {
+        return Err(SexpError::Conflict {
+            path: path.to_path_buf(),
+        });
+    }
+    replace_through_scratch(path, content, || Ok(()))?;
+    if read_string_unlocked(path)? != content {
+        return Err(SexpError::Conflict {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+/// Write `content` to a fresh sibling scratch file, fsync it, run
+/// `last_gate` (the final refusal point), then rename it over `path`.
+fn replace_through_scratch(
+    path: &Path,
+    content: &str,
+    last_gate: impl FnOnce() -> Result<(), SexpError>,
+) -> Result<(), SexpError> {
     let (tmp_path, mut file) = create_scratch_file(path)?;
 
     // Remove the scratch file unless the rename below succeeds.
@@ -133,10 +201,7 @@ fn write_atomic_unlocked_with(
     file.sync_all()?; // fsync — mandatory
     drop(file);
 
-    // A lock may have appeared while the scratch file was being written.
-    // Recheck at the last refusal point before replacing the document.
-    before_replace();
-    ensure_kicad_design_document_is_closed(path)?;
+    last_gate()?;
     std::fs::rename(&tmp_path, path)?;
     cleanup.disarm();
     sync_parent_directory(path.parent().unwrap_or_else(|| Path::new(".")))?;
@@ -1561,6 +1626,45 @@ mod atomic_write_tests {
                 ..
             } if message.contains("mock access denied")
         ));
+    }
+
+    #[test]
+    fn a_board_the_connected_kicad_holds_is_written_past_its_lock_and_the_lock_is_left_alone() {
+        // Pass 28 review H1: the one exception, for restore_checkpoint's
+        // reload. The lock is KiCad's; it is neither moved nor rewritten.
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("design.kicad_pcb");
+        let lock = directory.path().join("~design.kicad_pcb.lck");
+        std::fs::write(&path, "saved").unwrap();
+        std::fs::write(&lock, "{\"hostname\":\"h\",\"username\":\"u\"}").unwrap();
+        // The ordinary writers still refuse.
+        assert!(matches!(write_atomic(&path, "x").unwrap_err(), SexpError::KiCadEditorLocked { .. }));
+
+        replace_board_held_by_connected_kicad(&path, "saved", "checkpoint").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "checkpoint");
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "{\"hostname\":\"h\",\"username\":\"u\"}");
+
+        // Revision-checked: a file that changed since it was read is left as is.
+        assert!(matches!(
+            replace_board_held_by_connected_kicad(&path, "saved", "other").unwrap_err(),
+            SexpError::Conflict { .. }
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "checkpoint");
+        // Only boards.
+        let schematic = directory.path().join("design.kicad_sch");
+        std::fs::write(&schematic, "s").unwrap();
+        std::fs::write(directory.path().join("~design.kicad_sch.lck"), "").unwrap();
+        assert!(matches!(
+            replace_board_held_by_connected_kicad(&schematic, "s", "t").unwrap_err(),
+            SexpError::InvalidValue(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&schematic).unwrap(), "s");
+        // No scratch file is left beside the board.
+        let names: Vec<String> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names.len(), 4, "{names:?}");
     }
 
     #[test]
