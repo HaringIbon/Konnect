@@ -1539,7 +1539,12 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let back_at_tried_state = !tried.is_empty() && !blocked_nets.is_empty();
     let stalled = (rip_round_done && !prev_open.is_empty() && !shrunk && !blocked_nets.is_empty()) || back_at_tried_state;
     let list = |s: &BTreeSet<String>| -> String { s.iter().take(8).cloned().collect::<Vec<_>>().join(", ") };
-    let stop_reason = if back_at_tried_state {
+    // Kept across an edit (M3): the board is not that state, only equal in
+    // what decides the round; say so.
+    let carried = prev.is_some_and(|p| p.get("tried_basis").is_some());
+    let stop_reason = if back_at_tried_state && carried {
+        format!("the rip-up and reroute of {} were tried and undone from a board that differs from this one only in what cannot change that round (rip_up_state.tried_note); proposing them again would repeat it", list(&tried))
+    } else if back_at_tried_state {
         format!("the board is back in a state from which the rip-up and reroute of {} were tried and undone; proposing them again would repeat that round", list(&tried))
     } else if ripped_since.is_empty() {
         "the last rip-up and reroute did not shrink the open set".to_string()

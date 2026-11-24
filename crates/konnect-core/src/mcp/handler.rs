@@ -3492,6 +3492,8 @@ mod rip_up_state_dispatch_tests {
         assert_eq!(state["tried"], json!(["X", "Y"]), "{state}");
         assert!(state["tried_note"].as_str().unwrap().contains("still not proposed again") && state["tried_note"].as_str().unwrap().contains("move_component"), "{state}");
         assert!(actions(&kept).contains(&"stop_rip_up".to_string()), "{:?}", actions(&kept));
+        let stop = kept["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "stop_rip_up").unwrap();
+        assert!(stop["why"].as_str().unwrap().contains("differs from this one only in what cannot change that round"), "{stop}");
         assert!(!kept.to_string().contains("tried_basis") && !kept.to_string().contains("tried_changed_by"), "internal keys stay internal");
         // The output state, tried_note included, is accepted back.
         let echoed = tool(&handler, 11, "check_routability", json!({"board": board_arg, "airwires": "mst", "previous_state": state})).await;
