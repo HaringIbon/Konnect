@@ -2715,7 +2715,7 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`undo_last_round`:**
   - `tool` is `restore_checkpoint` with `checkpoint` when a checkpoint exists, else "the user (Ctrl-Z in KiCad)".
   - New fields: `user_alternative` (the exact Ctrl-Z count, or "at least") and `undo_entries_unknown_for`. `undo_entries` now counts `refill_zones`.
-- **`restore_checkpoint`:** works while KiCad holds the board. It writes the board file, has KiCad reload it (IPC `RevertDocument`) and verifies the result. New response fields `method` and `not_restored`. Checkpoints ignore themselves in git (`.konnect/checkpoints/.gitignore`).
+- **`restore_checkpoint`:** meant to work while KiCad holds the board. It writes the board file, has KiCad reload it (IPC `RevertDocument`) and verifies the result. New response fields `method` and `not_restored`. Checkpoints ignore themselves in git (`.konnect/checkpoints/.gitignore`). **Correction:** on a real KiCad, KiCad's editor lock refused that write, so the live restore always failed. See the Pass 28 review fixes below.
 - **`rip_up_nets`** and **`apply_specctra_ses`:** new `checkpoint_before`. `apply_specctra_ses` also gains `summary.degenerate_wires_dropped` and `already_connected_without_routes`; such nets leave `nets`.
 - **`fanout_to_plane`:**
   - `site_advice` never names a plane or supply net; they are listed in `protected_blockers`.
@@ -2723,3 +2723,19 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`konnect-ipc`:** new `KiCadIpcClient::revert_document_in`.
 - **Texts:** net lists in the recommendation and the export warnings are JSON arrays.
 
+## Unreleased (fork): Pass 28 review fixes
+
+- **`restore_checkpoint`:**
+  - **Live restore past KiCad's own lock.** When the connected KiCad is proven over IPC to hold this very board, the board file is written past KiCad's editor lock `~<board>.kicad_pcb.lck`, right before the reload. The lock file is left as it is. In every other case a lock still refuses the write.
+  - **Saved file kept.** New response field `saved_file_checkpoint` (`pre-restore-saved`) when the saved file held another state than KiCad's board. New field `editor_lock`.
+  - **Failed reload.** If the reload fails (AS_BUSY, an error, or the board does not match), the previous board file is written back, and the call is an error. The error names what disk and editor hold and both checkpoints. Kinds: `handler_error` (put back), `ipc_outcome_unknown` (reload timed out; put back), `mutation_outcome_uncertain` (the put-back itself failed).
+  - **No PCB editor.** With KiCad running but no PCB editor (AS_UNHANDLED), it restores from the file again, as before Pass 28.
+  - **Hooks.** Board access is now `LivePreferredWithFallback`. `konnect install` moves it from the `pre-pcb-closed` hook to `pre-pcb-fallback`; re-run `konnect install` to update installed hooks.
+- **`check_routability`:**
+  - New `rip_up_state.tried_note`, also accepted in `previous_state`. It says when `tried` was kept across an edit that cannot change the tried round, or released by one that can (naming the change), or released by a new round.
+  - `tried` now survives such edits, including a hand edit that makes the log stale.
+  - `rewind_note` now counts only the calls the undo undid ("the N later call(s) that changed it (…) were undone").
+  - A rip-up or import that reproduces an earlier logged state is read as that step (`source: route_log`), not as an undo.
+  - The `previous_state` description names `.konnect/route-log/`.
+- **Route log:** `precheck` events may carry `tried_basis` (internal).
+- **`konnect-sexp`:** new `writer::replace_board_held_by_connected_kicad`, for `restore_checkpoint` only.
