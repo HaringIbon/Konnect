@@ -55,11 +55,14 @@ pub(crate) fn tools() -> Vec<ToolDef> {
         tool!(
             "restore_checkpoint",
             "Write a checkpoint back to the board file; the current state is checkpointed first \
-             ('pre-restore') so the restore itself can be undone. While KiCad holds the board, the \
-             board file is written and KiCad reloads it (IPC RevertDocument): unsaved editor \
-             changes are replaced by the checkpoint, KiCad's undo history starts afresh, and only \
-             the board is restored (project, rules and intent files that differ are named; close \
-             the project in KiCad and restore again to restore them). Revision-checked write.",
+             ('pre-restore') so the restore itself can be undone. While KiCad holds the board (no \
+             need to close it), the board file is written past KiCad's own editor lock and KiCad \
+             reloads it (IPC RevertDocument): unsaved editor changes are replaced by the checkpoint \
+             (kept as 'pre-restore'; the saved file as 'pre-restore-saved' when it differs), \
+             KiCad's undo history starts afresh, and only the board is restored (project, rules and \
+             intent files that differ are named; close the project in KiCad and restore again to \
+             restore them). If KiCad does not reload (busy, an error), the previous board file is \
+             put back and the response says what disk and editor hold. Revision-checked write.",
             json!({
                 "type": "object",
                 "properties": {
@@ -468,6 +471,202 @@ async fn handle_diff(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallTool
     Ok(CallToolResult::json(&body))
 }
 
+// ─── Restore into the board KiCad holds ─────────────────────────────────────
+
+/// What a restore into the open board did, with the two checkpoints that keep
+/// the state before it (review M1: KiCad's live board, and the board file
+/// when it held another state, e.g. an unsaved round in KiCad).
+struct LiveRestore {
+    live_before: String,
+    saved_before: Option<String>,
+    outcome: LiveOutcome,
+}
+
+enum LiveOutcome {
+    /// KiCad reloaded the checkpoint, and its board matches it.
+    Restored,
+    /// The board file was (or may have been) written, then the restore
+    /// failed at `stage`; `put_back` says whether the previous file bytes
+    /// were written back (review M1).
+    Failed { stage: FailStage, put_back: Result<PutBack, String> },
+}
+
+enum FailStage {
+    /// The write past the lock reported an error, and the file changed.
+    Write(String),
+    /// `RevertDocument` failed; `busy` when KiCad said AS_BUSY (it checks
+    /// for busy before reloading: `handleRevertDocument`, doc DB
+    /// `kicad-10-0-8-api-handler-pcb` line 278).
+    Reload { busy: bool, failure: konnect_ipc::IpcFailure },
+    /// KiCad reloaded, but its board could not be read back.
+    Readback(konnect_ipc::IpcFailure),
+    /// KiCad reloaded, but its board does not match the checkpoint.
+    Mismatch,
+}
+
+enum PutBack {
+    /// The previous bytes are on disk again.
+    Written,
+    /// The file was never changed (it already held the checkpoint's bytes).
+    Untouched,
+}
+
+/// **The one place Konnect writes a board file past KiCad's editor lock**
+/// (`~<board>.kicad_pcb.lck`; Pass 28 review H1, a safety exception the user
+/// approved for this case only). Every other write refuses while the lock
+/// exists, and so does `restore_checkpoint` whenever KiCad is not proven to
+/// hold the board (unreachable, no PCB editor, another board open): those
+/// take the file path, whose guards refuse a locked board as before.
+///
+/// `_held` is the proof: the `DocumentSpecifier` that
+/// `with_bound_board_ipc_classified` hands over only after the connected
+/// KiCad's `GetOpenDocuments` named exactly one document whose path is this
+/// board (`select_requested_board`, path identity). So the lock is that
+/// KiCad's own lock on this board, and it is about to reload the file:
+/// - before `RevertDocument`, to write the checkpoint KiCad then reloads;
+/// - after a failed reload, to write the previous bytes back (review M1).
+///
+/// The lock file itself is never read, moved, deleted or rewritten, and the
+/// write is revision-checked (`expected`).
+fn write_past_lock_for_reload(
+    _held: &konnect_ipc::gen::kiapi::common::types::DocumentSpecifier,
+    board: &Path,
+    expected: &str,
+    content: &str,
+) -> anyhow::Result<()> {
+    konnect_sexp::writer::replace_board_held_by_connected_kicad(board, expected, content)
+        .map_err(|e| anyhow::anyhow!("write {}: {e}", board.display()))
+}
+
+/// Inside the IPC call that bound `board` in the connected KiCad: checkpoint
+/// the live board and (when it differs) the saved file, write the
+/// checkpoint to the board file, have KiCad reload it, verify. Any failure
+/// after the write puts the previous file bytes back (review M1). Errors
+/// returned as `Err` happened before anything was written.
+fn restore_into_open_board(
+    client: &konnect_ipc::client::KiCadIpcClient,
+    document: konnect_ipc::gen::kiapi::common::types::DocumentSpecifier,
+    board: &Path,
+    restored: &str,
+) -> anyhow::Result<LiveRestore> {
+    use crate::tools::route_log::sha256_hex;
+    let live_text = client.save_document_to_string_in(document.clone())?;
+    let saved = konnect_sexp::writer::read_consistent(board).map_err(|e| anyhow::anyhow!("read {}: {e}", board.display()))?;
+    let live_before = write_checkpoint(board, &live_text, "pre-restore", "live")?;
+    // The saved file is kept too when it holds another state than KiCad's
+    // board (an unsaved round), so even a failed put-back loses nothing.
+    let saved_before = if sha256_hex(&saved) != sha256_hex(&live_text) {
+        Some(write_checkpoint(board, &saved, "pre-restore-saved", "saved file")?)
+    } else {
+        None
+    };
+    let put_back = |written: bool| -> Result<PutBack, String> {
+        if !written {
+            return Ok(PutBack::Untouched);
+        }
+        write_past_lock_for_reload(&document, board, restored, &saved).map(|()| PutBack::Written).map_err(|e| format!("{e:#}"))
+    };
+    let finish = |outcome| Ok(LiveRestore { live_before: live_before.clone(), saved_before: saved_before.clone(), outcome });
+    let written = saved != restored;
+    if written {
+        if let Err(error) = write_past_lock_for_reload(&document, board, &saved, restored) {
+            // Refused before the rename (a conflict, a scratch-file error):
+            // nothing was written, a plain refusal.
+            if std::fs::read_to_string(board).ok().as_deref() == Some(saved.as_str()) {
+                return Err(error);
+            }
+            return finish(LiveOutcome::Failed { stage: FailStage::Write(format!("{error:#}")), put_back: put_back(true) });
+        }
+    }
+    if let Err(error) = client.revert_document_in(document.clone()) {
+        let busy = konnect_ipc::ApiStatusError::from_error(&error)
+            .is_some_and(|s| s.code == konnect_ipc::gen::kiapi::common::ApiStatusCode::AsBusy as i32);
+        return finish(LiveOutcome::Failed { stage: FailStage::Reload { busy, failure: konnect_ipc::IpcFailure::from_error(error) }, put_back: put_back(written) });
+    }
+    match client.save_document_to_string_in(document.clone()) {
+        Ok(after) if sha256_hex(&after) == sha256_hex(restored) => finish(LiveOutcome::Restored),
+        Ok(_) => finish(LiveOutcome::Failed { stage: FailStage::Mismatch, put_back: put_back(written) }),
+        Err(error) => finish(LiveOutcome::Failed { stage: FailStage::Readback(konnect_ipc::IpcFailure::from_error(error)), put_back: put_back(written) }),
+    }
+}
+
+/// The response for a restore into the open board: on success the
+/// checkpoints; on failure what is on disk and what KiCad shows (M1).
+fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], done: LiveRestore) -> CallToolResult {
+    let LiveRestore { live_before, saved_before, outcome } = done;
+    let before = match &saved_before {
+        Some(saved) => format!("KiCad's board before the restore is checkpoint '{live_before}', the board file before it is checkpoint '{saved}'"),
+        None => format!("the board before the restore is checkpoint '{live_before}' (KiCad's board and the board file held the same state)"),
+    };
+    let (stage, put_back) = match outcome {
+        LiveOutcome::Restored => {
+            let not_restored: Vec<String> = sidecars
+                .iter()
+                .filter(|(path, text)| std::fs::read_to_string(path).ok().as_deref() != Some(text.as_str()))
+                .map(|(path, _)| path.display().to_string())
+                .collect();
+            return CallToolResult::json(&json!({
+                "restored": id,
+                "method": "live: board file written, KiCad reloaded it (RevertDocument)",
+                "files": [board.display().to_string()],
+                "previous_state_checkpoint": live_before,
+                "saved_file_checkpoint": saved_before,
+                "editor_lock": "KiCad holds this board (checked over IPC), so the board file was written past KiCad's editor lock, which was left in place",
+                "not_restored": not_restored,
+                "note": if not_restored.is_empty() {
+                    "KiCad's board and the board file now match the checkpoint; KiCad's undo history starts afresh".to_string()
+                } else {
+                    "KiCad's board and the board file now match the checkpoint; the project files named in not_restored differ from it: close the project in KiCad and call restore_checkpoint again to restore them".to_string()
+                },
+            }));
+        }
+        LiveOutcome::Failed { stage, put_back } => (stage, put_back),
+    };
+    let path = board.display().to_string();
+    let (what, editor, uncertain, busy) = match &stage {
+        FailStage::Write(e) => (format!("writing the board file failed after it changed ({e})"), "KiCad was not asked to reload, so its board is unchanged", false, false),
+        FailStage::Reload { busy, failure } => (
+            format!("KiCad did not reload the board ({})", failure.message()),
+            if matches!(failure, konnect_ipc::IpcFailure::Uncertain(_)) {
+                "KiCad's answer never came, so it may still reload the file: it then shows whatever the board file holds when it reads it"
+            } else {
+                "KiCad's board is unchanged (unsaved work in it is still there)"
+            },
+            matches!(failure, konnect_ipc::IpcFailure::Uncertain(_)),
+            *busy,
+        ),
+        FailStage::Readback(failure) => (format!("KiCad reloaded the board, but it could not be read back ({})", failure.message()), "KiCad's board was reloaded from the checkpoint file but is unverified: check it before saving", true, false),
+        FailStage::Mismatch => ("KiCad reloaded the board, but its board does not match the checkpoint".to_string(), "KiCad shows the reloaded board, which differs from the checkpoint: do not save it unchecked (File > Revert reloads the board file)", false, false),
+    };
+    match put_back {
+        Ok(back) => {
+            let disk = match back {
+                PutBack::Written => "the board file was put back to what it held before, so the saved board is unchanged",
+                PutBack::Untouched => "the board file was not changed (it already held the checkpoint's bytes)",
+            };
+            let retry = if busy { "; KiCad was busy (an interactive tool or a dialog): finish or cancel that in KiCad, then call restore_checkpoint again" } else { "" };
+            let message = format!("Checkpoint '{id}' was not restored: {what}. {disk}. {editor}. {before}{retry}.");
+            if uncertain {
+                CallToolResult::error_kind(
+                    ToolErrorKind::IpcOutcomeUnknown { board_state: "unknown".into(), retry_safe: false, reason: message.clone() },
+                    message,
+                )
+            } else {
+                CallToolResult::error_kind(ToolErrorKind::HandlerError { reason: message.clone() }, message)
+            }
+        }
+        Err(error) => {
+            let message = format!(
+                "Checkpoint '{id}' was not restored: {what}. The board file now holds the checkpoint, and writing the previous file back failed ({error}); {editor}. {before}: restore_checkpoint with that checkpoint, or File > Save in KiCad, puts a known state back on disk."
+            );
+            CallToolResult::error_kind(
+                ToolErrorKind::MutationOutcomeUncertain { operation: "restore_checkpoint".into(), path, reason: message.clone() },
+                message,
+            )
+        }
+    }
+}
+
 async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
     let board = get_path(args, "board")?;
     let id = args["checkpoint"].as_str().unwrap_or_default().to_string();
@@ -506,49 +705,26 @@ async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
         sidecars.push((sidecar_path(&board, suffix), text));
     }
     // KiCad holds the board: write the board file and have KiCad reload it
-    // (Pass 28, F2: restore without restart).
+    // (Pass 28, F2: restore without restart; review H1, M1, M2).
     {
         let restored = restored.clone();
         let board_for_ipc = board.clone();
-        let live = crate::tools::with_board_ipc_classified(ctx, &board, move |client, document| {
-            let current = client.save_document_to_string_in(document.clone())?;
-            let safety = write_checkpoint(&board_for_ipc, &current, "pre-restore", "live")?;
-            konnect_sexp::writer::write_atomic(&board_for_ipc, &restored).map_err(|e| anyhow::anyhow!("write {}: {e}", board_for_ipc.display()))?;
-            client.revert_document_in(document.clone())?;
-            let after = client.save_document_to_string_in(document)?;
-            Ok((safety, crate::tools::route_log::sha256_hex(&after) == crate::tools::route_log::sha256_hex(&restored)))
+        let live = crate::tools::with_bound_board_ipc_classified(ctx, &board, move |client, document| {
+            restore_into_open_board(client, document, &board_for_ipc, &restored)
         })
         .await?;
         match live {
-            Ok((safety, verified)) => {
-                let not_restored: Vec<String> = sidecars
-                    .iter()
-                    .filter(|(path, text)| std::fs::read_to_string(path).ok().as_deref() != Some(text.as_str()))
-                    .map(|(path, _)| path.display().to_string())
-                    .collect();
-                if !verified {
-                    return Ok(CallToolResult::error_kind(
-                        ToolErrorKind::Conflict { paths: vec![board.display().to_string()] },
-                        format!("checkpoint '{id}' was written to the board file and KiCad was asked to reload it, but KiCad's board does not match the checkpoint afterwards; the state before is checkpoint '{safety}'. Check the board in KiCad (File > Revert reloads the file)"),
-                    ));
-                }
-                return Ok(CallToolResult::json(&json!({
-                    "restored": id,
-                    "method": "live: board file written, KiCad reloaded it (RevertDocument)",
-                    "files": [board.display().to_string()],
-                    "previous_state_checkpoint": safety,
-                    "not_restored": not_restored,
-                    "note": if not_restored.is_empty() {
-                        "KiCad's board now matches the checkpoint; its undo history starts afresh".to_string()
-                    } else {
-                        "KiCad's board now matches the checkpoint; the project files named in not_restored differ from it: close the project in KiCad and call restore_checkpoint again to restore them".to_string()
-                    },
-                })));
-            }
+            Ok(crate::tools::BoardBinding::Bound(outcome)) => return Ok(live_restore_result(&board, &id, &sidecars, outcome)),
+            // Review M2: KiCad runs without a PCB editor (the project manager
+            // alone answers AS_UNHANDLED) or cannot name its documents: no
+            // editor holds the board, so the file restore below applies, as
+            // checkpoint_board reads the saved file then. Its own guards
+            // (the board's and the project's KiCad locks) still decide.
+            Ok(crate::tools::BoardBinding::Unserved { .. }) => {}
             Err(konnect_ipc::IpcFailure::Unreachable(_)) => {}
             Err(konnect_ipc::IpcFailure::Target { error, .. }) if error.proves_not_open() => {}
             Err(konnect_ipc::IpcFailure::Target { error, .. }) => return Ok(crate::tools::ipc_target_error_result(&error)),
-            Err(konnect_ipc::IpcFailure::Rejected(message)) => return Ok(CallToolResult::error(message)),
+            Err(konnect_ipc::IpcFailure::Rejected(message)) => return Ok(CallToolResult::error(format!("Nothing was restored: {message}"))),
             Err(konnect_ipc::IpcFailure::Recovered(message)) => return Ok(crate::tools::ipc_recovered_result(&message)),
             Err(konnect_ipc::IpcFailure::Uncertain(message)) => return Ok(crate::tools::ipc_uncertain_result(&message)),
         }
@@ -760,8 +936,34 @@ mod live_restore_tests {
         Some(prost_types::Any { type_url: format!("type.googleapis.com/{name}"), value: message.encode_to_vec() })
     }
 
+    /// How the mock KiCad answers RevertDocument.
+    #[derive(Clone, Copy)]
+    enum Revert {
+        /// Reads the board file, as KiCad 10.0.8's handler does.
+        ReadsTheFile,
+        /// AS_BUSY, as KiCad answers while an interactive tool runs.
+        Busy,
+        /// Reloads, but its board then differs from the file.
+        LoadsSomethingElse,
+    }
+
+    fn status(code: kiapi::common::ApiStatusCode, error: &str) -> kiapi::common::ApiResponse {
+        kiapi::common::ApiResponse {
+            status: Some(kiapi::common::ApiResponseStatus { status: code as i32, error_message: error.into() }),
+            header: None,
+            message: None,
+        }
+    }
+
     fn mock(board: &Path, live: Arc<Mutex<String>>, commands: Arc<Mutex<Vec<String>>>) -> MockIpcServer {
+        mock_with(board, live, commands, Revert::ReadsTheFile)
+    }
+
+    fn mock_with(board: &Path, live: Arc<Mutex<String>>, commands: Arc<Mutex<Vec<String>>>, revert: Revert) -> MockIpcServer {
         let path = board.to_path_buf();
+        // KiCad locks the board it holds (Pass 28 review H1: the mock had no
+        // lock, so the test passed while every live restore failed).
+        std::fs::write(lock_of(board), "{\"hostname\":\"mock\",\"username\":\"kicad\"}").unwrap();
         MockIpcServer::spawn("live-restore", move |request| {
             let command = request.message.unwrap();
             let name = command.type_url.rsplit('/').next().unwrap().to_string();
@@ -777,13 +979,52 @@ mod live_restore_tests {
                     kiapi::common::commands::SavedDocumentResponse { contents: live.lock().unwrap().clone(), document: Some(document) },
                     "kiapi.common.commands.SavedDocumentResponse",
                 )),
-                "kiapi.common.commands.RevertDocument" => {
-                    *live.lock().unwrap() = std::fs::read_to_string(&path).unwrap();
-                    response(None)
-                }
+                "kiapi.common.commands.RevertDocument" => match revert {
+                    Revert::ReadsTheFile => {
+                        *live.lock().unwrap() = std::fs::read_to_string(&path).unwrap();
+                        response(None)
+                    }
+                    Revert::Busy => status(kiapi::common::ApiStatusCode::AsBusy, "KiCad is busy and cannot respond to API requests right now"),
+                    Revert::LoadsSomethingElse => {
+                        *live.lock().unwrap() = "(kicad_pcb (version 20260206) (generator \"pcbnew\"))\n".into();
+                        response(None)
+                    }
+                },
                 other => panic!("unexpected IPC command: {other}"),
             }
         })
+    }
+
+    fn lock_of(board: &Path) -> PathBuf {
+        board.with_file_name(format!("~{}.lck", board.file_name().unwrap().to_string_lossy()))
+    }
+
+    async fn handler_at(address: &str) -> McpHandler {
+        McpHandler::new(ServerConfig {
+            kicad_cli: String::new(),
+            kicad_binary: String::new(),
+            ipc_address: address.into(),
+            project_dir: None,
+            jlcpcb_db_path: None,
+            auto_load_toolsets: true,
+            eager_toolsets: true,
+        })
+        .await
+        .unwrap()
+    }
+
+    /// restore_checkpoint through the MCP handler (dispatch and schema).
+    async fn restore(handler: &McpHandler, board: &Path, id: &str) -> Value {
+        handler
+            .handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "restore_checkpoint", "arguments": {"board": board.display().to_string(), "checkpoint": id}}}))
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+    }
+
+    fn text(result: &Value) -> String {
+        result["content"][0]["text"].as_str().unwrap().to_string()
     }
 
     #[tokio::test]
@@ -792,37 +1033,112 @@ mod live_restore_tests {
         let board = dir.path().join("b.kicad_pcb");
         std::fs::write(&board, BEFORE).unwrap();
         let id = write_checkpoint(&board, BEFORE, "before-rip-up", "live").unwrap();
-        // The round happened in KiCad, unsaved: the file still holds BEFORE,
-        // KiCad holds AFTER.
+        // The round happened in KiCad and was saved: the file and KiCad hold
+        // AFTER; KiCad holds the board, so its lock is there.
+        std::fs::write(&board, AFTER).unwrap();
         let live = Arc::new(Mutex::new(AFTER.to_string()));
         let commands = Arc::new(Mutex::new(Vec::new()));
         let server = mock(&board, live.clone(), commands.clone());
-        let handler = McpHandler::new(ServerConfig {
-            kicad_cli: String::new(),
-            kicad_binary: String::new(),
-            ipc_address: server.address().into(),
-            project_dir: None,
-            jlcpcb_db_path: None,
-            auto_load_toolsets: true,
-            eager_toolsets: true,
-        })
-        .await
-        .unwrap();
-        let result = handler
-            .handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "restore_checkpoint", "arguments": {"board": board.display().to_string(), "checkpoint": id}}}))
+        let lock = std::fs::read(lock_of(&board)).unwrap();
+        let handler = handler_at(server.address()).await;
+        let result = restore(&handler, &board, &id).await;
+        assert_ne!(result["isError"], true, "{result}");
+        let body: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert!(body["method"].as_str().unwrap().contains("RevertDocument"), "{body}");
+        assert_eq!(*live.lock().unwrap(), BEFORE, "KiCad holds the checkpoint");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), BEFORE, "and so does the file");
+        // H1: written past KiCad's lock, which is left exactly as it was.
+        assert_eq!(std::fs::read(lock_of(&board)).unwrap(), lock, "the lock is untouched");
+        assert!(body["editor_lock"].as_str().unwrap().contains("left in place"), "{body}");
+        // The state it replaced is a checkpoint of KiCad's live board; the
+        // saved file held the same state, so no second checkpoint.
+        let safety = body["previous_state_checkpoint"].as_str().unwrap();
+        assert_eq!(std::fs::read_to_string(checkpoint_dir(&board).join(format!("{safety}.kicad_pcb"))).unwrap(), AFTER);
+        assert_eq!(body["saved_file_checkpoint"], Value::Null);
+        assert!(commands.lock().unwrap().iter().any(|c| c.ends_with("RevertDocument")));
+        // Low 9: checkpoints ignore themselves in git.
+        assert!(std::fs::read_to_string(dir.path().join(".konnect/checkpoints/.gitignore")).unwrap().lines().any(|l| l == "*"));
+    }
+
+    #[tokio::test]
+    async fn the_lock_still_refuses_when_no_kicad_proves_it_holds_the_board() {
+        // H1: the exception needs the IPC proof. KiCad unreachable with the
+        // board's lock present (another machine, a crash): refused, untouched.
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, BEFORE).unwrap();
+        let id = write_checkpoint(&board, BEFORE, "x", "saved file").unwrap();
+        std::fs::write(&board, AFTER).unwrap();
+        std::fs::write(lock_of(&board), "").unwrap();
+        let handler = handler_at("ipc:///nonexistent/konnect-test.sock").await;
+        let result = restore(&handler, &board, &id).await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), AFTER);
+        assert!(lock_of(&board).exists());
+    }
+
+    #[tokio::test]
+    async fn a_reload_kicad_refuses_puts_the_previous_board_file_back() {
+        // M1: KiCad busy (an interactive route) answers RevertDocument with
+        // AS_BUSY after the file was written. The saved board must not stay
+        // silently replaced: the previous bytes go back, both states are
+        // checkpoints, and the response says what disk and editor hold.
+        for revert in [Revert::Busy, Revert::LoadsSomethingElse] {
+            let dir = tempfile::tempdir().unwrap();
+            let board = dir.path().join("b.kicad_pcb");
+            std::fs::write(&board, BEFORE).unwrap();
+            let id = write_checkpoint(&board, BEFORE, "before-rip-up", "live").unwrap();
+            // Saved file: SAVED; KiCad: AFTER, unsaved.
+            const SAVED: &str = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal)) (gr_line (start 0 0) (end 1 1) (layer \"F.Cu\")))\n";
+            std::fs::write(&board, SAVED).unwrap();
+            let live = Arc::new(Mutex::new(AFTER.to_string()));
+            let server = mock_with(&board, live.clone(), Arc::new(Mutex::new(Vec::new())), revert);
+            let handler = handler_at(server.address()).await;
+            let result = restore(&handler, &board, &id).await;
+            assert_eq!(result["isError"], true, "{result}");
+            let message = text(&result);
+            assert_eq!(std::fs::read_to_string(&board).unwrap(), SAVED, "the saved board is put back");
+            assert!(lock_of(&board).exists());
+            assert!(message.contains("was not restored") && message.contains("put back to what it held before"), "{message}");
+            let ids: Vec<String> = list(&board).into_iter().map(|(i, _)| i).collect();
+            let live_cp = ids.iter().find(|i| i.ends_with("pre-restore")).unwrap();
+            let saved_cp = ids.iter().find(|i| i.ends_with("pre-restore-saved")).unwrap();
+            assert!(message.contains(live_cp.as_str()) && message.contains(saved_cp.as_str()), "both checkpoints named: {message}");
+            assert_eq!(std::fs::read_to_string(checkpoint_dir(&board).join(format!("{saved_cp}.kicad_pcb"))).unwrap(), SAVED);
+            match revert {
+                Revert::Busy => {
+                    assert_eq!(*live.lock().unwrap(), AFTER, "KiCad's board is unchanged");
+                    assert!(message.contains("AS_BUSY") || message.contains("busy"), "{message}");
+                    assert!(message.contains("unsaved work in it is still there") && message.contains("call restore_checkpoint again"), "{message}");
+                }
+                _ => assert!(message.contains("does not match the checkpoint") && message.contains("do not save it unchecked"), "{message}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn kicad_without_a_pcb_editor_falls_back_to_the_file_restore() {
+        // M2: the project manager alone answers GetOpenDocuments with
+        // AS_UNHANDLED. No editor holds the board: restore from the file, as
+        // checkpoint_board reads the saved file then (was an error in Pass 28).
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, BEFORE).unwrap();
+        let id = write_checkpoint(&board, BEFORE, "x", "saved file").unwrap();
+        std::fs::write(&board, AFTER).unwrap();
+        let server = MockIpcServer::spawn("no-pcb-editor", |_| {
+            status(kiapi::common::ApiStatusCode::AsUnhandled, "no handler available for request of type kiapi.common.commands.GetOpenDocuments")
+        });
+        let handler = handler_at(server.address()).await;
+        let made = handler
+            .handle_message(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "checkpoint_board", "arguments": {"board": board.display().to_string(), "label": "now"}}}))
             .await
             .unwrap()
             .result
             .unwrap();
+        assert_ne!(made["isError"], true, "checkpoint_board reads the saved file: {made}");
+        let result = restore(&handler, &board, &id).await;
         assert_ne!(result["isError"], true, "{result}");
-        let body: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert!(body["method"].as_str().unwrap().contains("RevertDocument"), "{body}");
-        assert_eq!(*live.lock().unwrap(), BEFORE, "KiCad holds the checkpoint");
-        // The state it replaced is a checkpoint of KiCad's live board.
-        let safety = body["previous_state_checkpoint"].as_str().unwrap();
-        assert_eq!(std::fs::read_to_string(checkpoint_dir(&board).join(format!("{safety}.kicad_pcb"))).unwrap(), AFTER);
-        assert!(commands.lock().unwrap().iter().any(|c| c.ends_with("RevertDocument")));
-        // Low 9: checkpoints ignore themselves in git.
-        assert!(std::fs::read_to_string(dir.path().join(".konnect/checkpoints/.gitignore")).unwrap().lines().any(|l| l == "*"));
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), BEFORE);
     }
 }
