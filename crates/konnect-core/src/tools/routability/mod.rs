@@ -386,7 +386,6 @@ fn pin_swap_alternative(report: &mut Value, model: &mut BoardModel, rules: &NetR
                         "available": true,
                         "tool": "apply_pin_swaps",
                         "decision": r.decision,
-                        "moves": best["moves"],
                         "metrics": best["metrics"],
                         "frees": best["frees"],
                         "rips_up": best["rips_up"],

@@ -275,12 +275,13 @@ fn firmware_notes(changes: &Changes, group_of: &BTreeMap<PadKey, String>, domain
             None => format!("{} pin {}", k.0, k.1),
         }
     };
+    // Connector and ESD moves need no firmware change: one line per part.
+    let mut no_firmware: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     for (net, (from, to, gid)) in by_net {
         let (Some(from), Some(to)) = (from, to) else { continue };
         let Some(d) = domains.iter().find(|d| d.group.id == gid) else { continue };
         match d.group.kind.as_str() {
-            "connector" => notes.push(format!("{net}: {}.{} -> {}.{} on the connector (update the pinout / harness drawing; no firmware change)", from.0, from.1, to.0, to.1)),
-            "esd_channels" => notes.push(format!("{net}: ESD channel {}.{} -> {}.{} (no firmware change)", from.0, from.1, to.0, to.1)),
+            "connector" | "esd_channels" => no_firmware.entry((d.group.kind.clone(), from.0.clone())).or_default().push(format!("{net} {}->{}", from.1, to.1)),
             "peripheral" => {
                 let signal = d.signals.get(&net).cloned().unwrap_or_default();
                 let function = signal.split_once('_').map(|(_, f)| f.to_string()).unwrap_or_default();
@@ -303,11 +304,18 @@ fn firmware_notes(changes: &Changes, group_of: &BTreeMap<PadKey, String>, domain
             _ => notes.push(format!("{net}: {} -> {} (firmware: use the new pin)", named(&from), named(&to))),
         }
     }
+    for ((kind, part), moves) in no_firmware {
+        let what = if kind == "connector" { "pinout changes (update the pinout or harness drawing)" } else { "ESD channels change" };
+        notes.push(format!("{part} {what}, no firmware change: {}", moves.join(", ")));
+    }
     notes
 }
 
+/// One line per changed pad, `REF.PAD: old -> new` ("free" for no net): the
+/// list stays short on a 30-pad reassignment (the objects are in apply_args).
 fn moves_json(changes: &Changes, board_before: &BTreeMap<PadKey, Option<String>>) -> Vec<Value> {
-    changes.iter().map(|(k, new)| json!({"pad": pad_name(k), "from": board_before.get(k).cloned().flatten(), "to": new})).collect()
+    let name = |n: Option<&String>| n.cloned().unwrap_or_else(|| "free".into());
+    changes.iter().map(|(k, new)| json!(format!("{}: {} -> {}", pad_name(k), name(board_before.get(k).and_then(Option::as_ref)), name(new.as_ref())))).collect()
 }
 
 fn rip_json(model: &BoardModel, rips: &Rips) -> Value {
@@ -353,7 +361,25 @@ pub(crate) fn render(s: &Suggestion, model: &BoardModel, board: &Path, schematic
         })
     };
     let best = s.ranked.first().map(|v| entry(1, v));
-    let others = s.ranked.iter().enumerate().skip(1).take(shown.saturating_sub(1)).map(|(i, v)| entry(i + 1, v)).collect();
+    // Alternatives stay short unless asked for in full: their moves are in
+    // their apply_args, and the firmware notes come with the one applied.
+    let others = s
+        .ranked
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take(shown.saturating_sub(1))
+        .map(|(i, v)| {
+            let mut e = entry(i + 1, v);
+            if shown <= 3 {
+                if let Value::Object(m) = &mut e {
+                    m.remove("moves");
+                    m.remove("firmware");
+                }
+            }
+            e
+        })
+        .collect();
     let decision = match s.ranked.first() {
         Some(v) => {
             let m = &v.metrics;
@@ -365,10 +391,19 @@ pub(crate) fn render(s: &Suggestion, model: &BoardModel, board: &Path, schematic
                 if m.reopened(b).is_empty() { String::new() } else { format!(" ({} reopened: routed before, to route again)", m.reopened(b).len()) }
             )
         }
-        None => format!(
-            "No swap improves the board: {} candidate(s) from the swap groups were re-checked and none is better on the pre-check's metrics (blocked {}, crossings {}, vias estimate {}). Move a part, or route the blocked airwires by hand (route_path).",
-            s.considered, s.baseline.blocked, s.baseline.crossings, s.baseline.vias
-        ),
+        None if s.baseline.open_nets.is_empty() => "No swap needed: every net is routed, so a swap would only reopen routed nets.".to_string(),
+        None => {
+            let movable: BTreeSet<&String> = s.domains.iter().flat_map(|d| d.movable.iter()).collect();
+            let fixed: Vec<&String> = s.baseline.open_nets.iter().filter(|n| !movable.contains(n)).take(8).collect();
+            format!(
+                "No swap improves the board: {} candidate(s) from the swap groups were re-checked and none is better on the pre-check's metrics (blocked {}, crossings {}, vias estimate {}).{} Move a part, or route the blocked airwires by hand (route_path).",
+                s.considered,
+                s.baseline.blocked,
+                s.baseline.crossings,
+                s.baseline.vias,
+                if fixed.is_empty() { String::new() } else { format!(" Open nets with no pad in any swap group (they cannot move): {}.", fixed.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")) }
+            )
+        }
     };
     Rendered { best, others, decision }
 }

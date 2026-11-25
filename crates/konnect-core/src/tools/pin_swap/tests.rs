@@ -386,18 +386,20 @@ async fn suggest_apply_check_follows_the_tools_own_advice_and_remembers_the_undo
     assert!(blocked_after <= 1.0, "{}", best["metrics"]);
     assert!(best["metrics"]["crossings"][1].as_f64().unwrap() < 3.0, "{}", best["metrics"]);
     assert!(best["frees"].as_array().unwrap().len() >= 2, "{}", best["frees"]);
-    assert!(best["firmware"][0].as_str().unwrap().contains("no firmware change"));
+    assert!(best["firmware"][0].as_str().unwrap().starts_with("J1 pinout changes"), "{}", best["firmware"]);
+    assert!(best["moves"][0].as_str().unwrap().starts_with("J1."), "{}", best["moves"]);
     assert!(s.to_string().len() < 8000, "a few kB: {}", s.to_string().len());
     // 2. Apply exactly what it said.
     let applied = call(&h, 3, "apply_pin_swaps", best["apply_args"].clone()).await;
     assert_eq!(applied["applied"], true, "{applied}");
     // Schematic and board agree on every changed pad.
     let nets = board::pad_nets(&std::fs::read_to_string(&board).unwrap()).unwrap();
-    let changed: Vec<PadKey> = best["moves"].as_array().unwrap().iter().map(|m| parse_pad(m["pad"].as_str().unwrap()).unwrap()).collect();
+    let assignments = best["apply_args"]["assignments"].as_array().unwrap();
+    let changed: Vec<PadKey> = assignments.iter().map(|m| parse_pad(m["pad"].as_str().unwrap()).unwrap()).collect();
     let back = schematic::read_back(&std::fs::read_to_string(&sch).unwrap(), &changed).unwrap();
-    for (k, m) in changed.iter().zip(best["moves"].as_array().unwrap()) {
-        assert_eq!(back[k].as_deref(), m["to"].as_str(), "schematic {k:?}");
-        match m["to"].as_str() {
+    for (k, m) in changed.iter().zip(assignments) {
+        assert_eq!(back[k].as_deref(), m["net"].as_str(), "schematic {k:?}");
+        match m["net"].as_str() {
             Some(net) => assert_eq!(nets[k].as_deref(), Some(net), "board {k:?}"),
             None => assert!(nets[k].as_deref().unwrap().starts_with("unconnected-(J1-"), "board {k:?}: {:?}", nets[k]),
         }
@@ -592,9 +594,9 @@ async fn live_the_board_side_is_one_kicad_commit_read_back_from_kicad() {
     assert_eq!(*commits.lock().unwrap(), 1, "one undo step");
     assert_eq!(std::fs::read_to_string(&board).unwrap(), saved, "the saved board is KiCad's to save");
     let nets = board::pad_nets(&live.lock().unwrap()).unwrap();
-    for m in s["best"]["moves"].as_array().unwrap() {
+    for m in s["best"]["apply_args"]["assignments"].as_array().unwrap() {
         let k = parse_pad(m["pad"].as_str().unwrap()).unwrap();
-        match m["to"].as_str() {
+        match m["net"].as_str() {
             Some(net) => assert_eq!(nets[&k].as_deref(), Some(net)),
             None => assert!(nets[&k].as_deref().unwrap().starts_with("unconnected-")),
         }
@@ -604,4 +606,18 @@ async fn live_the_board_side_is_one_kicad_commit_read_back_from_kicad() {
     let swap = events.iter().find(|e| e.kind == "pin_swap").unwrap();
     assert_eq!((swap.undo_entries, swap.checkpoint.is_some()), (Some(1), true));
     assert_eq!(swap.board_sha256.as_deref(), Some(crate::tools::route_log::sha256_hex(&live.lock().unwrap()).as_str()));
+}
+
+#[test]
+fn the_no_swap_decision_says_why() {
+    let metrics = |open: &[&str]| optimise::Metrics { verdict: "tight".into(), doomed: 0, blocked: 1, blocked_nets: BTreeSet::new(), escape_reasons: 0, crossings: 0, vias: 0, length_mm: 0.0, open_nets: open.iter().map(|s| s.to_string()).collect(), airwires: open.len() };
+    let intent = intent_with(vec![connector_group()]);
+    let model = model_of(&board_text(["/C", "/B", "/A", "x"], ""), &intent);
+    let domains = groups::resolve(&intent, &model, Path::new("."));
+    let done = Suggestion { baseline: metrics(&[]), ranked: vec![], domains: domains.clone(), considered: 0, verified: 0 };
+    let r = render(&done, &model, Path::new("b.kicad_pcb"), None, "sha", &BTreeMap::new(), 3);
+    assert!(r.best.is_none() && r.decision.starts_with("No swap needed"), "{}", r.decision);
+    let stuck = Suggestion { baseline: metrics(&["/A", "/SWDIO"]), ranked: vec![], domains, considered: 4, verified: 4 };
+    let r = render(&stuck, &model, Path::new("b.kicad_pcb"), None, "sha", &BTreeMap::new(), 3);
+    assert!(r.decision.starts_with("No swap improves") && r.decision.contains("cannot move): /SWDIO") && r.decision.contains("Move a part"), "{}", r.decision);
 }
