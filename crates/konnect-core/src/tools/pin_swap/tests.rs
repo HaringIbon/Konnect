@@ -1,0 +1,607 @@
+//! Pass 29 tests: the optimiser's parts, and chained tests through the MCP
+//! handler that follow the tools' own advice (suggest -> apply -> check).
+
+use super::groups::{self, protected_net};
+use super::optimise::{self, hungarian, Changes};
+use super::*;
+use crate::tools::design_intent::{PinDataFiles, SwapGroup};
+use crate::tools::ServerConfig;
+
+// ─── Fixture: U1 and J1 in two columns, J1's order crossed ──────────────────
+//
+// U1 pads 1-4 at x = 5 (y = 5, 7, 9, 11) carry /A, /B, /C and a free pad;
+// J1 pads 1-4 at x = 20 carry /C, /B, /A and a free pad. Net D's copper
+// (no pads) stands at x = 12 from y = 6 to 8.5 on both layers: every
+// airwire crosses it on every layer. Reordering J1 to /A /B /C frees /A and
+// /C and removes every crossing.
+
+const LAYERS: &str = "(layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user))";
+const BLOCKER: &str = "(segment (start 12 6) (end 12 8.5) (width 0.2) (layer \"F.Cu\") (net \"D\") (uuid \"d1\")) \
+                       (segment (start 12 6) (end 12 8.5) (width 0.2) (layer \"B.Cu\") (net \"D\") (uuid \"d2\"))";
+
+fn column(reference: &str, x: f64, nets: [&str; 4]) -> String {
+    let pads: String = nets
+        .iter()
+        .enumerate()
+        .map(|(i, n)| format!("(pad \"{}\" smd rect (at 0 {}) (size 1 0.8) (layers \"F.Cu\") (net \"{n}\") (uuid \"{reference}-p{}\"))", i + 1, -3.0 + 2.0 * i as f64, i + 1))
+        .collect();
+    format!("(footprint \"Col\" (layer \"F.Cu\") (at {x} 8) (property \"Reference\" \"{reference}\") {pads})")
+}
+
+fn board_text(j1: [&str; 4], extra: &str) -> String {
+    format!(
+        "(kicad_pcb (version 20260206) (generator \"pcbnew\") {LAYERS} (gr_rect (start 0 0) (end 25 16) (layer \"Edge.Cuts\")) {} {} {extra})",
+        column("U1", 5.0, ["/A", "/B", "/C", "unconnected-(U1-P4-Pad4)"]),
+        column("J1", 20.0, j1)
+    )
+}
+
+const ROOT: &str = "a0000000-0000-4000-8000-000000000001";
+
+fn lib(name: &str, right: bool) -> String {
+    let (x, ang) = if right { (5.08, 180) } else { (-5.08, 0) };
+    let pins: String = (0..4)
+        .map(|i| format!("(pin passive line (at {x} {} {ang}) (length 2.54) (name \"P{}\" (effects (font (size 1.27 1.27)))) (number \"{}\" (effects (font (size 1.27 1.27)))))", 7.62 - 2.54 * i as f64, i + 1, i + 1))
+        .collect();
+    format!("(symbol \"test:{name}\" (in_bom yes) (on_board yes) (property \"Reference\" \"X\" (at 0 0 0) (effects (font (size 1.27 1.27)))) (property \"Value\" \"{name}\" (at 0 0 0) (effects (font (size 1.27 1.27)))) (symbol \"{name}_1_1\" (rectangle (start -2.54 10.16) (end 2.54 -2.54) (stroke (width 0) (type default)) (fill (type none))) {pins}))")
+}
+
+fn inst(lib_id: &str, reference: &str, x: f64, y: f64, u: char) -> String {
+    let pins: String = (0..4).map(|i| format!("(pin \"{}\" (uuid \"{u}{i}000000-0000-4000-8000-000000000000\"))", i + 1)).collect();
+    format!("(symbol (lib_id \"{lib_id}\") (at {x} {y} 0) (unit 1) (in_bom yes) (on_board yes) (dnp no) (uuid \"{u}0000000-0000-4000-8000-0000000000aa\") (property \"Reference\" \"{reference}\" (at {x} {} 0) (effects (font (size 1.27 1.27)))) (property \"Value\" \"v\" (at {x} {} 0) (effects (font (size 1.27 1.27)))) (property \"Footprint\" \"\" (at {x} {y} 0) (effects (font (size 1.27 1.27)) hide)) {pins} (instances (project \"t\" (path \"/{ROOT}\" (reference \"{reference}\") (unit 1)))))", y - 12.7, y - 15.24)
+}
+
+/// The schematic of the fixture: U1 pins on the right, J1 pins on the left,
+/// each net a 2.54 mm stub and a local label; free pins carry a no-connect.
+fn schematic_text(j1: [Option<&str>; 4]) -> String {
+    let mut items = Vec::new();
+    let mut n = 0;
+    let mut uuid = || {
+        n += 1;
+        format!("b0000000-0000-4000-8000-{n:012}")
+    };
+    let (ux, uy, jx, jy) = (101.6, 101.6, 152.4, 101.6);
+    for (i, net) in [Some("A"), Some("B"), Some("C"), None].iter().enumerate() {
+        let (x, y) = (ux + 5.08, ((uy - 7.62 + 2.54 * i as f64) * 100.0_f64).round() / 100.0);
+        match net {
+            Some(t) => {
+                items.push(format!("(wire (pts (xy {x} {y}) (xy {} {y})) (stroke (width 0) (type default)) (uuid \"{}\"))", x + 2.54, uuid()));
+                items.push(format!("(label \"{t}\" (at {} {y} 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid \"{}\"))", x + 2.54, uuid()));
+            }
+            None => items.push(format!("(no_connect (at {x} {y}) (uuid \"{}\"))", uuid())),
+        }
+    }
+    for (i, net) in j1.iter().enumerate() {
+        let (x, y) = (jx - 5.08, ((jy - 7.62 + 2.54 * i as f64) * 100.0_f64).round() / 100.0);
+        match net {
+            Some(t) => {
+                items.push(format!("(wire (pts (xy {x} {y}) (xy {} {y})) (stroke (width 0) (type default)) (uuid \"{}\"))", x - 2.54, uuid()));
+                items.push(format!("(label \"{t}\" (at {} {y} 180) (effects (font (size 1.27 1.27)) (justify right bottom)) (uuid \"{}\"))", x - 2.54, uuid()));
+            }
+            None => items.push(format!("(no_connect (at {x} {y}) (uuid \"{}\"))", uuid())),
+        }
+    }
+    format!(
+        "(kicad_sch (version 20250114) (generator \"eeschema\") (generator_version \"10.0\") (uuid \"{ROOT}\") (paper \"A4\")\n\t(lib_symbols {} {})\n\t{}\n\t{}\n\t{}\n\t(sheet_instances (path \"/\" (page \"1\")))\n)\n",
+        lib("U4", true),
+        lib("J4", false),
+        items.join("\n\t"),
+        inst("test:U4", "U1", ux, uy, 'c'),
+        inst("test:J4", "J1", jx, jy, 'd')
+    )
+}
+
+fn connector_group() -> SwapGroup {
+    SwapGroup { id: "J1_free".into(), kind: "connector".into(), part: "J1".into(), pads: vec!["1".into(), "2".into(), "3".into(), "4".into()], source: "test: the user marked the header order free".into(), ..Default::default() }
+}
+
+fn intent_with(groups: Vec<SwapGroup>) -> crate::tools::design_intent::DesignIntent {
+    crate::tools::design_intent::DesignIntent { schema: 1, swap_groups: groups, ..Default::default() }
+}
+
+/// A project directory with the crossed board, its schematic and an intent.
+fn project(groups: Vec<SwapGroup>) -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    std::fs::write(&board, board_text(["/C", "/B", "/A", "unconnected-(J1-P4-Pad4)"], BLOCKER)).unwrap();
+    std::fs::write(dir.path().join("t.kicad_sch"), schematic_text([Some("C"), Some("B"), Some("A"), None])).unwrap();
+    std::fs::write(dir.path().join("t.intent.json"), serde_json::to_string_pretty(&intent_with(groups)).unwrap()).unwrap();
+    (dir, board)
+}
+
+fn model_of(text: &str, intent: &crate::tools::design_intent::DesignIntent) -> BoardModel {
+    BoardModel::read_with_intent(&konnect_sexp::parse_sexp(text).unwrap(), intent)
+}
+
+fn key(r: &str, p: &str) -> PadKey {
+    (r.to_string(), p.to_string())
+}
+
+// ─── Parts ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn hungarian_finds_the_minimum_cost_assignment() {
+    let cost = vec![vec![4.0, 1.0, 3.0], vec![2.0, 0.0, 5.0], vec![3.0, 2.0, 2.0]];
+    assert_eq!(hungarian(&cost), vec![1, 0, 2]);
+    // Fewer rows than columns.
+    assert_eq!(hungarian(&[vec![9.0, 1.0, 9.0], vec![1.0, 9.0, 9.0]]), vec![1, 0]);
+    assert!(hungarian(&[]).is_empty());
+}
+
+#[test]
+fn plane_power_usb_debug_boot_and_crystal_nets_never_move() {
+    let intent: crate::tools::design_intent::DesignIntent = serde_json::from_value(json!({"nets": {"VDD_CORE": {"role": "power"}, "/CLK": {"role": "clock"}, "/D_P": {"role": "diff_pair", "pair": "/D_N"}, "/D_N": {"role": "diff_pair", "pair": "/D_P"}}})).unwrap();
+    let model = model_of(&board_text(["/C", "/B", "/A", "x"], ""), &intent);
+    for net in ["GND", "+3V3", "VDD_CORE", "/CLK", "/D_P", "/USB_DM", "/SWDIO", "/NRF_SWDCLK", "/BOOT0", "/NRST", "/NRF_RESET", "/XTAL_IN", "/OSC32"] {
+        assert!(protected_net(net, &intent, &model, false).is_some(), "{net} must be protected");
+    }
+    for net in ["/NRF_RX", "/NRF_RST", "/PA0", "/STATUS_LED", "/NRF_IRQ"] {
+        assert!(protected_net(net, &intent, &model, false).is_none(), "{net} may move");
+    }
+    // A whole ESD channel may carry USB and pair nets, never a supply.
+    assert!(protected_net("/USB_DM", &intent, &model, true).is_none());
+    assert!(protected_net("/D_P", &intent, &model, true).is_none());
+    assert!(protected_net("GND", &intent, &model, true).is_some());
+}
+
+#[test]
+fn groups_resolve_free_pads_movable_nets_and_refusals() {
+    let text = board_text(["/C", "/B", "GND", "unconnected-(J1-P4-Pad4)"], "");
+    let intent = intent_with(vec![connector_group()]);
+    let model = model_of(&text, &intent);
+    let d = &groups::resolve(&intent, &model, Path::new("."))[0];
+    assert!(d.error.is_none(), "{:?}", d.error);
+    assert_eq!(d.current.get("4"), Some(&None), "an unconnected-(…) pad is free");
+    assert!(d.movable.contains("/C") && !d.movable.contains("GND"));
+    assert!(!d.current.contains_key("3"), "a GND pad stays out of play");
+    assert!(d.refused.iter().any(|r| r["net"] == "GND"), "{:?}", d.refused);
+    // ESD channels: 2 channels, reversible: 2! * 2^2 = 8 configurations.
+    let esd = SwapGroup { id: "esd".into(), kind: "esd_channels".into(), part: "U1".into(), channels: vec![vec!["1".into(), "2".into()], vec!["3".into(), "4".into()]], reversible: true, source: "s".into(), ..Default::default() };
+    let intent = intent_with(vec![esd]);
+    let d = &groups::resolve(&intent, &model, Path::new("."))[0];
+    assert_eq!(d.configs.len(), 8, "{:?}", d.error);
+}
+
+#[test]
+fn a_peripheral_group_moves_its_signals_jointly_on_one_instance() {
+    // U1 pads: 1 = PA9 (USART1_TX AF1), 2 = PA10 (USART1_RX AF1), 3 = PB6
+    // (USART1_TX AF0), 4 = PB7 (USART1_RX AF0); /A and /B on 3 and 4 today.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("mcu.xml"),
+        r#"<Mcu RefName="T"><Pin Name="PA9" Position="1" Type="I/O"><Signal Name="USART1_TX"/></Pin><Pin Name="PA10" Position="2" Type="I/O"><Signal Name="USART1_RX"/></Pin><Pin Name="PB6" Position="3" Type="I/O"><Signal Name="USART1_TX"/></Pin><Pin Name="PB7" Position="4" Type="I/O"><Signal Name="USART1_RX"/></Pin></Mcu>"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("gpio.xml"), r#"<IP><GPIO_Pin Name="PA9"><PinSignal Name="USART1_TX"><SpecificParameter Name="GPIO_AF"><PossibleValue>GPIO_AF1_USART1</PossibleValue></SpecificParameter></PinSignal></GPIO_Pin><GPIO_Pin Name="PB6"><PinSignal Name="USART1_TX"><SpecificParameter Name="GPIO_AF"><PossibleValue>GPIO_AF0_USART1</PossibleValue></SpecificParameter></PinSignal></GPIO_Pin></IP>"#).unwrap();
+    let text = board_text(["/C", "/B", "/A", "x"], "").replace("(net \"/A\") (uuid \"U1-p1\")", "(net \"unconnected-(U1-PA9-Pad1)\") (uuid \"U1-p1\")").replace("(net \"/B\") (uuid \"U1-p2\")", "(net \"unconnected-(U1-PA10-Pad2)\") (uuid \"U1-p2\")").replace("(net \"/C\") (uuid \"U1-p3\")", "(net \"/TX\") (uuid \"U1-p3\")").replace("(net \"unconnected-(U1-P4-Pad4)\") (uuid \"U1-p4\")", "(net \"/RX\") (uuid \"U1-p4\")");
+    let group = SwapGroup {
+        id: "uart".into(),
+        kind: "peripheral".into(),
+        part: "U1".into(),
+        signals: [("/TX".to_string(), "USART1_TX".to_string()), ("/RX".to_string(), "USART1_RX".to_string())].into(),
+        pin_data: Some(PinDataFiles { mcu: "mcu.xml".into(), gpio: Some("gpio.xml".into()) }),
+        source: "test".into(),
+        ..Default::default()
+    };
+    let intent = intent_with(vec![group]);
+    let model = model_of(&text, &intent);
+    let d = &groups::resolve(&intent, &model, dir.path())[0];
+    assert!(d.error.is_none(), "{:?}", d.error);
+    // TX on 1 or 3, RX on 2 or 4: four configurations, the current one included.
+    assert_eq!(d.configs.len(), 4);
+    assert!(d.configs.iter().all(|c| c.values().flatten().count() == 2));
+    // A config with TX on PA9 and RX still on PB7 is allowed (one instance);
+    // validation takes exactly these configurations.
+    let args = json!({"assignments": [{"pad": "U1.1", "net": "/TX", "group": "uart"}, {"pad": "U1.3", "net": null, "group": "uart"}]});
+    assert!(validate(&args, std::slice::from_ref(d)).is_ok());
+    let names = pin_names(&model, None, std::slice::from_ref(d));
+    let (changes, group_of) = validate(&args, std::slice::from_ref(d)).unwrap();
+    let before = model.pads.iter().map(|p| ((p.reference.clone(), p.number.clone()), p.net.clone().filter(|n| !is_free(Some(n))))).collect();
+    let notes = firmware_notes(&changes, &group_of, std::slice::from_ref(d), &before, &names);
+    assert_eq!(notes, vec!["/TX: U1 pin 3 (PB6) as USART1_TX AF0 -> U1 pin 1 (PA9) as USART1_TX AF1".to_string()]);
+    // Two nets on one pad, or a pad outside the configurations, are refused.
+    let bad = json!({"assignments": [{"pad": "U1.2", "net": "/TX", "group": "uart"}, {"pad": "U1.3", "net": null, "group": "uart"}]});
+    assert!(validate(&bad, std::slice::from_ref(d)).unwrap_err().contains("configurations"));
+}
+
+#[test]
+fn validation_takes_only_permutations_inside_a_declared_group() {
+    let text = board_text(["/C", "/B", "/A", "unconnected-(J1-P4-Pad4)"], "");
+    let intent = intent_with(vec![connector_group()]);
+    let model = model_of(&text, &intent);
+    let domains = groups::resolve(&intent, &model, Path::new("."));
+    let ok = json!({"assignments": [{"pad": "J1.1", "net": "/A", "group": "J1_free"}, {"pad": "J1.3", "net": "/C", "group": "J1_free"}]});
+    let (changes, _) = validate(&ok, &domains).unwrap();
+    assert_eq!(changes.len(), 2);
+    for (args, why) in [
+        (json!({"assignments": [{"pad": "J1.1", "net": "/A", "group": "J1_free"}]}), "permuted"),
+        (json!({"assignments": [{"pad": "J1.1", "net": "/A", "group": "nope"}]}), "no swap group"),
+        (json!({"assignments": [{"pad": "U1.1", "net": "/C", "group": "J1_free"}, {"pad": "U1.3", "net": "/A", "group": "J1_free"}]}), "not a pad in play"),
+        (json!({"assignments": [{"pad": "J1.1", "net": "/C", "group": "J1_free"}]}), "change nothing"),
+        (json!({"assignments": [{"pad": "J1.1", "net": "/Q", "group": "J1_free"}, {"pad": "J1.3", "net": "/C", "group": "J1_free"}]}), "permuted"),
+    ] {
+        let e = validate(&args, &domains).unwrap_err();
+        assert!(e.contains(why), "{why}: {e}");
+    }
+}
+
+#[test]
+fn the_proxy_and_the_recheck_agree_that_the_reordered_header_is_better() {
+    let text = board_text(["/C", "/B", "/A", "unconnected-(J1-P4-Pad4)"], BLOCKER);
+    let intent = intent_with(vec![connector_group()]);
+    let mut model = model_of(&text, &intent);
+    let rules = NetRules::from_project(None);
+    let domains = groups::resolve(&intent, &model, Path::new("."));
+    let pads: BTreeSet<PadKey> = domains[0].current.keys().map(|p| key("J1", p)).collect();
+    let mut order = Changes::new();
+    order.insert(key("J1", "1"), Some("/A".into()));
+    order.insert(key("J1", "3"), Some("/C".into()));
+    {
+        let proxy = optimise::Proxy::new(&model, &pads, true);
+        assert_eq!((proxy.base_score.blocked, proxy.base_score.crossings), (3, 3));
+        let s = proxy.score(&order).unwrap();
+        assert_eq!((s.blocked, s.crossings, s.reopened), (1, 0, 0));
+        let cands = optimise::candidates(&model, &domains, &proxy, &BTreeSet::new());
+        assert!(cands.iter().any(|c| c.changes == order), "{cands:?}");
+    }
+    let base = optimise::metrics_of(&model, &rules).unwrap();
+    let after = optimise::verify(&mut model, &rules, &order, &(BTreeSet::new(), BTreeSet::new()), &|k| format!("unconnected-({}-Pad{})", k.0, k.1)).unwrap();
+    assert_eq!((base.blocked, base.crossings), (3, 3));
+    assert_eq!((after.blocked, after.crossings), (1, 0));
+    assert!(after.better_than(&base) && !base.better_than(&after));
+    // The model is put back.
+    assert_eq!(optimise::metrics_of(&model, &rules).unwrap(), base);
+}
+
+#[test]
+fn copper_on_a_swapped_pad_is_walked_to_the_next_pad_and_locked_copper_blocks() {
+    // /A routed from U1.1 to a via, then on to J1.3 (another pad: the walk
+    // stops there, J1's other copper stays).
+    let copper = "(segment (start 5 5) (end 10 5) (width 0.2) (layer \"F.Cu\") (net \"/A\") (uuid \"a1\")) \
+                  (via (at 10 5) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"/A\") (uuid \"av\")) \
+                  (segment (start 10 5) (end 20 9) (width 0.2) (layer \"B.Cu\") (net \"/A\") (uuid \"a2\")) \
+                  (segment (start 20 9) (end 22 9) (width 0.2) (layer \"F.Cu\") (net \"/A\") (uuid \"a3\"))";
+    let intent = intent_with(vec![connector_group()]);
+    let model = model_of(&board_text(["/C", "/B", "/A", "x"], copper), &intent);
+    let u1 = model.pads.iter().position(|p| p.reference == "U1" && p.number == "1").unwrap();
+    let c = optimise::attached_copper(&model, u1);
+    let ids: BTreeSet<&str> = c.tracks.iter().map(|&t| model.tracks[t].uuid.as_deref().unwrap()).chain(c.vias.iter().map(|&v| model.vias[v].uuid.as_deref().unwrap())).collect();
+    assert_eq!(ids, ["a1", "a2", "av"].into(), "a3 hangs off J1.3, another pad");
+    assert!(!c.locked);
+    let locked = model_of(&board_text(["/C", "/B", "/A", "x"], &copper.replace("(uuid \"a1\")", "(locked yes) (uuid \"a1\")")), &intent);
+    assert!(optimise::attached_copper(&locked, u1).locked);
+}
+
+#[test]
+fn the_schematic_edit_swaps_labels_and_moves_a_net_to_a_free_pin() {
+    let text = schematic_text([Some("C"), Some("B"), Some("A"), None]);
+    let before: BTreeMap<PadKey, Option<String>> = [(key("J1", "1"), Some("/C".into())), (key("J1", "3"), Some("/A".into())), (key("J1", "4"), None), (key("J1", "2"), Some("/B".into()))].into();
+    // A swap: J1.1 <-> J1.3.
+    let mut swap = Changes::new();
+    swap.insert(key("J1", "1"), Some("/A".into()));
+    swap.insert(key("J1", "3"), Some("/C".into()));
+    let plan = schematic::plan(&text, &swap, &before).unwrap();
+    let back = schematic::read_back(&plan.new_content, &[key("J1", "1"), key("J1", "3"), key("J1", "2")]).unwrap();
+    assert_eq!(back[&key("J1", "1")].as_deref(), Some("/A"));
+    assert_eq!(back[&key("J1", "3")].as_deref(), Some("/C"));
+    assert_eq!(back[&key("J1", "2")].as_deref(), Some("/B"));
+    // A move: /B from J1.2 to the free J1.4.
+    let mut mv = Changes::new();
+    mv.insert(key("J1", "2"), None);
+    mv.insert(key("J1", "4"), Some("/B".into()));
+    let plan = schematic::plan(&text, &mv, &before).unwrap();
+    let back = schematic::read_back(&plan.new_content, &[key("J1", "2"), key("J1", "4")]).unwrap();
+    assert_eq!((back[&key("J1", "2")].clone(), back[&key("J1", "4")].as_deref()), (None, Some("/B")));
+    assert_eq!(plan.new_content.matches("(no_connect").count(), text.matches("(no_connect").count(), "one flag moved, none lost");
+    assert!(!plan.new_content.contains("\n\t\n"), "deletions leave no blank line");
+    // Out of sync with the board: refused before any write.
+    let mut wrong = before.clone();
+    wrong.insert(key("J1", "1"), Some("/Q".into()));
+    assert!(schematic::plan(&text, &swap, &wrong).unwrap_err().contains("sync"));
+    // A branch (a junction on the stub) is refused, naming the pin.
+    let branched = text.replace("(sheet_instances", "(junction (at 144.78 93.98) (diameter 0) (color 0 0 0 0) (uuid \"j1\"))\n\t(sheet_instances");
+    let e = schematic::plan(&branched, &swap, &before).unwrap_err();
+    assert!(e.contains("J1.1") && e.contains("branches"), "{e}");
+}
+
+#[test]
+fn a_swap_undone_back_to_its_state_is_tried_from_it_and_the_rewind_says_so() {
+    use crate::tools::route_log::{state_since_last_precheck, tried_swaps, Event};
+    let pre = Event { kind: "precheck".into(), board_sha256: Some("s0".into()), open_nets: vec!["/A".into()], blocked_nets: vec!["/A".into()], round: 1, ..Default::default() };
+    let swap = Event { kind: "pin_swap".into(), before_sha256: Some("s0".into()), board_sha256: Some("s1".into()), swaps: vec!["J1.1=/A;J1.3=/C".into()], undo_entries: Some(1), checkpoint: Some("cp".into()), ..Default::default() };
+    // In the swapped state, nothing is tried from s1; from s0 not yet either
+    // (the board is not back there).
+    let events = vec![pre.clone(), swap.clone()];
+    assert!(tried_swaps(&events, "s1").is_empty());
+    let forward = state_since_last_precheck(&events, "s1", "board").unwrap();
+    assert_eq!(forward["calls_since"][0]["call"], "apply_pin_swaps", "{forward}");
+    assert_eq!(forward["calls_since"][0]["checkpoint"], "cp");
+    // Restored back to s0 (restore_checkpoint logs the hash it left).
+    let restore = Event { kind: "tool".into(), tool: Some("restore_checkpoint".into()), board_sha256: Some("s0".into()), ..Default::default() };
+    let events = vec![pre, swap, restore];
+    assert_eq!(tried_swaps(&events, "s0"), ["J1.1=/A;J1.3=/C".to_string()].into());
+    let back = state_since_last_precheck(&events, "s0", "board").unwrap();
+    assert_eq!(back["source"], "route_log_rewound");
+    assert_eq!(back["tried_swaps"], json!(["J1.1=/A;J1.3=/C"]));
+    assert!(back["rewind_note"].as_str().unwrap().contains("pin swap"), "{back}");
+}
+
+// ─── Through the MCP handler ────────────────────────────────────────────────
+
+async fn handler() -> crate::mcp::handler::McpHandler {
+    crate::mcp::handler::McpHandler::new(ServerConfig { kicad_cli: String::new(), kicad_binary: String::new(), ipc_address: String::new(), project_dir: None, jlcpcb_db_path: None, auto_load_toolsets: true, eager_toolsets: true }).await.unwrap()
+}
+
+async fn raw(h: &crate::mcp::handler::McpHandler, id: u64, name: &str, args: Value) -> Value {
+    h.handle_message(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})).await.expect("a response").result.expect("a tool result")
+}
+
+async fn call(h: &crate::mcp::handler::McpHandler, id: u64, name: &str, args: Value) -> Value {
+    let result = raw(h, id, name, args).await;
+    assert_ne!(result["isError"], true, "{name}: {result}");
+    serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn the_schemas_take_what_the_tools_hand_out() {
+    // set_design_intent takes every swap_groups field (closed schemas).
+    let (dir, board) = project(vec![]);
+    let h = handler().await;
+    let groups = json!([
+        {"id": "J1_free", "kind": "connector", "part": "J1", "pads": ["1", "2", "3", "4"], "source": "user"},
+        {"id": "esd", "kind": "esd_channels", "part": "U1", "channels": [["1", "2"], ["3", "4"]], "reversible": true, "source": "datasheet"},
+        {"id": "uart", "kind": "peripheral", "part": "U1", "signals": {"/A": "USART1_TX"}, "instances": ["USART1"], "pin_data": {"mcu": "m.xml", "gpio": "g.xml"}, "source": "ST"},
+    ]);
+    let set = call(&h, 1, "set_design_intent", json!({"project": board, "swap_groups": groups})).await;
+    assert_eq!(set["path"], json!(dir.path().join("t.intent.json")));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("t.intent.json")).unwrap()).unwrap();
+    assert_eq!(saved["swap_groups"].as_array().unwrap().len(), 3);
+    // A group naming a pad the board lacks, or without a source, is refused.
+    let bad = raw(&h, 2, "set_design_intent", json!({"project": board, "swap_groups": [{"id": "x", "kind": "connector", "part": "J1", "pads": ["1", "9"], "source": "s"}]})).await;
+    assert_eq!(bad["isError"], true);
+    assert!(bad.to_string().contains("J1 has no pad 9"), "{bad}");
+    let bad = raw(&h, 3, "set_design_intent", json!({"project": board, "swap_groups": [{"id": "x", "kind": "connector", "part": "J1", "pads": ["1", "2"], "source": " "}]})).await;
+    assert!(bad.to_string().contains("source is required"), "{bad}");
+    // Unknown fields are refused by the closed schema.
+    let bad = raw(&h, 4, "suggest_pin_swaps", json!({"board": board, "bogus": 1})).await;
+    assert_eq!(bad["isError"], true);
+    // previous_state echoes tried_swaps.
+    let echoed = call(&h, 5, "check_routability", json!({"board": board, "airwires": "mst", "previous_state": {"tried_swaps": ["J1.1=/A"], "open_nets": []}})).await;
+    assert_eq!(echoed["rip_up_state"]["source"], "previous_state");
+}
+
+#[tokio::test]
+async fn suggest_apply_check_follows_the_tools_own_advice_and_remembers_the_undo() {
+    let (dir, board) = project(vec![connector_group()]);
+    let sch = dir.path().join("t.kicad_sch");
+    let h = handler().await;
+    let first = call(&h, 1, "check_routability", json!({"board": board, "airwires": "mst"})).await;
+    assert_eq!(first["crossings"]["crossing_existing_copper_on_every_layer"], 3);
+    // 1. Suggest: the decision comes first and names the reorder.
+    let s = call(&h, 2, "suggest_pin_swaps", json!({"board": board})).await;
+    assert_eq!(s.as_object().unwrap().keys().next().map(String::as_str), Some("decision"));
+    let best = &s["best"];
+    assert!(s["decision"].as_str().unwrap().starts_with("Apply best"), "{s}");
+    let blocked_after = best["metrics"]["blocked_everywhere"][1].as_f64().unwrap();
+    assert!(blocked_after <= 1.0, "{}", best["metrics"]);
+    assert!(best["metrics"]["crossings"][1].as_f64().unwrap() < 3.0, "{}", best["metrics"]);
+    assert!(best["frees"].as_array().unwrap().len() >= 2, "{}", best["frees"]);
+    assert!(best["firmware"][0].as_str().unwrap().contains("no firmware change"));
+    assert!(s.to_string().len() < 8000, "a few kB: {}", s.to_string().len());
+    // 2. Apply exactly what it said.
+    let applied = call(&h, 3, "apply_pin_swaps", best["apply_args"].clone()).await;
+    assert_eq!(applied["applied"], true, "{applied}");
+    // Schematic and board agree on every changed pad.
+    let nets = board::pad_nets(&std::fs::read_to_string(&board).unwrap()).unwrap();
+    let changed: Vec<PadKey> = best["moves"].as_array().unwrap().iter().map(|m| parse_pad(m["pad"].as_str().unwrap()).unwrap()).collect();
+    let back = schematic::read_back(&std::fs::read_to_string(&sch).unwrap(), &changed).unwrap();
+    for (k, m) in changed.iter().zip(best["moves"].as_array().unwrap()) {
+        assert_eq!(back[k].as_deref(), m["to"].as_str(), "schematic {k:?}");
+        match m["to"].as_str() {
+            Some(net) => assert_eq!(nets[k].as_deref(), Some(net), "board {k:?}"),
+            None => assert!(nets[k].as_deref().unwrap().starts_with("unconnected-(J1-"), "board {k:?}: {:?}", nets[k]),
+        }
+    }
+    // The pre-check ran in the same response (KiCad's own ratsnest) and
+    // agrees with what the suggestion verified.
+    assert_eq!(applied["check_routability"]["blocked_everywhere"].as_f64(), Some(blocked_after), "{}", applied["check_routability"]);
+    assert_eq!(applied["check_routability"]["crossings"].as_f64(), best["metrics"]["crossings"][1].as_f64());
+    let checkpoint = applied["checkpoint_before"].as_str().unwrap().to_string();
+    // 3. Following the advice again: no further swap.
+    let again = call(&h, 4, "suggest_pin_swaps", json!({"board": board})).await;
+    assert!(again["best"].is_null(), "{again}");
+    assert!(again["decision"].as_str().unwrap().starts_with("No swap improves"), "{}", again["decision"]);
+    // 4. Undo through the named checkpoint: board and schematic go back, and
+    // the swap is remembered as tried from that state.
+    let restored = call(&h, 5, "restore_checkpoint", json!({"board": board, "checkpoint": checkpoint})).await;
+    assert!(restored["files"].to_string().contains("t.kicad_sch"), "{restored}");
+    let back = schematic::read_back(&std::fs::read_to_string(&sch).unwrap(), &[key("J1", "1")]).unwrap();
+    assert_eq!(back[&key("J1", "1")].as_deref(), Some("/C"));
+    let undone = call(&h, 6, "suggest_pin_swaps", json!({"board": board})).await;
+    assert_eq!(undone["tried_swaps"], json!([applied["swap_key"]]), "{undone}");
+    assert!(undone["best"].is_null() || undone["best"]["apply_args"] != best["apply_args"], "the undone swap is not proposed again");
+    let check = call(&h, 7, "check_routability", json!({"board": board, "airwires": "mst"})).await;
+    assert_eq!(check["rip_up_state"]["source"], "route_log_rewound", "{}", check["rip_up_state"]);
+    assert_eq!(check["rip_up_state"]["tried_swaps"], json!([applied["swap_key"]]));
+}
+
+#[tokio::test]
+async fn apply_refuses_attached_copper_unless_asked_and_changes_nothing() {
+    let (dir, board) = project(vec![connector_group()]);
+    let copper = "(segment (start 20 5) (end 22 5) (width 0.2) (layer \"F.Cu\") (net \"/C\") (uuid \"c1\"))";
+    std::fs::write(&board, board_text(["/C", "/B", "/A", "unconnected-(J1-P4-Pad4)"], &format!("{BLOCKER} {copper}"))).unwrap();
+    let before_board = std::fs::read_to_string(&board).unwrap();
+    let before_sch = std::fs::read_to_string(dir.path().join("t.kicad_sch")).unwrap();
+    let h = handler().await;
+    let args = json!({"board": board, "assignments": [{"pad": "J1.1", "net": "/A", "group": "J1_free"}, {"pad": "J1.3", "net": "/C", "group": "J1_free"}], "dry_run": false});
+    let refused = raw(&h, 1, "apply_pin_swaps", args.clone()).await;
+    assert_eq!(refused["isError"], true);
+    assert!(refused.to_string().contains("attached_copper"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), before_board);
+    assert_eq!(std::fs::read_to_string(dir.path().join("t.kicad_sch")).unwrap(), before_sch);
+    // Asked to rip: the stub goes with the swap.
+    let mut rip = args;
+    rip["attached_copper"] = json!("rip_up");
+    let done = call(&h, 2, "apply_pin_swaps", rip).await;
+    assert_eq!(done["rips_up"]["items"], 1);
+    assert!(!std::fs::read_to_string(&board).unwrap().contains("(uuid \"c1\")"));
+    // A stale plan revision is refused.
+    let stale = raw(&h, 3, "apply_pin_swaps", json!({"board": board, "assignments": [{"pad": "J1.1", "net": "/C", "group": "J1_free"}, {"pad": "J1.3", "net": "/A", "group": "J1_free"}], "expected_plan_revision": "0000", "dry_run": false})).await;
+    assert!(stale.to_string().contains("changed since"), "{stale}");
+}
+
+#[tokio::test]
+async fn a_refused_board_write_restores_the_schematic_and_an_unsynced_pin_writes_nothing() {
+    let (dir, board) = project(vec![connector_group()]);
+    let sch = dir.path().join("t.kicad_sch");
+    let before_sch = std::fs::read_to_string(&sch).unwrap();
+    let before_board = std::fs::read_to_string(&board).unwrap();
+    let h = handler().await;
+    let s = call(&h, 1, "suggest_pin_swaps", json!({"board": board})).await;
+    let args = s["best"]["apply_args"].clone();
+    // KiCad's lock on the board with no KiCad answering: the schematic is
+    // written first, the board write is refused, the schematic goes back.
+    let lock = dir.path().join("~t.kicad_pcb.lck");
+    std::fs::write(&lock, "{}").unwrap();
+    let r = raw(&h, 2, "apply_pin_swaps", args.clone()).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("schematic restored: Ok"), "{r}");
+    assert_eq!(std::fs::read_to_string(&sch).unwrap(), before_sch);
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), before_board);
+    std::fs::remove_file(&lock).unwrap();
+    // A board edited by hand at J1.3 (/Z where the schematic says /A): the
+    // schematic plan refuses before anything is written.
+    std::fs::write(&board, before_board.replace("(net \"/A\") (uuid \"J1-p3\")", "(net \"/Z\") (uuid \"J1-p3\")")).unwrap();
+    let mut stale = args;
+    stale.as_object_mut().unwrap().remove("expected_plan_revision");
+    stale["assignments"] = json!([{"pad": "J1.1", "net": "/Z", "group": "J1_free"}, {"pad": "J1.3", "net": "/C", "group": "J1_free"}]);
+    let r = raw(&h, 3, "apply_pin_swaps", stale).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("sync"), "{r}");
+    assert_eq!(std::fs::read_to_string(&sch).unwrap(), before_sch, "nothing written");
+}
+
+#[tokio::test]
+async fn when_rip_up_stalls_the_precheck_names_the_verified_swap_and_following_it_frees_the_airwires() {
+    // Pass 29, Fable: the missing alternative for N1. A stalled rip-up round
+    // (the open set did not shrink) gives stop_rip_up; with swap groups in
+    // the intent it carries the optimiser's verified swap.
+    let (_dir, board) = project(vec![connector_group()]);
+    let h = handler().await;
+    let stalled = json!({"source": "x", "round": 1, "open_nets": ["/A", "/B", "/C"], "blocked_nets": ["/A", "/B", "/C"], "ripped": ["D"], "ripped_since": ["D"], "rerouted": true});
+    let check = call(&h, 1, "check_routability", json!({"board": board, "airwires": "mst", "previous_state": stalled})).await;
+    let stop = check["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "stop_rip_up").unwrap_or_else(|| panic!("{}", check["needs_action"]));
+    let swap = &stop["pin_swap"];
+    assert_eq!(swap["available"], true, "{swap}");
+    assert_eq!(swap["tool"], "apply_pin_swaps");
+    assert!(check["recommendation"].as_str().unwrap().contains("pin swap"), "{}", check["recommendation"]);
+    // Follow it.
+    let applied = call(&h, 2, "apply_pin_swaps", swap["apply_args"].clone()).await;
+    assert_eq!(applied["applied"], true);
+    let after = call(&h, 3, "check_routability", json!({"board": board, "airwires": "mst"})).await;
+    let blocked: BTreeSet<String> = after["rip_up_state"]["blocked_nets"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert!(blocked.len() < 3 && !blocked.contains("/A") && !blocked.contains("/C"), "{blocked:?}");
+    // Without swap groups the action says how to get one.
+    let (_d2, plain) = project(vec![]);
+    let check = call(&h, 4, "check_routability", json!({"board": plain, "airwires": "mst", "previous_state": stalled})).await;
+    let stop = check["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "stop_rip_up").unwrap();
+    assert_eq!(stop["pin_swap"]["available"], false);
+    assert!(stop["pin_swap"]["why"].as_str().unwrap().contains("swap_groups"));
+}
+
+/// A mock KiCad holding the fixture board: footprints with their pads,
+/// nets, commits and `UpdateItems` applied to its live text.
+fn kicad_holding(board: &Path, live: std::sync::Arc<std::sync::Mutex<String>>, commits: std::sync::Arc<std::sync::Mutex<usize>>) -> crate::test_support::MockIpcServer {
+    use konnect_ipc::builders::pack_any as pack;
+    use konnect_ipc::gen::kiapi;
+    use prost::Message;
+    let footprint = |text: &str, reference: &str| -> prost_types::Any {
+        let tree = konnect_sexp::parse_sexp(text).unwrap();
+        let items = crate::tools::fanout::copper_pads(&tree)
+            .into_iter()
+            .filter(|p| p.reference == reference)
+            .map(|p| {
+                pack(
+                    &kiapi::board::types::Pad { id: Some(kiapi::common::types::Kiid { value: p.uuid.clone().unwrap() }), number: p.number.clone(), net: Some(kiapi::board::types::Net { code: None, name: p.net.clone().unwrap_or_default() }), ..Default::default() },
+                    "kiapi.board.types.Pad",
+                )
+            })
+            .collect();
+        let field = kiapi::board::types::Field { text: Some(kiapi::board::types::BoardText { text: Some(kiapi::common::types::Text { text: reference.into(), ..Default::default() }), ..Default::default() }), ..Default::default() };
+        pack(
+            &kiapi::board::types::FootprintInstance { id: Some(kiapi::common::types::Kiid { value: format!("fp-{reference}") }), reference_field: Some(field), definition: Some(kiapi::board::types::Footprint { items, ..Default::default() }), ..Default::default() },
+            "kiapi.board.types.FootprintInstance",
+        )
+    };
+    crate::tools::pcb_board::board_mock::spawn_kicad_holding_board(board, move |command| {
+        let name = command.type_url.rsplit('.').next().unwrap();
+        match name {
+            "SaveDocumentToString" => Some(pack(&kiapi::common::commands::SavedDocumentResponse { contents: live.lock().unwrap().clone(), document: None }, "kiapi.common.commands.SavedDocumentResponse")),
+            "GetNets" => {
+                let text = live.lock().unwrap().clone();
+                let nets: BTreeSet<String> = crate::tools::fanout::copper_pads(&konnect_sexp::parse_sexp(&text).unwrap()).into_iter().filter_map(|p| p.net).collect();
+                let nets = nets.into_iter().enumerate().map(|(i, n)| kiapi::board::types::Net { code: Some(kiapi::board::types::NetCode { value: i as i32 + 1 }), name: n }).collect();
+                Some(pack(&kiapi::board::commands::NetsResponse { nets }, "kiapi.board.commands.NetsResponse"))
+            }
+            "GetItems" => {
+                let text = live.lock().unwrap().clone();
+                Some(pack(&kiapi::common::commands::GetItemsResponse { header: None, status: kiapi::common::types::ItemRequestStatus::IrsOk as i32, items: vec![footprint(&text, "U1"), footprint(&text, "J1")] }, "kiapi.common.commands.GetItemsResponse"))
+            }
+            "BeginCommit" => Some(pack(&kiapi::common::commands::BeginCommitResponse { id: Some(kiapi::common::types::Kiid { value: "commit-1".into() }) }, "kiapi.common.commands.BeginCommitResponse")),
+            "EndCommit" => {
+                *commits.lock().unwrap() += 1;
+                Some(pack(&kiapi::common::commands::EndCommitResponse {}, "kiapi.common.commands.EndCommitResponse"))
+            }
+            "UpdateItems" => {
+                let request = kiapi::common::commands::UpdateItems::decode(command.value.as_slice()).unwrap();
+                let mut text = live.lock().unwrap();
+                let n = request.items.len();
+                for item in request.items {
+                    let fp = kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
+                    for child in fp.definition.unwrap().items {
+                        let pad = kiapi::board::types::Pad::decode(child.value.as_slice()).unwrap();
+                        let tag = format!("(uuid \"{}\")", pad.id.unwrap().value);
+                        let at = text.find(&tag).unwrap();
+                        let net_start = text[..at].rfind("(net \"").unwrap();
+                        let net_end = net_start + text[net_start..].find("\")").unwrap() + 2;
+                        text.replace_range(net_start..net_end, &format!("(net \"{}\")", pad.net.unwrap().name));
+                    }
+                }
+                let ok = kiapi::common::commands::ItemUpdateResult { status: Some(kiapi::common::commands::ItemStatus { code: kiapi::common::commands::ItemStatusCode::IscOk as i32, error_message: String::new() }), item: None };
+                Some(pack(&kiapi::common::commands::UpdateItemsResponse { header: None, status: kiapi::common::types::ItemRequestStatus::IrsOk as i32, updated_items: vec![ok; n] }, "kiapi.common.commands.UpdateItemsResponse"))
+            }
+            other => panic!("unexpected IPC command {other}"),
+        }
+    })
+}
+
+#[tokio::test]
+async fn live_the_board_side_is_one_kicad_commit_read_back_from_kicad() {
+    use std::sync::{Arc, Mutex};
+    let (dir, board) = project(vec![connector_group()]);
+    let saved = std::fs::read_to_string(&board).unwrap();
+    std::fs::write(dir.path().join("~t.kicad_pcb.lck"), "{}").unwrap();
+    let live = Arc::new(Mutex::new(saved.clone()));
+    let commits = Arc::new(Mutex::new(0usize));
+    let server = kicad_holding(&board, live.clone(), commits.clone());
+    let h = crate::mcp::handler::McpHandler::new(ServerConfig { kicad_cli: String::new(), kicad_binary: String::new(), ipc_address: server.address().into(), project_dir: None, jlcpcb_db_path: None, auto_load_toolsets: true, eager_toolsets: true }).await.unwrap();
+    let s = call(&h, 1, "suggest_pin_swaps", json!({"board": board})).await;
+    assert_eq!(s["board_source"], "ipc");
+    let applied = call(&h, 2, "apply_pin_swaps", s["best"]["apply_args"].clone()).await;
+    assert!(applied["method"].as_str().unwrap().starts_with("ipc"), "{applied}");
+    assert_eq!(*commits.lock().unwrap(), 1, "one undo step");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), saved, "the saved board is KiCad's to save");
+    let nets = board::pad_nets(&live.lock().unwrap()).unwrap();
+    for m in s["best"]["moves"].as_array().unwrap() {
+        let k = parse_pad(m["pad"].as_str().unwrap()).unwrap();
+        match m["to"].as_str() {
+            Some(net) => assert_eq!(nets[&k].as_deref(), Some(net)),
+            None => assert!(nets[&k].as_deref().unwrap().starts_with("unconnected-")),
+        }
+    }
+    // The route log knows the swap, with one undo entry and the checkpoint.
+    let events = crate::tools::route_log::read(&board);
+    let swap = events.iter().find(|e| e.kind == "pin_swap").unwrap();
+    assert_eq!((swap.undo_entries, swap.checkpoint.is_some()), (Some(1), true));
+    assert_eq!(swap.board_sha256.as_deref(), Some(crate::tools::route_log::sha256_hex(&live.lock().unwrap()).as_str()));
+}

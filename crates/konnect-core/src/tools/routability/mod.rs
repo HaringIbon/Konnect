@@ -179,7 +179,7 @@ fn string_list(args: &Value, key: &str) -> Result<Option<Vec<String>>, CallToolR
     }
 }
 
-async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
+pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
     let board_path = get_path(args, "board")?;
     let nets = match group_names(args, "nets") {
         Ok(v) => v,
@@ -266,7 +266,7 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
         Ok((intent, _)) => (intent, None),
         Err(error) => (Default::default(), Some(format!("the design intent beside the board cannot be read ({error:#}); plane exceptions are not applied"))),
     };
-    let model = BoardModel::read_with_intent(&tree, &intent);
+    let mut model = BoardModel::read_with_intent(&tree, &intent);
 
     let group = if nets.is_some() || classes.is_some() {
         match Group::resolve(nets.unwrap_or_default(), classes.unwrap_or_default(), &model, &rules) {
@@ -314,6 +314,9 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
         Err(message) => return Ok(refuse(message)),
     };
     report["board_source"] = json!(board_source);
+    // Pass 29: when the advice is to stop ripping up or route by hand, the
+    // pin-swap optimiser is the alternative: name its best verified swap.
+    pin_swap_alternative(&mut report, &mut model, &rules, &intent, &board_path, &board_sha);
     report["rip_up_state"]["scope"] = json!(scope);
     report["rip_up_state"]["log"] = json!(crate::tools::route_log::log_path(&board_path));
     // Record this pre-check: the next one compares against it.
@@ -350,6 +353,64 @@ async fn handle_check_routability(args: &Value, ctx: &ToolContext) -> anyhow::Re
     Ok(CallToolResult::json(&report))
 }
 
+/// The actions after which no automated routing step is left: there the
+/// pin-swap optimiser is the alternative (Fable re-review: "the missing
+/// alternative for N1").
+const SWAP_ALTERNATIVE_FOR: [&str; 3] = ["stop_rip_up", "route_by_hand", "blocked_by_protected_or_recent_nets"];
+
+/// Fill `pin_swap` on those actions (Pass 29): the optimiser's best swap,
+/// verified with this pre-check's own analysis (spanning-tree airwires for
+/// the baseline and the candidate alike), or why there is none.
+fn pin_swap_alternative(report: &mut Value, model: &mut BoardModel, rules: &NetRules, intent: &crate::tools::design_intent::DesignIntent, board: &std::path::Path, sha: &str) {
+    let Some(actions) = report["needs_action"].as_array() else { return };
+    let targets: Vec<usize> = actions.iter().enumerate().filter(|(_, a)| a["action"].as_str().is_some_and(|n| SWAP_ALTERNATIVE_FOR.contains(&n))).map(|(i, _)| i).collect();
+    if targets.is_empty() {
+        return;
+    }
+    let advice: Value = if intent.swap_groups.is_empty() {
+        json!({"available": false, "why": "the design intent declares no swap_groups; declare the interchangeable pins (set_design_intent swap_groups, each with its source) and suggest_pin_swaps can rank swaps"})
+    } else {
+        let project_dir = board.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
+        let tried = crate::tools::route_log::tried_swaps(&crate::tools::route_log::read(board), sha);
+        let sch = board.with_extension("kicad_sch");
+        let sch_text = std::fs::read_to_string(&sch).ok();
+        let domains = crate::tools::pin_swap::groups::resolve(intent, model, &project_dir);
+        let names = crate::tools::pin_swap::pin_names(model, sch_text.as_deref(), &domains);
+        let placeholder = |k: &crate::tools::pin_swap::PadKey| crate::tools::pin_swap::schematic::unconnected_name(k, names.get(k).map(String::as_str));
+        let options = crate::tools::pin_swap::SuggestOptions { tried: &tried, allow_rip_up: true, budget: crate::tools::pin_swap::PRECHECK_VERIFIED, only: None, placeholder: &placeholder };
+        match crate::tools::pin_swap::suggest(model, rules, intent, &project_dir, &options) {
+            Ok(s) => {
+                let r = crate::tools::pin_swap::render(&s, model, board, sch_text.as_ref().map(|_| sch.as_path()), sha, &names, 1);
+                match r.best {
+                    Some(best) => json!({
+                        "available": true,
+                        "tool": "apply_pin_swaps",
+                        "decision": r.decision,
+                        "moves": best["moves"],
+                        "metrics": best["metrics"],
+                        "frees": best["frees"],
+                        "rips_up": best["rips_up"],
+                        "firmware": best["firmware"],
+                        "apply_args": best["apply_args"],
+                        "tried_swaps": tried,
+                    }),
+                    None => json!({"available": false, "why": r.decision, "tried_swaps": tried}),
+                }
+            }
+            Err(e) => json!({"available": false, "why": format!("the optimiser failed: {e}")}),
+        }
+    };
+    let found = advice["available"] == true;
+    for i in targets {
+        report["needs_action"][i]["pin_swap"] = advice.clone();
+    }
+    if found {
+        if let Some(text) = report["recommendation"].as_str() {
+            report["recommendation"] = json!(format!("{text} Alternative to routing by hand: a pin swap the optimiser verified with this pre-check's metrics (needs_action[…].pin_swap; apply it with apply_pin_swaps and its apply_args)."));
+        }
+    }
+}
+
 /// The `previous_state` input: the `rip_up_state` fields (closed, so every
 /// field is declared; Pass 27 review P1).
 fn previous_state_schema() -> Value {
@@ -372,6 +433,7 @@ fn previous_state_schema() -> Value {
                         "rewind_note": { "type": "string" },
                         "tried_note": { "type": "string" },
                         "tried": { "type": "array", "items": { "type": "string" } },
+                        "tried_swaps": { "type": "array", "items": { "type": "string" } },
                         "ripped_since": { "type": "array", "items": { "type": "string" } },
                         "scope": { "type": "string" },
                         "log": { "type": "string" },
@@ -635,6 +697,8 @@ pub(crate) struct ViaItem {
     pub size: f64,
     pub net: Option<String>,
     pub uuid: Option<String>,
+    /// `(locked yes)`: rip_up_nets and apply_pin_swaps keep it.
+    pub locked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -691,6 +755,8 @@ impl BoardModel {
             .collect();
         let locked_ids: BTreeSet<String> =
             tree.find_all("segment").into_iter().filter(|n| is_locked(n)).filter_map(|n| n.find_str("uuid").map(str::to_string)).collect();
+        let locked_vias: BTreeSet<String> =
+            tree.find_all("via").into_iter().filter(|n| is_locked(n)).filter_map(|n| n.find_str("uuid").map(str::to_string)).collect();
         let mut tracks: Vec<TrackItem> = konnect_sexp::board::tracks(tree)
             .items
             .into_iter()
@@ -716,7 +782,7 @@ impl BoardModel {
         let vias = konnect_sexp::board::vias(tree)
             .items
             .into_iter()
-            .map(|v| ViaItem { at: (v.x, v.y), size: v.size, net: v.net, uuid: v.uuid })
+            .map(|v| ViaItem { at: (v.x, v.y), size: v.size, net: v.net, locked: v.uuid.as_ref().is_some_and(|u| locked_vias.contains(u)), uuid: v.uuid })
             .collect();
         let mut zone_nodes: Vec<&SexpNode> = tree.find_all("zone");
         for footprint in konnect_sexp::board::footprints(tree) {
@@ -942,9 +1008,20 @@ pub(crate) fn mst_airwires(model: &BoardModel) -> Vec<Airwire> {
         let pads: Vec<&CopperPad> = model.pads.iter().filter(|p| p.net.as_deref() == Some(net)).collect();
         let tracks: Vec<&TrackItem> = model.tracks.iter().filter(|t| t.seg.net.as_deref() == Some(net)).collect();
         let vias: Vec<&ViaItem> = model.vias.iter().filter(|v| v.net.as_deref() == Some(net)).collect();
+        out.extend(net_mst_airwires(net, &pads, &tracks, &vias));
+    }
+    out
+}
+
+/// One net's airwires by [`mst_airwires`]'s construction, from that net's
+/// pads, tracks and vias (the pin-swap optimiser recomputes only the nets a
+/// move touches, Pass 29).
+pub(crate) fn net_mst_airwires(net: &str, pads: &[&CopperPad], tracks: &[&TrackItem], vias: &[&ViaItem]) -> Vec<Airwire> {
+    let mut out = Vec::new();
+    {
         let n = pads.len() + tracks.len() + vias.len();
         if pads.len() < 2 {
-            continue;
+            return out;
         }
         let mut set = DisjointSet::new(n);
         let t0 = pads.len();
@@ -2172,7 +2249,8 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             "open_nets_now": open_now.len(),
             "route_by_hand": hand_route.iter().take(shown).map(|w| airwire_json(w)).collect::<Vec<_>>(),
             "move_parts": part_moves,
-            "pin_swap": "not available yet (Tier 3)",
+            // Filled by the handler from the pin-swap optimiser (Pass 29).
+            "pin_swap": Value::Null,
             "why": format!("{stop_reason}; another round would rip up nets that were just routed. Route these airwires by hand with route_path, or move one of the parts named, then check again"),
             "tried_from_this_state": tried,
         }));
@@ -2339,6 +2417,10 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         if let Some(note) = prev.and_then(|p| p[key].as_str()) {
             rip_up_state[key] = json!(note);
         }
+    }
+    // Pin swaps undone back to this state (Pass 29): reported, never proposed again.
+    if let Some(swaps) = prev.and_then(|p| p["tried_swaps"].as_array()).filter(|a| !a.is_empty()) {
+        rip_up_state["tried_swaps"] = json!(swaps);
     }
     let escape_flagged: BTreeSet<String> = reasons.iter().filter(|r| r.metric == "escape").filter_map(|r| r.detail.split([':', ' ']).next().map(str::to_string)).collect();
     let escape_json: Vec<Value> = if options.verbose { escape_json } else { escape_json.into_iter().filter(|e| e["reference"].as_str().is_some_and(|r| escape_flagged.contains(r))).collect() };

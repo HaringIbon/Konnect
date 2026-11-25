@@ -45,6 +45,7 @@ pub(crate) mod route_log;
 mod tier2_chain_tests;
 pub(crate) mod route_verdict;
 pub(crate) mod routability;
+pub(crate) mod pin_swap;
 mod placed_footprint_models;
 pub mod placement;
 pub mod project;

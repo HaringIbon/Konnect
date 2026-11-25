@@ -1067,6 +1067,29 @@ fn refresh_revision_with_staging(plan: &mut SyncPlan) {
     plan.plan_revision = format!("{:x}", hasher.finalize());
 }
 
+/// Every component pad's net in a KiCad-exported netlist (`kicadsexpr`):
+/// `(reference, pad)` → net name, as KiCad names it (`/LOCAL`, `GLOBAL`,
+/// `unconnected-(…)`). `apply_pin_swaps` checks its schematic edit with it
+/// (Pass 29).
+pub(crate) fn netlist_pad_nets(source: &str) -> Result<BTreeMap<(String, String), String>> {
+    // Read from the nets section itself, so parts without a footprint
+    // count too.
+    let root = konnect_sexp::parse_sexp(source).context("parse the exported netlist")?;
+    let nets = root.find("nets").context("the netlist has no (nets …)")?;
+    let mut out = BTreeMap::new();
+    for net in nets.find_all("net") {
+        let Some(name) = net.find("name").and_then(|n| n.get(1)).and_then(|n| n.as_str()) else { continue };
+        for node in net.find_all("node") {
+            let reference = node.find("ref").and_then(|n| n.get(1)).and_then(|n| n.as_str());
+            let pin = node.find("pin").and_then(|n| n.get(1)).and_then(|n| n.as_str());
+            if let (Some(r), Some(p)) = (reference, pin) {
+                out.insert((r.to_string(), p.to_string()), name.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn parse_exported_netlist(source: &str) -> Result<ExportedDesign> {
     let root = konnect_sexp::parse_sexp(source).context("invalid KiCad netlist S-expression")?;
     let components_node = root
