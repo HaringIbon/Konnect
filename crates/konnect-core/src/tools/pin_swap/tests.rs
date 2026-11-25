@@ -759,7 +759,7 @@ async fn m1_a_label_on_the_new_stub_that_merges_a_net_is_refused_and_nothing_cha
     let args = json!({"board": board, "assignments": [{"pad": "J1.2", "net": null, "group": "J1_free"}, {"pad": "J1.4", "net": "/B", "group": "J1_free"}], "dry_run": false});
     let r = raw(&h, 1, "apply_pin_swaps", args.clone()).await;
     assert_eq!(r["isError"], true, "{r}");
-    assert!(r.to_string().contains("taken") || r.to_string().contains("merges"), "{r}");
+    assert!(r.to_string().contains("is taken by a label"), "{r}");
     assert_eq!(std::fs::read_to_string(&sch).unwrap(), text);
     assert_eq!(std::fs::read_to_string(&board).unwrap(), before_board);
     let left = std::fs::read_dir(dir.path().join(".konnect/checkpoints/t")).map(|d| d.count()).unwrap_or(0);

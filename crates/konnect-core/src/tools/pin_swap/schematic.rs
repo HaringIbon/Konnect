@@ -267,7 +267,7 @@ pub(crate) fn plan(content: &str, changes: &Changes, board_before: &BTreeMap<Pad
                             && i.pts.first().is_some_and(|p| konnect_sexp::geometry::point_on_segment(p.0, p.1, site.at.0, site.at.1, end.0, end.1, TOL))
                     });
                 if busy {
-                    return Err(format!("{name}: the place for its label stub ({}, {}) is taken; move {net} there by hand", fmt(end.0), fmt(end.1)));
+                    return Err(format!("{name}: the path or end of its 2.54 mm label stub (to ({}, {})) is taken by a label, junction, wire or pin, which would join it to another net; move {net} there by hand", fmt(end.0), fmt(end.1)));
                 }
                 if let Some(nc) = no_connect {
                     let (a, b) = with_leading_ws(content, items[*nc].start, items[*nc].end);

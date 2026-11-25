@@ -331,7 +331,7 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
             action["tool"] = fix["tool"].clone();
             action["args"] = fix["args"].clone();
             action["why"] = json!(format!(
-                "the schematic and the board disagree on {} pad(s){}: KiCad's netlist of the schematic is not the board. {} {}",
+                "the schematic and the board disagree on {} pad(s){}: KiCad's netlist of the schematic is not the board. {}. {}",
                 sync.mismatched.len(),
                 if undone { " (a pin swap was undone on the board only, e.g. by Ctrl-Z in KiCad)" } else { "" },
                 fix["why"].as_str().unwrap_or(""),
