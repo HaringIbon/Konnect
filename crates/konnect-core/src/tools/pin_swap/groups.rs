@@ -125,8 +125,13 @@ pub(crate) fn protected_net(net: &str, intent: &DesignIntent, model: &BoardModel
     if upper.contains("USB") || has(&["DP", "DM", "VBUS", "CC1", "CC2"]) {
         return Some("a USB net".into());
     }
-    if has(&["SWDIO", "SWCLK", "SWO", "SWD", "SWDCLK", "JTAG", "TMS", "TCK", "TDI", "TDO", "TRST"]) {
-        return Some("a debug (SWD/JTAG) net".into());
+    // Re-review R-M2: ST's own pin-function names too (`PA15(JTDI)`,
+    // `PB3(JTDO/TRACESWO)`, `PB4(NJTRST)`, `DEBUG_TRACECLK`, `TRACED0-3`;
+    // `st-open-pin-data-stm32h563vgtx`).
+    if has(&["SWDIO", "SWCLK", "SWO", "SWD", "SWDCLK", "JTAG", "TMS", "TCK", "TDI", "TDO", "TRST", "JTDI", "JTDO", "JTMS", "JTCK", "NJTRST", "JTRST"])
+        || tokens.iter().any(|t| t.starts_with("TRACE"))
+    {
+        return Some("a debug (SWD/JTAG/trace) net".into());
     }
     if tokens.iter().any(|t| t.starts_with("BOOT")) {
         return Some("a boot-mode net".into());
@@ -139,6 +144,20 @@ pub(crate) fn protected_net(net: &str, intent: &DesignIntent, model: &BoardModel
         return Some("a crystal or oscillator net".into());
     }
     None
+}
+
+/// The ST debug signal on `pin` (SYS_*/DEBUG_* JTAG, SWD, trace) whose
+/// function name the net's name contains, e.g. `/SWO` on `DEBUG_JTDO-SWO`.
+fn debug_use(net: &str, pin: &super::st_pin_data::StPin) -> Option<String> {
+    let upper = net.to_ascii_uppercase();
+    let net_tokens: Vec<&str> = upper.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| t.len() >= 3).collect();
+    pin.signals.iter().find(|s| {
+        (s.starts_with("SYS_") || s.starts_with("DEBUG_")) && {
+            let words: Vec<&str> = s.split(|c: char| !c.is_ascii_alphanumeric()).skip(1).filter(|w| w.len() >= 3).collect();
+            words.iter().any(|w| net_tokens.iter().any(|t| t.contains(w) || w.contains(t)))
+                && ["JT", "SW", "TRACE", "TRGIO"].iter().any(|k| s.contains(k))
+        }
+    }).cloned()
 }
 
 /// The current net of `part`.`pad` on the board, `None` when free.
@@ -229,7 +248,12 @@ fn limits(d: &Domain) -> Value {
         (true, Some("nRF52840")) => "checked: nRF52840 low-frequency-only pins (PS §4.1 Table 2) take only slow_nets".into(),
         (true, _) => "NOT checked: drive strength and speed class (e.g. low-frequency-only or 3 mA pins); list only pads every net of the group may use".into(),
     };
-    let mut out = json!({"io_structure": io, "pin_speed": speed});
+    let boot = if mcu {
+        "NOT checked: boot-strap GPIOs (e.g. BOOT1 on PB2 in STM32F1/F2/F4, sampled at reset) are protected only by their net's name (BOOT*); list such a pin only if its use allows it"
+    } else {
+        "n/a"
+    };
+    let mut out = json!({"io_structure": io, "pin_speed": speed, "boot_strap": boot});
     if d.group.kind == "esd_channels" {
         out["pairs"] = json!(if d.linked_channels.is_empty() {
             "no differential pair on these channels".to_string()
@@ -295,6 +319,15 @@ fn resolve_pads(d: &mut Domain, intent: &DesignIntent, model: &BoardModel, input
                 continue;
             }
         }
+        // Re-review R-M2: a net on a pin that carries an ST debug function
+        // whose name the net echoes (net /SWO on DEBUG_JTDO-SWO) stays put,
+        // unless allow_pads waives the pad.
+        if let (Some(n), Some(pin), false) = (&net, d.st.as_ref().and_then(|st| st.by_position(&pad)), waived(d, &pad)) {
+            if let Some(signal) = debug_use(n, pin) {
+                d.refused.push(json!({"pad": name, "net": n, "reason": format!("{n} sits on {} whose debug function {signal} (ST open pin data) its name echoes: never moved", pin.port_pin)}));
+                continue;
+            }
+        }
         match net {
             None => {
                 d.current.insert(pad, None);
@@ -335,8 +368,10 @@ fn apply_electrical_limits(d: &mut Domain, input: &ResolveInput) {
                 ok.insert(pad.clone());
                 continue;
             }
-            if let Some(st) = &d.st {
-                let from = st.by_position(&home).and_then(|p| p.five_volt_tolerant());
+            if let Some(st) = d.st.as_ref().filter(|st| st.pins.iter().any(|p| p.io_structure.is_some())) {
+                // Re-review Low: a current pin whose structure the datasheet
+                // text did not give is taken as 5 V tolerant (never skipped).
+                let from = st.by_position(&home).and_then(|p| p.five_volt_tolerant()).or(Some(true));
                 let to = st.by_position(pad).and_then(|p| p.five_volt_tolerant());
                 if from == Some(true) && to != Some(true) && !low_voltage {
                     why.insert(pad.clone(), format!("{} is not 5 V tolerant ({}) and {net} sits on a 5 V-tolerant pin; set signal_level_v if the signal is 3.3 V", st.by_position(pad).map_or("?".to_string(), |p| p.port_pin.clone()), st.by_position(pad).and_then(|p| p.io_structure.clone()).unwrap_or_else(|| "structure not in the datasheet".into())));
@@ -566,7 +601,11 @@ fn resolve_esd(d: &mut Domain, intent: &DesignIntent, model: &BoardModel) {
         let moved = |c: usize| perm.iter().position(|&s| s == c) != Some(c);
         for mask in 0..flips {
             let flipped = |c: usize| mask & (1 << c) != 0;
-            if d.linked_channels.iter().any(|&(i, j)| flipped(i) != flipped(j) || moved(i) != moved(j)) {
+            // Re-review Low: on 4 or more channels the pair also stays on
+            // adjacent channels (the listed order).
+            let slot_of = |c: usize| perm.iter().position(|&s| s == c).unwrap_or(c);
+            let apart = |i: usize, j: usize| k >= 4 && slot_of(i).abs_diff(slot_of(j)) != 1;
+            if d.linked_channels.iter().any(|&(i, j)| flipped(i) != flipped(j) || moved(i) != moved(j) || apart(i, j)) {
                 half_pair += 1;
                 continue;
             }
@@ -586,6 +625,6 @@ fn resolve_esd(d: &mut Domain, intent: &DesignIntent, model: &BoardModel) {
         }
     }
     if half_pair > 0 {
-        d.refused.push(json!({"configurations_refused": half_pair, "reason": "they flip or move one channel of a differential pair without the other (D3: both halves move together)"}));
+        d.refused.push(json!({"configurations_refused": half_pair, "reason": "they flip or move one channel of a differential pair without the other, or (4+ channels) put its two channels apart (D3: both halves move together and stay adjacent)"}));
     }
 }

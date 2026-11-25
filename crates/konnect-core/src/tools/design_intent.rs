@@ -242,7 +242,7 @@ impl SwapGroup {
             "peripheral" => {
                 // Review M4 / D1: target pads are listed, never inferred.
                 if self.pads.is_empty() || !distinct(&self.pads) {
-                    return Err("pads must list the pads the signals may move to (their current pads included); free MCU pins are never inferred".into());
+                    return Err("pads must list the pads the signals may move to (their current pads included); free MCU pins are never inferred (an intent written before the Pass 29 review: add pads with set_design_intent)".into());
                 }
                 if self.signals.is_empty() {
                     return Err("signals must map each net to the MCU signal it needs, e.g. {\"/TX\": \"USART1_TX\"}".into());

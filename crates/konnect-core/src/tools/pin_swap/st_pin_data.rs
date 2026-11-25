@@ -173,13 +173,29 @@ fn port_pin(name: &str) -> String {
 pub(crate) fn parse_io_structure(text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let tokens: Vec<&str> = text.split_whitespace().collect();
-    for w in tokens.windows(3) {
-        let pin = port_pin(w[0]);
-        let is_port_pin = pin.len() >= 3 && pin.starts_with('P') && pin.as_bytes()[1].is_ascii_uppercase() && pin[2..].chars().all(|c| c.is_ascii_digit());
-        let structure = w[2].trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-        let is_structure = ["FT", "TT", "TC", "B"].iter().any(|p| structure.starts_with(p)) && structure.len() <= 8;
-        if is_port_pin && w[1] == "I/O" && is_structure {
-            out.entry(pin).or_insert_with(|| structure.to_string());
+    let as_port_pin = |t: &str| -> Option<String> {
+        let pin = port_pin(t);
+        (pin.len() >= 3 && pin.starts_with('P') && pin.as_bytes()[1].is_ascii_uppercase() && pin[2..].chars().all(|c| c.is_ascii_digit())).then_some(pin)
+    };
+    for i in 1..tokens.len().saturating_sub(1) {
+        if tokens[i] != "I/O" {
+            continue;
+        }
+        let structure = tokens[i + 1].trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        if !(["FT", "TT", "TC", "B"].iter().any(|p| structure.starts_with(p)) && structure.len() <= 8) {
+            continue;
+        }
+        // The pin name sits just before "I/O", or (re-review Low: DS14258's
+        // two-line rows, "PA13 (7)" above the pin numbers) a few tokens
+        // before it, with only pin numbers, ball names and notes between.
+        for j in (i.saturating_sub(24)..i).rev() {
+            if tokens[j] == "I/O" {
+                break;
+            }
+            if let Some(pin) = as_port_pin(tokens[j]) {
+                out.entry(pin).or_insert_with(|| structure.to_string());
+                break;
+            }
         }
     }
     out
@@ -344,7 +360,7 @@ mod tests {
         let data = PinData::parse(MCU, None).unwrap().with_datasheet(text).unwrap();
         assert_eq!(data.by_position("30").unwrap().five_volt_tolerant(), Some(true));
         // The real datasheets in the doc DB, when present.
-        for (file, pin, want) in [("st-ds9826-stm32f072xb.txt", "PB6", "FTf"), ("st-ds9826-stm32f072xb.txt", "PA2", "TTa"), ("st-ds14258-stm32h563.txt", "PA8", "FT_fh")] {
+        for (file, pin, want) in [("st-ds9826-stm32f072xb.txt", "PB6", "FTf"), ("st-ds9826-stm32f072xb.txt", "PA2", "TTa"), ("st-ds14258-stm32h563.txt", "PA8", "FT_fh"), ("st-ds14258-stm32h563.txt", "PA13", "FT")] {
             if let Ok(t) = std::fs::read_to_string(std::path::Path::new("/home/ubuntu/Projects/kicad/docs/text").join(file)) {
                 assert_eq!(parse_io_structure(&t).get(pin).map(String::as_str), Some(want), "{file} {pin}");
             }

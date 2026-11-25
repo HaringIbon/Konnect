@@ -192,6 +192,12 @@ pub(crate) fn pin_names(model: &BoardModel, schematic: Option<&str>, domains: &[
     out
 }
 
+/// One line per disabled group (re-review R-M1: an older or stale group is
+/// ignored by the swap tools, and says why).
+pub(crate) fn group_warnings(domains: &[Domain]) -> Vec<String> {
+    domains.iter().filter_map(|d| d.error.as_ref().map(|e| format!("swap group '{}' is disabled and ignored: {e}", d.group.id))).collect()
+}
+
 /// The groups resolved and the pin names, for one board and schematic.
 pub(crate) struct Prepared {
     pub domains: Vec<Domain>,
@@ -202,7 +208,15 @@ pub(crate) fn prepare(intent: &DesignIntent, model: &BoardModel, project_dir: &P
     let base = pin_names(model, sch_text, &[]);
     let sch_pins: Option<BTreeSet<PadKey>> = sch_text.and_then(|t| konnect_sexp::parse_sexp(t).ok()).map(|t| schematic::pin_sites(&t).into_keys().collect());
     let input = groups::ResolveInput { project_dir, names: &base, sch_pins: sch_pins.as_ref() };
-    let domains = groups::resolve(intent, model, &input);
+    let mut domains = groups::resolve(intent, model, &input);
+    // Re-review R-M1: a repeated id disables the later group (an older or
+    // hand-edited file); every disabled group is named in the warnings.
+    let mut seen = BTreeSet::new();
+    for d in &mut domains {
+        if !seen.insert(d.group.id.clone()) && d.error.is_none() {
+            d.error = Some("the id is used twice; this group is ignored".into());
+        }
+    }
     let names = pin_names(model, sch_text, &domains);
     Prepared { domains, names }
 }
@@ -576,6 +590,7 @@ async fn handle_suggest(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
         "plan_revision": sha,
         "board_source": source,
         "groups": s.domains.iter().map(Domain::json_summary).collect::<Vec<_>>(),
+        "swap_group_warnings": group_warnings(&s.domains),
         "refused": if verbose { json!(refused) } else { json!(refused.into_iter().take(8).collect::<Vec<_>>()) },
         "refused_count": refused_count,
         "tried_swaps": tried,
@@ -583,7 +598,7 @@ async fn handle_suggest(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
             "candidates_verified": s.verified,
             "improving": s.ranked.len(),
             "dropped_as_repeats_of_tried": s.overlap_dropped,
-            "tried_rule": "a candidate that repeats half or more of an undone swap's moves (pad = net) from this board state is not proposed",
+            "tried_rule": "a candidate that carries half or more of the moves (pad = net) of a swap undone from this board state is not proposed",
             "seconds": (started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
             "airwires": "spanning tree per net (the same construction for the baseline and every candidate); apply_pin_swaps then runs check_routability with KiCad's own ratsnest",
             "method": "proxy (Huang et al. eq. 25 + blocked-by-copper; Hungarian start, pairwise swaps) generates; routability::analyse ranks (reviews/pass29-design.md)",

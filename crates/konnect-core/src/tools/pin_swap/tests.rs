@@ -685,21 +685,27 @@ async fn h1_a_board_only_undo_is_reported_with_the_step_that_resyncs_and_followi
     let check = call(&h, 4, "check_routability", json!({"board": board, "airwires": "mst"})).await;
     assert_eq!(actions(&check)[0], "resync_schematic", "{:?}", actions(&check));
     let resync = &check["needs_action"][0];
-    assert!(resync["mismatched_count"].as_u64().unwrap() >= 2, "{resync}");
+    assert!(resync["count"].as_u64().unwrap() >= 2, "{resync}");
     assert_eq!(resync["tool"], "restore_checkpoint");
     assert_eq!(resync["args"]["only"], "schematic");
+    assert!(!actions(&check).contains(&"ask_user_schematic_or_board".to_string()), "the undone swap explains every pad");
     assert!(resync["why"].as_str().unwrap().contains("Do not use update_pcb_from_schematic"), "{resync}");
     assert!(check["recommendation"].as_str().unwrap().starts_with("FIRST RESYNC THE SCHEMATIC"));
     assert!(!check.to_string().contains("\"available\":true"), "no swap is named while out of sync");
     // suggest and apply refuse too, naming the same step.
     let s2 = call(&h, 5, "suggest_pin_swaps", json!({"board": board})).await;
-    assert!(s2["decision"].as_str().unwrap().starts_with("Resync first"), "{s2}");
+    assert!(s2["decision"].as_str().unwrap().contains("FIRST RESYNC THE SCHEMATIC"), "{s2}");
     let refused = raw(&h, 6, "apply_pin_swaps", applied_args_again(&s)).await;
     assert!(refused.to_string().contains("disagree") && !refused.to_string().contains("update_pcb_from_schematic first"), "{refused}");
     // Follow the step.
+    let swapped_sch = std::fs::read_to_string(&sch).unwrap();
     let fixed = call(&h, 7, "restore_checkpoint", resync["args"].clone()).await;
     assert_eq!(fixed["schematic_sync"]["in_sync"], true, "{fixed}");
-    assert_eq!(std::fs::read_to_string(&sch).unwrap(), original_sch);
+    let keys: Vec<PadKey> = (1..=4).map(|n| key("J1", &n.to_string())).collect();
+    assert_eq!(schematic::read_back(&std::fs::read_to_string(&sch).unwrap(), &keys).unwrap(), schematic::read_back(&original_sch, &keys).unwrap());
+    // The safety copy holds the schematic as it was before the restore.
+    let safety = fixed["previous_state_checkpoint"].as_str().unwrap();
+    assert_eq!(std::fs::read_to_string(dir.path().join(format!(".konnect/checkpoints/t/{safety}.kicad_sch"))).unwrap(), swapped_sch);
     let after = call(&h, 8, "check_routability", json!({"board": board, "airwires": "mst"})).await;
     assert!(!actions(&after).contains(&"resync_schematic".to_string()));
     assert_eq!(after["schematic_sync"]["in_sync"], true);
@@ -740,7 +746,7 @@ async fn h1_restoring_an_older_checkpoint_after_a_swap_puts_both_back_in_sync() 
     let legacy = call(&h, 6, "restore_checkpoint", json!({"board": board, "checkpoint": id})).await;
     assert!(legacy["warning"].as_str().unwrap().contains("DISAGREE"), "{legacy}");
     assert_eq!(legacy["schematic_sync"]["in_sync"], false);
-    assert_eq!(legacy["schematic_sync"]["fix"]["args"]["only"], "schematic", "{}", legacy["schematic_sync"]);
+    assert_eq!(legacy["schematic_sync"]["actions"][0]["args"]["only"], "schematic", "{}", legacy["schematic_sync"]);
 }
 
 #[tokio::test]
@@ -785,10 +791,14 @@ async fn m1_a_label_on_the_new_stub_that_merges_a_net_is_refused_and_nothing_cha
 fn m2_a_candidate_repeating_half_or_more_of_a_tried_swap_is_dropped() {
     let tried: BTreeSet<String> = ["J5.3=/PA1;J5.4=/PA0;J6.3=/PB5;J6.5=/PB9".to_string()].into();
     let ch = |pairs: &[(&str, &str, Option<&str>)]| -> Changes { pairs.iter().map(|(r, p, n)| (key(r, p), n.map(str::to_string))).collect() };
-    // The J5 half: 2 of 2 moves were tried.
+    // The J5 half: 2 of the undone swap's 4 moves.
     assert!(optimise::repeats_tried(&ch(&[("J5", "3", Some("/PA1")), ("J5", "4", Some("/PA0"))]), &tried));
-    // Half of it plus one new move pair: 1 of 2 counts as half.
-    assert!(optimise::repeats_tried(&ch(&[("J5", "3", Some("/PA1")), ("J5", "9", Some("/PA9"))]), &tried));
+    // One of its 4 moves in a 2-move candidate: a new experiment
+    // (re-review Low: counted against the undone swap, not the candidate).
+    assert!(!optimise::repeats_tried(&ch(&[("J5", "3", Some("/PA1")), ("J5", "9", Some("/PA9"))]), &tried));
+    // A whole small undone swap inside a larger candidate is a repeat.
+    let small: BTreeSet<String> = ["J1.1=/A;J1.3=/C".to_string()].into();
+    assert!(optimise::repeats_tried(&ch(&[("J1", "1", Some("/A")), ("J1", "3", Some("/C")), ("J1", "5", Some("/E")), ("J1", "6", Some("/F")), ("J1", "7", Some("/G"))]), &small));
     // A different swap of the same pads.
     assert!(!optimise::repeats_tried(&ch(&[("J5", "3", Some("/PA2")), ("J5", "5", Some("/PA1")), ("J5", "6", Some("/PA3"))]), &tried));
 }

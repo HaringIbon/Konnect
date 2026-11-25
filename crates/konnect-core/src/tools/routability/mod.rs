@@ -438,6 +438,7 @@ fn pin_swap_alternative(report: &mut Value, model: &mut BoardModel, rules: &NetR
                         "firmware": best["firmware"],
                         "apply_args": best["apply_args"],
                         "tried_swaps": tried,
+                        "swap_group_warnings": crate::tools::pin_swap::group_warnings(&s.domains),
                     }),
                     None => json!({
                         "available": false,
@@ -447,6 +448,7 @@ fn pin_swap_alternative(report: &mut Value, model: &mut BoardModel, rules: &NetR
                             "no swap is worth applying: the ones that measure better free no blocked airwire and do not cut crossings without adding vias (suggest_pin_swaps lists them as marginal)"
                         },
                         "tried_swaps": tried,
+                        "swap_group_warnings": crate::tools::pin_swap::group_warnings(&s.domains),
                     }),
                 }
             }

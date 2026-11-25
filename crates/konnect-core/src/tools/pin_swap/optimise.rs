@@ -503,16 +503,18 @@ fn config_candidates(d: &Domain, proxy: &Proxy, out: &mut Vec<Candidate>) {
     }
 }
 
-/// Whether a candidate repeats a tried swap (review M2): half or more of its
-/// moves (`pad = net`) were in one swap undone from this state. Proposing
-/// them repeats the experiment that was undone (the J5 half of an undone
-/// J5 + J6 reassignment); a swap sharing less is another experiment.
+/// Whether a candidate repeats a tried swap (review M2, re-review Low): it
+/// carries half or more of the moves (`pad = net`) of one swap undone from
+/// this state. Measured against the undone swap, the experiment that failed:
+/// its J5 half (14 of 28 moves) is half of it and is dropped, a whole small
+/// undone swap inside a large candidate is dropped too, and a 2-move swap
+/// that shares one move with a 28-move undone swap is a new experiment.
 pub(crate) fn repeats_tried(changes: &Changes, tried: &BTreeSet<String>) -> bool {
     let mine: BTreeSet<String> = swap_key(changes).split(';').map(str::to_string).collect();
     tried.iter().any(|t| {
-        let theirs: BTreeSet<&str> = t.split(';').collect();
+        let theirs: BTreeSet<&str> = t.split(';').filter(|m| !m.is_empty()).collect();
         let shared = mine.iter().filter(|m| theirs.contains(m.as_str())).count();
-        2 * shared >= mine.len()
+        shared > 0 && 2 * shared >= theirs.len()
     })
 }
 
