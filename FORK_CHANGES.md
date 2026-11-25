@@ -2274,7 +2274,7 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
   4. The pre-check (`PlaneStatus`, `routability::analyse`) sees `+3V3_MCU` as a plane net, `+3V3` gone, and the pin on GND.
   5. A second sync is `noop`.
 
-**Counts:** `konnect-core --lib` 2143 passed, 0 failed, 26 ignored (baseline 2123); `konnect-ipc --lib` 85 passed.
+**Counts:** `konnect-core --lib` 2143 passed, 0 failed, 26 ignored (baseline 2123); `konnect-ipc --lib` 84 passed, 1 ignored.
 
 ### Live (KiCad 10.0.8 pcbnew on Xvfb, debug build, copies in `reviews/pass30-artefacts/`)
 
