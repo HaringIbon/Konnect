@@ -534,16 +534,16 @@ async fn handle_suggest(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
     }
     let sha = crate::tools::route_log::sha256_hex(&content);
     let log = crate::tools::route_log::read(&board);
-    // Review H1: after a pin swap, the schematic may not match the board
-    // (Ctrl-Z, an old checkpoint); no swap is proposed until it does.
-    if log.iter().any(|e| e.kind == "pin_swap") {
-        let sync = crate::tools::schematic_sync::check(ctx, &content, &crate::tools::schematic_sync::schematic_of(&board)).await;
+    // Review H1, re-review R-H1: no swap is proposed while the schematic
+    // and the board disagree; the response says what to do about each pad.
+    {
+        let sync = crate::tools::schematic_sync::check(ctx, &content, &schematic_path(args, &board)).await;
         if sync.in_sync == Some(false) {
-            let undone = !crate::tools::route_log::tried_swaps(&log, &sha).is_empty();
+            let actions = crate::tools::schematic_sync::plan_resync(&board, &sync, &log, &sha);
             let mut j = sync.json();
-            j["fix"] = crate::tools::schematic_sync::fix(ctx, &board, &content, undone).await;
+            j["actions"] = json!(actions);
             return Ok(CallToolResult::json(&json!({
-                "decision": format!("Resync first: the schematic and the board disagree on {} pad(s), so no swap can be applied; follow schematic_sync.fix, then call again.", sync.mismatched.len()),
+                "decision": format!("No swap while the schematic and the board disagree on {} pad(s): {}", sync.mismatched.len(), crate::tools::schematic_sync::headline(&actions).unwrap_or_default()),
                 "best": null,
                 "schematic_sync": j,
             })));
@@ -787,12 +787,12 @@ async fn handle_apply(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToo
         let mismatched = crate::tools::schematic_sync::compare(&pads, n0);
         if !mismatched.is_empty() {
             let report = crate::tools::schematic_sync::Report { in_sync: Some(false), mismatched, note: None };
-            let undone = !crate::tools::route_log::tried_swaps(&crate::tools::route_log::read(&board), &sha).is_empty();
+            let actions = crate::tools::schematic_sync::plan_resync(&board, &report, &crate::tools::route_log::read(&board), &sha);
             let mut sync = report.json();
-            sync["fix"] = crate::tools::schematic_sync::fix(ctx, &board, &content, undone).await;
+            sync["actions"] = json!(actions);
             return Ok(CallToolResult::error_kind(
                 ToolErrorKind::InvalidArgument { field: "board".into(), reason: "the schematic and the board disagree".into() },
-                serde_json::to_string(&json!({"refused": format!("the schematic and the board disagree on {} pad(s); nothing changed. Resync first with schematic_sync.fix", report.mismatched.len()), "schematic_sync": sync}))?,
+                serde_json::to_string(&json!({"refused": format!("the schematic and the board disagree on {} pad(s); nothing changed. {}", report.mismatched.len(), crate::tools::schematic_sync::headline(&actions).unwrap_or_default()), "schematic_sync": sync}))?,
             ));
         }
     }

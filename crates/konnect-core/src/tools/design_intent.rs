@@ -796,13 +796,10 @@ impl DesignIntent {
         for (i, e) in self.plane_exceptions.iter().enumerate() {
             e.validate().map_err(|m| format!("plane_exceptions[{i}] ({}): {m}", e.kind()))?;
         }
-        let mut ids = BTreeSet::new();
-        for (i, g) in self.swap_groups.iter().enumerate() {
-            g.validate().map_err(|m| format!("swap_groups[{i}] ('{}'): {m}", g.id))?;
-            if !ids.insert(g.id.clone()) {
-                return Err(format!("swap_groups[{i}]: id '{}' is used twice", g.id));
-            }
-        }
+        // Swap groups are not checked here (Pass 29 re-review, R-M1): a
+        // group that is invalid (an older file) or stale is disabled with a
+        // warning when used, and never blocks loading the intent or an
+        // unrelated edit. New groups are checked by `set_design_intent`.
         if let Some(s) = self.stackup {
             for (name, v) in [("outer_copper_oz", s.outer_copper_oz), ("inner_copper_oz", s.inner_copper_oz), ("outer_dielectric_mm", s.outer_dielectric_mm), ("er", s.er)] {
                 positive(&format!("stackup {name}"), Some(v))?;
@@ -5449,10 +5446,25 @@ fn handle_set_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
             Err(e) => return Ok(invalid("plane_exceptions", &e.to_string())),
         }
     }
-    if !args["swap_groups"].is_null() {
+    // The groups before this call: unchanged ones are not re-judged (R-M1).
+    let old_groups = intent.swap_groups.clone();
+    let sets_groups = !args["swap_groups"].is_null();
+    if sets_groups {
         match serde_json::from_value::<Vec<SwapGroup>>(args["swap_groups"].clone()) {
             Ok(list) => intent.swap_groups = list,
             Err(e) => return Ok(invalid("swap_groups", &e.to_string())),
+        }
+        // New or changed groups must be valid and unique.
+        let mut ids = BTreeSet::new();
+        for (i, g) in intent.swap_groups.iter().enumerate() {
+            if !ids.insert(g.id.clone()) {
+                return Ok(invalid("swap_groups", &format!("swap_groups[{i}]: id '{}' is used twice", g.id)));
+            }
+            if !old_groups.contains(g) {
+                if let Err(m) = g.validate() {
+                    return Ok(invalid("swap_groups", &format!("swap_groups[{i}] ('{}'): {m}", g.id)));
+                }
+            }
         }
     }
     if let Some(notes) = args["notes"].as_array() {
@@ -5462,6 +5474,7 @@ fn handle_set_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
         let field = if reason.starts_with("swap_groups") { "swap_groups" } else { "nets" };
         return Ok(invalid(field, &reason));
     }
+    let mut swap_warnings: Vec<String> = Vec::new();
     // Exceptions must name parts, pins and nets the board has.
     if let Some(tree) = saved_board(&stem) {
         let pads = copper_pads(&tree);
@@ -5472,8 +5485,9 @@ fn handle_set_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
                 return Ok(invalid("plane_exceptions", &format!("plane_exceptions[{i}] ({}): the saved board has no {}", e.kind(), unknown.join(", "))));
             }
         }
-        // Swap groups must name a part and pads the board has (Pass 29).
-        for (i, g) in intent.swap_groups.iter().enumerate() {
+        // New or changed swap groups must name a part and pads the board
+        // has (Pass 29); unchanged ones only warn (R-M1).
+        for (i, g) in intent.swap_groups.iter().enumerate().filter(|(_, g)| sets_groups && !old_groups.contains(g)) {
             if !pads.iter().any(|p| p.reference == g.part) {
                 return Ok(invalid("swap_groups", &format!("swap_groups[{i}] ('{}'): the saved board has no part {}", g.id, g.part)));
             }
@@ -5485,15 +5499,24 @@ fn handle_set_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
         // Review Low 2: every group must resolve on the saved board (pin
         // data readable, signals on their pins, nothing protected in a
         // channel), so the errors come here, not later as empty searches.
+        // Re-review R-M1: only groups this call adds or changes are refused;
+        // a group the call does not touch, or that a swap made stale, is
+        // disabled and named in swap_group_warnings.
         if !intent.swap_groups.is_empty() {
             let model = crate::tools::routability::BoardModel::read_with_intent(&tree, &intent);
             let project_dir = stem.parent().map(Path::to_path_buf).unwrap_or_default();
             let sch = std::fs::read_to_string(stem.with_extension("kicad_sch")).ok();
             let prepared = crate::tools::pin_swap::prepare(&intent, &model, &project_dir, sch.as_deref());
-            let errors: Vec<String> = prepared.domains.iter().filter_map(|d| d.error.as_ref().map(|e| format!("'{}': {e}", d.group.id))).collect();
+            let errors: Vec<String> = prepared
+                .domains
+                .iter()
+                .filter(|d| sets_groups && !old_groups.contains(&d.group))
+                .filter_map(|d| d.error.as_ref().map(|e| format!("'{}': {e}", d.group.id)))
+                .collect();
             if !errors.is_empty() {
-                return Ok(invalid("swap_groups", &format!("these swap groups do not resolve on the saved board: {}", errors.join("; "))));
+                return Ok(invalid("swap_groups", &format!("these new or changed swap groups do not resolve on the saved board: {}", errors.join("; "))));
             }
+            swap_warnings.extend(prepared.domains.iter().filter_map(|d| d.error.as_ref().map(|e| format!("swap group '{}' is disabled: {e}", d.group.id))));
         }
     }
     let path = intent_path(&stem);
@@ -5510,6 +5533,7 @@ fn handle_set_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
         "requirements": requirements_on(&intent, board.as_ref()),
         "tie_requirements": tie_requirements(&intent, board.as_ref()),
         "plane_connection": plane_requirements(&intent, board.as_ref()),
+        "swap_group_warnings": swap_warnings,
     })))
 }
 

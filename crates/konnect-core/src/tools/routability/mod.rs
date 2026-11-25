@@ -314,43 +314,34 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
         Err(message) => return Ok(refuse(message)),
     };
     report["board_source"] = json!(board_source);
-    // Pass 29 review, H1: once a pin swap is in the route log, the schematic
-    // can disagree with the board (Ctrl-Z, an old checkpoint). Say so first,
-    // with the step that resyncs.
+    // Pass 29 re-review (user decision): the schematic is compared with the
+    // board on every call, for information; it never blocks the analysis
+    // above. Pads an undone pin swap explains get a restore of just their
+    // labels (resync_schematic); every other mismatch is reported with both
+    // nets and the AI asks the user which side is right.
     let log = crate::tools::route_log::read(&board_path);
     let mut out_of_sync = false;
-    if log.iter().any(|e| e.kind == "pin_swap") {
-        let schematic = crate::tools::schematic_sync::schematic_of(&board_path);
+    let schematic = crate::tools::schematic_sync::schematic_of(&board_path);
+    if schematic.is_file() {
         let sync = crate::tools::schematic_sync::check(ctx, &content, &schematic).await;
+        let mut sync_json = sync.json();
+        if sync.in_sync.is_none() {
+            sync_json["note"] = json!(format!("the schematic sync check was skipped: {}", sync.note.clone().unwrap_or_default()));
+        }
         if sync.in_sync == Some(false) {
             out_of_sync = true;
-            let undone = !crate::tools::route_log::tried_swaps(&log, &board_sha).is_empty();
-            let fix = crate::tools::schematic_sync::fix(ctx, &board_path, &content, undone).await;
-            let mut action = sync.json();
-            action["action"] = json!("resync_schematic");
-            action["tool"] = fix["tool"].clone();
-            action["args"] = fix["args"].clone();
-            action["why"] = json!(format!(
-                "the schematic and the board disagree on {} pad(s){}: KiCad's netlist of the schematic is not the board. {}. {}",
-                sync.mismatched.len(),
-                if undone { " (a pin swap was undone on the board only, e.g. by Ctrl-Z in KiCad)" } else { "" },
-                fix["why"].as_str().unwrap_or(""),
-                fix["do_not"].as_str().unwrap_or("")
-            ));
-            if let Some(actions) = report["needs_action"].as_array_mut() {
-                actions.insert(0, action);
-            }
-            let rec = report["recommendation"].as_str().unwrap_or("").to_string();
-            report["recommendation"] = json!(format!(
-                "FIRST RESYNC THE SCHEMATIC: it disagrees with the board on {} pad(s) (needs_action[resync_schematic]: {}). {rec}",
-                sync.mismatched.len(),
-                match fix["args"]["checkpoint"].as_str() {
-                    Some(id) => format!("restore_checkpoint '{id}' with only 'schematic'"),
-                    None => "no checkpoint matches; see its why".to_string(),
+            let actions = crate::tools::schematic_sync::plan_resync(&board_path, &sync, &log, &board_sha);
+            if let Some(list) = report["needs_action"].as_array_mut() {
+                for (i, a) in actions.iter().enumerate() {
+                    list.insert(i, a.clone());
                 }
-            ));
+            }
+            if let Some(head) = crate::tools::schematic_sync::headline(&actions) {
+                let rec = report["recommendation"].as_str().unwrap_or("").to_string();
+                report["recommendation"] = json!(format!("{head} {rec}"));
+            }
         }
-        report["schematic_sync"] = sync.json();
+        report["schematic_sync"] = sync_json;
     }
     // Pass 29: when the advice is to stop ripping up or route by hand, the
     // pin-swap optimiser is the alternative: name its best verified swap.

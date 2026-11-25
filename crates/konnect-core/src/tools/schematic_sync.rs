@@ -7,9 +7,10 @@
 //! Schematic" would silently put the undone swap back on the board.
 //!
 //! [`check`] compares KiCad's own netlist export of the schematic, pin by
-//! pin, with the board's pad nets. [`fix`] looks for the step that resyncs
-//! without touching the board: a checkpoint whose schematic matches this
-//! board (verified the same way), restored with `only: "schematic"`.
+//! pin, with the board's pad nets. [`plan_resync`] says what to do: restore
+//! the labels of the pads an undone pin swap explains, and ask the user
+//! about every other pad (re-review R-H1: Konnect cannot tell a user's
+//! schematic edit from a stale board).
 
 use crate::tools::ToolContext;
 use serde_json::{json, Value};
@@ -20,8 +21,6 @@ type PadKey = (String, String);
 
 /// Shown per response at most.
 const SHOWN: usize = 20;
-/// Checkpoints whose schematic is tried as the fix, newest first.
-const FIX_CANDIDATES: usize = 12;
 
 /// The `kicad-cli` Konnect runs, and whether it exists. A configured path
 /// must exist; a bare name must be on `PATH`.
@@ -117,39 +116,93 @@ pub(crate) async fn check(ctx: &ToolContext, board_text: &str, schematic: &Path)
     }
 }
 
-/// The step that puts back the schematic matching this board, without
-/// touching the board: the newest checkpoint whose schematic KiCad's netlist
-/// shows to match `board_text`. `undone_swap` adds the warning against
-/// "Update PCB from Schematic" when the schematic holds a swap the board no
-/// longer has.
-pub(crate) async fn fix(ctx: &ToolContext, board: &Path, board_text: &str, undone_swap: bool) -> Value {
-    let caution = if undone_swap {
-        "Do not use update_pcb_from_schematic (or KiCad's Update PCB from Schematic): the schematic still holds a pin swap the board no longer has, and the update would put that swap back on the board and rip its routes."
-    } else {
-        "update_pcb_from_schematic would make the board follow the schematic instead, ripping the routes of every changed pad; use it only if the schematic is the side to keep."
-    };
-    let (cli, exists) = kicad_cli(ctx);
-    let pads = crate::tools::pin_swap::board::pad_nets(board_text).ok();
-    if exists {
-        if let Some(pads) = &pads {
-            for (id, path) in crate::tools::board_history::checkpoint_schematics(board).into_iter().take(FIX_CANDIDATES) {
-                let Ok(n) = netlist(&cli, &path).await else { continue };
-                if compare(pads, &n).is_empty() {
-                    return json!({
-                        "tool": "restore_checkpoint",
-                        "args": {"board": board, "checkpoint": id, "only": "schematic"},
-                        "why": format!("checkpoint '{id}' holds a schematic whose KiCad netlist matches this board pad for pad; restoring only it leaves the board as it is"),
-                        "do_not": caution,
-                    });
-                }
-            }
+/// The mismatched pads an undone pin swap explains: the route log has a
+/// `pin_swap` that started from this very board state (so it was undone on
+/// the board, e.g. by Ctrl-Z) and that put on this pad exactly the net the
+/// schematic now shows. Returns them, and the checkpoint taken before that
+/// swap (its schematic holds the pre-swap labels).
+pub(crate) fn explained_by_undone_swap(log: &[crate::tools::route_log::Event], board_sha: &str, mismatched: &[Mismatch]) -> (Vec<Mismatch>, Option<String>) {
+    let free = |n: &str| n.is_empty() || n.starts_with("unconnected-");
+    let mut out = Vec::new();
+    let mut checkpoint = None;
+    for e in log.iter().rev().filter(|e| e.kind == "pin_swap" && e.before_sha256.as_deref() == Some(board_sha) && e.board_sha256.as_deref() != Some(board_sha)) {
+        let moves: BTreeMap<String, String> = e.swaps.iter().flat_map(|k| k.split(';')).filter_map(|m| m.split_once('=')).map(|(p, n)| (p.to_string(), n.to_string())).collect();
+        let mine: Vec<Mismatch> = mismatched
+            .iter()
+            .filter(|m| !out.contains(*m))
+            .filter(|m| moves.get(&format!("{}.{}", m.pad.0, m.pad.1)).is_some_and(|after| *after == m.schematic || (free(after) && free(&m.schematic))))
+            .cloned()
+            .collect();
+        if !mine.is_empty() && checkpoint.is_none() {
+            checkpoint = e.checkpoint.clone();
+        }
+        out.extend(mine);
+    }
+    (out, checkpoint)
+}
+
+/// What to do about a mismatch (Pass 29 re-review, R-H1, user decision):
+/// - the pads an undone pin swap explains: `resync_schematic`, restoring
+///   only those pads' labels from the checkpoint taken before the swap
+///   (`restore_checkpoint` with `only: "schematic"` and `pads`; it keeps a
+///   safety copy of the current schematic first);
+/// - every other pad: `ask_user_schematic_or_board`. Konnect cannot tell a
+///   user's schematic edit (the board not updated yet) from a board edit, so
+///   it reports both nets and asks; it restores nothing.
+pub(crate) fn plan_resync(board: &Path, report: &Report, log: &[crate::tools::route_log::Event], board_sha: &str) -> Vec<Value> {
+    let mut actions = Vec::new();
+    if report.in_sync != Some(false) {
+        return actions;
+    }
+    let (explained, checkpoint) = explained_by_undone_swap(log, board_sha, &report.mismatched);
+    let rest: Vec<&Mismatch> = report.mismatched.iter().filter(|m| !explained.contains(m)).collect();
+    let row = |m: &Mismatch| json!({"pad": format!("{}.{}", m.pad.0, m.pad.1), "schematic": m.schematic, "board": m.board});
+    if let (false, Some(id)) = (explained.is_empty(), &checkpoint) {
+        let pads: Vec<String> = explained.iter().map(|m| format!("{}.{}", m.pad.0, m.pad.1)).collect();
+        actions.push(json!({
+            "action": "resync_schematic",
+            "count": explained.len(),
+            "pads": explained.iter().take(SHOWN).map(row).collect::<Vec<_>>(),
+            "tool": "restore_checkpoint",
+            "args": {"board": board, "checkpoint": id, "only": "schematic", "pads": pads},
+            "why": format!(
+                "a pin swap logged from this board state was undone on the board only (e.g. Ctrl-Z in KiCad), and the schematic still carries it on these {} pad(s): restore just their labels from checkpoint '{id}' (taken before the swap). The restore keeps a safety copy of the current schematic first. Do not use update_pcb_from_schematic: it would put the undone swap back on the board and rip its routes",
+                explained.len()
+            ),
+        }));
+    }
+    if !rest.is_empty() {
+        actions.push(json!({
+            "action": "ask_user_schematic_or_board",
+            "count": rest.len(),
+            "pads": rest.iter().take(SHOWN).map(|m| row(m)).collect::<Vec<_>>(),
+            "tool": null,
+            "why": format!(
+                "the schematic and the board disagree on {} pad(s) that no undone pin swap explains: a schematic edit not yet pushed to the board, or a board edit not in the schematic. Konnect cannot tell which side is right, so ask the user. If the schematic is right: update_pcb_from_schematic. If the board is right: change the schematic labels of these pads. Nothing is restored automatically",
+                rest.len()
+            ),
+        }));
+    }
+    actions
+}
+
+/// One line for a recommendation, from [`plan_resync`]'s actions.
+pub(crate) fn headline(actions: &[Value]) -> Option<String> {
+    let mut parts = Vec::new();
+    for a in actions {
+        match a["action"].as_str() {
+            Some("resync_schematic") => parts.push(format!(
+                "FIRST RESYNC THE SCHEMATIC on {} pad(s) an undone pin swap left in it (needs_action[resync_schematic]: restore_checkpoint '{}' with only 'schematic' and those pads).",
+                a["count"], a["args"]["checkpoint"].as_str().unwrap_or("")
+            )),
+            Some("ask_user_schematic_or_board") => parts.push(format!(
+                "THE SCHEMATIC AND THE BOARD DISAGREE on {} pad(s) no undone swap explains: ask the user which side is right (needs_action[ask_user_schematic_or_board]); nothing is restored automatically.",
+                a["count"]
+            )),
+            _ => {}
         }
     }
-    json!({
-        "tool": null,
-        "why": "no checkpoint holds a schematic that matches this board: move the listed labels by hand in the schematic (or apply_pin_swaps them back once a checkpoint matches), or restore one checkpoint for both sides with restore_checkpoint",
-        "do_not": caution,
-    })
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 #[cfg(test)]
