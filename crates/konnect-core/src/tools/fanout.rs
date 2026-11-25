@@ -1475,12 +1475,30 @@ fn rip_text(nets: &[String]) -> String {
 /// own blocked-on-every-layer test (`crossings::track_blocks`). Nets that
 /// would come back blocked everywhere are dropped from the advice; when all
 /// are, a part move is preferred, else the advice says what it costs.
-fn check_rip_advice(tree: &SexpNode, pads: &[PadInfo], plane_net: &str, advice: &mut serde_json::Value, via_r: f64, routing_layers: &[String], planned: &[PlannedFanout]) {
+fn check_rip_advice(tree: &SexpNode, pads: &[PadInfo], plane_net: &str, advice: &mut serde_json::Value, via_r: f64, routing_layers: &[String], planned: &[PlannedFanout], plane_nets: &BTreeSet<String>) {
     use crate::tools::routability::crossings::{track_blocks, Airwire, AirwireEnd, EndLayers, TrackSeg};
     if advice["kind"] != "rip_up_one_net" {
         return;
     }
-    let nets: Vec<String> = advice["nets"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let all: Vec<String> = advice["nets"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    // Pass 28, F5: a plane or supply net is never ripped up (rip_up_nets
+    // would take every unlocked track and via of it).
+    let (protected, nets): (Vec<String>, Vec<String>) = all.into_iter().partition(|n| n == plane_net || plane_nets.contains(n) || crate::tools::pcb_routing::supply_like(n));
+    if !protected.is_empty() {
+        advice["protected_blockers"] = serde_json::json!(protected);
+        if nets.is_empty() {
+            let parts: Vec<String> = advice["parts"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            let why = format!("the only single nets blocking a site are plane or supply nets ({}), which are never ripped up", protected.join(", "));
+            *advice = if parts.is_empty() {
+                serde_json::json!({"kind": "no_single_change", "protected_blockers": protected, "text": format!("{why}: move the part, or declare an intent exception with its source")})
+            } else {
+                serde_json::json!({"kind": "move_part", "parts": parts, "protected_blockers": protected, "text": format!("move {} (only its body blocks some sites); {why}", parts.join(" or "))})
+            };
+            return;
+        }
+        advice["nets"] = serde_json::json!(nets);
+        advice["text"] = serde_json::json!(rip_text(&nets));
+    }
     // The board as it will be: its tracks, plus this plan's own stubs and
     // vias (a via spans every routing layer).
     let mut all_tracks: Vec<TrackSeg> = konnect_sexp::board::tracks(tree).items.into_iter().map(|t| TrackSeg { a: (t.x1, t.y1), b: (t.x2, t.y2), layer: t.layer, net: t.net }).collect();
@@ -2015,7 +2033,9 @@ pub(crate) fn plan_low_inductance(
         result.pads.push(decision);
     }
 
-    // Rip-up advice must leave the ripped net routable (review P3).
+    // Rip-up advice must leave the ripped net routable (review P3), and
+    // never name a plane or supply net (F5).
+    let plane_nets: BTreeSet<String> = li.plane_layers.as_ref().map(|m| m.keys().cloned().collect()).unwrap_or_default();
     let routing_layers: Vec<String> = konnect_sexp::layers::copper(&konnect_sexp::layers::layers(tree))
         .into_iter()
         .filter(|l| l.kind != "power" && !li.plane_layers.as_ref().is_some_and(|m| m.values().any(|ls| ls.contains(&l.name))))
@@ -2024,7 +2044,7 @@ pub(crate) fn plan_low_inductance(
     for d in result.pads.iter_mut().filter(|d| d.action == "no_site") {
         if let Some(advice) = d.site_advice.as_mut() {
             let via_r = options_for(&d.net).via_size_mm / 2.0;
-            check_rip_advice(tree, &pads, &d.net, advice, via_r, &routing_layers, &result.fanouts);
+            check_rip_advice(tree, &pads, &d.net, advice, via_r, &routing_layers, &result.fanouts, &plane_nets);
         }
     }
 

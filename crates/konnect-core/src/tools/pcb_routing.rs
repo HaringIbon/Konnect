@@ -1192,6 +1192,11 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             .as_ref()
             .and_then(|st| st.pads.iter().find(|p| p.pad == row["pad"].as_str().unwrap_or("") && p.at == row["at"]))
             .map(|p| p.state);
+        // Pass 28, Low 7: an excepted pad whose copper reaches its net is
+        // closed: no action.
+        if state == Some("excepted") {
+            continue;
+        }
         let advice = decision.and_then(|d| d.site_advice.clone());
         let (decision, reason) = match refused_of(&row["pad"], &row["at"]) {
             Some(r) => (Some("refused_by_drc"), Some(refused_reason(r))),
@@ -1282,7 +1287,7 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             })
             .collect();
         format!(
-            "{refused_note}{fill_note}{} plane pad(s) still have no way down to their plane: {}{}. {}Each pad's site_advice says the smallest change that frees a site (a rip-up checked against every site, or a part to move); after it, run fanout_to_plane again; or declare an intent exception with its source and route the pad with route_path.",
+            "{refused_note}{fill_note}{} plane pad(s) still have no way down to their plane: {}{}. {}{}",
             unconnected.len(),
             names.join("; "),
             if unconnected.len() > 8 { "; …" } else { "" },
@@ -1293,8 +1298,16 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
                     "export_specctra_dsn leaves {} to the plane (out of the routing job), so the autorouter will not connect these pads. ",
                     open_left.iter().cloned().collect::<Vec<_>>().join(", ")
                 )
+            },
+            // Pass 28, Low 6: the site_advice sentence only when a listed pad has one.
+            if unconnected.iter().any(|p| p["site_advice"].is_object()) {
+                "Each pad's site_advice says the smallest change that frees a site (a rip-up checked against every site, or a part to move); after it, run fanout_to_plane again; or declare an intent exception with its source and route the pad with route_path."
+            } else {
+                ""
             }
         )
+        .trim_end()
+        .to_string()
     } else if failing > 0 {
         format!("{failing} pad(s) still fail plane_connection: see pads; a no_site decision names what blocks each site (move the part, free the site, or declare an exception with its source)")
     } else if !refused_note.is_empty() || !fill_note.is_empty() {
@@ -1856,6 +1869,14 @@ fn point_segment_mm(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
 
 /// A ground-like net name: `GND`, `AGND`, `GND_ISO`, `VSS…`, `0V` (after the
 /// sheet path).
+/// A power or ground trunk by name (`check_routability`'s supply rule):
+/// never proposed for a rip-up by the fan-out (Pass 28, F5), last resort in
+/// the pre-check.
+pub(crate) fn supply_like(net: &str) -> bool {
+    let name = net.rsplit('/').next().unwrap_or(net).to_ascii_uppercase();
+    ground_like(net) || name.starts_with('+') || ["VBUS", "VCC", "VDD", "VIN", "VBAT"].iter().any(|p| name.starts_with(p))
+}
+
 pub(crate) fn ground_like(net: &str) -> bool {
     let name = net.rsplit('/').next().unwrap_or(net).to_ascii_uppercase();
     name.contains("GND") || name.starts_with("VSS") || name == "0V"
@@ -2176,12 +2197,15 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
             .chain(walks.iter().map(|w| w.net.clone()))
             .collect();
         if dry_run || selected.is_empty() {
-            return Ok((selected_nets, selected, kept_locked, walks, false, None));
+            return Ok((selected_nets, selected, kept_locked, walks, false, None, None));
         }
         let ids: Vec<String> = selected.iter().map(|item| item.uuid.clone()).collect();
         if ids.iter().any(String::is_empty) {
             anyhow::bail!("KiCad returned a track or via without a KIID; nothing was deleted");
         }
+        // The state before the round, as a checkpoint restore_checkpoint can
+        // put back into the open board (Pass 28, F2).
+        let checkpoint = crate::tools::board_history::write_checkpoint(&board_for_walk, &source, "before-rip-up", "live").ok();
         client.run_commit("Rip up nets", |client| client.delete_items_in(document.clone(), ids.clone()))?;
         let left: Vec<String> = copper_records(&client.get_items_of_types_in(document.clone(), &types)?)?
             .into_iter()
@@ -2193,11 +2217,11 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
         }
         // The board's hash after the rip-up, for the route log (re-review R2).
         let after_sha = client.save_document_to_string_in(document.clone()).ok().map(|t| crate::tools::route_log::sha256_hex(&t));
-        Ok((selected_nets, selected, kept_locked, walks, true, after_sha))
+        Ok((selected_nets, selected, kept_locked, walks, true, after_sha, checkpoint))
     })
     .await?;
     match result {
-        Ok((nets, selected, kept_locked, walks, deleted, after_sha)) => {
+        Ok((nets, selected, kept_locked, walks, deleted, after_sha, checkpoint)) => {
             // The route log records what was actually ripped (Pass 27 review
             // P2): check_routability reads it.
             let mut log_note = None;
@@ -2207,8 +2231,9 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
                         kind: "rip_up".into(),
                         nets: ripped.into_iter().collect(),
                         board_sha256: after_sha,
-                        undo_entries: 1,
+                        undo_entries: Some(1),
                         undo_last_entry: Some("Rip up nets".into()),
+                        checkpoint: checkpoint.clone(),
                         ..Default::default()
                     }) {
                     log_note = Some(format!("the route log could not be written ({error:#})"));
@@ -2236,6 +2261,7 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
             },
             "items": if verbose { json!(selected) } else { json!(format!("{} item(s); verbosity 'full' lists each with its KIID", selected.len())) },
             "undo": if deleted { "one KiCad undo step ('Rip up nets')" } else { "nothing changed" },
+            "checkpoint_before": checkpoint,
             "route_log_note": log_note,
         })))
         }
@@ -3252,6 +3278,10 @@ struct ApplyEvidence {
     groups: Vec<serde_json::Value>,
     /// The board's hash after the import, for the route log (re-review R2).
     board_after_sha256: Option<String>,
+    /// The checkpoint of the board before the import, when it changed it.
+    checkpoint: Option<String>,
+    /// Session wires dropped as pad snaps (shorter than 10 µm, or no width).
+    degenerate_wires_dropped: usize,
 }
 
 /// DRC of `source` with the project's own rules: KiCad reads the
@@ -4523,6 +4553,9 @@ async fn handle_apply_specctra_ses(
             undo: verdict::undo_plan(decision.accepted.len(), with_routes.len()),
             groups: groups_used,
             board_after_sha256: client.save_document_to_string_in(document.clone()).ok().map(|t| crate::tools::route_log::sha256_hex(&t)),
+            degenerate_wires_dropped: plan.degenerate_wires_dropped,
+            // The board before the import, as a checkpoint (Pass 28, F2).
+            checkpoint: if kept_ids.is_empty() { None } else { crate::tools::board_history::write_checkpoint(&board_for_ipc, &before, "before-import", "live").ok() },
         })
     })
     .await?;
@@ -4551,6 +4584,17 @@ async fn handle_apply_specctra_ses(
                 next_step.push(' ');
                 next_step.push_str(warning);
             }
+            if evidence.degenerate_wires_dropped > 0 {
+                next_step.push_str(&format!(
+                    " {} session wire(s) shorter than 10 µm (the router's pad snaps, not routes) were dropped.",
+                    evidence.degenerate_wires_dropped
+                ));
+            }
+            // Pass 28, Low 4: nets the session had nothing for and that were
+            // already connected are a count and their names, not a row each.
+            let (already, rows): (Vec<&NetOutcome>, Vec<&NetOutcome>) =
+                evidence.nets.iter().partition(|o| o.status == "no_routes" && o.unconnected_before.unwrap_or(1) == 0 && o.unconnected_after.unwrap_or(0) == 0);
+            let already_names: Vec<&str> = already.iter().map(|o| o.net.as_str()).collect();
             // The route log records what was actually routed and what is
             // still open (Pass 27 review P2): check_routability reads it.
             let imported: Vec<String> = evidence.nets.iter().filter(|o| o.status == "imported").map(|o| o.net.clone()).collect();
@@ -4562,8 +4606,9 @@ async fn handle_apply_specctra_ses(
                     nets: imported,
                     open_nets: still_open,
                     board_sha256: evidence.board_after_sha256.clone(),
-                    undo_entries: evidence.undo.entries_added,
+                    undo_entries: Some(evidence.undo.entries_added),
                     undo_last_entry: Some(evidence.undo.last_entry.clone()),
+                    checkpoint: evidence.checkpoint.clone(),
                     ..Default::default()
                 },
             )
@@ -4573,6 +4618,7 @@ async fn handle_apply_specctra_ses(
             "success": true,
             "next_step": next_step,
             "route_log_note": log_note,
+            "checkpoint_before": evidence.checkpoint,
             "method": "strict_atomic_kicad_ipc_import",
             "accept": if accept == Accept::PerNet { "per_net" } else { "all" },
             "board": board,
@@ -4600,10 +4646,12 @@ async fn handle_apply_specctra_ses(
                 "nets_without_routes": count("no_routes"),
                 "rounds": evidence.rounds,
                 "trial_drcs": evidence.trials,
+                "degenerate_wires_dropped": evidence.degenerate_wires_dropped,
                 "verified_by": "KiCad DRC of the board with the routes (unconnected items per net), not the router's log"
             },
             "groups": evidence.groups,
-            "nets": evidence.nets,
+            "nets": rows,
+            "already_connected_without_routes": {"count": already_names.len(), "nets": already_names},
             "unconnected_by_net": evidence.unconnected_by_net,
             "drc": {
                 // Errors and unconnected items only: warnings (silkscreen,

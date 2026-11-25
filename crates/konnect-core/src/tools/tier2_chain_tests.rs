@@ -540,7 +540,7 @@ fn an_excepted_pad_stays_open_until_its_copper_reaches_the_plane() {
     let echo = crate::tools::pcb_routing::FanoutRequestEcho {
         dry_run: true, drc_gate: true, lock: true, legacy: false, board_source: "saved_file", settings: &settings, intent: &intent, intent_file: None, verbose: false,
     };
-    let response = crate::tools::pcb_routing::fanout_response((plan, before, 0, None, Some(after)), &echo);
+    let response = crate::tools::pcb_routing::fanout_response((plan.clone(), before.clone(), 0, None, Some(after)), &echo);
     let rows: BTreeSet<String> = response["pads"].as_array().unwrap().iter().filter(|p| p["state"] == "excepted_unconnected").map(|p| p["pad"].as_str().unwrap().to_string()).collect();
     assert_eq!(rows, excepted);
     assert!(response["unconnected_pads"].as_u64().unwrap() >= 2);
@@ -621,6 +621,11 @@ fn an_excepted_pad_stays_open_until_its_copper_reaches_the_plane() {
     assert!(open_after.len() < open.len() && open_after.is_disjoint(&excepted), "open {open:?} → {open_after:?}");
     let pre2 = precheck(&path, &joined, &intent);
     assert!(pre2["needs_action"].as_array().unwrap().iter().all(|a| a["action"] != "connect_excepted_pads"));
+    // Pass 28, Low 7: the fan-out's report of the joined board needs no
+    // action for the closed excepted pads.
+    let report = crate::tools::pcb_routing::fanout_response((plan, before, 0, None, Some(joined_text.clone())), &echo);
+    let rows: BTreeSet<String> = report["pads"].as_array().unwrap().iter().map(|p| p["pad"].as_str().unwrap().to_string()).collect();
+    assert!(rows.is_disjoint(&excepted), "{rows:?}");
 }
 
 /// The board text without the top-level tracks, arcs and vias of `net`.
@@ -665,6 +670,16 @@ fn fanout_site_advice_followed_frees_the_pad() {
     let no_site: Vec<&crate::tools::fanout::PadDecision> = plan.pads.iter().filter(|d| d.action == "no_site").collect();
     assert!(!no_site.is_empty());
     assert!(no_site.iter().all(|d| d.site_advice.is_some()), "every no_site pad has advice");
+    // Pass 28, F5: no advice names a plane or supply net for a rip-up; the
+    // demo's J1.B12 (VBUS alone blocks its sites) lists VBUS as protected.
+    for d in &no_site {
+        let a = d.site_advice.as_ref().unwrap();
+        let named: Vec<&str> = a["nets"].as_array().map(|n| n.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+        assert!(named.iter().all(|n| !crate::tools::pcb_routing::supply_like(n) && *n != "GND" && *n != "+3V3"), "{}: {a}", d.pad);
+    }
+    let j1 = no_site.iter().find(|d| d.pad == "J1.B12").expect("J1.B12 is no_site");
+    let a = j1.site_advice.as_ref().unwrap();
+    assert!(a["kind"] != "rip_up_one_net" && a["protected_blockers"] == serde_json::json!(["VBUS"]) && a["text"].as_str().unwrap().contains("never ripped up"), "{a}");
     // Review P3: every rip-up advice is followed; the pad is freed, and the
     // advice told the truth about the ripped net: it carries a `cost` exactly
     // when the pre-check then finds that net blocked on every layer.
