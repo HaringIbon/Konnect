@@ -216,9 +216,9 @@ pub(crate) fn plan(content: &str, changes: &Changes, board_before: &BTreeMap<Pad
         match (&a, board_before.get(key).cloned().flatten()) {
             (Attachment::Label { label, .. }, Some(net)) if label_net(&items[*label]) == net => {}
             (Attachment::Label { label, .. }, board) => {
-                return Err(format!("{name}: the schematic names {} here, the board {}; sync the board (update_pcb_from_schematic) first", label_net(&items[*label]), board.unwrap_or_else(|| "no net".into())))
+                return Err(format!("{name}: the schematic names {} here, the board {}; they disagree: check_routability's resync_schematic action names the step that resyncs (never update_pcb_from_schematic after an undone swap)", label_net(&items[*label]), board.unwrap_or_else(|| "no net".into())))
             }
-            (Attachment::Free { .. }, Some(net)) => return Err(format!("{name}: the board has {net} here, the schematic no label; sync the board first")),
+            (Attachment::Free { .. }, Some(net)) => return Err(format!("{name}: the board has {net} here, the schematic no label; they disagree: check_routability's resync_schematic action names the step that resyncs")),
             (Attachment::Free { .. }, None) => {}
         }
         attach.insert(key.clone(), a);
@@ -257,7 +257,15 @@ pub(crate) fn plan(content: &str, changes: &Changes, board_before: &BTreeMap<Pad
                     !taken.contains(&n)
                         && (i.pts.iter().any(|p| same(*p, end))
                             || (i.kind == "wire" && i.pts.len() == 2 && (konnect_sexp::geometry::point_on_segment(end.0, end.1, i.pts[0].0, i.pts[0].1, i.pts[1].0, i.pts[1].1, TOL))))
-                }) || sites.iter().any(|(k, s)| k != key && (same(s.at, end) || konnect_sexp::geometry::point_on_segment(s.at.0, s.at.1, site.at.0, site.at.1, end.0, end.1, TOL)));
+                }) || sites.iter().any(|(k, s)| k != key && (same(s.at, end) || konnect_sexp::geometry::point_on_segment(s.at.0, s.at.1, site.at.0, site.at.1, end.0, end.1, TOL)))
+                    // Review M1: a label, junction or flag anchored anywhere
+                    // on the stub joins it (the pin's own no-connect goes).
+                    || items.iter().enumerate().any(|(n, i)| {
+                        i.kind != "wire"
+                            && Some(n) != *no_connect
+                            && !taken.contains(&n)
+                            && i.pts.first().is_some_and(|p| konnect_sexp::geometry::point_on_segment(p.0, p.1, site.at.0, site.at.1, end.0, end.1, TOL))
+                    });
                 if busy {
                     return Err(format!("{name}: the place for its label stub ({}, {}) is taken; move {net} there by hand", fmt(end.0), fmt(end.1)));
                 }

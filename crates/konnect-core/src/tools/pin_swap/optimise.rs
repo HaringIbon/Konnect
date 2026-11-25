@@ -414,6 +414,9 @@ fn pad_group_candidates(model: &BoardModel, d: &Domain, proxy: &Proxy, out: &mut
             let mut s = d.current.clone();
             s.insert(pads[i].clone(), b.clone());
             s.insert(pads[j].clone(), a.clone());
+            if !d.admits_config(&s) {
+                continue;
+            }
             if let Some(v) = eval(&s) {
                 singles.push((v, s));
             }
@@ -440,6 +443,9 @@ fn pad_group_candidates(model: &BoardModel, d: &Domain, proxy: &Proxy, out: &mut
                     let mut s = state.clone();
                     s.insert(pads[i].clone(), b);
                     s.insert(pads[j].clone(), a);
+                    if !d.admits_config(&s) {
+                        continue;
+                    }
                     if let Some(v) = eval(&s) {
                         if v < value - 1e-9 && best.as_ref().is_none_or(|(bv, _)| v < *bv) {
                             best = Some((v, s));
@@ -464,15 +470,17 @@ fn pad_group_candidates(model: &BoardModel, d: &Domain, proxy: &Proxy, out: &mut
     // Hungarian start on the wirelength part.
     let nets: Vec<String> = d.current.values().flatten().cloned().collect();
     if !nets.is_empty() && pads.len() >= nets.len() {
-        let cost: Vec<Vec<f64>> = nets.iter().map(|n| pads.iter().map(|p| wire_cost(model, d, proxy, n, p)).collect()).collect();
+        let cost: Vec<Vec<f64>> = nets.iter().map(|n| pads.iter().map(|p| if d.admits(n, p) { wire_cost(model, d, proxy, n, p) } else { 1e9 }).collect()).collect();
         let assign = hungarian(&cost);
         let mut start: Config = pads.iter().map(|p| (p.clone(), None)).collect();
         for (n, &col) in nets.iter().zip(&assign) {
             start.insert(pads[col].clone(), Some(n.clone()));
         }
-        let (v, s) = descend(start);
-        if v < base_value - 1e-9 {
-            out.push(candidate("reassignment", d, to_changes(&s), v));
+        if d.admits_config(&start) {
+            let (v, s) = descend(start);
+            if v < base_value - 1e-9 {
+                out.push(candidate("reassignment", d, to_changes(&s), v));
+            }
         }
     }
 }
@@ -495,10 +503,23 @@ fn config_candidates(d: &Domain, proxy: &Proxy, out: &mut Vec<Candidate>) {
     }
 }
 
+/// Whether a candidate repeats a tried swap (review M2): half or more of its
+/// moves (`pad = net`) were in one swap undone from this state. Proposing
+/// them repeats the experiment that was undone (the J5 half of an undone
+/// J5 + J6 reassignment); a swap sharing less is another experiment.
+pub(crate) fn repeats_tried(changes: &Changes, tried: &BTreeSet<String>) -> bool {
+    let mine: BTreeSet<String> = swap_key(changes).split(';').map(str::to_string).collect();
+    tried.iter().any(|t| {
+        let theirs: BTreeSet<&str> = t.split(';').collect();
+        let shared = mine.iter().filter(|m| theirs.contains(m.as_str())).count();
+        2 * shared >= mine.len()
+    })
+}
+
 /// Every candidate the proxy prefers to the current board, best first,
-/// deduplicated, without the `tried` ones; plus the best of each group
-/// combined when several groups have one.
-pub(crate) fn candidates(model: &BoardModel, domains: &[Domain], proxy: &Proxy, tried: &BTreeSet<String>) -> Vec<Candidate> {
+/// deduplicated, without those that repeat a tried swap (counted); plus the
+/// best of each group combined when several groups have one.
+pub(crate) fn candidates(model: &BoardModel, domains: &[Domain], proxy: &Proxy, tried: &BTreeSet<String>) -> (Vec<Candidate>, usize) {
     let mut out: Vec<Candidate> = Vec::new();
     for d in domains.iter().filter(|d| d.error.is_none()) {
         match d.group.kind.as_str() {
@@ -532,11 +553,11 @@ pub(crate) fn candidates(model: &BoardModel, domains: &[Domain], proxy: &Proxy, 
     }
     out.sort_by(|a, b| a.proxy.total_cmp(&b.proxy));
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    out.retain(|c| {
-        let k = swap_key(&c.changes);
-        !tried.contains(&k) && seen.insert(k)
-    });
-    out
+    out.retain(|c| seen.insert(swap_key(&c.changes)));
+    let before = out.len();
+    out.retain(|c| !repeats_tried(&c.changes, tried));
+    let dropped = before - out.len();
+    (out, dropped)
 }
 
 /// The canonical key of a set of changes (`REF.PAD=net;…`, a free pad as

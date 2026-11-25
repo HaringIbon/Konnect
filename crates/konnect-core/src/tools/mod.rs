@@ -57,6 +57,7 @@ pub mod sch_batch;
 pub mod sch_bus;
 pub mod sch_components;
 pub(crate) mod sch_connectivity;
+pub(crate) mod schematic_sync;
 pub mod sch_export;
 pub mod sch_hierarchy;
 pub mod sch_wiring;

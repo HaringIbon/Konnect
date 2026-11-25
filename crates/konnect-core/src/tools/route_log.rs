@@ -585,7 +585,7 @@ fn rewound(events: &[Event], j: usize, scope: &str) -> Option<Value> {
         tried.iter().cloned().collect::<Vec<_>>().join(", ")
     );
     if !swaps.is_empty() {
-        note.push_str(&format!("; the {} pin swap(s) undone back to it (rip_up_state.tried_swaps) are not proposed again either", swaps.len()));
+        note.push_str(&format!("; the {} pin swap(s) undone back to it (rip_up_state.tried_swaps) are not proposed again either, nor any swap that repeats half or more of their moves", swaps.len()));
     }
     state["tried"] = json!(tried);
     state["rewind_note"] = json!(note);

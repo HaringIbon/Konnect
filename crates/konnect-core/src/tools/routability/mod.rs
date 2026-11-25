@@ -314,9 +314,49 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
         Err(message) => return Ok(refuse(message)),
     };
     report["board_source"] = json!(board_source);
+    // Pass 29 review, H1: once a pin swap is in the route log, the schematic
+    // can disagree with the board (Ctrl-Z, an old checkpoint). Say so first,
+    // with the step that resyncs.
+    let log = crate::tools::route_log::read(&board_path);
+    let mut out_of_sync = false;
+    if log.iter().any(|e| e.kind == "pin_swap") {
+        let schematic = crate::tools::schematic_sync::schematic_of(&board_path);
+        let sync = crate::tools::schematic_sync::check(ctx, &content, &schematic).await;
+        if sync.in_sync == Some(false) {
+            out_of_sync = true;
+            let undone = !crate::tools::route_log::tried_swaps(&log, &board_sha).is_empty();
+            let fix = crate::tools::schematic_sync::fix(ctx, &board_path, &content, undone).await;
+            let mut action = sync.json();
+            action["action"] = json!("resync_schematic");
+            action["tool"] = fix["tool"].clone();
+            action["args"] = fix["args"].clone();
+            action["why"] = json!(format!(
+                "the schematic and the board disagree on {} pad(s){}: KiCad's netlist of the schematic is not the board. {} {}",
+                sync.mismatched.len(),
+                if undone { " (a pin swap was undone on the board only, e.g. by Ctrl-Z in KiCad)" } else { "" },
+                fix["why"].as_str().unwrap_or(""),
+                fix["do_not"].as_str().unwrap_or("")
+            ));
+            if let Some(actions) = report["needs_action"].as_array_mut() {
+                actions.insert(0, action);
+            }
+            let rec = report["recommendation"].as_str().unwrap_or("").to_string();
+            report["recommendation"] = json!(format!(
+                "FIRST RESYNC THE SCHEMATIC: it disagrees with the board on {} pad(s) (needs_action[resync_schematic]: {}). {rec}",
+                sync.mismatched.len(),
+                match fix["args"]["checkpoint"].as_str() {
+                    Some(id) => format!("restore_checkpoint '{id}' with only 'schematic'"),
+                    None => "no checkpoint matches; see its why".to_string(),
+                }
+            ));
+        }
+        report["schematic_sync"] = sync.json();
+    }
     // Pass 29: when the advice is to stop ripping up or route by hand, the
     // pin-swap optimiser is the alternative: name its best verified swap.
-    pin_swap_alternative(&mut report, &mut model, &rules, &intent, &board_path, &board_sha);
+    if !out_of_sync {
+        pin_swap_alternative(&mut report, &mut model, &rules, &intent, &board_path, &board_sha);
+    }
     report["rip_up_state"]["scope"] = json!(scope);
     report["rip_up_state"]["log"] = json!(crate::tools::route_log::log_path(&board_path));
     // Record this pre-check: the next one compares against it.
@@ -374,26 +414,49 @@ fn pin_swap_alternative(report: &mut Value, model: &mut BoardModel, rules: &NetR
         let tried = crate::tools::route_log::tried_swaps(&crate::tools::route_log::read(board), sha);
         let sch = board.with_extension("kicad_sch");
         let sch_text = std::fs::read_to_string(&sch).ok();
-        let domains = crate::tools::pin_swap::groups::resolve(intent, model, &project_dir);
-        let names = crate::tools::pin_swap::pin_names(model, sch_text.as_deref(), &domains);
+        let crate::tools::pin_swap::Prepared { domains, names } = crate::tools::pin_swap::prepare(intent, model, &project_dir, sch_text.as_deref());
         let placeholder = |k: &crate::tools::pin_swap::PadKey| crate::tools::pin_swap::schematic::unconnected_name(k, names.get(k).map(String::as_str));
         let options = crate::tools::pin_swap::SuggestOptions { tried: &tried, allow_rip_up: true, budget: crate::tools::pin_swap::PRECHECK_VERIFIED, only: None, placeholder: &placeholder };
-        match crate::tools::pin_swap::suggest(model, rules, intent, &project_dir, &options) {
+        match crate::tools::pin_swap::suggest(model, rules, domains, &options) {
             Ok(s) => {
                 let r = crate::tools::pin_swap::render(&s, model, board, sch_text.as_ref().map(|_| sch.as_path()), sha, &names, 1);
                 match r.best {
+                    // Only a recommended swap is named (review M3), with
+                    // deltas only: this response's own counts are KiCad's
+                    // (review Low 8: one vias estimate per response).
                     Some(best) => json!({
                         "available": true,
+                        "recommended": true,
                         "tool": "apply_pin_swaps",
-                        "decision": r.decision,
-                        "metrics": best["metrics"],
+                        "decision": format!(
+                            "Apply it with apply_pin_swaps and apply_args: verified with this pre-check's analysis on the optimiser's model, blocked airwires {:+}, crossings {:+}, vias estimate {:+}{}.",
+                            best["metrics"]["blocked_everywhere"][2].as_f64().unwrap_or(0.0),
+                            best["metrics"]["crossings"][2].as_f64().unwrap_or(0.0),
+                            best["metrics"]["vias_estimate"][2].as_f64().unwrap_or(0.0),
+                            if best["frees"].as_array().is_some_and(|a| !a.is_empty()) { format!(", frees {}", best["frees"]) } else { String::new() }
+                        ),
+                        "deltas": {
+                            "blocked_everywhere": best["metrics"]["blocked_everywhere"][2],
+                            "crossings": best["metrics"]["crossings"][2],
+                            "vias_estimate": best["metrics"]["vias_estimate"][2],
+                            "airwire_length_mm": best["metrics"]["airwire_length_mm"][2],
+                            "reopened_nets": best["metrics"]["reopened_nets"],
+                        },
                         "frees": best["frees"],
                         "rips_up": best["rips_up"],
                         "firmware": best["firmware"],
                         "apply_args": best["apply_args"],
                         "tried_swaps": tried,
                     }),
-                    None => json!({"available": false, "why": r.decision, "tried_swaps": tried}),
+                    None => json!({
+                        "available": false,
+                        "why": if r.marginal.is_empty() {
+                            "no swap from the swap groups is better on this pre-check's metrics: move a part, or route the blocked airwires by hand (suggest_pin_swaps gives the detail)"
+                        } else {
+                            "no swap is worth applying: the ones that measure better free no blocked airwire and do not cut crossings without adding vias (suggest_pin_swaps lists them as marginal)"
+                        },
+                        "tried_swaps": tried,
+                    }),
                 }
             }
             Err(e) => json!({"available": false, "why": format!("the optimiser failed: {e}")}),
@@ -2220,6 +2283,12 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             oldest_entry.as_ref().map(|e| format!("'{e}'")).unwrap_or_else(|| "the round".into()),
             undo_unknown.join(", ")
         )
+    };
+    // Pass 29 review, H1: Ctrl-Z undoes a swap on the board only.
+    let ctrl_z = if calls_since.iter().any(|c| c["call"] == "apply_pin_swaps") {
+        format!("{ctrl_z}; this also undoes 'Swap pins' on the board only and leaves the schematic swapped, so prefer restore_checkpoint, which restores both")
+    } else {
+        ctrl_z
     };
     let undo_text = match &checkpoint {
         Some(id) => format!("call restore_checkpoint with checkpoint '{id}' (taken just before the round; it reloads the open board in KiCad, no restart), or {ctrl_z}"),

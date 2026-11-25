@@ -26,21 +26,46 @@ pub(crate) struct StPin {
     pub signals: Vec<String>,
     /// Alternate-function number per signal, from the GPIO IP file.
     pub af: BTreeMap<String, u8>,
+    /// I/O structure from the datasheet's pin table (`FT`, `FTf`, `TTa`, …).
+    pub io_structure: Option<String>,
 }
 
 impl StPin {
-    /// Why this pin must never take a moved net, from its signals or type:
-    /// debug (SWD), oscillator, USB, boot and reset pins.
+    /// Why this pin must never take a moved net, from its type or its
+    /// signals, by role and the same in every family (review Low 5):
+    /// - not an I/O pin (power, reset, boot);
+    /// - SWD: `SYS_SWDIO`/`SYS_SWCLK` (F0, G0), `SYS_JTMS-SWDIO`/`SYS_JTCK-SWCLK`
+    ///   (F4), `DEBUG_JTMS-SWDIO`/`DEBUG_JTCK-SWCLK` (H5);
+    /// - oscillator: `RCC_OSC_IN/OUT`, `RCC_OSC32_IN/OUT`;
+    /// - USB data: `USB_DM`, `USB_DP`, `USB_OTG_FS_DM/DP`.
+    ///
+    /// JTAG-only and trace signals (JTDI, JTDO-SWO, NJTRST, TRACE*) do not
+    /// protect a pin: with SWD they are GPIO, and a pin that carries them is
+    /// protected by its net's name when it is used for them. A group's
+    /// `allow_pads` waives this per pad, with a source.
     pub(crate) fn protected_reason(&self) -> Option<String> {
         if self.kind != "I/O" {
             return Some(format!("{} is a {} pin", self.name, self.kind));
         }
-        for prefix in ["SYS_SWDIO", "SYS_SWCLK", "SYS_JTMS", "SYS_JTCK", "RCC_OSC", "USB_D", "USB_OTG", "SYS_BOOT", "DEBUG_"] {
-            if let Some(signal) = self.signals.iter().find(|s| s.starts_with(prefix)) {
-                return Some(format!("{} carries {signal} (debug, oscillator, USB or boot function)", self.name));
+        let role = |s: &str| -> Option<&'static str> {
+            let base = s;
+            let swd = ["SYS_SWDIO", "SYS_SWCLK", "SYS_JTMS-SWDIO", "SYS_JTCK-SWCLK", "DEBUG_JTMS-SWDIO", "DEBUG_JTCK-SWCLK"];
+            if swd.contains(&base) {
+                Some("the SWD debug port")
+            } else if ["RCC_OSC_IN", "RCC_OSC_OUT", "RCC_OSC32_IN", "RCC_OSC32_OUT"].contains(&base) {
+                Some("an oscillator pin")
+            } else if base == "USB_DM" || base == "USB_DP" || (base.starts_with("USB_OTG") && (base.ends_with("_DM") || base.ends_with("_DP"))) {
+                Some("a USB data pin")
+            } else {
+                None
             }
-        }
-        None
+        };
+        self.signals.iter().find_map(|s| role(s).map(|r| format!("{} carries {s} ({r})", self.name)))
+    }
+
+    /// Whether the pin tolerates 5 V (`FT…`), when the datasheet was given.
+    pub(crate) fn five_volt_tolerant(&self) -> Option<bool> {
+        self.io_structure.as_deref().map(|s| s.starts_with("FT"))
     }
 
     pub(crate) fn has_signal(&self, signal: &str) -> bool {
@@ -62,6 +87,18 @@ impl PinData {
         self.pins.iter().find(|p| p.position == position)
     }
 
+    /// Fill each pin's I/O structure from a datasheet's text.
+    pub(crate) fn with_datasheet(mut self, text: &str) -> Result<Self, String> {
+        let table = parse_io_structure(text);
+        if table.is_empty() {
+            return Err("no 'Pxn I/O <structure>' row found in the datasheet text".into());
+        }
+        for pin in &mut self.pins {
+            pin.io_structure = table.get(&pin.port_pin).cloned();
+        }
+        Ok(self)
+    }
+
     /// Parse the MCU XML and, when given, the GPIO IP XML.
     pub(crate) fn parse(mcu_xml: &str, gpio_xml: Option<&str>) -> Result<Self, String> {
         let mut out = PinData::default();
@@ -81,6 +118,7 @@ impl PinData {
                         kind: tag.attr("Type").unwrap_or_default().to_string(),
                         signals: Vec::new(),
                         af: BTreeMap::new(),
+                        io_structure: None,
                     };
                     if tag.self_closing {
                         out.pins.push(pin);
@@ -125,7 +163,26 @@ impl PinData {
 }
 
 fn port_pin(name: &str) -> String {
-    name.split(['-', ' ', '[', '/']).next().unwrap_or(name).trim().to_string()
+    name.split(['-', ' ', '[', '/', '(']).next().unwrap_or(name).trim().to_string()
+}
+
+/// The I/O structure of each port pin from an ST datasheet's pin-definition
+/// table as text (`pdftotext -layout`): rows read "… PA9 I/O FTf …". Checked
+/// on DS9826 (STM32F072, `st-ds9826-stm32f072xb`: FT, FTf, TTa, TC) and
+/// DS14258 (STM32H563, `st-ds14258-stm32h563`: FT_h, FT_fh, TT_a, …).
+pub(crate) fn parse_io_structure(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    for w in tokens.windows(3) {
+        let pin = port_pin(w[0]);
+        let is_port_pin = pin.len() >= 3 && pin.starts_with('P') && pin.as_bytes()[1].is_ascii_uppercase() && pin[2..].chars().all(|c| c.is_ascii_digit());
+        let structure = w[2].trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        let is_structure = ["FT", "TT", "TC", "B"].iter().any(|p| structure.starts_with(p)) && structure.len() <= 8;
+        if is_port_pin && w[1] == "I/O" && is_structure {
+            out.entry(pin).or_insert_with(|| structure.to_string());
+        }
+    }
+    out
 }
 
 /// `GPIO_Pin Name` → signal → AF number, from `GPIO_AF<n>_<IP>` values.
@@ -266,6 +323,32 @@ mod tests {
         let bare = PinData::parse(MCU, None).unwrap();
         assert!(!bare.has_af && bare.by_position("30").unwrap().af.is_empty());
         assert!(PinData::parse("<IP/>", None).is_err());
+        // Trace/JTAG-only signals do not protect a pin; SWD does, in every
+        // family's naming.
+        let h5 = r#"<Mcu RefName="H"><Pin Name="PA13(JTMS/SWDIO)" Position="72" Type="I/O"><Signal Name="DEBUG_JTMS-SWDIO"/></Pin><Pin Name="PA15(JTDI)" Position="77" Type="I/O"><Signal Name="DEBUG_JTDI"/></Pin><Pin Name="PE2" Position="1" Type="I/O"><Signal Name="DEBUG_TRACECLK"/></Pin></Mcu>"#;
+        let h = PinData::parse(h5, None).unwrap();
+        assert!(h.by_position("72").unwrap().protected_reason().unwrap().contains("SWD"));
+        assert!(h.by_position("77").unwrap().protected_reason().is_none());
+        assert_eq!(h.by_position("77").unwrap().port_pin, "PA15");
+        assert!(h.by_position("1").unwrap().protected_reason().is_none());
+    }
+
+    #[test]
+    fn io_structure_comes_from_the_datasheet_pin_table() {
+        let text = " L2  23  G2  14  10  F6  PA0  I/O  TTa  -  COMP1_OUT\n  PA9  I/O  FTf  -  USART1_TX\n PB6 I/O FTf - I2C1_SCL\n PA4 I/O TT_a - x\n PA10 I/O FT_h - y";
+        let t = parse_io_structure(text);
+        assert_eq!(t.get("PA0").map(String::as_str), Some("TTa"));
+        assert_eq!(t.get("PA9").map(String::as_str), Some("FTf"));
+        assert_eq!(t.get("PA4").map(String::as_str), Some("TT_a"));
+        assert_eq!(t.get("PA10").map(String::as_str), Some("FT_h"));
+        let data = PinData::parse(MCU, None).unwrap().with_datasheet(text).unwrap();
+        assert_eq!(data.by_position("30").unwrap().five_volt_tolerant(), Some(true));
+        // The real datasheets in the doc DB, when present.
+        for (file, pin, want) in [("st-ds9826-stm32f072xb.txt", "PB6", "FTf"), ("st-ds9826-stm32f072xb.txt", "PA2", "TTa"), ("st-ds14258-stm32h563.txt", "PA8", "FT_fh")] {
+            if let Ok(t) = std::fs::read_to_string(std::path::Path::new("/home/ubuntu/Projects/kicad/docs/text").join(file)) {
+                assert_eq!(parse_io_structure(&t).get(pin).map(String::as_str), Some(want), "{file} {pin}");
+            }
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Swap groups from the intent, resolved against the board (Pass 29): which
-//! pads are in play, which nets may move, what is refused and why, and the
-//! complete alternative configurations of `peripheral` and `esd_channels`
-//! groups.
+//! pads are in play, which nets may move where, what is refused and why,
+//! which electrical limits were checked, and the complete alternative
+//! configurations of `peripheral` and `esd_channels` groups.
 
 use super::st_pin_data::PinData;
 use super::{is_free, PadKey};
@@ -9,14 +9,34 @@ use crate::tools::design_intent::{DesignIntent, SwapGroup};
 use crate::tools::routability::BoardModel;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// At most this many alternative configurations per peripheral or ESD group.
 const MAX_CONFIGS: usize = 256;
 
+/// The nRF52840 pins Nordic recommends for "Standard drive, low frequency I/O
+/// only" (`nordic-nrf52840-ops-v0-5`, §4.1 Table 2, QIAA pin assignments):
+/// no UART, SPI or other fast signal on them.
+pub(crate) const NRF52840_LOW_FREQUENCY: &[&str] = &[
+    "P0.02", "P0.03", "P0.09", "P0.10", "P0.28", "P0.29", "P0.30", "P0.31", "P1.01", "P1.02", "P1.03", "P1.04", "P1.05", "P1.06", "P1.07", "P1.10", "P1.11", "P1.12", "P1.13", "P1.14", "P1.15",
+];
+
+/// A signal level at which a non-FT pin is safe (V).
+const LOW_VOLTAGE_MAX: f64 = 3.6;
+
 /// One complete alternative for the pads of a group: pad number → the net
 /// it carries (`None`: free).
 pub(crate) type Config = BTreeMap<String, Option<String>>;
+
+/// What group resolution needs beside the intent and the board.
+pub(crate) struct ResolveInput<'a> {
+    pub project_dir: &'a Path,
+    /// Pin names per pad (schematic, board `unconnected-(…)` names).
+    pub names: &'a BTreeMap<PadKey, String>,
+    /// Pads that have a schematic pin, when the schematic was read: a pad
+    /// without one (a mounting or non-plated hole) is never a target.
+    pub sch_pins: Option<&'a BTreeSet<PadKey>>,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct Domain {
@@ -25,6 +45,10 @@ pub(crate) struct Domain {
     pub current: Config,
     /// Nets that may move inside the group.
     pub movable: BTreeSet<String>,
+    /// Per net, the pads it may sit on when not all of `current` (electrical
+    /// limits: 5 V tolerance, low-frequency-only pins). Its current pad is
+    /// always allowed.
+    pub allowed: BTreeMap<String, BTreeSet<String>>,
     /// Pads or nets left out, each `{pad, net, reason}`.
     pub refused: Vec<Value>,
     /// `peripheral` / `esd_channels`: every allowed configuration of
@@ -34,6 +58,11 @@ pub(crate) struct Domain {
     pub st: Option<PinData>,
     /// Net → signal (`peripheral`).
     pub signals: BTreeMap<String, String>,
+    /// Which electrical limits were checked, and which were not.
+    pub limits: Value,
+    /// `esd_channels`: channel index pairs that carry the two halves of a
+    /// differential pair (they flip and move together).
+    pub linked_channels: Vec<(usize, usize)>,
     /// Groups that could not be resolved at all say why here.
     pub error: Option<String>,
 }
@@ -41,6 +70,16 @@ pub(crate) struct Domain {
 impl Domain {
     pub(crate) fn key(&self, pad: &str) -> PadKey {
         (self.group.part.clone(), pad.to_string())
+    }
+
+    /// Whether `net` may sit on `pad` (its electrical limits).
+    pub(crate) fn admits(&self, net: &str, pad: &str) -> bool {
+        self.allowed.get(net).is_none_or(|pads| pads.contains(pad))
+    }
+
+    /// Whether a whole configuration respects the limits.
+    pub(crate) fn admits_config(&self, config: &Config) -> bool {
+        config.iter().all(|(pad, net)| net.as_ref().is_none_or(|n| self.admits(n, pad)))
     }
 
     pub(crate) fn json_summary(&self) -> Value {
@@ -52,15 +91,16 @@ impl Domain {
             "free_pads": self.current.values().filter(|n| n.is_none()).count(),
             "movable_nets": self.movable,
             "alternatives": if self.configs.is_empty() { Value::Null } else { json!(self.configs.len()) },
+            "limits": self.limits,
             "error": self.error,
         })
     }
 }
 
 /// Why a net never moves (Pass 29 spec: plane, power, crystal, USB, debug,
-/// boot pins), or `None`. `in_esd_channel`: a whole ESD channel may carry a
-/// USB or reset net (the MCU and connector pins do not move), but never a
-/// plane or supply.
+/// boot and reset), or `None`. `in_esd_channel`: a whole ESD channel may
+/// carry a USB, pair or reset net (the MCU and connector pins do not move),
+/// but never a plane or supply.
 pub(crate) fn protected_net(net: &str, intent: &DesignIntent, model: &BoardModel, in_esd_channel: bool) -> Option<String> {
     if model.plane.nets.is_plane(net) {
         return Some("a plane net (plane_status)".into());
@@ -91,7 +131,8 @@ pub(crate) fn protected_net(net: &str, intent: &DesignIntent, model: &BoardModel
     if tokens.iter().any(|t| t.starts_with("BOOT")) {
         return Some("a boot-mode net".into());
     }
-    if has(&["NRST", "RESET", "NRESET", "RESETN"]) {
+    // Review Low 6: RST, NRST, RESET, … are reset nets wherever they sit.
+    if has(&["NRST", "RST", "NRESET", "RESET", "RESETN", "RSTN", "NRSTN"]) {
         return Some("a reset net".into());
     }
     if tokens.iter().any(|t| t.starts_with("XTAL") || t.starts_with("OSC") || *t == "XIN" || *t == "XOUT" || *t == "HSE" || *t == "LSE") {
@@ -109,23 +150,32 @@ fn pad_net(model: &BoardModel, part: &str, pad: &str) -> Option<Option<String>> 
         .map(|p| p.net.clone().filter(|n| !is_free(Some(n))))
 }
 
+fn project_path(project_dir: &Path, f: &str) -> PathBuf {
+    let p = Path::new(f);
+    if p.is_absolute() { p.to_path_buf() } else { project_dir.join(p) }
+}
+
 fn read_pin_data(group: &SwapGroup, project_dir: &Path) -> Result<PinData, String> {
     let files = group.pin_data.as_ref().ok_or("pin_data is required")?;
-    let path = |f: &str| {
-        let p = Path::new(f);
-        if p.is_absolute() { p.to_path_buf() } else { project_dir.join(p) }
-    };
+    let path = |f: &str| project_path(project_dir, f);
     let mcu = std::fs::read_to_string(path(&files.mcu)).map_err(|e| format!("pin_data.mcu {}: {e}", path(&files.mcu).display()))?;
     let gpio = match &files.gpio {
         Some(g) => Some(std::fs::read_to_string(path(g)).map_err(|e| format!("pin_data.gpio {}: {e}", path(g).display()))?),
         None => None,
     };
-    PinData::parse(&mcu, gpio.as_deref())
+    let data = PinData::parse(&mcu, gpio.as_deref())?;
+    match &files.datasheet {
+        Some(d) => {
+            let text = std::fs::read_to_string(path(d)).map_err(|e| format!("pin_data.datasheet {}: {e}", path(d).display()))?;
+            data.with_datasheet(&text).map_err(|e| format!("pin_data.datasheet: {e}"))
+        }
+        None => Ok(data),
+    }
 }
 
 /// Resolve every group of the intent against the board.
-pub(crate) fn resolve(intent: &DesignIntent, model: &BoardModel, project_dir: &Path) -> Vec<Domain> {
-    intent.swap_groups.iter().map(|g| resolve_one(g, intent, model, project_dir)).collect()
+pub(crate) fn resolve(intent: &DesignIntent, model: &BoardModel, input: &ResolveInput) -> Vec<Domain> {
+    intent.swap_groups.iter().map(|g| resolve_one(g, intent, model, input)).collect()
 }
 
 fn empty(group: &SwapGroup) -> Domain {
@@ -133,15 +183,18 @@ fn empty(group: &SwapGroup) -> Domain {
         group: group.clone(),
         current: BTreeMap::new(),
         movable: BTreeSet::new(),
+        allowed: BTreeMap::new(),
         refused: Vec::new(),
         configs: Vec::new(),
         st: None,
         signals: BTreeMap::new(),
+        limits: Value::Null,
+        linked_channels: Vec::new(),
         error: None,
     }
 }
 
-pub(crate) fn resolve_one(group: &SwapGroup, intent: &DesignIntent, model: &BoardModel, project_dir: &Path) -> Domain {
+pub(crate) fn resolve_one(group: &SwapGroup, intent: &DesignIntent, model: &BoardModel, input: &ResolveInput) -> Domain {
     let mut d = empty(group);
     if let Err(e) = group.validate() {
         d.error = Some(e);
@@ -152,18 +205,64 @@ pub(crate) fn resolve_one(group: &SwapGroup, intent: &DesignIntent, model: &Boar
         return d;
     }
     match group.kind.as_str() {
-        "gpio" | "connector" => resolve_pads(&mut d, intent, model, project_dir),
-        "peripheral" => resolve_peripheral(&mut d, intent, model, project_dir),
+        "gpio" | "connector" => resolve_pads(&mut d, intent, model, input),
+        "peripheral" => resolve_peripheral(&mut d, intent, model, input),
         _ => resolve_esd(&mut d, intent, model),
     }
+    d.limits = limits(&d);
     d
 }
 
-fn resolve_pads(d: &mut Domain, intent: &DesignIntent, model: &BoardModel, project_dir: &Path) {
+/// Which electrical limits this group checks (review M4: say what is not).
+fn limits(d: &Domain) -> Value {
+    let mcu = matches!(d.group.kind.as_str(), "gpio" | "peripheral");
+    let io = match (mcu, d.st.as_ref().is_some_and(|st| st.pins.iter().any(|p| p.io_structure.is_some()))) {
+        (false, _) => "n/a".to_string(),
+        (true, true) => format!(
+            "checked: a net on a 5 V-tolerant (FT) pin moves only to FT pins{} (pin_data.datasheet)",
+            if d.group.signal_level_v.is_some_and(|v| v <= LOW_VOLTAGE_MAX) { "; waived: signal_level_v says the signal is at most 3.6 V" } else { " unless signal_level_v says the signal is at most 3.6 V" }
+        ),
+        (true, false) => "NOT checked: no pin_data.datasheet, so 5 V tolerance (FT/FTf against TTa/TC pins) is not known; check the part's pin table".into(),
+    };
+    let speed = match (mcu, d.group.device.as_deref()) {
+        (false, _) => "n/a".to_string(),
+        (true, Some("nRF52840")) => "checked: nRF52840 low-frequency-only pins (PS §4.1 Table 2) take only slow_nets".into(),
+        (true, _) => "NOT checked: drive strength and speed class (e.g. low-frequency-only or 3 mA pins); list only pads every net of the group may use".into(),
+    };
+    let mut out = json!({"io_structure": io, "pin_speed": speed});
+    if d.group.kind == "esd_channels" {
+        out["pairs"] = json!(if d.linked_channels.is_empty() {
+            "no differential pair on these channels".to_string()
+        } else {
+            "both channels of a differential pair flip and move together; the pair's length and skew limits are not re-checked".to_string()
+        });
+    }
+    out
+}
+
+/// Pads refused before anything else: not a pin (a hole), or waived.
+fn not_a_target(d: &Domain, pad: &str, input: &ResolveInput) -> Option<String> {
+    if pad.trim().is_empty() {
+        return Some("a pad with no number (a non-plated hole) is not a pin".into());
+    }
+    if let Some(pins) = input.sch_pins {
+        if !pins.contains(&d.key(pad)) {
+            return Some("no schematic pin has this pad number (a mounting or non-plated hole)".into());
+        }
+    }
+    None
+}
+
+fn waived(d: &Domain, pad: &str) -> bool {
+    d.group.allow_pads.iter().any(|a| a.pad == pad)
+}
+
+fn resolve_pads(d: &mut Domain, intent: &DesignIntent, model: &BoardModel, input: &ResolveInput) {
     let part = d.group.part.clone();
-    // Optional ST data on a gpio group keeps debug/oscillator pins out.
+    // Optional ST data on a gpio group keeps debug/oscillator pins out and
+    // gives the I/O structure.
     if d.group.pin_data.is_some() {
-        match read_pin_data(&d.group, project_dir) {
+        match read_pin_data(&d.group, input.project_dir) {
             Ok(st) => d.st = Some(st),
             Err(e) => {
                 d.error = Some(e);
@@ -174,6 +273,10 @@ fn resolve_pads(d: &mut Domain, intent: &DesignIntent, model: &BoardModel, proje
     let mut count: BTreeMap<String, usize> = BTreeMap::new();
     let mut nets: BTreeMap<String, Option<String>> = BTreeMap::new();
     for pad in d.group.pads.clone() {
+        if let Some(reason) = not_a_target(d, &pad, input) {
+            d.refused.push(json!({"pad": format!("{part}.{pad}"), "reason": reason}));
+            continue;
+        }
         match pad_net(model, &part, &pad) {
             None => d.refused.push(json!({"pad": format!("{part}.{pad}"), "reason": "no such pad on the board"})),
             Some(net) => {
@@ -186,9 +289,11 @@ fn resolve_pads(d: &mut Domain, intent: &DesignIntent, model: &BoardModel, proje
     }
     for (pad, net) in nets {
         let name = format!("{part}.{pad}");
-        if let Some(reason) = d.st.as_ref().and_then(|st| st.by_position(&pad)).and_then(|p| p.protected_reason()) {
-            d.refused.push(json!({"pad": name, "net": net, "reason": reason}));
-            continue;
+        if !waived(d, &pad) {
+            if let Some(reason) = d.st.as_ref().and_then(|st| st.by_position(&pad)).and_then(|p| p.protected_reason()) {
+                d.refused.push(json!({"pad": name, "net": net, "reason": format!("{reason}; allow_pads waives it with a source")}));
+                continue;
+            }
         }
         match net {
             None => {
@@ -206,6 +311,7 @@ fn resolve_pads(d: &mut Domain, intent: &DesignIntent, model: &BoardModel, proje
             }
         }
     }
+    apply_electrical_limits(d, input);
     if d.movable.is_empty() {
         d.error = Some("no movable net on the group's pads".into());
     } else if d.current.len() < 2 {
@@ -213,9 +319,56 @@ fn resolve_pads(d: &mut Domain, intent: &DesignIntent, model: &BoardModel, proje
     }
 }
 
-fn resolve_peripheral(d: &mut Domain, intent: &DesignIntent, model: &BoardModel, project_dir: &Path) {
+/// Review M4: per net, the pads its electrical limits allow.
+/// - 5 V tolerance: a net on an FT pin moves only to FT pins unless the
+///   group's `signal_level_v` is at most 3.6 V (ST datasheet pin table).
+/// - nRF52840: low-frequency-only pins take only `slow_nets`.
+fn apply_electrical_limits(d: &mut Domain, input: &ResolveInput) {
+    let pads: Vec<String> = d.current.keys().cloned().collect();
+    let low_voltage = d.group.signal_level_v.is_some_and(|v| v <= LOW_VOLTAGE_MAX);
+    let nets: Vec<(String, String)> = d.current.iter().filter_map(|(p, n)| n.clone().map(|n| (n, p.clone()))).collect();
+    for (net, home) in nets {
+        let mut ok: BTreeSet<String> = BTreeSet::new();
+        let mut why: BTreeMap<String, String> = BTreeMap::new();
+        for pad in &pads {
+            if *pad == home {
+                ok.insert(pad.clone());
+                continue;
+            }
+            if let Some(st) = &d.st {
+                let from = st.by_position(&home).and_then(|p| p.five_volt_tolerant());
+                let to = st.by_position(pad).and_then(|p| p.five_volt_tolerant());
+                if from == Some(true) && to != Some(true) && !low_voltage {
+                    why.insert(pad.clone(), format!("{} is not 5 V tolerant ({}) and {net} sits on a 5 V-tolerant pin; set signal_level_v if the signal is 3.3 V", st.by_position(pad).map_or("?".to_string(), |p| p.port_pin.clone()), st.by_position(pad).and_then(|p| p.io_structure.clone()).unwrap_or_else(|| "structure not in the datasheet".into())));
+                    continue;
+                }
+            }
+            if d.group.device.as_deref() == Some("nRF52840") && !d.group.slow_nets.contains(&net) {
+                match input.names.get(&d.key(pad)) {
+                    Some(name) if NRF52840_LOW_FREQUENCY.contains(&name.as_str()) => {
+                        why.insert(pad.clone(), format!("{name} is a low-frequency-only pin (nRF52840 PS §4.1) and {net} is not in slow_nets"));
+                        continue;
+                    }
+                    None => {
+                        why.insert(pad.clone(), "the pin name is unknown, so the nRF52840 pin rules cannot be checked".into());
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            ok.insert(pad.clone());
+        }
+        if ok.len() < pads.len() {
+            let shown: Vec<String> = why.iter().take(3).map(|(p, w)| format!("{}.{p}: {w}", d.group.part)).collect();
+            d.refused.push(json!({"net": net, "pads_refused": why.len(), "reason": shown.join("; ")}));
+            d.allowed.insert(net, ok);
+        }
+    }
+}
+
+fn resolve_peripheral(d: &mut Domain, intent: &DesignIntent, model: &BoardModel, input: &ResolveInput) {
     let part = d.group.part.clone();
-    let st = match read_pin_data(&d.group, project_dir) {
+    let st = match read_pin_data(&d.group, input.project_dir) {
         Ok(st) => st,
         Err(e) => {
             d.error = Some(e);
@@ -235,6 +388,22 @@ fn resolve_peripheral(d: &mut Domain, intent: &DesignIntent, model: &BoardModel,
             d.error = Some(format!("net {net} is {reason}: never moved"));
             return;
         }
+        // Review Low 3: the net's pin must carry the signal declared for it.
+        match st.by_position(pads[0]) {
+            Some(pin) if pin.has_signal(signal) => {}
+            Some(pin) => {
+                d.error = Some(format!("{net} sits on {part}.{} ({}), which does not carry {signal} in ST's pin data; fix the schematic or the group", pads[0], pin.port_pin));
+                return;
+            }
+            None => {
+                d.error = Some(format!("ST's pin data has no pin at position {} for {net}", pads[0]));
+                return;
+            }
+        }
+        if !d.group.pads.contains(pads[0]) {
+            d.error = Some(format!("{net} sits on {part}.{}, which the group's pads do not list", pads[0]));
+            return;
+        }
         let (instance, function) = signal.split_once('_').unwrap_or((signal, ""));
         instances.insert(instance.to_string());
         d.current.insert(pads[0].clone(), Some(net.clone()));
@@ -248,7 +417,8 @@ fn resolve_peripheral(d: &mut Domain, intent: &DesignIntent, model: &BoardModel,
     }
     let allowed: Vec<String> = if d.group.instances.is_empty() { instances.into_iter().collect() } else { d.group.instances.clone() };
     let own: BTreeSet<&String> = d.movable.iter().collect();
-    // Candidate pads per net and instance.
+    // Candidate pads per net and instance: listed, a pin, not protected
+    // (unless waived), free or holding one of the group's nets.
     let mut configs: Vec<Config> = Vec::new();
     for instance in &allowed {
         let mut options: Vec<Vec<String>> = Vec::new();
@@ -257,9 +427,9 @@ fn resolve_peripheral(d: &mut Domain, intent: &DesignIntent, model: &BoardModel,
             let pads: Vec<String> = st
                 .pins
                 .iter()
-                .filter(|p| p.has_signal(&signal) && p.protected_reason().is_none())
+                .filter(|p| p.has_signal(&signal) && (p.protected_reason().is_none() || waived(d, &p.position)))
                 .map(|p| p.position.clone())
-                .filter(|pad| d.group.pads.is_empty() || d.group.pads.contains(pad))
+                .filter(|pad| d.group.pads.contains(pad) && not_a_target(d, pad, input).is_none())
                 .filter(|pad| match pad_net(model, &part, pad) {
                     Some(None) => true,
                     Some(Some(n)) => own.contains(&n),
@@ -267,7 +437,7 @@ fn resolve_peripheral(d: &mut Domain, intent: &DesignIntent, model: &BoardModel,
                 })
                 .collect();
             if pads.is_empty() {
-                d.refused.push(json!({"net": net, "instance": instance, "reason": format!("no free pad of {part} carries {signal}")}));
+                d.refused.push(json!({"net": net, "instance": instance, "reason": format!("no listed free pad of {part} carries {signal}")}));
             }
             options.push(pads);
         }
@@ -312,11 +482,36 @@ fn resolve_peripheral(d: &mut Domain, intent: &DesignIntent, model: &BoardModel,
             c.entry(pad.clone()).or_insert(None);
         }
     }
-    d.configs = configs;
     d.st = Some(st);
-    if d.configs.len() < 2 {
-        d.error = Some("ST's pin data offers no other pad for these signals on the allowed instances".into());
+    apply_electrical_limits(d, input);
+    let before = configs.len();
+    configs.retain(|c| d.admits_config(c));
+    if configs.len() < before {
+        d.refused.push(json!({"configurations_refused": before - configs.len(), "reason": "they put a net on a pin its electrical limits exclude (see the per-net entries)"}));
     }
+    d.configs = configs;
+    if d.configs.len() < 2 {
+        d.error = Some("ST's pin data offers no other listed pad for these signals on the allowed instances (within the electrical limits)".into());
+    }
+}
+
+/// Channels that carry the two halves of a differential pair: the intent's
+/// `pair`, else the name pairs (`_P`/`_N`, `+`/`-`, `_DP`/`_DM`).
+fn linked_channels(nets: &[Vec<Option<String>>], intent: &DesignIntent, model: &BoardModel) -> Vec<(usize, usize)> {
+    let name_pairs = crate::tools::route_verdict::name_pairs(&model.nets);
+    let partners = |a: &str, b: &str| {
+        intent.nets.get(a).and_then(|n| n.pair.as_deref()) == Some(b) || name_pairs.iter().any(|p| p.contains(a) && p.contains(b))
+    };
+    let mut out = Vec::new();
+    for i in 0..nets.len() {
+        for j in i + 1..nets.len() {
+            let linked = nets[i].iter().flatten().any(|a| nets[j].iter().flatten().any(|b| partners(a, b)));
+            if linked {
+                out.push((i, j));
+            }
+        }
+    }
+    out
 }
 
 fn resolve_esd(d: &mut Domain, intent: &DesignIntent, model: &BoardModel) {
@@ -346,7 +541,9 @@ fn resolve_esd(d: &mut Domain, intent: &DesignIntent, model: &BoardModel) {
         }
         nets.push(row);
     }
-    // Permutations of channels, each optionally reversed.
+    d.linked_channels = linked_channels(&nets, intent, model);
+    // Permutations of channels, each optionally reversed. D3 (user): both
+    // channels of a differential pair flip and move together.
     let k = channels.len();
     let mut perms: Vec<Vec<usize>> = vec![Vec::new()];
     for _ in 0..k {
@@ -363,12 +560,20 @@ fn resolve_esd(d: &mut Domain, intent: &DesignIntent, model: &BoardModel) {
         perms = next;
     }
     let flips: usize = if d.group.reversible { 1 << k } else { 1 };
+    let mut half_pair = 0usize;
     for perm in perms {
+        // perm[slot] = source channel; flip bit per source channel.
+        let moved = |c: usize| perm.iter().position(|&s| s == c) != Some(c);
         for mask in 0..flips {
+            let flipped = |c: usize| mask & (1 << c) != 0;
+            if d.linked_channels.iter().any(|&(i, j)| flipped(i) != flipped(j) || moved(i) != moved(j)) {
+                half_pair += 1;
+                continue;
+            }
             let mut c: Config = BTreeMap::new();
             for (slot, &source) in perm.iter().enumerate() {
                 let mut row = nets[source].clone();
-                if mask & (1 << slot) != 0 {
+                if flipped(source) {
                     row.reverse();
                 }
                 for (pad, net) in channels[slot].iter().zip(row) {
@@ -379,5 +584,8 @@ fn resolve_esd(d: &mut Domain, intent: &DesignIntent, model: &BoardModel) {
                 d.configs.push(c);
             }
         }
+    }
+    if half_pair > 0 {
+        d.refused.push(json!({"configurations_refused": half_pair, "reason": "they flip or move one channel of a differential pair without the other (D3: both halves move together)"}));
     }
 }
