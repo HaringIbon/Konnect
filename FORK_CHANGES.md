@@ -2007,3 +2007,93 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
   - The lock kept its bytes, inode and size.
   - KiCad's board matched the checkpoint.
 - **Through the real path:** the same restore works (0.7 s).
+
+## Pass 29: pin-assignment optimiser (Tier 3, item 1)
+
+**Problem:**
+- Pin order decided whether the module board routed at all. WORKFLOW §3.2: "23 → 11, and later 23 → 5".
+- No tool supported this. The only recipe (§4.6) relabelled stub ends by hand: fragile, schematic first, the board synced afterwards.
+- `check_routability`'s `stop_rip_up` had nothing to offer: `"pin_swap": "not available yet (Tier 3)"`.
+
+**Spec:** `reviews/tier2-fable-rereview.md`, "Recommendations for Tier 3" §1, and `tier2-fable-pass27-review.md` "## Tier 3". **Design note:** `reviews/pass29-design.md`.
+
+**Research (doc DB):**
+- `altium-pin-pair-part-swapping`:
+  - swap groups on the part;
+  - a fast single-pass optimiser, then an iterative one, minimising "cross overs and connection lengths";
+  - schematic back-annotation by swapping net labels.
+- `kicad-10-0-8-edit-tool-swap-pad-nets`: KiCad's Swap Pad Nets. Connected tracks and vias follow the net; zones do not.
+- `huang-2026-crossing-aware-pin-assignment`:
+  - wirelength-only assignment ignores crossings, so the fitness is normalised HPWL plus flight-line crossings (eq. 25);
+  - its survey cites ILP and min-cost-flow assignment (IBM RC24663) and Seemuth's route-then-reassign loop.
+- `wikipedia-hungarian-algorithm`.
+- ST open pin data, the MCU and GPIO-IP XML: `st-open-pin-data-stm32f072c8tx`, `st-open-pin-data-gpio-stm32f052-v1-0`, `st-open-pin-data-stm32h563vgtx`, `st-open-pin-data-gpio-stm32h56x-v1-0`.
+- `nordic-nrf52840-ops-v0-5` ("All pins can be individually mapped to interface blocks").
+- `st-usblc6-2`: I/O1 on pins 1/6, I/O2 on 3/4.
+- Siemens Xpedition I/O Optimizer and Cadence's FPGA System Planner pages were refused by the proxy, so they are not in the DB.
+
+### What was added
+
+| Part | What |
+|---|---|
+| Intent `swap_groups` | Each group has `id`, `kind`, `part` and a mandatory `source`. **`gpio` / `connector`:** `pads`; a listed pad with no net (no-connect, `unconnected-(…)`) is free, and listed pads with a net make that net movable. **`peripheral`:** `signals` (net → `USART1_TX`), `instances`, `pin_data` (ST MCU XML and optional GPIO IP XML, relative to the project). **`esd_channels`:** `channels`, `reversible`. `set_design_intent` validates the group and checks parts and pads on the saved board |
+| Never moved | Plane nets (`plane_status`), intent roles `plane`, `power`, `diff_pair` and `clock`, supply-like nets, and nets named for USB, SWD/JTAG, BOOT, reset or crystal. Also MCU pins whose ST signals are SWD, oscillator, USB or boot. A whole ESD channel may carry USB and pair nets, never a supply. Refused pads are listed with the reason |
+| `suggest_pin_swaps` (read-only) | **Candidates (proxy):** Huang's eq. 25 plus airwires blocked on every layer and nets reopened, recomputed per touched net. Per `gpio`/`connector` group: a Hungarian assignment on wirelength, then steepest-descent pairwise swaps from the current and the Hungarian start, and the best single moves. Per `peripheral`/`esd_channels` group: every allowed configuration, the signals moving jointly on one instance. The best of each group combined. **Ranking (re-check):** `routability::analyse` on the board model with the candidate applied (pad nets, attached copper ripped), spanning-tree airwires for baseline and candidate alike. The key is doomed reasons, then blocked + reopened nets, escape reasons, crossings, vias estimate, airwire length. Only strictly better candidates are listed. **Response:** `decision` first; `best.apply_args`; per candidate `metrics` (before, after, delta), `frees`, `rips_up`, and `firmware` (old pin → new pin, ST signal and AF number, instance change; connector and ESD moves are "no firmware change", one line per part); `tried_swaps`; "No swap improves …; move a part, or route the blocked airwires by hand" when nothing helps |
+| `apply_pin_swaps` | **Order:** dry run by default; re-validated against the groups; attached copper refused unless `attached_copper: "rip_up"` (locked copper always refuses). **Schematic plan:** labels renamed, or moved to the free pin (no-connect removed, 2.54 mm stub plus a copy of the label; the vacated pin gets a no-connect). Only a label on the pin or at the end of an unbranched wire chain is handled; anything else is refused before any write. **Checkpoint** `before-pin-swap`, which now carries the schematic. **Writes:** schematic (revision-checked; KiCad's lock refuses it), then KiCad's netlist export of the edited schematic, whose names become the board nets. Board: one KiCad commit "Swap pins" (footprint pad nets via `UpdateItems`, rips via `DeleteItems`) when KiCad holds it, else a revision-checked file edit. **Read-back:** the schematic attachments, the netlist, and the board (KiCad's own text when live). **On failure:** the schematic gets its old bytes; a board that was changed goes back through `restore_checkpoint`. **Then:** the route-log `pin_swap` event (hashes before and after, swap key, checkpoint, undo entries), and `check_routability`'s head in the response. **The `HeldBoard` exception is not used** |
+| Route log | `pin_swap` events change the board, so `calls_since` and the undo counts include them. A return to a swap's before-state (restore, Ctrl-Z) makes it `tried_swaps` for that state: the rewind lists it, and the optimiser never proposes it from there |
+| `restore_checkpoint` | Restores the schematic sidecar of a pin-swap checkpoint: in the file transaction, or with the ordinary writer after a live reload (`not_restored` when KiCad's schematic lock refuses). Undoing a swap restores both sides |
+| `check_routability` | Fills `pin_swap` on `stop_rip_up`, `route_by_hand` and `blocked_by_protected_or_recent_nets` (the missing alternative for N1). It carries the optimiser's best verified swap with `apply_args` (fast mode, 3 candidates), or why there is none ("declare swap_groups", "no swap improves"). The recommendation names it |
+
+### Tests
+
+`pin_swap/tests.rs`, `st_pin_data.rs`, `board.rs`: 19 tests.
+- **Parts:** Hungarian; the protected nets; group resolution (free pads, refusals, ESD configurations); a peripheral group on synthetic ST files (joint move, AF numbers in the firmware note); validation (permutation, unknown group, pad not in play); the proxy and the re-check agree on a crossed header; the attached-copper walk (stops at other pads, locked); the schematic plan (swap, move to a free pin, out-of-sync refusal, branch refusal); the route log (tried swaps, rewind); the real ST files parse.
+- **Through the MCP handler:**
+  - the closed schemas take what the tools hand out (`swap_groups`, `previous_state.tried_swaps`);
+  - **the chained test:** check → suggest → apply `best.apply_args` → the pre-check in the response agrees with the suggestion → suggest says "No swap improves" → `restore_checkpoint` (board and schematic back) → suggest lists the swap in `tried_swaps` and does not propose it → `check_routability` rewinds with `tried_swaps`;
+  - attached copper is refused and nothing changes; with `rip_up` it goes; a stale plan revision is refused;
+  - a board write refused by KiCad's lock restores the schematic; an unsynced pin writes nothing;
+  - **stalled rip-up:** `stop_rip_up.pin_swap` is available, applying its `apply_args` frees the blocked airwires, and without swap groups it says how to declare them;
+  - **mock KiCad holding the board:** one commit, the saved file untouched, pad nets read back from KiCad, the route-log event with one undo entry.
+
+**Test counts:** `konnect-core --lib` 2103 passed, 0 failed, 26 ignored (2084 before; +19). Workspace (`--no-fail-fast`): see `reviews/pass29-report.md`. The only failure is the environmental `conformance_test` pin-label test.
+
+### Live benchmark
+
+**Setup:** KiCad 10.0.8 pcbnew on Xvfb, Freerouting 2.3.0, debug build; copies in `reviews/pass29-artefacts/`.
+
+**Protocol, the same for control and treatment:** rip up every unlocked signal track and via, then checkpoint. Then `lock_routing`, a whole-board export, Freerouting at 40 passes, `apply_specctra_ses accept: per_net`, a refill and DRC. The treatment first applies `suggest_pin_swaps`' best swap with `apply_pin_swaps`.
+
+**Freerouting is deterministic here:** a repeated control and a repeated treatment on the headers board gave identical results.
+
+| Board (copy) | Swap groups | Before rip-up | Ripped: pre-check (blocked / crossings / vias est.) | Suggested swap, verified by the pre-check | Control: DRC unconnected / open nets | Treatment: DRC unconnected / open nets |
+|---|---|---|---|---|---|---|
+| `stm32_nrf_module` with the two GPIO headers (`archive/two_sided_smd_swd`; the history's "23" board, header order already the human's clockwise reorder) | J5 and J6 headers, nRF GPIO, USB ESD channels, USART remap (no free pin on this board) | 14 unconnected | 18 / 93 / 88 | 32 moves: J5 and J6 reordered, nRF RX, TX and IRQ moved. Blocked 18 → 6, crossings 93 → 86 (KiCad ratsnest after the apply: 6 and 86, as predicted) | **25 / 19** | **21 / 15** |
+| `stm32_nrf_module`, current build (power-only header; the history's "5") | STM32 GPIO (ST pin data), nRF GPIO, ESD, USART1–4 remap | 5 unconnected | 7 / 29 / 38 | STATUS_LED PB2 → PA15; nRF RX, TX, IRQ moved. Blocked 7 → 5, crossings 29 → 22 | **11 / 5** | **9 / 5** (the rest are SWD, NRST and VBUS, which never move) |
+| `stm32_demo` (two GPIO headers) | J5, J6 | 0 unconnected | 4 / 228 / 195 | 28 moves, J5 and J6 reordered. Crossings 228 → 104, vias estimate 195 → 52 | **6 / 2** (Freerouting 99.5 s) | **5 / 1** (Freerouting 42.3 s) |
+
+**History:** the manual reorder took the earlier revision from 23 to 11 unconnected. "23 → 5" removed 28 header nets (the power-only header), a design change no swap makes.
+
+**The tools' own advice, live:**
+- On the ripped headers board, the pre-check's `blocked_by_protected_or_recent_nets`, and after a restore its `stop_rip_up`, carried the same verified swap as `suggest_pin_swaps`.
+- After the treatment route, following the pre-check's next swap plus a 20-pass grouped pass routed nothing new. The pre-check then said "No swap improves the board … Move a part, or route the blocked airwires by hand".
+- `restore_checkpoint` of the `before-pin-swap` checkpoint, live (`RevertDocument`, 0.9 s), put the board and the schematic back. The schematic's md5 equals the original's. The next pre-check rewound with `tried_swaps` and proposed a different swap.
+
+**Timing:** `suggest_pin_swaps` takes 0.9–3.8 s (6 candidates re-checked) and `apply_pin_swaps` 3.0–4.7 s live.
+
+**Response size:** about 2 kB for a small swap. A 28-move reassignment of two headers is 8 kB, mostly its `apply_args`.
+
+**Offline (file mode, no KiCad):** `eth_board` (STM32H563, USART3, I2C and GPIO groups from ST's data: 28 and 11 configurations) is routed but for 2 airwires on protected nets, and gets "no swap improves". A routed `stm32_demo` gets "no swap needed".
+
+**Board safety:** the original boards' md5 sums are unchanged (`md5-originals-before.txt` = `md5-originals-after.txt`). pcbnew and Xvfb were stopped afterwards.
+
+### Known limits
+
+- **Schematics:** root sheet only. Only the canonical attachment is handled: a label on the pin or at the end of an unbranched wire, local or global. Hierarchical labels, junctions, wired pins and power symbols are refused, naming the pin. A moved global label keeps its Intersheetrefs field's old position.
+- **Search model:** spanning-tree airwires per net, the same for the baseline and every candidate. `apply_pin_swaps` then reports KiCad's ratsnest, which matched on all three boards.
+- **Search scope:** local search runs per group; groups combine only as "best of each" when their pads are disjoint. A peripheral group cannot free its pin by moving another group's net (e.g. a header net off PA9 to free USART1).
+- **Gains are modest on boards a human already ordered:** −4 nets on the headers board (which carries the human's clockwise order), −2 unconnected items on the module, −1 on the demo. The pre-check metrics are proxies for a router's success (Pass 23).
+- **Copper:** no "copper follows the net" mode (KiCad's Swap Pad Nets); attached copper is refused or ripped.
+- **`tried_swaps`** is keyed by the exact board hash (any change releases it), unlike the rip-up memory's basis (Pass 28 M3).
+- **ST pin data:** read from the files the intent names; nothing is bundled. AF numbers need the GPIO IP file.
+- **Ranking:** the key counts reopened nets like blocked airwires. That is a judgement, documented in `optimise::Metrics::key`.

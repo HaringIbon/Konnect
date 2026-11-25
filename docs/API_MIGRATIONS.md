@@ -2583,7 +2583,7 @@ They store intent in `<project>.intent.json`. When applied, intent writes net cl
 
 - **New tool `check_routability`** (`placement` toolset, read-only; live board over IPC when open, else the saved file). Arguments: `board`; optional `nets` / `net_classes` (same group meaning as `export_specctra_dsn`; unknown names refused), `signal_layers` (copper layer names; default the stack-up's `signal` and `mixed` layers), `cell_mm` (0.25–5, default 1), `layout_efficiency` (0 < E ≤ 1, default 0.13), `airwires` (`auto` default, `kicad`, `mst`).
 - **Response:** `verdict` (`doomed` | `tight` | `fine`), `reasons[]` (`metric`, `level`, `detail`, `measured`, `threshold {id, value, kind: sourced|judgement, source}`), `recommendation`, `airwires` (`source`: `kicad_drc` or `mst`, `fallback_reason`, `total`, `demand`, `plane_net_airwires`, `outside_group`, `plane_nets`), `rules`, `crossings`, `escape[]`, `cuts {doomed[], worst[]}`, `channels[]`, `congestion`, `density`, `pin_density`, `rotation_hints[]`, `thresholds[]`, `board_source`, and `group` for a grouped check.
-- No existing tool changed. `placement` now lists 6 tools; the registry has 249 tools (256 with the meta-tools).
+- No existing tool changed. `placement` then listed 6 tools (8 since Pass 29).
 - Review follow-ups (same pass):
   - `rules` gains `plane_layers` (power-typed inner layers), `ambiguous_plane_layers` (signal-typed inner layers poured over at least half the board), `ambiguous_plane_layers_note` and `proof_layers` (the layers the doom proofs route on).
   - `escape[]` gains `layers_needed_at_class_rules`, `needs_neck_down`, `interior_needs_via_at_class_rules_only` and `via_outside_ring_at_class_rules_only`; `grid` gains `c_at_fab_minimum`. `layers_needed` and the via lists are at the fab minimum.
@@ -2748,3 +2748,21 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
   - A `board` that cannot be resolved is `file_not_found`.
   - If writing the previous file back fails, the error reports what the file really holds (re-read, with its sha256) instead of assuming the checkpoint.
 - **`konnect-sexp`:** `writer::replace_board_held_by_connected_kicad` is unchanged in signature. Its only allowed caller is konnect-core's `HeldBoard`; a test pins the call sites.
+
+## Unreleased (fork): pin-assignment optimiser (Pass 29)
+
+- **New tools** (toolset `placement`, now 8 tools):
+  - `suggest_pin_swaps` (read-only): `board`, optional `schematic`, `groups`, `allow_rip_up` (default true), `max_verified` (1–12, default 6), `verbosity`. The response leads with `decision`, then `best` (`moves`, `metrics` as `[before, after, delta]` per metric plus `reopened_nets`, `frees`, `rips_up`, `firmware`, `apply_args`), `alternatives`, `baseline`, `plan_revision` (the board's hash), `groups`, `refused`, `tried_swaps` and `search`.
+  - `apply_pin_swaps`: `board`, `assignments` (`[{pad, net | null, group}]`), optional `schematic`, `attached_copper` (`refuse` (default) | `rip_up`), `expected_plan_revision`, `dry_run` (default true), `verbosity`. The response carries `diff`, `schematic_edits`, `rips_up`, `predicted`, `firmware`, and, when applied, `method`, `verified`, `checkpoint_before`, `undo`, `swap_key` and a `check_routability` head. Board access: `LivePreferredWithFallback`.
+- **`set_design_intent`:** new `swap_groups` (replaces the list): `{id, kind: gpio|connector|peripheral|esd_channels, part, pads?, signals?, instances?, pin_data?: {mcu, gpio?}, channels?, reversible?, source}`. The intent file gains `swap_groups`. An older Konnect refuses an intent that has it (`deny_unknown_fields`).
+- **`check_routability`:**
+  - `needs_action[stop_rip_up].pin_swap` was the string "not available yet (Tier 3)". It is now an object: `{available: true, tool: "apply_pin_swaps", decision, moves, metrics, frees, rips_up, firmware, apply_args, tried_swaps}` or `{available: false, why}`. The same field is added to `route_by_hand` and `blocked_by_protected_or_recent_nets`.
+  - When a swap is available, the recommendation ends with a sentence naming it.
+  - `rip_up_state` may carry `tried_swaps`, which `previous_state` accepts too.
+- **Route log:** new event kind `pin_swap`, with `before_sha256` and `swaps`. It counts as a board change (`calls_since`, undo counts), and a rewind lists the swaps it undid (`tried_swaps`, plus a sentence in `rewind_note`).
+- **Checkpoints and `restore_checkpoint`:** a `before-pin-swap` checkpoint also stores the schematic beside the board (`<stem>.kicad_sch`). `restore_checkpoint` puts it back:
+  - **file restore:** in the same journaled transaction;
+  - **live restore:** with the ordinary writer, after KiCad reloads the board. KiCad's schematic lock refuses that write, and the file is then listed in `not_restored`.
+
+  Older checkpoints are unaffected. A live restore lists the schematic it put back in `files`.
+- **Internal:** `routability::net_mst_airwires`; `ViaItem.locked`; `pcb_sync::netlist_pad_nets`.
