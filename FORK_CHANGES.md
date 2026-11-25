@@ -2056,7 +2056,7 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
   - **stalled rip-up:** `stop_rip_up.pin_swap` is available, applying its `apply_args` frees the blocked airwires, and without swap groups it says how to declare them;
   - **mock KiCad holding the board:** one commit, the saved file untouched, pad nets read back from KiCad, the route-log event with one undo entry.
 
-**Test counts:** `konnect-core --lib` 2103 passed, 0 failed, 26 ignored (2084 before; +19). Workspace (`--no-fail-fast`): see `reviews/pass29-report.md`. The only failure is the environmental `conformance_test` pin-label test.
+**Test counts:** `konnect-core --lib` 2103 passed, 0 failed, 26 ignored (2084 before; +19). Workspace (`--no-fail-fast`): 2816 passed, 1 failed (the environmental `conformance_test` pin-label test), 53 ignored.
 
 ### Live benchmark
 
