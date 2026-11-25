@@ -132,13 +132,18 @@ pub(crate) fn apply_live(client: &konnect_ipc::KiCadIpcClient, document: konnect
             let key = (reference.clone(), pad.number.clone());
             if let Some(net) = edit.pads.get(&key) {
                 pad.net = Some(kiapi::board::types::Net { code: codes.get(net).map(|&value| kiapi::board::types::NetCode { value }), name: net.clone() });
-                *child = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
+                // Keep the pad fields the vendored proto lacks (Pass 30).
+                let mut packed = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
+                packed.value = konnect_ipc::wire::carry_unknown_fields(&child.value, packed.value, konnect_ipc::wire::PAD_MAX_KNOWN_FIELD)?;
+                *child = packed;
                 seen.insert(key);
                 changed = true;
             }
         }
         if changed {
-            updates.push(konnect_ipc::builders::pack_any(&fp, "kiapi.board.types.FootprintInstance"));
+            let mut packed = konnect_ipc::builders::pack_any(&fp, "kiapi.board.types.FootprintInstance");
+            packed.value = konnect_ipc::wire::carry_unknown_fields(&item.value, packed.value, konnect_ipc::wire::FOOTPRINT_INSTANCE_MAX_KNOWN_FIELD)?;
+            updates.push(packed);
         }
     }
     let missing: Vec<String> = edit.pads.keys().filter(|k| !seen.contains(*k)).map(|(r, p)| format!("{r}.{p}")).collect();

@@ -1247,10 +1247,16 @@ fn update_footprint_item(
         net_codes,
     )?;
 
-    Ok(konnect_ipc::builders::pack_any(
-        &footprint,
-        "kiapi.board.types.FootprintInstance",
-    ))
+    // Fields the vendored proto lacks (KiCad 10.0.7+: embedded files,
+    // variants, unit info) go back exactly as KiCad sent them (Pass 30).
+    let mut packed = konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance");
+    packed.value = konnect_ipc::wire::carry_unknown_fields(
+        &item.value,
+        packed.value,
+        konnect_ipc::wire::FOOTPRINT_INSTANCE_MAX_KNOWN_FIELD,
+    )
+    .context("KiCad sent a footprint Konnect cannot re-encode")?;
+    Ok(packed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1324,7 +1330,12 @@ fn apply_footprint_fields(
                     .map(|value| kiapi::board::types::NetCode { value }),
                 name: name.clone(),
             });
-        *child = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
+        // A pad KiCad 10.0.7+ sent keeps its teardrop, zone-layer and fab
+        // property fields, which the vendored proto lacks (Pass 30).
+        let mut packed = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
+        packed.value = konnect_ipc::wire::carry_unknown_fields(&child.value, packed.value, konnect_ipc::wire::PAD_MAX_KNOWN_FIELD)
+            .with_context(|| format!("footprint {reference} has a pad Konnect cannot re-encode"))?;
+        *child = packed;
     }
     for number in pad_nets.keys() {
         if !seen_pads.contains(number) {
@@ -3428,6 +3439,77 @@ mod tests {
             .unwrap();
         assert_eq!(pad.net.as_ref().unwrap().name, "VCC");
         assert_eq!(pad.net.as_ref().unwrap().code.as_ref().unwrap().value, 7);
+    }
+
+    /// Pass 30: a footprint KiCad 10.0.8 sent with a heatsink pad
+    /// (`Pad.fab_property`, field 16) and unit info
+    /// (`FootprintInstance.symbol_units`, field 21) keeps both through the
+    /// update, though the vendored proto knows neither.
+    #[test]
+    fn an_update_keeps_the_fields_kicad_sent_that_the_vendored_proto_lacks() {
+        use konnect_ipc::gen::kiapi;
+        use prost::Message;
+
+        let mut footprint = kiapi::board::types::FootprintInstance::decode(
+            konnect_ipc::KiCadIpcClient::build_footprint_item(
+                "Package_DFN_QFN:QFN",
+                "U1",
+                "MCU",
+                &[konnect_ipc::IpcPadDefinition {
+                    number: "EP".to_string(),
+                    pad_type: "smd".to_string(),
+                    shape: "rect".to_string(),
+                    x: 0.0,
+                    y: 0.0,
+                    rotation: 0.0,
+                    size_x: 3.0,
+                    size_y: 3.0,
+                    drill_x: None,
+                    drill_y: None,
+                    drill_oval: false,
+                    layers: vec!["F.Cu".to_string()],
+                    roundrect_ratio: 0.0,
+                }],
+                &[],
+                &konnect_ipc::IpcFieldPlacement::default(),
+                10.0,
+                10.0,
+                0.0,
+                "F.Cu",
+            )
+            .unwrap()
+            .value
+            .as_slice(),
+        )
+        .unwrap();
+        footprint.id = Some(kiapi::common::types::Kiid { value: "u1".to_string() });
+        let heatsink = [0x80u8, 0x01, 0x06];
+        for child in &mut footprint.definition.as_mut().unwrap().items {
+            child.value.extend_from_slice(&heatsink);
+        }
+        let units = [0xaau8, 0x01, 0x03, 0x0a, 0x01, b'A'];
+        let mut item = konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance");
+        item.value.extend_from_slice(&units);
+        let change = PlannedChange::Update {
+            kiid: "u1".to_string(),
+            reference: "U1".to_string(),
+            value: "MCU".to_string(),
+            symbol_path: "/root/u1".to_string(),
+            dnp: false,
+            pad_nets: BTreeMap::from([("EP".to_string(), "GND".to_string())]),
+            preserve: PreservedBoardState {
+                position: Point { x: 10.0, y: 10.0 },
+                rotation: 0.0,
+                layer: "F.Cu".to_string(),
+                locked: false,
+            },
+        };
+        let updated = update_footprint_item(&item, &change, &BTreeMap::new()).unwrap();
+        assert!(updated.value.ends_with(&units), "symbol_units survive");
+        let back = kiapi::board::types::FootprintInstance::decode(updated.value.as_slice()).unwrap();
+        let pad = &back.definition.unwrap().items[0];
+        assert!(pad.value.ends_with(&heatsink), "the pad's fab property survives");
+        assert_eq!(kiapi::board::types::Pad::decode(pad.value.as_slice()).unwrap().net.unwrap().name, "GND");
     }
 
     #[test]
