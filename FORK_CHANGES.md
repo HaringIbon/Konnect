@@ -2292,3 +2292,28 @@ The originals in `boards/` are untouched (md5 before and after).
 - **Vias on a dead net:** KiCad re-nets these; Konnect still refuses (tracks and vias are routed copper).
 - **Other placement tools:** `place_component` and `update_footprints_from_library` still place footprints without their zones.
 - **Proto:** the vendored proto stays at the pre-10.0.7 schema. Only the fields re-sent by the sync and the pin swap are carried.
+
+### Pass 30 review fixes (Opus review `reviews/pass30-opus-review.md`, conditional GO)
+
+**User decisions (2026-11-25):**
+- **D1** (refill is reported, not done) stays.
+- **D2** (a pour left on a removed net is refused) stays.
+- **D4** (Datasheet and Description are overwritten, as KiCad does) stays.
+- **D3** changes: library zones are added automatically only to added footprints.
+
+| # | Fix | Test |
+|---|---|---|
+| H1 | **Existing footprints:** a matched footprint lacking its library zones is reported (`diff.embedded_zones.missing`, `needs_action[restore_footprint_zones]` with ready-made args) and is no longer changed, so the plan stays `noop`. **Opt-in:** the new argument `restore_footprint_zones` (`"all"` or references) puts the zones back. It is in the served schema and, through the planned changes, in the plan revision. A reference that is not in the schematic, already has zones, or has an unreadable library or none is listed in `not_restored` with the reason | `library_zones_go_back_on_an_existing_footprint_only_when_asked`; dispatch: `served_sync_leaves_deleted_footprint_zones_alone_unless_asked` (noop twice, nothing put back, schema refuses `5`, opt-in restores and reads back) |
+| M1 | **Missing or duplicate footprints:** a footprint the apply sent that the board no longer holds, or holds twice, is a mismatch naming the reference. **Zones:** compared by kind, sorted layers and keep-out rules (or net), not by count. **Plan checks:** the plan's pad nets, copied fields and zone nets are also held to the board, so an encoding that drops a planned change cannot read back as verified. **Diff lists:** after an apply, every list (added, updated, pad nets, fields, embedded zones, re-nets) is what the read-back confirms. **Message:** `inspect_readback` quotes the first mismatches | `the_diff_is_verified_only_by_a_clean_readback`; dispatch: `served_sync_readback_fails_when_the_board_differs` (footprint dropped, keep-out loosened with the count unchanged, fields dropped) |
+| M2 | **Arcs:** zone outlines with arcs are carried as arc nodes (start, mid, end), which KiCad's `UnpackPolyLine` turns into `SHAPE_ARC` (docdb `kicad-10-0-8-api-utils`). No approximation, so no tolerance. **Unplaceable zones** (a placement rule area, or no layer on this board) no longer refuse the addition: the footprint is added and the zone is listed in `diff.embedded_zones.not_added` and `needs_action[add_missing_keepouts]`. **Inner layers:** those the board does not have are left out when a zone is built, as KiCad leaves them out on save, so the read-back compares like with like | `an_arc_outline_is_carried_as_an_arc_and_an_unplaceable_zone_is_skipped_with_its_reason` (Pico's "Pad Keep Out D2"); dispatch: `served_sync_adds_a_footprint_whose_library_zone_cannot_be_placed` |
+| M3 | **Mock:** new read-back modes `Missing`, `LoosenedKeepouts` and `WithoutFields` exercise `verified: false` through `tools/call` (above). **Chain:** it now takes zone certainty from `board_zones` over a KiCad-shaped zone list. It writes the post-apply text from the bytes that `update_footprint_item` and `zone_renet_items` really send. Step 4 asserts that the pre-check's open plane pads follow the rename pad for pad, and that J3.10 joins GND's open pads until the refill | `sync_with_pours_in_place_agrees_with_the_sync_check_and_the_precheck` |
+| L1 | A stale-fill row shows the zone's net after the plan. A restored keep-out makes a pour stale only if it forbids pour and shares a layer with it. The refill reminder says it cannot repeat, because KiCad's API has no stale-fill flag | restore test (other layer: not stale) |
+| L2 | A conflict carries `diff.would_change` (footprints added and updated, pad nets, fields, zone re-nets), including after a preflight refusal | — |
+| L3 | The served `delete_zones` description and the Pass 13 entries above no longer say the zone API hides the net | — |
+| L4 | Library copper zones keep the thermal gap and bridge, the island-removal mode and area, and hatch fill (thickness, gap, orientation) | library test (hatched copper zone) |
+| L5 | **Documented, not changed:** footprint `variants` and `symbol_units` are carried byte for byte but not synced from the symbol. A per-variant field override can survive beside the base field the sync changed | — |
+| L6 | When the design intent names a net that no pad carries after the sync, `needs_action[update_design_intent]` lists it; `diff.removed_nets` lists all such nets | — |
+| L7 | An unreadable library is reported only to a caller who opted in for that footprint | restore test |
+| L8 | New fields use the project's Fab text defaults (`board.design_settings.defaults.fab_text_*`: size, thickness, italic, upright), else 1 mm and 0.15 mm, as KiCad's `StyleFromSettings` does | field placement test (defaults) |
+
+**Counts:** `konnect-core --lib` 2146 passed, 0 failed, 26 ignored; `konnect-ipc --lib` 84 passed, 1 ignored.

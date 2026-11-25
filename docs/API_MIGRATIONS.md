@@ -2868,3 +2868,29 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - `library_footprint::{zones, LibraryZone, FootprintPose}`;
 - `pcb_routing::{zone_records, ZoneRecord}` are `pub(crate)`.
 - **`apply_pin_swaps`:** keeps pad and footprint fields that the vendored proto lacks.
+
+## Unreleased (fork): Pass 30 review fixes
+
+**`update_pcb_from_schematic`, request:**
+- New optional `restore_footprint_zones`: `"all"`, or an array of references.
+
+**Behaviour:**
+- **Existing footprints:** a matched footprint lacking its library zones is reported and left unchanged. This replaces the automatic restore of the first Pass 30 build, and the plan can now be `noop` while zones are missing. Pass `restore_footprint_zones` to put them back.
+- **Unplaceable library zones:** a library zone that cannot be placed no longer refuses the addition (no more `unsupported_library_footprint` for a zone); the footprint is added without it.
+- **Arcs:** arc outlines are sent as arcs.
+- **Layers:** inner copper layers the board lacks are left out of a placed zone.
+
+**Response:**
+- **`diff.embedded_zones`:** new `not_added` (`[{reference, footprint_id, reason}]`), `missing_count` and `missing` (`[{reference, footprint_id, zones, restorable, reason}]`).
+- **Other new `diff` keys:** `removed_nets` (array), and `would_change` (`{footprints_added, footprints_updated, pad_nets, fields, zones_renetted}`), present only on a conflict.
+- **New `needs_action` entries:**
+  - `restore_footprint_zones`, with `footprints` and dry-run `args`;
+  - `add_missing_keepouts`, with `zones`;
+  - `update_design_intent`, with `nets`.
+- **`apply` args:** carry `restore_footprint_zones` when it was given.
+- **After an apply:**
+  - every `diff` list is what the read-back confirms;
+  - `diff.mismatches` also names a sent footprint that is missing or duplicated, zones whose kind, layers or rules differ, and planned pad nets, fields and zone nets the board does not hold.
+- **`stale_fills[].net`:** now the net after the plan, which differs for a re-netted pour.
+
+**`delete_zones`:** description text only.
