@@ -197,16 +197,44 @@ pub(crate) struct LibraryZone {
     pub layers: Vec<String>,
     pub priority: u32,
     /// Footprint-local outline, mm.
-    pub outline: Vec<(f64, f64)>,
+    pub outline: Vec<OutlineNode>,
     pub kind: LibraryZoneKind,
+}
+
+/// One node of a zone outline: a corner, or an arc through three points.
+/// KiCad's API carries arcs natively: `UnpackPolyLine` turns an `arc` node
+/// (start, mid, end) into a `SHAPE_ARC` (docdb `kicad-10-0-8-api-utils`), so
+/// an arc is sent as an arc, never approximated.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum OutlineNode {
+    Point(f64, f64),
+    Arc { start: (f64, f64), mid: (f64, f64), end: (f64, f64) },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum LibraryZoneKind {
     /// What the rule area forbids (`not_allowed`).
     RuleArea { tracks: bool, vias: bool, pads: bool, copper_pour: bool, footprints: bool },
-    /// A net-less copper zone.
-    Copper { clearance_mm: f64, min_thickness_mm: f64, connection: kiapi::board::types::ZoneConnectionStyle },
+    /// A net-less copper zone and its fill settings (`(fill …)`).
+    Copper {
+        clearance_mm: f64,
+        min_thickness_mm: f64,
+        connection: kiapi::board::types::ZoneConnectionStyle,
+        thermal_gap_mm: f64,
+        thermal_bridge_mm: f64,
+        island_mode: kiapi::board::types::IslandRemovalMode,
+        /// mm², for `island_mode` = area.
+        min_island_area_mm2: f64,
+        /// (thickness, gap, orientation°) when the fill is hatched.
+        hatch: Option<(f64, f64, f64)>,
+    },
+}
+
+impl LibraryZoneKind {
+    /// Pours are kept out of the zone (a rule area forbidding copper pour).
+    pub(crate) fn forbids_pour(&self) -> bool {
+        matches!(self, LibraryZoneKind::RuleArea { copper_pour: true, .. })
+    }
 }
 
 /// Where a footprint sits: its anchor, orientation and side.
@@ -234,139 +262,209 @@ fn expand_layers(names: &[&str]) -> Vec<String> {
     out
 }
 
-/// Every top-level `(zone …)` of a library footprint. A zone this reader
-/// cannot represent exactly (an arc in the outline, a placement rule area, an
-/// unknown layer) is refused, never dropped: the caller refuses the footprint
-/// and names the zone.
-pub(crate) fn zones(root: &SexpNode) -> Result<Vec<LibraryZone>> {
-    let mut out = Vec::new();
-    for (index, zone) in root.find_all("zone").into_iter().enumerate() {
-        let name = zone.find_str("name").unwrap_or_default().to_string();
-        let label = if name.is_empty() { format!("zone {}", index + 1) } else { format!("zone '{name}'") };
-        let mut names = Vec::new();
-        for tag in ["layer", "layers"] {
-            if let Some(node) = zone.find(tag) {
-                names.extend(node.children().unwrap_or_default().iter().skip(1).filter_map(SexpNode::as_str));
-            }
+fn xy(node: &SexpNode) -> Option<(f64, f64)> {
+    let coord = |i: usize| node.get(i).and_then(SexpNode::as_str).and_then(|v| v.parse::<f64>().ok());
+    Some((coord(1)?, coord(2)?))
+}
+
+/// One `(zone …)` of a library footprint, or why it cannot be placed.
+fn zone(index: usize, zone: &SexpNode) -> Result<LibraryZone> {
+    let name = zone.find_str("name").unwrap_or_default().to_string();
+    let label = if name.is_empty() { format!("zone {}", index + 1) } else { format!("zone '{name}'") };
+    let mut names = Vec::new();
+    for tag in ["layer", "layers"] {
+        if let Some(node) = zone.find(tag) {
+            names.extend(node.children().unwrap_or_default().iter().skip(1).filter_map(SexpNode::as_str));
         }
-        let layers = expand_layers(&names);
-        if layers.is_empty() {
-            bail!("{label} has no layer");
-        }
-        for layer in &layers {
-            konnect_ipc::builders::try_layer_from_name(layer).with_context(|| format!("{label} is on layer '{layer}'"))?;
-        }
-        let polygon = zone.find("polygon").and_then(|p| p.find("pts")).with_context(|| format!("{label} has no outline"))?;
-        let mut outline = Vec::new();
-        for point in polygon.children().unwrap_or_default().iter().skip(1) {
-            match point.head() {
-                Some("xy") => {
-                    let coord = |i: usize| point.get(i).and_then(SexpNode::as_str).and_then(|v| v.parse::<f64>().ok());
-                    outline.push((coord(1).context("bad xy")?, coord(2).context("bad xy")?));
-                }
-                other => bail!("{label} has an outline segment '{}' this reader does not place", other.unwrap_or("?")),
-            }
-        }
-        if outline.len() < 3 {
-            bail!("{label} has fewer than 3 outline points");
-        }
-        let kind = if let Some(keepout) = zone.find("keepout") {
-            if zone.find("placement").and_then(|p| p.find_str("enabled")) == Some("yes") {
-                bail!("{label} is a placement rule area, which this reader does not place");
-            }
-            let forbids = |what: &str| keepout.find_str(what) == Some("not_allowed");
-            LibraryZoneKind::RuleArea {
-                tracks: forbids("tracks"),
-                vias: forbids("vias"),
-                pads: forbids("pads"),
-                copper_pour: forbids("copperpour"),
-                footprints: forbids("footprints"),
-            }
-        } else {
-            use kiapi::board::types::ZoneConnectionStyle as Style;
-            let number = |node: Option<&SexpNode>, tag: &str| -> Option<f64> { node?.find_str(tag)?.parse().ok() };
-            let connect = zone.find("connect_pads");
-            let connection = match connect.and_then(|c| c.get(1)).and_then(SexpNode::as_str) {
-                Some("yes") => Style::ZcsFull,
-                Some("no") => Style::ZcsNone,
-                Some("thru_hole_only") => Style::ZcsPthThermal,
-                _ => Style::ZcsThermal,
-            };
-            LibraryZoneKind::Copper {
-                clearance_mm: number(connect, "clearance").unwrap_or(0.5),
-                min_thickness_mm: zone.find_str("min_thickness").and_then(|v| v.parse().ok()).unwrap_or(0.25),
-                connection,
-            }
-        };
-        out.push(LibraryZone {
-            name,
-            layers,
-            priority: zone.find_str("priority").and_then(|v| v.parse().ok()).unwrap_or(0),
-            outline,
-            kind,
-        });
     }
-    Ok(out)
+    let layers = expand_layers(&names);
+    if layers.is_empty() {
+        bail!("{label} has no layer");
+    }
+    for layer in &layers {
+        konnect_ipc::builders::try_layer_from_name(layer).with_context(|| format!("{label} is on layer '{layer}'"))?;
+    }
+    let polygon = zone.find("polygon").and_then(|p| p.find("pts")).with_context(|| format!("{label} has no outline"))?;
+    let mut outline = Vec::new();
+    for node in polygon.children().unwrap_or_default().iter().skip(1) {
+        match node.head() {
+            Some("xy") => {
+                let (x, y) = xy(node).with_context(|| format!("{label} has a bad outline point"))?;
+                outline.push(OutlineNode::Point(x, y));
+            }
+            Some("arc") => {
+                let point = |tag: &str| node.find(tag).and_then(xy).with_context(|| format!("{label} has an arc without {tag}"));
+                outline.push(OutlineNode::Arc { start: point("start")?, mid: point("mid")?, end: point("end")? });
+            }
+            other => bail!("{label} has an outline segment '{}' this reader does not place", other.unwrap_or("?")),
+        }
+    }
+    if outline.len() < 3 && !outline.iter().any(|n| matches!(n, OutlineNode::Arc { .. })) {
+        bail!("{label} has fewer than 3 outline points");
+    }
+    let kind = if let Some(keepout) = zone.find("keepout") {
+        if zone.find("placement").and_then(|p| p.find_str("enabled")) == Some("yes") {
+            bail!("{label} is a placement rule area, which this reader does not place");
+        }
+        let forbids = |what: &str| keepout.find_str(what) == Some("not_allowed");
+        LibraryZoneKind::RuleArea {
+            tracks: forbids("tracks"),
+            vias: forbids("vias"),
+            pads: forbids("pads"),
+            copper_pour: forbids("copperpour"),
+            footprints: forbids("footprints"),
+        }
+    } else {
+        use kiapi::board::types::{IslandRemovalMode as Island, ZoneConnectionStyle as Style};
+        let number = |node: Option<&SexpNode>, tag: &str| -> Option<f64> { node?.find_str(tag)?.parse().ok() };
+        let connect = zone.find("connect_pads");
+        let connection = match connect.and_then(|c| c.get(1)).and_then(SexpNode::as_str) {
+            Some("yes") => Style::ZcsFull,
+            Some("no") => Style::ZcsNone,
+            Some("thru_hole_only") => Style::ZcsPthThermal,
+            _ => Style::ZcsThermal,
+        };
+        let fill = zone.find("fill");
+        let island_mode = match number(fill, "island_removal_mode").map(|m| m as i32) {
+            Some(1) => Island::IrmNever,
+            Some(2) => Island::IrmArea,
+            _ => Island::IrmAlways,
+        };
+        let hatch = (fill.and_then(|f| f.find_str("mode")) == Some("hatch")).then(|| {
+            (
+                number(fill, "hatch_thickness").unwrap_or(1.0),
+                number(fill, "hatch_gap").unwrap_or(1.5),
+                number(fill, "hatch_orientation").unwrap_or(0.0),
+            )
+        });
+        LibraryZoneKind::Copper {
+            clearance_mm: number(connect, "clearance").unwrap_or(0.5),
+            min_thickness_mm: zone.find_str("min_thickness").and_then(|v| v.parse().ok()).unwrap_or(0.25),
+            connection,
+            thermal_gap_mm: number(fill, "thermal_gap").unwrap_or(0.5),
+            thermal_bridge_mm: number(fill, "thermal_bridge_width").unwrap_or(0.5),
+            island_mode,
+            min_island_area_mm2: number(fill, "island_area_min").unwrap_or(10.0),
+            hatch,
+        }
+    };
+    Ok(LibraryZone {
+        name,
+        layers,
+        priority: zone.find_str("priority").and_then(|v| v.parse().ok()).unwrap_or(0),
+        outline,
+        kind,
+    })
+}
+
+/// Every top-level `(zone …)` of a library footprint that can be placed
+/// exactly, and the reason for each that cannot (a placement rule area, an
+/// unknown layer). Arcs in an outline are carried as arcs. A zone that
+/// cannot be placed never blocks the footprint: the caller adds it and
+/// reports the zone (Pass 30 review M2).
+pub(crate) fn zones(root: &SexpNode) -> (Vec<LibraryZone>, Vec<String>) {
+    let mut placed = Vec::new();
+    let mut skipped = Vec::new();
+    for (index, node) in root.find_all("zone").into_iter().enumerate() {
+        match zone(index, node) {
+            Ok(z) => placed.push(z),
+            Err(error) => skipped.push(format!("{error:#}")),
+        }
+    }
+    (placed, skipped)
+}
+
+fn place(point: (f64, f64), pose: FootprintPose) -> (f64, f64) {
+    konnect_sexp::geometry::transform_pad(point.0, if pose.bottom { -point.1 } else { point.1 }, pose.x, pose.y, pose.rotation)
 }
 
 impl LibraryZone {
+    /// A one-line description for a report.
+    pub(crate) fn label(&self) -> String {
+        let name = if self.name.is_empty() { "unnamed zone" } else { self.name.as_str() };
+        let inner = self.layers.iter().filter(|l| l.starts_with("In")).count();
+        let mut layers: Vec<String> = self.layers.iter().filter(|l| !l.starts_with("In")).cloned().collect();
+        if inner > 0 {
+            layers.push(format!("{inner} inner layer(s)"));
+        }
+        format!("{name} on {}", layers.join(", "))
+    }
+
     /// The layers this zone lands on for a footprint on `bottom`, as
     /// `FOOTPRINT::Flip` moves them (`BOARD::FlipLayer`, docdb
     /// `kicad-10-0-8-footprint`): front and back swap. KiCad also mirrors
     /// inner copper layers, so an inner layer is only passed through when the
     /// zone covers every inner layer of the board (then the flip is a
     /// permutation of the same set); anything else is refused rather than
-    /// guessed.
+    /// guessed. Inner copper layers the board does not have are left out,
+    /// as KiCad leaves them out when it saves the board.
     pub(crate) fn layers_for(&self, bottom: bool, board_inner: &[String]) -> Result<Vec<String>> {
-        if !bottom {
-            return Ok(self.layers.clone());
+        let on_board = |layer: &String| !(layer.starts_with("In") && layer.ends_with(".Cu")) || board_inner.contains(layer);
+        let layers: Vec<String> = if !bottom {
+            self.layers.iter().filter(|l| on_board(l)).cloned().collect()
+        } else {
+            let covers_inner = board_inner.iter().all(|layer| self.layers.contains(layer));
+            self.layers
+                .iter()
+                .filter(|l| on_board(l))
+                .map(|layer| {
+                    if let Some(rest) = layer.strip_prefix("F.") {
+                        Ok(format!("B.{rest}"))
+                    } else if let Some(rest) = layer.strip_prefix("B.") {
+                        Ok(format!("F.{rest}"))
+                    } else if layer.starts_with("In") && layer.ends_with(".Cu") && !covers_inner {
+                        bail!("its inner layer {layer} has no unambiguous bottom-side counterpart")
+                    } else {
+                        Ok(layer.clone())
+                    }
+                })
+                .collect::<Result<_>>()?
+        };
+        if layers.is_empty() {
+            bail!("none of its layers ({}) is on this board", self.layers.join(", "));
         }
-        let covers_inner = board_inner.iter().all(|layer| self.layers.contains(layer));
-        self.layers
-            .iter()
-            .map(|layer| {
-                if let Some(rest) = layer.strip_prefix("F.") {
-                    Ok(format!("B.{rest}"))
-                } else if let Some(rest) = layer.strip_prefix("B.") {
-                    Ok(format!("F.{rest}"))
-                } else if layer.starts_with("In") && layer.ends_with(".Cu") && !covers_inner {
-                    bail!("its inner layer {layer} has no unambiguous bottom-side counterpart")
-                } else {
-                    Ok(layer.clone())
-                }
-            })
-            .collect()
+        Ok(layers)
     }
 
     /// The board-coordinate `Zone` for a footprint at `pose`: library-local
     /// points mirrored in Y on the bottom side, then rotated and translated
     /// as KiCad places a footprint's children (`FOOTPRINT::Flip` mirrors
     /// about the anchor at 0° and negates the orientation, so a bottom child
-    /// is `pos + R(θ)·(x, −y)`).
+    /// is `pos + R(θ)·(x, −y)`). Arc nodes are placed point by point.
     pub(crate) fn to_zone(&self, pose: FootprintPose, board_inner: &[String]) -> Result<kiapi::board::types::Zone> {
-        let points: Vec<(f64, f64)> = self
+        use kiapi::common::types::{poly_line_node::Geometry, ArcStartMidEnd, PolyLineNode};
+        let vec = |p: (f64, f64)| {
+            let (x, y) = place(p, pose);
+            konnect_ipc::builders::vec2(x, y)
+        };
+        let nodes: Vec<PolyLineNode> = self
             .outline
             .iter()
-            .map(|&(x, y)| konnect_sexp::geometry::transform_pad(x, if pose.bottom { -y } else { y }, pose.x, pose.y, pose.rotation))
+            .map(|node| PolyLineNode {
+                geometry: Some(match *node {
+                    OutlineNode::Point(x, y) => Geometry::Point(vec((x, y))),
+                    OutlineNode::Arc { start, mid, end } => Geometry::Arc(ArcStartMidEnd { start: Some(vec(start)), mid: Some(vec(mid)), end: Some(vec(end)) }),
+                }),
+            })
             .collect();
-        self.zone_at(&points, &self.layers_for(pose.bottom, board_inner)?)
-    }
-
-    fn zone_at(&self, points: &[(f64, f64)], layers: &[String]) -> Result<kiapi::board::types::Zone> {
+        let layers = self.layers_for(pose.bottom, board_inner)?;
         let refs: Vec<&str> = layers.iter().map(String::as_str).collect();
+        // Built from the corners, then given the exact outline.
+        let corners: Vec<(f64, f64)> = vec![(0.0, 0.0); 3];
         let mut zone = match self.kind {
             LibraryZoneKind::RuleArea { tracks, vias, pads, copper_pour, footprints } => konnect_ipc::builders::build_keepout(
-                points,
+                &corners,
                 &refs,
                 &self.name,
                 konnect_ipc::builders::KeepoutRules { tracks, vias, pads, copper_pour, footprints },
             ),
-            LibraryZoneKind::Copper { clearance_mm, min_thickness_mm, connection } => {
+            LibraryZoneKind::Copper { clearance_mm, min_thickness_mm, connection, thermal_gap_mm, thermal_bridge_mm, island_mode, min_island_area_mm2, hatch } => {
+                use kiapi::board::types::zone::Settings;
                 let mut zone = konnect_ipc::builders::build_zone(
                     &konnect_ipc::builders::ZoneSpec {
                         layer: refs[0],
                         net_name: "",
-                        points,
+                        points: &corners,
                         clearance_mm,
                         min_thickness_mm,
                         name: &self.name,
@@ -376,21 +474,49 @@ impl LibraryZone {
                     0,
                 );
                 zone.layers = refs.iter().map(|l| konnect_ipc::builders::layer_from_name(l) as i32).collect();
+                if let Some(Settings::CopperSettings(copper)) = zone.settings.as_mut() {
+                    if let Some(spokes) = copper.connection.as_mut().and_then(|c| c.thermal_spokes.as_mut()) {
+                        spokes.gap = Some(konnect_ipc::builders::distance(thermal_gap_mm));
+                        spokes.width = Some(konnect_ipc::builders::distance(thermal_bridge_mm));
+                    }
+                    copper.island_mode = island_mode as i32;
+                    // KiCad stores the minimum island area in nm².
+                    copper.min_island_area = (min_island_area_mm2 * 1e12) as u64;
+                    if let Some((thickness, gap, orientation)) = hatch {
+                        copper.fill_mode = kiapi::board::types::ZoneFillMode::ZfmHatched as i32;
+                        copper.hatch_settings = Some(kiapi::board::types::HatchFillSettings {
+                            thickness: Some(konnect_ipc::builders::distance(thickness)),
+                            gap: Some(konnect_ipc::builders::distance(gap)),
+                            orientation: Some(kiapi::common::types::Angle { value_degrees: orientation }),
+                            ..Default::default()
+                        });
+                    }
+                }
                 zone
             }
         };
+        if let Some(polygon) = zone.outline.as_mut().and_then(|o| o.polygons.first_mut()).and_then(|p| p.outline.as_mut()) {
+            polygon.nodes = nodes;
+        }
         zone.priority = self.priority;
         // A KIID of its own: `ZONE::Deserialize` takes the id it is given.
         zone.id = Some(kiapi::common::types::Kiid { value: uuid::Uuid::new_v4().to_string() });
         Ok(zone)
     }
 
-    /// The board-coordinate bounding box at `pose`.
+    /// The board-coordinate bounding box at `pose` (arc control points
+    /// included; a box only, for overlap tests).
     pub(crate) fn bounds_at(&self, pose: FootprintPose) -> (f64, f64, f64, f64) {
         let mut b = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
-        for &(x, y) in &self.outline {
-            let (bx, by) = konnect_sexp::geometry::transform_pad(x, if pose.bottom { -y } else { y }, pose.x, pose.y, pose.rotation);
-            b = (b.0.min(bx), b.1.min(by), b.2.max(bx), b.3.max(by));
+        for node in &self.outline {
+            let points: Vec<(f64, f64)> = match *node {
+                OutlineNode::Point(x, y) => vec![(x, y)],
+                OutlineNode::Arc { start, mid, end } => vec![start, mid, end],
+            };
+            for p in points {
+                let (bx, by) = place(p, pose);
+                b = (b.0.min(bx), b.1.min(by), b.2.max(bx), b.3.max(by));
+            }
         }
         b
     }
@@ -606,7 +732,7 @@ mod tests {
 
     #[test]
     fn library_keepouts_are_read_with_their_layers_and_rules() {
-        let raytac = zones(&root(RAYTAC_ZONES)).unwrap();
+        let raytac = zones(&root(RAYTAC_ZONES)).0;
         assert_eq!(raytac.len(), 2);
         assert_eq!(raytac[0].layers, vec!["F.Cu"]);
         assert_eq!(raytac[1].layers, vec!["F.Cu", "B.Cu", "In1.Cu", "In2.Cu", "In3.Cu"]);
@@ -614,18 +740,18 @@ mod tests {
             raytac[1].kind,
             LibraryZoneKind::RuleArea { tracks: true, vias: true, pads: true, copper_pour: true, footprints: true }
         );
-        let tc = zones(&root(TC2030_ZONE)).unwrap();
+        let tc = zones(&root(TC2030_ZONE)).0;
         assert_eq!(
             tc[0].kind,
             LibraryZoneKind::RuleArea { tracks: false, vias: true, pads: false, copper_pour: true, footprints: true }
         );
-        let wild = zones(&root(r#"(footprint "X" (zone (layers "*.Cu") (keepout (vias not_allowed)) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))"#)).unwrap();
+        let wild = zones(&root(r#"(footprint "X" (zone (layers "*.Cu") (keepout (vias not_allowed)) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))"#)).0;
         assert_eq!(wild[0].layers.len(), 32);
     }
 
     #[test]
     fn a_library_zone_lands_where_the_footprint_puts_it() {
-        let zone = &zones(&root(RAYTAC_ZONES)).unwrap()[1];
+        let zone = &zones(&root(RAYTAC_ZONES)).0[1];
         let inner = vec!["In1.Cu".to_string(), "In2.Cu".to_string()];
         let rule = |z: &kiapi::board::types::Zone| match z.settings.clone().unwrap() {
             kiapi::board::types::zone::Settings::RuleAreaSettings(r) => r,
@@ -647,21 +773,55 @@ mod tests {
         assert_eq!(outline(&bottom)[0], (93.8, 54.0));
         assert_eq!(layer_names(&bottom)[..2], ["B.Cu".to_string(), "F.Cu".to_string()]);
         // A zone on one inner layer has no unambiguous bottom-side layer.
-        let only_in1 = zones(&root(r#"(footprint "X" (zone (layer "In1.Cu") (keepout (vias not_allowed)) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))"#)).unwrap();
+        let only_in1 = zones(&root(r#"(footprint "X" (zone (layer "In1.Cu") (keepout (vias not_allowed)) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))"#)).0;
         let refusal = only_in1[0].to_zone(FootprintPose { x: 0.0, y: 0.0, rotation: 0.0, bottom: true }, &inner).unwrap_err();
         assert!(format!("{refusal:#}").contains("In1.Cu"), "{refusal:#}");
     }
 
     #[test]
-    fn a_zone_the_reader_cannot_place_exactly_is_refused_not_dropped() {
-        let arc = r#"(footprint "X" (zone (layer "F.Cu") (keepout (vias not_allowed)) (polygon (pts (xy 0 0) (arc (start 1 0) (mid 1.5 0.5) (end 1 1)) (xy 0 1)))))"#;
-        assert!(format!("{:#}", zones(&root(arc)).unwrap_err()).contains("arc"));
-        let placement = r#"(footprint "X" (zone (layer "F.Cu") (keepout (vias not_allowed)) (placement (enabled yes) (sheetname "/A")) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))"#;
-        assert!(format!("{:#}", zones(&root(placement)).unwrap_err()).contains("placement"));
-        let copper = zones(&root(r#"(footprint "X" (zone (layer "F.Cu") (connect_pads yes (clearance 0.3)) (min_thickness 0.2) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))"#)).unwrap();
+    fn an_arc_outline_is_carried_as_an_arc_and_an_unplaceable_zone_is_skipped_with_its_reason() {
+        use kiapi::common::types::poly_line_node::Geometry;
+        // KiCad 10's RaspberryPi_Pico_Common_SMD "Pad Keep Out D2" (abridged).
+        let pico = r#"(footprint "X" (zone (layers "F.Cu" "F.Paste") (name "Pad Keep Out D2") (keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed) (footprints allowed)) (polygon (pts (xy -0.6 22.9) (xy 0 22.9) (arc (start 0 26.5) (mid -0.707107 26.207107) (end -1 25.5)) (xy -1 23.3)))))"#;
+        let (placed, skipped) = zones(&root(pico));
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let zone = placed[0].to_zone(FootprintPose { x: 10.0, y: 20.0, rotation: 0.0, bottom: false }, &[]).unwrap();
+        let nodes = &zone.outline.as_ref().unwrap().polygons[0].outline.as_ref().unwrap().nodes;
+        assert_eq!(nodes.len(), 4);
+        let Some(Geometry::Arc(arc)) = &nodes[2].geometry else { panic!("an arc node") };
+        assert_eq!(arc.mid, Some(konnect_ipc::builders::vec2(10.0 - 0.707107, 20.0 + 26.207107)));
+        assert_eq!(arc.end, Some(konnect_ipc::builders::vec2(9.0, 45.5)));
+        assert_eq!(layer_names(&zone), ["F.Cu", "F.Paste"]);
+        // Bottom: the arc is mirrored with its outline.
+        let bottom = placed[0].to_zone(FootprintPose { x: 10.0, y: 20.0, rotation: 0.0, bottom: true }, &[]).unwrap();
+        let Some(Geometry::Arc(arc)) = &bottom.outline.as_ref().unwrap().polygons[0].outline.as_ref().unwrap().nodes[2].geometry else { panic!() };
+        assert_eq!(arc.start, Some(konnect_ipc::builders::vec2(10.0, 20.0 - 26.5)));
+
+        let placement = r#"(footprint "X" (zone (layer "F.Cu") (keepout (vias not_allowed)) (placement (enabled yes) (sheetname "/A")) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))) (zone (layer "F.Cu") (keepout (vias not_allowed)) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))"#;
+        let (placed, skipped) = zones(&root(placement));
+        assert_eq!(placed.len(), 1, "the placeable zone is still read");
+        assert!(skipped[0].contains("placement"), "{skipped:?}");
+        let copper = zones(&root(r#"(footprint "X" (zone (layer "F.Cu") (connect_pads yes (clearance 0.3)) (min_thickness 0.2) (fill (mode hatch) (thermal_gap 0.4) (thermal_bridge_width 0.6) (island_removal_mode 2) (island_area_min 3) (hatch_thickness 0.3) (hatch_gap 0.7) (hatch_orientation 45)) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))"#)).0;
         assert_eq!(
             copper[0].kind,
-            LibraryZoneKind::Copper { clearance_mm: 0.3, min_thickness_mm: 0.2, connection: kiapi::board::types::ZoneConnectionStyle::ZcsFull }
+            LibraryZoneKind::Copper {
+                clearance_mm: 0.3,
+                min_thickness_mm: 0.2,
+                connection: kiapi::board::types::ZoneConnectionStyle::ZcsFull,
+                thermal_gap_mm: 0.4,
+                thermal_bridge_mm: 0.6,
+                island_mode: kiapi::board::types::IslandRemovalMode::IrmArea,
+                min_island_area_mm2: 3.0,
+                hatch: Some((0.3, 0.7, 45.0)),
+            }
         );
+        let built = copper[0].to_zone(FootprintPose { x: 0.0, y: 0.0, rotation: 0.0, bottom: false }, &[]).unwrap();
+        let Some(kiapi::board::types::zone::Settings::CopperSettings(settings)) = built.settings else { panic!() };
+        assert_eq!(settings.fill_mode, kiapi::board::types::ZoneFillMode::ZfmHatched as i32);
+        assert_eq!(settings.min_island_area, 3_000_000_000_000);
+        assert_eq!(settings.connection.unwrap().thermal_spokes.unwrap().gap, Some(konnect_ipc::builders::distance(0.4)));
+        // A zone only on inner layers the board lacks has nowhere to go.
+        let deep = zones(&root(r#"(footprint "X" (zone (layer "In5.Cu") (keepout (vias not_allowed)) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))"#)).0;
+        assert!(deep[0].to_zone(FootprintPose { x: 0.0, y: 0.0, rotation: 0.0, bottom: false }, &["In1.Cu".into()]).is_err());
     }
 }

@@ -256,6 +256,72 @@ struct ZonePlan {
     stale_fills: Vec<BoardZone>,
 }
 
+/// Which matched footprints may get their library zones back (Pass 30
+/// review H1): only those the caller names, or all with `"all"`. By default
+/// none: a footprint that lacks its library zones is reported, never changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum RestoreZones {
+    #[default]
+    None,
+    All,
+    Only(BTreeSet<String>),
+}
+
+impl RestoreZones {
+    fn from_args(value: &serde_json::Value) -> std::result::Result<Self, String> {
+        match value {
+            serde_json::Value::Null => Ok(Self::None),
+            serde_json::Value::String(s) if s == "all" => Ok(Self::All),
+            serde_json::Value::Array(items) => items
+                .iter()
+                .map(|item| item.as_str().map(str::to_string).ok_or_else(|| "must list references (strings)".to_string()))
+                .collect::<std::result::Result<BTreeSet<_>, _>>()
+                .map(Self::Only),
+            _ => Err("must be \"all\" or a list of references".to_string()),
+        }
+    }
+
+    fn wants(&self, reference: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Only(references) => references.contains(reference),
+        }
+    }
+}
+
+/// A matched footprint that lacks the zones its library footprint carries,
+/// reported and left as it is unless the caller opts in (review H1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct MissingZones {
+    reference: String,
+    footprint_id: String,
+    zones: Vec<String>,
+    /// `false` when an opt-in could not place them either (`reason`).
+    restorable: bool,
+    reason: Option<String>,
+}
+
+/// A library zone an added footprint does not get, and why (review M2: the
+/// footprint is added anyway).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ZoneNotAdded {
+    reference: String,
+    footprint_id: String,
+    reason: String,
+}
+
+/// What a refused plan would have changed, so one refusal does not hide the
+/// rest (review L2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+struct WouldChange {
+    footprints_added: usize,
+    footprints_updated: usize,
+    pad_nets: usize,
+    fields: usize,
+    zones_renetted: usize,
+}
+
 /// A footprint whose library zones the sync did not put back, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct NotRestored {
@@ -294,6 +360,14 @@ struct SyncPlan {
     not_restored: Vec<NotRestored>,
     /// Updated footprints that already carry zones, which the update keeps.
     embedded_kept: Vec<(String, usize)>,
+    embedded_missing: Vec<MissingZones>,
+    /// Library zones added footprints do not get; set by the handler.
+    #[serde(skip)]
+    embedded_not_added: Vec<ZoneNotAdded>,
+    /// Nets pads carried before the plan and no pad carries after it.
+    removed_nets: Vec<String>,
+    /// Set on a conflict: what the plan would have changed.
+    would_change: Option<WouldChange>,
     /// Added footprints and how many library zones each carries; set by the
     /// handler once the library footprints are prepared.
     #[serde(skip)]
@@ -378,6 +452,8 @@ struct PreparedFootprint {
     models: Vec<konnect_ipc::gen::kiapi::board::types::Footprint3DModel>,
     /// The library's zones, rule areas and keep-outs (Pass 30).
     zones: Vec<super::library_footprint::LibraryZone>,
+    /// Why each library zone that cannot be placed is left out.
+    zones_skipped: Vec<String>,
     width: f64,
     height: f64,
 }
@@ -403,6 +479,15 @@ pub(crate) async fn handle_update_pcb_from_schematic(
         }
     };
     let expected_revision = args["expected_plan_revision"].as_str().map(str::to_string);
+    let restore = match RestoreZones::from_args(&args["restore_footprint_zones"]) {
+        Ok(restore) => restore,
+        Err(reason) => {
+            return Ok(CallToolResult::error_kind(
+                crate::mcp::error::ToolErrorKind::InvalidArgument { field: "restore_footprint_zones".to_string(), reason: reason.clone() },
+                format!("restore_footprint_zones {reason}."),
+            ))
+        }
+    };
     if !dry_run && expected_revision.is_none() {
         return Ok(CallToolResult::error_kind(
             crate::mcp::error::ToolErrorKind::InvalidArgument {
@@ -472,31 +557,48 @@ pub(crate) async fn handle_update_pcb_from_schematic(
     };
     let ipc_board = board.clone();
     let library_board = board.clone();
-    let paths = ResponsePaths { schematic: schematic.clone(), board: board.clone(), full };
+    let paths = ResponsePaths { schematic: schematic.clone(), board: board.clone(), full, restore: restore.clone(), intent_nets: intent_nets(&board) };
+    let style = FieldStyle::of_project(&board);
     let result = attempt_ipc_write(
         ctx,
         &board,
         what,
         move |client| {
-            let sync_response = |plan: &SyncPlan, status: &str, files: usize, readback: Option<&[String]>| {
+            let sync_response = |plan: &SyncPlan, status: &str, files: usize, readback: Option<&Readback>| {
                 sync_response(plan, status, files, readback, &paths)
             };
             let snapshot = snapshot_board(client, &ipc_board)?;
             let library = library_zones_for(&library_board, &design, &snapshot.state);
-            let mut plan = plan_sync_with(&netlist_source, &design, &snapshot.state, &library);
+            let mut plan = plan_sync_with(&netlist_source, &design, &snapshot.state, &library, &restore);
             plan.staging = Some(snapshot.staging.clone());
             let (prepared, unprepared) = prepare_additions(&library_board, &plan);
-            plan.embedded_added = plan
-                .changes
-                .iter()
-                .filter_map(|change| match change {
-                    PlannedChange::Add { reference, footprint_id, .. } => prepared
-                        .get(footprint_id)
-                        .filter(|part| !part.zones.is_empty())
-                        .map(|part| (reference.clone(), part.zones.len())),
-                    _ => None,
-                })
-                .collect();
+            // Each addition gets every library zone that can be placed; one
+            // that cannot is reported, never a reason to refuse the part
+            // (review M2).
+            for change in &plan.changes {
+                let PlannedChange::Add { reference, footprint_id, .. } = change else { continue };
+                let Some(part) = prepared.get(footprint_id) else { continue };
+                let pose = super::library_footprint::FootprintPose { x: 0.0, y: 0.0, rotation: 0.0, bottom: false };
+                let mut placed = 0;
+                for zone in &part.zones {
+                    match zone.to_zone(pose, &snapshot.state.inner_layers) {
+                        Ok(_) => placed += 1,
+                        Err(error) => plan.embedded_not_added.push(ZoneNotAdded {
+                            reference: reference.clone(),
+                            footprint_id: footprint_id.clone(),
+                            reason: format!("{}: {error:#}", zone.label()),
+                        }),
+                    }
+                }
+                plan.embedded_not_added.extend(part.zones_skipped.iter().map(|reason| ZoneNotAdded {
+                    reference: reference.clone(),
+                    footprint_id: footprint_id.clone(),
+                    reason: reason.clone(),
+                }));
+                if placed > 0 {
+                    plan.embedded_added.push((reference.clone(), placed));
+                }
+            }
             // Everything that would fail the apply is found here, so `ready`
             // means ready: each footprint that cannot be prepared, named with
             // the parts that need it, and each connected pad a prepared
@@ -537,10 +639,10 @@ pub(crate) async fn handle_update_pcb_from_schematic(
                 return Ok(sync_response(&plan, "noop", hierarchy.len(), None));
             }
 
-            let (creates, mut updates) = build_mutation_items(&plan, &prepared, &snapshot, &library)?;
-            updates.extend(zone_renet_items(&plan, &snapshot)?);
+            let (creates, mut updates) = build_mutation_items(&plan, &prepared, &snapshot, &library, &style)?;
+            updates.extend(zone_renet_items(&plan, &snapshot.zone_items)?);
             // What we are about to send, so the board can be held to it.
-            let expected = footprint_shapes(creates.iter().chain(updates.iter()));
+            let expected = sent_shapes(creates.iter().chain(updates.iter()));
             client.run_commit_recovering_in(snapshot.document.clone(), "Update PCB from saved schematic", |client| {
                 create_sync_items_in(client, &snapshot.document, &creates)?;
                 client.update_items_in(snapshot.document.clone(), updates)?;
@@ -548,9 +650,8 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             })?;
             // The verified diff (Pass 30): the board read back after the
             // commit, held to what was sent.
-            let mut readback = verify_board_matches_what_was_sent(client, &snapshot.document, &expected)?;
-            readback.extend(verify_zone_renets(client, &snapshot.document, &plan.zones.renetted)?);
-            for detail in readback.clone() {
+            let readback = verify_board_matches_what_was_sent(client, &snapshot.document, &expected, &plan)?;
+            for detail in readback.mismatches.clone() {
                 plan.diagnostics.push(conflict(
                     "board_readback_differs",
                     format!(
@@ -602,12 +703,20 @@ pub(crate) async fn handle_update_pcb_from_schematic(
     })
 }
 
-/// What a response needs beyond the plan: the paths for the follow-up
-/// actions, and the verbosity.
+/// What a response needs beyond the plan: the paths and opt-in for the
+/// follow-up actions, the verbosity, and the nets the design intent names.
 struct ResponsePaths {
     schematic: PathBuf,
     board: PathBuf,
     full: bool,
+    restore: RestoreZones,
+    /// Net names the board's design intent declares (review L6).
+    intent_nets: BTreeSet<String>,
+}
+
+/// The nets a board's design intent names; empty when it has none.
+fn intent_nets(board: &Path) -> BTreeSet<String> {
+    crate::tools::design_intent::intent_for_board(board).map(|(intent, _)| intent.nets.keys().cloned().collect()).unwrap_or_default()
 }
 
 /// Shown per list unless `verbosity: "full"`.
@@ -620,9 +729,15 @@ fn capped<T: Serialize>(items: &[T], full: bool) -> serde_json::Value {
 
 /// The sync's diff (Pass 30, Fable's Tier 3 input "Sync returns a verified
 /// diff"): what was added, updated, re-netted, kept and copied, and what was
-/// refused. `readback` is `None` for a plan (dry run, conflict, noop) and the
-/// read-back disagreements for an apply.
-fn sync_diff(plan: &SyncPlan, readback: Option<&[String]>, full: bool) -> serde_json::Value {
+/// refused. `readback` is `None` for a plan (dry run, conflict, noop). After
+/// an apply every list is what the read-back confirms (review M1), and
+/// anything planned that the board does not hold is in `mismatches`.
+fn sync_diff(plan: &SyncPlan, readback: Option<&Readback>, full: bool) -> serde_json::Value {
+    let on_board = |reference: &str| readback.map_or(true, |rb| rb.footprints.contains_key(reference));
+    let board_zones = |reference: &str, planned: usize| readback.map_or(planned, |rb| rb.footprints.get(reference).map_or(0, |f| f.zones.len()));
+    let holds_field = |reference: &str, name: &str, text: &str| {
+        readback.map_or(true, |rb| rb.footprints.get(reference).is_some_and(|f| f.fields.get(name).map(String::as_str) == Some(text)))
+    };
     let mut added = Vec::new();
     let mut updated = Vec::new();
     let mut restored = Vec::new();
@@ -630,28 +745,62 @@ fn sync_diff(plan: &SyncPlan, readback: Option<&[String]>, full: bool) -> serde_
     for change in &plan.changes {
         match change {
             PlannedChange::Add { reference, fields, .. } => {
+                if !on_board(reference) {
+                    continue;
+                }
                 added.push(reference.clone());
-                if !fields.is_empty() {
-                    fields_copied.push(serde_json::json!({"reference": reference, "fields": fields.iter().map(|(name, _)| name).collect::<Vec<_>>()}));
+                let names: Vec<&String> = fields.iter().filter(|(n, t)| holds_field(reference, n, t)).map(|(n, _)| n).collect();
+                if !names.is_empty() {
+                    fields_copied.push(serde_json::json!({"reference": reference, "fields": names}));
                 }
             }
-            PlannedChange::Update { reference, fields_changed, restore_zones, .. } => {
+            PlannedChange::Update { reference, fields, fields_changed, restore_zones, .. } => {
+                if !on_board(reference) {
+                    continue;
+                }
                 updated.push(reference.clone());
-                if !fields_changed.is_empty() {
-                    fields_copied.push(serde_json::json!({"reference": reference, "fields": fields_changed}));
+                let names: Vec<&String> = fields
+                    .iter()
+                    .filter(|(n, t)| fields_changed.contains(n) && holds_field(reference, n, t))
+                    .map(|(n, _)| n)
+                    .collect();
+                if !names.is_empty() {
+                    fields_copied.push(serde_json::json!({"reference": reference, "fields": names}));
                 }
                 if *restore_zones > 0 {
-                    restored.push(serde_json::json!({"reference": reference, "count": restore_zones}));
+                    restored.push(serde_json::json!({"reference": reference, "count": board_zones(reference, *restore_zones)}));
                 }
             }
         }
     }
+    let pads: Vec<serde_json::Value> = plan
+        .pad_changes
+        .iter()
+        .filter(|c| {
+            readback.map_or(true, |rb| {
+                rb.footprints.get(&c.reference).is_some_and(|f| f.pad_nets.get(&c.pad).map(String::as_str).unwrap_or("") == c.to)
+            })
+        })
+        .map(|c| serde_json::json!({"pad": format!("{}.{}", c.reference, c.pad), "from": c.from, "to": c.to}))
+        .collect();
+    let renetted: Vec<&ZoneRenet> = plan
+        .zones
+        .renetted
+        .iter()
+        .filter(|r| readback.map_or(true, |rb| rb.zone_nets.get(&r.uuid) == Some(&r.to)))
+        .collect();
+    let added_zones: Vec<serde_json::Value> = plan
+        .embedded_added
+        .iter()
+        .filter(|(reference, _)| on_board(reference))
+        .map(|(reference, count)| serde_json::json!({"reference": reference, "count": board_zones(reference, *count)}))
+        .collect();
     let zone_row = |zone: &BoardZone| serde_json::json!({"zone": if zone.name.is_empty() { &zone.uuid } else { &zone.name }, "uuid": zone.uuid, "net": zone.net, "layers": zone.layers});
     let row = |(reference, count): &(String, usize)| serde_json::json!({"reference": reference, "count": count});
     let refill_needed = !plan.zones.stale_fills.is_empty();
-    serde_json::json!({
+    let mut diff = serde_json::json!({
         "basis": if readback.is_some() { "readback" } else { "plan" },
-        "verified": readback.map(<[String]>::is_empty),
+        "verified": readback.map(|rb| rb.mismatches.is_empty()),
         "footprints": {
             "added_count": added.len(),
             "added": capped(&added, full),
@@ -661,52 +810,71 @@ fn sync_diff(plan: &SyncPlan, readback: Option<&[String]>, full: bool) -> serde_
             "removed": [],
             "board_only_kept": plan.counts.board_only_preserved.planned,
         },
-        "pad_nets_changed": {"count": plan.pad_changes.len(), "pads": capped(&plan.pad_changes.iter().map(|c| serde_json::json!({"pad": format!("{}.{}", c.reference, c.pad), "from": c.from, "to": c.to})).collect::<Vec<_>>(), full)},
+        "pad_nets_changed": {"count": pads.len(), "pads": capped(&pads, full)},
         "zones": {
-            "renetted": capped(&plan.zones.renetted, full),
+            "renetted": capped(&renetted, full),
             "left_alone": plan.zones.left_alone,
             "on_dead_net": plan.zones.on_dead_net.iter().map(zone_row).collect::<Vec<_>>(),
             "stale_fills": plan.zones.stale_fills.iter().map(zone_row).collect::<Vec<_>>(),
             "refill_needed": refill_needed,
         },
         "embedded_zones": {
-            "added": capped(&plan.embedded_added.iter().map(row).collect::<Vec<_>>(), full),
+            "added": capped(&added_zones, full),
+            "not_added": capped(&plan.embedded_not_added, full),
             "restored": capped(&restored, full),
             "kept": capped(&plan.embedded_kept.iter().map(row).collect::<Vec<_>>(), full),
-            "not_restored_count": plan.not_restored.len(),
+            "missing_count": plan.embedded_missing.len(),
+            "missing": capped(&plan.embedded_missing, full),
             "not_restored": capped(&plan.not_restored, full),
         },
         "fields_copied": {"count": fields_copied.len(), "footprints": capped(&fields_copied, full)},
+        "removed_nets": capped(&plan.removed_nets, full),
         "refused": capped(&plan.diagnostics.iter().filter(|d| readback.is_none() || d.code != "board_readback_differs").map(|d| serde_json::json!({"code": d.code, "references": d.references, "reason": d.message})).collect::<Vec<_>>(), full),
-        "mismatches": readback.map(|r| capped(r, full)),
-    })
+        "mismatches": readback.map(|rb| capped(&rb.mismatches, full)),
+    });
+    if let Some(would) = &plan.would_change {
+        diff["would_change"] = serde_json::to_value(would).expect("would_change serializes");
+    }
+    diff
 }
 
 /// The next steps, first in the response (action-first, Pass 26).
-fn sync_actions(plan: &SyncPlan, status: &str, readback: Option<&[String]>, paths: &ResponsePaths) -> Vec<serde_json::Value> {
+fn sync_actions(plan: &SyncPlan, status: &str, readback: Option<&Readback>, paths: &ResponsePaths) -> Vec<serde_json::Value> {
     let mut actions = Vec::new();
     if status == "conflict" {
         actions.push(serde_json::json!({
             "action": "resolve_refusals",
             "count": plan.diagnostics.len(),
             "tool": null,
-            "why": "the plan was refused and nothing was changed; diff.refused names each reason and its fix",
+            "why": "the plan was refused and nothing was changed; diff.refused names each reason and its fix, and diff.would_change what the plan would otherwise do",
         }));
     }
+    let restore_arg = match &paths.restore {
+        RestoreZones::None => serde_json::Value::Null,
+        RestoreZones::All => serde_json::json!("all"),
+        RestoreZones::Only(references) => serde_json::json!(references),
+    };
     if status == "ready" {
+        let mut args = serde_json::json!({"schematic": paths.schematic, "board": paths.board, "dry_run": false, "expected_plan_revision": plan.plan_revision});
+        if !restore_arg.is_null() {
+            args["restore_footprint_zones"] = restore_arg.clone();
+        }
         actions.push(serde_json::json!({
             "action": "apply",
             "tool": "update_pcb_from_schematic",
-            "args": {"schematic": paths.schematic, "board": paths.board, "dry_run": false, "expected_plan_revision": plan.plan_revision},
+            "args": args,
             "why": "the dry run is ready; applying it changes exactly diff, in one KiCad undo step",
         }));
     }
-    if let Some(mismatches) = readback.filter(|r| !r.is_empty()) {
+    if let Some(rb) = readback.filter(|rb| !rb.mismatches.is_empty()) {
         actions.push(serde_json::json!({
             "action": "inspect_readback",
-            "count": mismatches.len(),
+            "count": rb.mismatches.len(),
             "tool": null,
-            "why": "the board read back after the apply differs from what was sent (diff.mismatches); check those footprints and zones before relying on them. Ctrl-Z undoes the whole sync",
+            "why": format!(
+                "the board read back after the apply differs from what was planned and sent: {}. Check those footprints and zones before relying on them; Ctrl-Z undoes the whole sync",
+                rb.mismatches.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+            ),
         }));
     }
     if !plan.zones.stale_fills.is_empty() {
@@ -715,11 +883,40 @@ fn sync_actions(plan: &SyncPlan, status: &str, readback: Option<&[String]>, path
             "tool": "refill_zones",
             "args": {"board": paths.board},
             "why": format!(
-                "{} filled zone(s) ({}) no longer match the board: a pad joins or leaves their net, their net is renamed, or a restored keep-out overlaps them{}. KiCad's updater does not refill and neither does this sync",
+                "{} filled zone(s) ({}) no longer match the board: a pad joins or leaves their net, their net is renamed, or a restored keep-out overlaps them{}. KiCad's updater does not refill and neither does this sync. KiCad's API has no stale-fill flag, so no later sync can repeat this reminder: refill now",
                 plan.zones.stale_fills.len(),
                 plan.zones.stale_fills.iter().map(|z| if z.name.is_empty() { z.uuid.as_str() } else { z.name.as_str() }).collect::<Vec<_>>().join(", "),
                 if status == "applied" { "" } else { " once the plan is applied" }
             ),
+        }));
+    }
+    if !plan.embedded_missing.is_empty() {
+        let restorable: Vec<&str> = plan.embedded_missing.iter().filter(|m| m.restorable).map(|m| m.reference.as_str()).collect();
+        actions.push(serde_json::json!({
+            "action": "restore_footprint_zones",
+            "count": plan.embedded_missing.len(),
+            "footprints": plan.embedded_missing.iter().take(SHOWN).map(|m| serde_json::json!({"reference": m.reference, "zones": m.zones})).collect::<Vec<_>>(),
+            "tool": if restorable.is_empty() { serde_json::Value::Null } else { serde_json::json!("update_pcb_from_schematic") },
+            "args": if restorable.is_empty() { serde_json::Value::Null } else { serde_json::json!({"schematic": paths.schematic, "board": paths.board, "dry_run": true, "restore_footprint_zones": restorable}) },
+            "why": "these footprints lack zones (keep-outs, rule areas) their library footprint carries. They may have been deleted on purpose, so the sync leaves them alone; ask the user, and only if they want them back run the dry run with restore_footprint_zones",
+        }));
+    }
+    if !plan.embedded_not_added.is_empty() {
+        actions.push(serde_json::json!({
+            "action": "add_missing_keepouts",
+            "count": plan.embedded_not_added.len(),
+            "zones": capped(&plan.embedded_not_added, false),
+            "tool": "add_keepout_area",
+            "why": "these added footprints are placed without the library zones listed, which Konnect cannot place exactly; re-create them with add_keepout_area if the board needs them",
+        }));
+    }
+    let named: Vec<&String> = plan.removed_nets.iter().filter(|net| paths.intent_nets.contains(*net)).collect();
+    if !named.is_empty() {
+        actions.push(serde_json::json!({
+            "action": "update_design_intent",
+            "nets": named,
+            "tool": "set_design_intent",
+            "why": "the design intent names nets this sync removes from every pad (renamed or deleted in the schematic); its rules for them no longer apply until the intent is updated",
         }));
     }
     if !plan.zones.on_dead_net.is_empty() {
@@ -737,7 +934,7 @@ fn sync_response(
     plan: &SyncPlan,
     status: &str,
     hierarchy_files: usize,
-    readback: Option<&[String]>,
+    readback: Option<&Readback>,
     paths: &ResponsePaths,
 ) -> CallToolResult {
     let changes = if paths.full {
@@ -829,17 +1026,24 @@ type LibraryZones = BTreeMap<String, std::result::Result<Vec<super::library_foot
 
 #[cfg(test)]
 fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) -> SyncPlan {
-    plan_sync_with(netlist_source, design, board, &LibraryZones::new())
+    plan_sync_with(netlist_source, design, board, &LibraryZones::new(), &RestoreZones::None)
 }
 
-fn plan_sync_with(netlist_source: &str, design: &ExportedDesign, board: &BoardState, library: &LibraryZones) -> SyncPlan {
+fn plan_sync_with(
+    netlist_source: &str,
+    design: &ExportedDesign,
+    board: &BoardState,
+    library: &LibraryZones,
+    restore: &RestoreZones,
+) -> SyncPlan {
     let mut diagnostics = Vec::new();
     let mut pad_changes: Vec<PadChange> = Vec::new();
     let mut not_restored: Vec<NotRestored> = Vec::new();
     // Board-coordinate boxes of the library zones the plan puts back, for
     // the stale-fill report.
-    let mut restored_bounds: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut restored_bounds: Vec<RestoredArea> = Vec::new();
     let mut embedded_kept: Vec<(String, usize)> = Vec::new();
+    let mut embedded_missing: Vec<MissingZones> = Vec::new();
     let mut counts = SyncCounts::default();
     let mut changes = Vec::new();
     let mut board_by_path = HashMap::new();
@@ -1159,9 +1363,12 @@ fn plan_sync_with(netlist_source: &str, design: &ExportedDesign, board: &BoardSt
             .filter(|(name, text)| footprint.fields.get(name) != Some(text))
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
-        // A footprint with no zone of its own gets its library's back: the
-        // old sync placed footprints without them (Pass 30).
+        // A footprint with no zone of its own while its library footprint
+        // has some: reported, and given them only when the caller opts in
+        // (`restore_footprint_zones`; review H1, user decision). The user may
+        // have deleted them on purpose.
         let mut restore_zones = 0usize;
+        let opted_in = restore.wants(&component.reference);
         if footprint.zone_count == 0 {
             match library.get(&footprint.footprint_id) {
                 Some(Ok(zones)) if !zones.is_empty() => {
@@ -1171,25 +1378,46 @@ fn plan_sync_with(netlist_source: &str, design: &ExportedDesign, board: &BoardSt
                         rotation: footprint.rotation,
                         bottom: footprint.layer == "B.Cu",
                     };
-                    match zones.iter().map(|zone| zone.to_zone(pose, &board.inner_layers)).collect::<Result<Vec<_>>>() {
-                        Ok(_) => {
+                    let placed = zones.iter().map(|zone| zone.to_zone(pose, &board.inner_layers)).collect::<Result<Vec<_>>>();
+                    match (opted_in, placed) {
+                        (true, Ok(_)) => {
                             restore_zones = zones.len();
-                            restored_bounds.extend(zones.iter().map(|zone| zone.bounds_at(pose)));
+                            restored_bounds.extend(zones.iter().filter_map(|zone| RestoredArea::of(zone, pose, &board.inner_layers)));
                         }
-                        Err(error) => not_restored.push(NotRestored {
+                        (true, Err(error)) => not_restored.push(NotRestored {
                             reference: component.reference.clone(),
                             footprint_id: footprint.footprint_id.clone(),
                             reason: format!("{error:#}"),
                         }),
+                        (false, placed) => embedded_missing.push(MissingZones {
+                            reference: component.reference.clone(),
+                            footprint_id: footprint.footprint_id.clone(),
+                            zones: zones.iter().map(|zone| zone.label()).collect(),
+                            restorable: placed.is_ok(),
+                            reason: placed.err().map(|error| format!("{error:#}")),
+                        }),
                     }
                 }
-                Some(Err(reason)) => not_restored.push(NotRestored {
+                // An unreadable library is only news to a caller who asked
+                // for its zones (review L7).
+                Some(Err(reason)) if opted_in => not_restored.push(NotRestored {
                     reference: component.reference.clone(),
                     footprint_id: footprint.footprint_id.clone(),
                     reason: reason.clone(),
                 }),
+                _ if opted_in => not_restored.push(NotRestored {
+                    reference: component.reference.clone(),
+                    footprint_id: footprint.footprint_id.clone(),
+                    reason: "its library footprint carries no zone".to_string(),
+                }),
                 _ => {}
             }
+        } else if opted_in && *restore != RestoreZones::All {
+            not_restored.push(NotRestored {
+                reference: component.reference.clone(),
+                footprint_id: footprint.footprint_id.clone(),
+                reason: format!("it already carries {} zone(s), which are kept", footprint.zone_count),
+            });
         }
 
         let needs_update = footprint.reference != component.reference
@@ -1225,10 +1453,32 @@ fn plan_sync_with(netlist_source: &str, design: &ExportedDesign, board: &BoardSt
         }
     }
 
-    let zones = plan_zones(board, &changes, &pad_changes, &restored_bounds, &mut diagnostics);
+    if let RestoreZones::Only(references) = restore {
+        for reference in references.iter().filter(|r| !design.components.iter().any(|c| &c.reference == *r)) {
+            not_restored.push(NotRestored {
+                reference: reference.clone(),
+                footprint_id: String::new(),
+                reason: "no schematic component has this reference".to_string(),
+            });
+        }
+    }
+    let (zones, removed_nets) = plan_zones(board, &changes, &pad_changes, &restored_bounds, &mut diagnostics);
 
     counts.board_only_preserved.planned = board.footprints.len() - matched.len();
     counts.conflicts.planned = diagnostics.len();
+    let would_change = (!diagnostics.is_empty()).then(|| WouldChange {
+        footprints_added: changes.iter().filter(|c| matches!(c, PlannedChange::Add { .. })).count(),
+        footprints_updated: changes.iter().filter(|c| matches!(c, PlannedChange::Update { .. })).count(),
+        pad_nets: pad_changes.len(),
+        fields: changes
+            .iter()
+            .map(|c| match c {
+                PlannedChange::Add { fields, .. } => fields.len(),
+                PlannedChange::Update { fields_changed, .. } => fields_changed.len(),
+            })
+            .sum(),
+        zones_renetted: zones.renetted.len(),
+    });
     let (zones, pad_changes, not_restored, embedded_kept) = if diagnostics.is_empty() {
         (zones, pad_changes, not_restored, embedded_kept)
     } else {
@@ -1260,6 +1510,10 @@ fn plan_sync_with(netlist_source: &str, design: &ExportedDesign, board: &BoardSt
         not_restored,
         embedded_kept,
         embedded_added: Vec::new(),
+        embedded_missing,
+        embedded_not_added: Vec::new(),
+        removed_nets,
+        would_change,
         // Set by the handler from the snapshot this plan was made against.
         staging: None,
     }
@@ -1284,13 +1538,33 @@ fn plan_sync_with(netlist_source: &str, design: &ExportedDesign, board: &BoardSt
 /// A pad-net change needs every copper zone's net known for certain: KiCad's
 /// zone list and the board text KiCad serialises must agree on it
 /// (`zone_net_unverified` otherwise).
+/// A restored keep-out that keeps pours out: its board box and layers.
+#[derive(Debug, Clone, PartialEq)]
+struct RestoredArea {
+    bounds: (f64, f64, f64, f64),
+    layers: Vec<String>,
+}
+
+impl RestoredArea {
+    /// `None` when the zone does not keep pours out, so it cannot change a
+    /// fill (review L1).
+    fn of(zone: &super::library_footprint::LibraryZone, pose: super::library_footprint::FootprintPose, inner: &[String]) -> Option<Self> {
+        if !zone.kind.forbids_pour() {
+            return None;
+        }
+        Some(Self { bounds: zone.bounds_at(pose), layers: zone.layers_for(pose.bottom, inner).ok()? })
+    }
+}
+
+/// Returns the zone plan and the nets pads carried before the plan that no
+/// pad carries after it.
 fn plan_zones(
     board: &BoardState,
     changes: &[PlannedChange],
     pad_changes: &[PadChange],
-    restored_bounds: &[(f64, f64, f64, f64)],
+    restored_bounds: &[RestoredArea],
     diagnostics: &mut Vec<SyncDiagnostic>,
-) -> ZonePlan {
+) -> (ZonePlan, Vec<String>) {
     let mut plan = ZonePlan::default();
     let mut before: BTreeMap<&str, usize> = BTreeMap::new();
     for footprint in &board.footprints {
@@ -1323,7 +1597,10 @@ fn plan_zones(
         .collect();
     let overlaps = |zone: &BoardZone| {
         zone.bounds.is_some_and(|b| {
-            restored_bounds.iter().any(|r| r.0 <= b.max_x && r.2 >= b.min_x && r.1 <= b.max_y && r.3 >= b.min_y)
+            restored_bounds.iter().any(|area| {
+                let r = area.bounds;
+                r.0 <= b.max_x && r.2 >= b.min_x && r.1 <= b.max_y && r.3 >= b.min_y && zone.layers.iter().any(|l| area.layers.contains(l))
+            })
         })
     };
     for zone in &board.zones {
@@ -1342,6 +1619,8 @@ fn plan_zones(
             continue;
         }
         let mut stale = overlaps(zone) || touched.contains(net);
+        // A stale-fill row shows the net the zone will have (review L1).
+        let mut after_zone = zone.clone();
         if net.is_empty() || after.get(net).copied().unwrap_or(0) > 0 {
             plan.left_alone += 1;
         } else if before.get(net).copied().unwrap_or(0) == 0 {
@@ -1361,6 +1640,7 @@ fn plan_zones(
                         from: net.to_string(),
                         to: successors.iter().next().unwrap().to_string(),
                     });
+                    after_zone.net = Some(successors.iter().next().unwrap().to_string());
                     stale = true;
                 }
                 0 => diagnostics.push(conflict(
@@ -1385,10 +1665,15 @@ fn plan_zones(
             }
         }
         if stale && zone.filled {
-            plan.stale_fills.push(zone.clone());
+            plan.stale_fills.push(after_zone);
         }
     }
-    plan
+    let removed = before
+        .iter()
+        .filter(|(net, count)| **count > 0 && !net.starts_with("unconnected-") && after.get(*net).copied().unwrap_or(0) == 0)
+        .map(|(net, _)| net.to_string())
+        .collect();
+    (plan, removed)
 }
 
 fn conflict(code: &str, message: String, reference: Option<&str>) -> SyncDiagnostic {
@@ -1746,6 +2031,7 @@ fn required_value(node: &SexpNode, tag: &str) -> Result<String> {
 struct UpdateExtras<'a> {
     library: Option<&'a LibraryZones>,
     inner_layers: &'a [String],
+    style: FieldStyle,
 }
 
 fn update_footprint_item(
@@ -1786,7 +2072,7 @@ fn update_footprint_item(
         pad_nets,
         net_codes,
     )?;
-    apply_symbol_fields(&mut footprint, fields)?;
+    apply_symbol_fields(&mut footprint, fields, &extras.style)?;
     if *restore_zones > 0 {
         let id = footprint
             .definition
@@ -1917,6 +2203,8 @@ fn footprint_pose(
 /// coordinates, as `definition.items` children: `FOOTPRINT::Deserialize`
 /// re-creates them as the footprint's own zones (docdb
 /// `kicad-10-0-8-footprint`).
+/// A zone that cannot be placed is left out here; the plan has already
+/// reported it (`embedded_zones.not_added`, review M2).
 fn add_zones(
     footprint: &mut konnect_ipc::gen::kiapi::board::types::FootprintInstance,
     zones: &[super::library_footprint::LibraryZone],
@@ -1925,17 +2213,54 @@ fn add_zones(
 ) -> Result<()> {
     let definition = footprint.definition.as_mut().context("footprint has no definition")?;
     for zone in zones {
-        let zone = zone.to_zone(pose, inner_layers)?;
-        definition.items.push(konnect_ipc::builders::pack_any(&zone, "kiapi.board.types.Zone"));
+        if let Ok(zone) = zone.to_zone(pose, inner_layers) {
+            definition.items.push(konnect_ipc::builders::pack_any(&zone, "kiapi.board.types.Zone"));
+        }
     }
     Ok(())
 }
 
+/// The board's Fab text defaults, which KiCad's updater styles a new field
+/// with (`StyleFromSettings`; review L8): the project's
+/// `board.design_settings.defaults.fab_text_*`, else KiCad's 1 mm text with
+/// a 0.15 mm stroke.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FieldStyle {
+    width: f64,
+    height: f64,
+    thickness: f64,
+    italic: bool,
+    keep_upright: bool,
+}
+
+impl Default for FieldStyle {
+    fn default() -> Self {
+        Self { width: 1.0, height: 1.0, thickness: 0.15, italic: false, keep_upright: false }
+    }
+}
+
+impl FieldStyle {
+    fn of_project(board: &Path) -> Self {
+        let defaults = std::fs::read_to_string(board.with_extension("kicad_pro"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .map(|pro| pro["board"]["design_settings"]["defaults"].clone())
+            .unwrap_or_default();
+        let base = Self::default();
+        Self {
+            width: defaults["fab_text_size_h"].as_f64().unwrap_or(base.width),
+            height: defaults["fab_text_size_v"].as_f64().unwrap_or(base.height),
+            thickness: defaults["fab_text_thickness"].as_f64().unwrap_or(base.thickness),
+            italic: defaults["fab_text_italic"].as_bool().unwrap_or(base.italic),
+            keep_upright: defaults["fab_text_upright"].as_bool().unwrap_or(base.keep_upright),
+        }
+    }
+}
+
 /// A field KiCad's updater creates: hidden, on F.Fab (B.Fab on the bottom),
-/// at the footprint's anchor and angle, in the Fab layer's default 1 mm text
-/// with a 0.15 mm stroke (`updateFootprintParameters`, docdb
-/// `kicad-10-0-8-board-netlist-updater`).
-fn new_field(name: &str, text: &str, pose: super::library_footprint::FootprintPose) -> konnect_ipc::gen::kiapi::board::types::Field {
+/// at the footprint's anchor and angle, in the board's Fab text style
+/// (`updateFootprintParameters`, docdb `kicad-10-0-8-board-netlist-updater`).
+fn new_field(name: &str, text: &str, pose: super::library_footprint::FootprintPose, style: &FieldStyle) -> konnect_ipc::gen::kiapi::board::types::Field {
     use konnect_ipc::gen::kiapi;
     kiapi::board::types::Field {
         id: None,
@@ -1945,11 +2270,13 @@ fn new_field(name: &str, text: &str, pose: super::library_footprint::FootprintPo
             text: Some(kiapi::common::types::Text {
                 position: Some(konnect_ipc::builders::vec2(pose.x, pose.y)),
                 attributes: Some(kiapi::common::types::TextAttributes {
-                    size: Some(konnect_ipc::builders::vec2(1.0, 1.0)),
-                    stroke_width: Some(konnect_ipc::builders::distance(0.15)),
+                    size: Some(konnect_ipc::builders::vec2(style.width, style.height)),
+                    stroke_width: Some(konnect_ipc::builders::distance(style.thickness)),
                     angle: Some(kiapi::common::types::Angle { value_degrees: pose.rotation }),
                     line_spacing: 1.0,
                     mirrored: pose.bottom,
+                    italic: style.italic,
+                    keep_upright: style.keep_upright,
                     ..Default::default()
                 }),
                 text: text.to_string(),
@@ -1975,6 +2302,7 @@ fn new_field(name: &str, text: &str, pose: super::library_footprint::FootprintPo
 fn apply_symbol_fields(
     footprint: &mut konnect_ipc::gen::kiapi::board::types::FootprintInstance,
     fields: &[(String, String)],
+    style: &FieldStyle,
 ) -> Result<()> {
     use konnect_ipc::gen::kiapi;
     let pose = footprint_pose(footprint);
@@ -1987,7 +2315,7 @@ fn apply_symbol_fields(
         if let Some(slot) = mandatory {
             match slot {
                 Some(_) => set_field_text(slot, name, text),
-                None => *slot = Some(new_field(name, text, pose)),
+                None => *slot = Some(new_field(name, text, pose, style)),
             }
             continue;
         }
@@ -2008,7 +2336,7 @@ fn apply_symbol_fields(
             break;
         }
         if !found {
-            definition.items.push(konnect_ipc::builders::pack_any(&new_field(name, text, pose), "kiapi.board.types.Field"));
+            definition.items.push(konnect_ipc::builders::pack_any(&new_field(name, text, pose, style), "kiapi.board.types.Field"));
         }
     }
     Ok(())
@@ -2027,7 +2355,7 @@ fn library_zones_for(board_path: &Path, design: &ExportedDesign, board: &BoardSt
         let read = super::pcb_components::resolve_footprint_file(&footprint.footprint_id, board_path)
             .and_then(|path| std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display())))
             .and_then(|source| konnect_sexp::parse_sexp(&source).context("invalid footprint S-expression"))
-            .and_then(|root| super::library_footprint::zones(&root))
+            .map(|root| super::library_footprint::zones(&root).0)
             .map_err(|error| format!("the library footprint could not be read: {error:#}"));
         out.insert(footprint.footprint_id.clone(), read);
     }
@@ -2038,13 +2366,13 @@ fn library_zones_for(board_path: &Path, design: &ExportedDesign, board: &BoardSt
 /// it, with its new net merged in (protobuf merges concatenated messages,
 /// docdb `protobuf-encoding-guide`), so the corner smoothing and other
 /// fields the vendored proto lacks are kept.
-fn zone_renet_items(plan: &SyncPlan, snapshot: &LiveSnapshot) -> Result<Vec<prost_types::Any>> {
+fn zone_renet_items(plan: &SyncPlan, zone_items: &BTreeMap<String, prost_types::Any>) -> Result<Vec<prost_types::Any>> {
     use konnect_ipc::gen::kiapi::board::types::{zone::Settings, CopperZoneSettings, Net, Zone};
     plan.zones
         .renetted
         .iter()
         .map(|renet| {
-            let item = snapshot.zone_items.get(&renet.uuid).with_context(|| format!("zone {} disappeared", renet.uuid))?;
+            let item = zone_items.get(&renet.uuid).with_context(|| format!("zone {} disappeared", renet.uuid))?;
             let patch = Zone {
                 settings: Some(Settings::CopperSettings(CopperZoneSettings {
                     net: Some(Net { code: None, name: renet.to.clone() }),
@@ -2055,38 +2383,6 @@ fn zone_renet_items(plan: &SyncPlan, snapshot: &LiveSnapshot) -> Result<Vec<pros
             Ok(prost_types::Any { type_url: item.type_url.clone(), value: konnect_ipc::wire::merge_patch(&item.value, &patch) })
         })
         .collect()
-}
-
-/// Each re-netted zone read back: its net must be the planned one.
-fn verify_zone_renets(
-    client: &konnect_ipc::KiCadIpcClient,
-    document: &konnect_ipc::gen::kiapi::common::types::DocumentSpecifier,
-    renets: &[ZoneRenet],
-) -> Result<Vec<String>> {
-    use konnect_ipc::gen::kiapi::board::types::{zone::Settings, Zone};
-    if renets.is_empty() {
-        return Ok(Vec::new());
-    }
-    let live: BTreeMap<String, String> = client
-        .get_items_in(document.clone(), konnect_ipc::gen::kiapi::common::types::KiCadObjectType::KotPcbZone)?
-        .iter()
-        .filter_map(|item| Zone::decode(item.value.as_slice()).ok())
-        .filter_map(|zone| {
-            let net = match zone.settings {
-                Some(Settings::CopperSettings(copper)) => copper.net.map(|n| n.name).unwrap_or_default(),
-                _ => String::new(),
-            };
-            Some((zone.id?.value, net))
-        })
-        .collect();
-    Ok(renets
-        .iter()
-        .filter_map(|renet| match live.get(&renet.uuid) {
-            Some(net) if *net == renet.to => None,
-            Some(net) => Some(format!("zone '{}': sent net {}, board now has {net}", renet.name, renet.to)),
-            None => Some(format!("zone '{}' ({}) is not on the board after the apply", renet.name, renet.uuid)),
-        })
-        .collect())
 }
 
 /// How many pads and how many drawn items a footprint carries, its instance
@@ -2107,8 +2403,35 @@ struct FootprintShape {
     pad_nets: BTreeMap<String, String>,
     /// User fields with Datasheet and Description, by name.
     fields: BTreeMap<String, String>,
-    /// Zones, rule areas and keep-outs the footprint carries.
-    zones: usize,
+    /// Each zone, rule area and keep-out the footprint carries, by kind,
+    /// layers and rules (or net), sorted: the read-back checks what the
+    /// zones are, not only how many (review M1).
+    zones: Vec<String>,
+}
+
+/// A footprint child zone as the read-back compares it.
+fn zone_signature(zone: &konnect_ipc::gen::kiapi::board::types::Zone) -> String {
+    use konnect_ipc::gen::kiapi::board::types::{zone::Settings, BoardLayer};
+    let mut layers: Vec<String> = zone
+        .layers
+        .iter()
+        .map(|l| BoardLayer::try_from(*l).ok().and_then(konnect_ipc::builders::layer_name).map(str::to_string).unwrap_or_else(|| format!("layer {l}")))
+        .collect();
+    layers.sort();
+    let rules = match &zone.settings {
+        Some(Settings::RuleAreaSettings(r)) => {
+            let mut forbids = Vec::new();
+            for (set, name) in [(r.keepout_tracks, "tracks"), (r.keepout_vias, "vias"), (r.keepout_pads, "pads"), (r.keepout_copper, "pour"), (r.keepout_footprints, "footprints")] {
+                if set {
+                    forbids.push(name);
+                }
+            }
+            format!("keep-out of {}", forbids.join("+"))
+        }
+        Some(Settings::CopperSettings(c)) => format!("copper on '{}'", c.net.as_ref().map(|n| n.name.as_str()).unwrap_or("")),
+        None => "zone".to_string(),
+    };
+    format!("{rules} on {}", layers.join("/"))
 }
 
 /// Every instance attribute KiCad reports for a footprint, named by the
@@ -2171,7 +2494,7 @@ impl AttributeSet {
 /// keyed by reference.
 fn footprint_shapes<'a>(
     items: impl Iterator<Item = &'a prost_types::Any>,
-) -> BTreeMap<String, FootprintShape> {
+) -> BTreeMap<String, Vec<FootprintShape>> {
     use konnect_ipc::gen::kiapi;
     use prost::Message;
 
@@ -2188,11 +2511,10 @@ fn footprint_shapes<'a>(
         if reference.is_empty() {
             continue;
         }
-        let (fields, zones) = footprint_fields_and_zones(&footprint);
+        let (fields, _) = footprint_fields_and_zones(&footprint);
         let mut shape = FootprintShape {
             attributes: AttributeSet::of(footprint.attributes.as_ref()),
             fields,
-            zones,
             ..Default::default()
         };
         for child in &definition.items {
@@ -2215,13 +2537,35 @@ fn footprint_shapes<'a>(
                         shape.model_files.push(model.filename);
                     }
                 }
+                "kiapi.board.types.Zone" => {
+                    if let Ok(zone) = kiapi::board::types::Zone::decode(child.value.as_slice()) {
+                        shape.zones.push(zone_signature(&zone));
+                    }
+                }
                 _ => {}
             }
         }
         shape.model_files.sort();
-        out.insert(reference, shape);
+        shape.zones.sort();
+        out.entry(reference).or_insert_with(Vec::new).push(shape);
     }
     out
+}
+
+/// One shape per reference, for the items Konnect sends (whose references are
+/// unique).
+fn sent_shapes<'a>(items: impl Iterator<Item = &'a prost_types::Any>) -> BTreeMap<String, FootprintShape> {
+    footprint_shapes(items).into_iter().filter_map(|(reference, mut shapes)| Some((reference, shapes.pop()?))).collect()
+}
+
+/// The board read back after an apply (review M1): each footprint the apply
+/// sent as the board now holds it, each re-netted zone's net, and every
+/// disagreement with what was sent or planned.
+#[derive(Debug, Clone, Default)]
+struct Readback {
+    footprints: BTreeMap<String, FootprintShape>,
+    zone_nets: BTreeMap<String, String>,
+    mismatches: Vec<String>,
 }
 
 /// Read the board back and hold it to what was just sent.
@@ -2249,81 +2593,140 @@ fn verify_board_matches_what_was_sent(
     client: &konnect_ipc::KiCadIpcClient,
     document: &konnect_ipc::gen::kiapi::common::types::DocumentSpecifier,
     expected: &BTreeMap<String, FootprintShape>,
-) -> Result<Vec<String>> {
+    plan: &SyncPlan,
+) -> Result<Readback> {
     use konnect_ipc::gen::kiapi;
 
-    if expected.is_empty() {
-        return Ok(Vec::new());
+    let mut readback = Readback::default();
+    // One message per subject: a pad, a field, a footprint's zones…
+    let mut found: BTreeMap<String, String> = BTreeMap::new();
+    let mut note = |subject: String, detail: String| {
+        found.entry(subject).or_insert(detail);
+    };
+    if !expected.is_empty() {
+        let items = client.get_items_in(document.clone(), kiapi::common::types::KiCadObjectType::KotPcbFootprint)?;
+        let actual = footprint_shapes(items.iter());
+        let mut corrupted = Vec::new();
+        for (reference, want) in expected {
+            // A footprint the apply sent and the board does not hold, or holds
+            // twice, is a failed apply, not bookkeeping (review M1).
+            let got = match actual.get(reference).map(Vec::as_slice) {
+                None | Some([]) => {
+                    note(format!("{reference} missing"), format!("{reference}: sent, but no footprint carries this reference after the apply"));
+                    continue;
+                }
+                Some([one]) => one,
+                Some(many) => {
+                    note(format!("{reference} duplicate"), format!("{reference}: {} footprints carry this reference after the apply", many.len()));
+                    &many[0]
+                }
+            };
+            readback.footprints.insert(reference.clone(), got.clone());
+            let detail = format!(
+                "{reference}: sent {} pads and {} drawings, board now has {} and {}",
+                want.pads, want.drawings, got.pads, got.drawings
+            );
+            if got.pads > want.pads {
+                corrupted.push(detail);
+            } else if (got.pads, got.drawings) != (want.pads, want.drawings) {
+                note(format!("{reference} shape"), detail);
+            }
+            if got.attributes != want.attributes {
+                note(
+                    format!("{reference} attributes"),
+                    format!("{reference}: sent attributes [{}], board now has [{}]", want.attributes.listed(), got.attributes.listed()),
+                );
+            }
+            if got.model_files != want.model_files {
+                note(
+                    format!("{reference} models"),
+                    format!("{reference}: sent 3D models [{}], board now has [{}]", want.model_files.join(", "), got.model_files.join(", ")),
+                );
+            }
+            for (pad, net) in &want.pad_nets {
+                if got.pad_nets.get(pad) != Some(net) {
+                    note(
+                        format!("{reference} pad {pad}"),
+                        format!("{reference} pad {pad}: sent net {net}, board now has {}", got.pad_nets.get(pad).map(String::as_str).unwrap_or("no net")),
+                    );
+                }
+            }
+            for (name, text) in &want.fields {
+                if got.fields.get(name) != Some(text) {
+                    note(
+                        format!("{reference} field {name}"),
+                        format!(
+                            "{reference} field {name}: sent '{text}', board now has {}",
+                            got.fields.get(name).map(|t| format!("'{t}'")).unwrap_or_else(|| "no such field".to_string())
+                        ),
+                    );
+                }
+            }
+            // Zones by kind, layers and rules, not only by count.
+            if got.zones != want.zones {
+                note(
+                    format!("{reference} zones"),
+                    format!("{reference}: sent zones [{}], board now has [{}]", want.zones.join("; "), got.zones.join("; ")),
+                );
+            }
+        }
+        if !corrupted.is_empty() {
+            bail!(
+                "KiCad's board gained pads this sync never sent, so the footprints on \
+                 it are not the ones that were planned — inspect the board and do not \
+                 save it: {}",
+                corrupted.join("; ")
+            );
+        }
     }
-    let items = client.get_items_in(
-        document.clone(),
-        kiapi::common::types::KiCadObjectType::KotPcbFootprint,
-    )?;
-    let actual = footprint_shapes(items.iter());
-
-    let mut corrupted = Vec::new();
-    let mut suspicious = Vec::new();
-    for (reference, want) in expected {
-        // A reference the read-back cannot see is its own problem, but not this
-        // check's: KiCad may name it differently after a rename, and failing
-        // here would turn a successful sync into an error over bookkeeping.
-        let Some(got) = actual.get(reference) else {
-            continue;
+    // The plan, held to the board too: an encoding that dropped a planned
+    // change would otherwise read back as "what was sent".
+    for change in &plan.pad_changes {
+        let Some(got) = readback.footprints.get(&change.reference) else { continue };
+        let now = got.pad_nets.get(&change.pad).map(String::as_str).unwrap_or("");
+        if now != change.to {
+            note(
+                format!("{} pad {}", change.reference, change.pad),
+                format!("{} pad {}: planned net {}, board now has {}", change.reference, change.pad, change.to, if now.is_empty() { "no net" } else { now }),
+            );
+        }
+    }
+    for change in &plan.changes {
+        let (reference, fields, names): (&String, &Vec<(String, String)>, Option<&Vec<String>>) = match change {
+            PlannedChange::Add { reference, fields, .. } => (reference, fields, None),
+            PlannedChange::Update { reference, fields, fields_changed, .. } => (reference, fields, Some(fields_changed)),
         };
-        let detail = format!(
-            "{reference}: sent {} pads and {} drawings, board now has {} and {}",
-            want.pads, want.drawings, got.pads, got.drawings
-        );
-        if got.pads > want.pads {
-            corrupted.push(detail);
-        } else if (got.pads, got.drawings) != (want.pads, want.drawings) {
-            suspicious.push(detail);
-        }
-        if got.attributes != want.attributes {
-            suspicious.push(format!(
-                "{reference}: sent attributes [{}], board now has [{}]",
-                want.attributes.listed(),
-                got.attributes.listed()
-            ));
-        }
-        if got.model_files != want.model_files {
-            suspicious.push(format!(
-                "{reference}: sent 3D models [{}], board now has [{}]",
-                want.model_files.join(", "),
-                got.model_files.join(", ")
-            ));
-        }
-        // The verified diff (Pass 30): pad nets, copied fields and zones as
-        // sent.
-        for (pad, net) in &want.pad_nets {
-            if got.pad_nets.get(pad) != Some(net) {
-                suspicious.push(format!(
-                    "{reference} pad {pad}: sent net {net}, board now has {}",
-                    got.pad_nets.get(pad).map(String::as_str).unwrap_or("no net")
-                ));
-            }
-        }
-        for (name, text) in &want.fields {
+        let Some(got) = readback.footprints.get(reference) else { continue };
+        for (name, text) in fields.iter().filter(|(name, _)| names.map_or(true, |n| n.contains(name))) {
             if got.fields.get(name) != Some(text) {
-                suspicious.push(format!(
-                    "{reference} field {name}: sent '{text}', board now has {}",
-                    got.fields.get(name).map(|t| format!("'{t}'")).unwrap_or_else(|| "no such field".to_string())
-                ));
+                note(format!("{reference} field {name}"), format!("{reference} field {name}: planned '{text}', board now has {}", got.fields.get(name).map(|t| format!("'{t}'")).unwrap_or_else(|| "no such field".to_string())));
             }
         }
-        if got.zones != want.zones {
-            suspicious.push(format!("{reference}: sent {} zones, board now has {}", want.zones, got.zones));
+    }
+    if !plan.zones.renetted.is_empty() {
+        use kiapi::board::types::{zone::Settings, Zone};
+        readback.zone_nets = client
+            .get_items_in(document.clone(), kiapi::common::types::KiCadObjectType::KotPcbZone)?
+            .iter()
+            .filter_map(|item| Zone::decode(item.value.as_slice()).ok())
+            .filter_map(|zone| {
+                let net = match zone.settings {
+                    Some(Settings::CopperSettings(copper)) => copper.net.map(|n| n.name).unwrap_or_default(),
+                    _ => String::new(),
+                };
+                Some((zone.id?.value, net))
+            })
+            .collect();
+        for renet in &plan.zones.renetted {
+            match readback.zone_nets.get(&renet.uuid) {
+                Some(net) if *net == renet.to => {}
+                Some(net) => note(format!("zone {}", renet.uuid), format!("zone '{}': planned net {}, board now has {net}", renet.name, renet.to)),
+                None => note(format!("zone {}", renet.uuid), format!("zone '{}' ({}) is not on the board after the apply", renet.name, renet.uuid)),
+            }
         }
     }
-    if !corrupted.is_empty() {
-        bail!(
-            "KiCad's board gained pads this sync never sent, so the footprints on \
-             it are not the ones that were planned — inspect the board and do not \
-             save it: {}",
-            corrupted.join("; ")
-        );
-    }
-    Ok(suspicious)
+    readback.mismatches = found.into_values().collect();
+    Ok(readback)
 }
 
 fn set_field_text(
@@ -2925,7 +3328,7 @@ fn prepare_footprint_source(
     let models = super::library_footprint::models(&root).map_err(unsupported)?;
     // Keep-outs and rule areas too (Pass 30); one this reader cannot place
     // exactly refuses the footprint rather than being dropped.
-    let zones = super::library_footprint::zones(&root).map_err(unsupported)?;
+    let (zones, zones_skipped) = super::library_footprint::zones(&root);
     let (width, height) = footprint_dimensions(&pads, &graphics);
     Ok(PreparedFootprint {
         pads,
@@ -2935,6 +3338,7 @@ fn prepare_footprint_source(
         description_and_keywords,
         models,
         zones,
+        zones_skipped,
         width,
         height,
     })
@@ -3053,6 +3457,22 @@ fn additions_missing_pads(
 /// Turn a plan into a conflict the way `plan_sync` does for its own
 /// diagnostics: nothing stays planned, so nothing can be applied.
 fn refuse_plan(plan: &mut SyncPlan, diagnostics: Vec<SyncDiagnostic>) {
+    if plan.would_change.is_none() {
+        plan.would_change = Some(WouldChange {
+            footprints_added: plan.counts.added.planned,
+            footprints_updated: plan.counts.updated.planned,
+            pad_nets: plan.pad_changes.len(),
+            fields: plan
+                .changes
+                .iter()
+                .map(|c| match c {
+                    PlannedChange::Add { fields, .. } => fields.len(),
+                    PlannedChange::Update { fields_changed, .. } => fields_changed.len(),
+                })
+                .sum(),
+            zones_renetted: plan.zones.renetted.len(),
+        });
+    }
     plan.status = PlanStatus::Conflict;
     plan.counts.added.planned = 0;
     plan.counts.updated.planned = 0;
@@ -3060,6 +3480,13 @@ fn refuse_plan(plan: &mut SyncPlan, diagnostics: Vec<SyncDiagnostic>) {
     plan.counts.conflicts.planned += diagnostics.len();
     plan.diagnostics.extend(diagnostics);
     plan.changes.clear();
+    // Nothing is planned now, so nothing is re-netted, kept or added.
+    plan.pad_changes.clear();
+    plan.zones = ZonePlan { on_dead_net: std::mem::take(&mut plan.zones.on_dead_net), ..ZonePlan::default() };
+    plan.embedded_kept.clear();
+    plan.embedded_added.clear();
+    plan.embedded_not_added.clear();
+    plan.not_restored.clear();
 }
 
 fn footprint_dimensions(
@@ -3148,6 +3575,8 @@ fn build_added_footprint(
     change: &PlannedChange,
     part: &PreparedFootprint,
     net_codes: &BTreeMap<String, i32>,
+    inner_layers: &[String],
+    style: &FieldStyle,
 ) -> Result<prost_types::Any> {
     let PlannedChange::Add {
         reference,
@@ -3188,8 +3617,8 @@ fn build_added_footprint(
     )?;
     // Staged on the front at 0°, so its zones are only translated.
     let pose = footprint_pose(&footprint);
-    add_zones(&mut footprint, &part.zones, pose, &[])?;
-    apply_symbol_fields(&mut footprint, fields)?;
+    add_zones(&mut footprint, &part.zones, pose, inner_layers)?;
+    apply_symbol_fields(&mut footprint, fields, style)?;
     Ok(konnect_ipc::builders::pack_any(
         &footprint,
         "kiapi.board.types.FootprintInstance",
@@ -3201,8 +3630,9 @@ fn build_mutation_items(
     prepared: &BTreeMap<String, PreparedFootprint>,
     snapshot: &LiveSnapshot,
     library: &LibraryZones,
+    style: &FieldStyle,
 ) -> Result<(Vec<prost_types::Any>, Vec<prost_types::Any>)> {
-    let extras = UpdateExtras { library: Some(library), inner_layers: &snapshot.state.inner_layers };
+    let extras = UpdateExtras { library: Some(library), inner_layers: &snapshot.state.inner_layers, style: *style };
     let mut creates = Vec::new();
     let mut updates = Vec::new();
     for change in &plan.changes {
@@ -3211,7 +3641,7 @@ fn build_mutation_items(
                 let part = prepared
                     .get(footprint_id)
                     .with_context(|| format!("no prepared footprint for {footprint_id}"))?;
-                creates.push(build_added_footprint(change, part, &snapshot.net_codes)?);
+                creates.push(build_added_footprint(change, part, &snapshot.net_codes, &snapshot.state.inner_layers, style)?);
             }
             PlannedChange::Update { kiid, .. } => {
                 let item = snapshot
@@ -3755,7 +4185,7 @@ mod tests {
     fn the_response_names_the_collection_in_the_plural_and_the_count_in_the_singular() {
         let design = unassigned_design();
         let plan = plan_sync(UNASSIGNED, &design, &board_with(vec![]));
-        let result = sync_response(&plan, "ready", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false });
+        let result = sync_response(&plan, "ready", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new() });
         let text = match result.content.first() {
             Some(crate::mcp::protocol::ToolContent::Text { text }) => text.clone(),
             other => panic!("expected text content, got {other:?}"),
@@ -4194,7 +4624,7 @@ mod tests {
         use prost::Message;
 
         let sent = footprint_with_artwork("U4");
-        let expected = footprint_shapes(std::iter::once(&sent));
+        let expected = sent_shapes(std::iter::once(&sent));
         assert_eq!(
             expected["U4"],
             FootprintShape {
@@ -4214,7 +4644,7 @@ mod tests {
         }
         let corrupted =
             konnect_ipc::builders::pack_any(&corrupted, "kiapi.board.types.FootprintInstance");
-        let actual = footprint_shapes(std::iter::once(&corrupted));
+        let actual = sent_shapes(std::iter::once(&corrupted));
 
         // The reported symptom, reproduced: the five graphic shapes each become
         // a pad. The text survives — `BoardText`'s bytes genuinely fail to
@@ -5569,6 +5999,10 @@ mod tests {
             not_restored: Vec::new(),
             embedded_kept: Vec::new(),
             embedded_added: Vec::new(),
+            embedded_missing: Vec::new(),
+            embedded_not_added: Vec::new(),
+            removed_nets: Vec::new(),
+            would_change: None,
             staging: None,
         }
     }
@@ -5814,7 +6248,7 @@ mod tests {
     }
 
     /// What the mock's board holds after `CreateItems`.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum Readback {
         /// Exactly what was sent, as a KiCad that kept everything does.
         AsSent,
@@ -5824,6 +6258,13 @@ mod tests {
         /// What was sent with its mounting style and models, but DNP cleared:
         /// one flag lost while everything the old check looked at survives.
         WithoutDnp,
+        /// Nothing: KiCad dropped every footprint (Pass 30 review M3).
+        Missing,
+        /// Every footprint keep-out back with vias allowed: the zone count
+        /// survives, its rules do not (review M1, M3).
+        LoosenedKeepouts,
+        /// Every user field dropped (review M3).
+        WithoutFields,
     }
 
     impl ServedSync {
@@ -5913,7 +6354,7 @@ mod tests {
                                 .lock()
                                 .unwrap()
                                 .iter()
-                                .map(|item| read_back(item, readback))
+                                .filter_map(|item| read_back(item, readback))
                                 .collect(),
                             _ => Vec::new(),
                         };
@@ -6166,9 +6607,27 @@ mod tests {
     }
 
     /// A created item as the mock's board lists it back.
-    fn read_back(item: &prost_types::Any, readback: Readback) -> prost_types::Any {
-        match readback {
+    fn read_back(item: &prost_types::Any, readback: Readback) -> Option<prost_types::Any> {
+        Some(match readback {
             Readback::AsSent => item.clone(),
+            Readback::Missing => return None,
+            Readback::LoosenedKeepouts | Readback::WithoutFields => {
+                use konnect_ipc::gen::kiapi::board::types::{zone::Settings, FootprintInstance, Zone};
+                let mut footprint = FootprintInstance::decode(item.value.as_slice()).expect("a footprint");
+                let definition = footprint.definition.as_mut().unwrap();
+                if matches!(readback, Readback::WithoutFields) {
+                    definition.items.retain(|child| !konnect_ipc::builders::any_is(child, "kiapi.board.types.Field"));
+                } else {
+                    for child in definition.items.iter_mut().filter(|c| konnect_ipc::builders::any_is(c, "kiapi.board.types.Zone")) {
+                        let mut zone = Zone::decode(child.value.as_slice()).unwrap();
+                        if let Some(Settings::RuleAreaSettings(rules)) = zone.settings.as_mut() {
+                            rules.keepout_vias = false;
+                        }
+                        *child = konnect_ipc::builders::pack_any(&zone, "kiapi.board.types.Zone");
+                    }
+                }
+                konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
+            }
             Readback::WithoutLibraryData => {
                 let mut footprint =
                     konnect_ipc::gen::kiapi::board::types::FootprintInstance::decode(
@@ -6194,7 +6653,7 @@ mod tests {
                 }
                 konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
             }
-        }
+        })
     }
 
     /// `netlist` with `reference` marked DNP the way `kicad-cli` exports it.
@@ -6335,7 +6794,7 @@ mod tests {
     #[test]
     fn a_plan_that_never_reached_the_board_reports_no_staging() {
         let plan = plan_adding(Vec::new());
-        let body = match &sync_response(&plan, "conflict", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false }).content[0] {
+        let body = match &sync_response(&plan, "conflict", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new() }).content[0] {
             ToolContent::Text { text } => serde_json::from_str::<serde_json::Value>(text).unwrap(),
             _ => panic!("sync response was not JSON text"),
         };
@@ -6630,7 +7089,7 @@ mod tests {
             fields: Vec::new(),
         };
         let built_dnp = |part: &PreparedFootprint, dnp: bool| {
-            let item = build_added_footprint(&addition(dnp), part, &BTreeMap::new()).unwrap();
+            let item = build_added_footprint(&addition(dnp), part, &BTreeMap::new(), &[], &FieldStyle::default()).unwrap();
             let footprint =
                 kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
             let attributes = footprint.attributes.unwrap();
@@ -6845,10 +7304,10 @@ mod tests {
         )
         .unwrap();
         let mut footprint = kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
-        let mut kept = new_field("LCSC", "C0", super::super::library_footprint::FootprintPose { x: 1.0, y: 2.0, rotation: 0.0, bottom: false });
+        let mut kept = new_field("LCSC", "C0", super::super::library_footprint::FootprintPose { x: 1.0, y: 2.0, rotation: 0.0, bottom: false }, &FieldStyle::default());
         kept.visible = true;
         footprint.definition.as_mut().unwrap().items.push(konnect_ipc::builders::pack_any(&kept, "kiapi.board.types.Field"));
-        apply_symbol_fields(&mut footprint, &[("LCSC".into(), "C25804".into()), ("MPN".into(), "RC0603".into()), ("Datasheet".into(), "~".into())]).unwrap();
+        apply_symbol_fields(&mut footprint, &[("LCSC".into(), "C25804".into()), ("MPN".into(), "RC0603".into()), ("Datasheet".into(), "~".into())], &FieldStyle::default()).unwrap();
         let fields: Vec<kiapi::board::types::Field> = footprint.definition.as_ref().unwrap().items.iter()
             .filter(|c| konnect_ipc::builders::any_is(c, "kiapi.board.types.Field"))
             .map(|c| kiapi::board::types::Field::decode(c.value.as_slice()).unwrap())
@@ -6868,24 +7327,47 @@ mod tests {
         assert_eq!(footprint_fields_and_zones(&footprint).0.get("MPN").map(String::as_str), Some("RC0603"));
     }
 
-    /// Item 2: a footprint the old sync placed without its keep-out gets the
-    /// library's back, turned with the footprint; one with a zone is kept as
-    /// it is; a bottom-side zone that cannot flip unambiguously is reported.
+    /// Item 2 after review H1 (user decision): an existing footprint that
+    /// lacks its library zones is reported and left alone, and the plan is a
+    /// `noop`; only `restore_footprint_zones` puts them back, turned with the
+    /// footprint. One with a zone is kept as it is; a bottom-side zone that
+    /// cannot flip unambiguously is reported as not restorable.
     #[test]
-    fn library_zones_are_restored_to_a_footprint_that_has_none() {
-        let tc = super::super::library_footprint::zones(&konnect_sexp::parse_sexp(TAG_CONNECT_ZONE).unwrap()).unwrap();
+    fn library_zones_go_back_on_an_existing_footprint_only_when_asked() {
+        let tc = super::super::library_footprint::zones(&konnect_sexp::parse_sexp(TAG_CONNECT_ZONE).unwrap()).0;
         let library: LibraryZones = BTreeMap::from([("Resistor_SMD:R_0603_1608Metric".to_string(), Ok(tc))]);
         let mut footprint = board_resistor("R1", Some("/r1"));
         footprint.rotation = 90.0;
         footprint.position = Point { x: 50.0, y: 50.0 };
         let mut board = board_with(vec![footprint.clone()]);
         board.zones = vec![pour("z-gnd", "GND")];
+        board.zones[0].layers = vec!["F.Cu".into()];
         board.zones[0].bounds = Some(Bounds { min_x: 40.0, min_y: 40.0, max_x: 60.0, max_y: 60.0 });
         let design = design_of(vec![resistor("R1", "/r1")]);
-        let plan = plan_sync_with("n", &design, &board, &library);
-        let Some(PlannedChange::Update { restore_zones, .. }) = plan.changes.first() else { panic!("{plan:?}") };
-        assert_eq!(*restore_zones, 1);
-        assert_eq!(plan.zones.stale_fills.len(), 1, "a restored keep-out over a filled pour makes it stale");
+
+        // Default: reported, nothing planned.
+        let plan = plan_sync_with("n", &design, &board, &library, &RestoreZones::None);
+        assert_eq!(plan.status, PlanStatus::Noop, "{plan:?}");
+        assert_eq!(plan.embedded_missing.len(), 1);
+        assert!(plan.embedded_missing[0].restorable);
+        let response = response_json(&plan, "noop", None);
+        let action = response["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "restore_footprint_zones").expect("a report");
+        assert_eq!(action["args"]["restore_footprint_zones"], serde_json::json!(["R1"]));
+        assert_eq!(response["diff"]["embedded_zones"]["missing"][0]["reference"], "R1");
+
+        // Opted in, by name or with "all".
+        for restore in [RestoreZones::Only(BTreeSet::from(["R1".to_string()])), RestoreZones::All] {
+            let plan = plan_sync_with("n", &design, &board, &library, &restore);
+            let Some(PlannedChange::Update { restore_zones, .. }) = plan.changes.first() else { panic!("{plan:?}") };
+            assert_eq!(*restore_zones, 1);
+            assert!(plan.embedded_missing.is_empty());
+            assert_eq!(plan.zones.stale_fills.len(), 1, "a restored pour keep-out over a filled pour on its layer makes it stale");
+        }
+        // A pour on another layer is not made stale by an F.Cu keep-out.
+        let mut other_layer = board.clone();
+        other_layer.zones[0].layers = vec!["In1.Cu".into()];
+        assert!(plan_sync_with("n", &design, &other_layer, &library, &RestoreZones::All).zones.stale_fills.is_empty());
+        let plan = plan_sync_with("n", &design, &board, &library, &RestoreZones::All);
         // Built: the zone sits on the footprint, turned 90°.
         let pad = |number: &str, x: f64| konnect_ipc::IpcPadDefinition {
             number: number.to_string(),
@@ -6909,25 +7391,32 @@ mod tests {
         let mut live = konnect_ipc::gen::kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
         live.id = Some(konnect_ipc::gen::kiapi::common::types::Kiid { value: "R1-kiid".into() });
         let live = konnect_ipc::builders::pack_any(&live, "kiapi.board.types.FootprintInstance");
-        let extras = UpdateExtras { library: Some(&library), inner_layers: &[] };
+        let extras = UpdateExtras { library: Some(&library), inner_layers: &[], style: FieldStyle::default() };
         let sent = update_footprint_item(&live, &plan.changes[0], &BTreeMap::new(), &extras).unwrap();
-        let shape = footprint_shapes(std::iter::once(&sent));
-        assert_eq!(shape["R1"].zones, 1);
+        let shape = sent_shapes(std::iter::once(&sent));
+        assert_eq!(shape["R1"].zones, vec!["keep-out of vias+pour+footprints on F.Cu".to_string()]);
         // Kept: a footprint that has a zone is never given another.
         footprint.zone_count = 1;
-        let plan = plan_sync_with("n", &design, &board_with(vec![footprint.clone()]), &library);
+        let plan = plan_sync_with("n", &design, &board_with(vec![footprint.clone()]), &library, &RestoreZones::All);
         assert_eq!(plan.status, PlanStatus::Noop);
+        assert!(plan.embedded_missing.is_empty());
         // Bottom side: an inner-layer-only zone has no unambiguous layer.
-        let inner = super::super::library_footprint::zones(&konnect_sexp::parse_sexp(r#"(footprint "X" (zone (layer "In1.Cu") (keepout (vias not_allowed)) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))"#).unwrap()).unwrap();
+        let inner = super::super::library_footprint::zones(&konnect_sexp::parse_sexp(r#"(footprint "X" (zone (layer "In1.Cu") (keepout (vias not_allowed)) (polygon (pts (xy 0 0) (xy 1 0) (xy 1 1)))))"#).unwrap()).0;
         let library: LibraryZones = BTreeMap::from([("Resistor_SMD:R_0603_1608Metric".to_string(), Ok(inner))]);
         footprint.zone_count = 0;
         footprint.layer = "B.Cu".into();
         let mut board = board_with(vec![footprint]);
         board.inner_layers = vec!["In1.Cu".into(), "In2.Cu".into()];
-        let plan = plan_sync_with("n", &design, &board, &library);
+        let plan = plan_sync_with("n", &design, &board, &library, &RestoreZones::None);
+        assert!(!plan.embedded_missing[0].restorable);
+        let plan = plan_sync_with("n", &design, &board, &library, &RestoreZones::All);
         assert_eq!(plan.status, PlanStatus::Noop);
         assert_eq!(plan.not_restored.len(), 1);
         assert!(plan.not_restored[0].reason.contains("In1.Cu"), "{:?}", plan.not_restored);
+        // An unreadable library is news only to a caller who asked (L7).
+        let unreadable: LibraryZones = BTreeMap::from([("Resistor_SMD:R_0603_1608Metric".to_string(), Err("no such library".to_string()))]);
+        let quiet = plan_sync_with("n", &design, &board_with(vec![board_resistor("R1", Some("/r1"))]), &unreadable, &RestoreZones::None);
+        assert!(quiet.not_restored.is_empty() && quiet.embedded_missing.is_empty());
     }
 
     const TAG_CONNECT_ZONE: &str = r#"(footprint "Tag-Connect_TC2030-IDC-NL_2x03_P1.27mm_Vertical"
@@ -6936,8 +7425,8 @@ mod tests {
 		(placement (enabled no) (sheetname ""))
 		(polygon (pts (xy 1.27 -0.635) (xy -1.27 -0.635) (xy -1.27 0.635) (xy 1.27 0.635)))))"#;
 
-    fn response_json(plan: &SyncPlan, status: &str, readback: Option<&[String]>) -> serde_json::Value {
-        let paths = ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false };
+    fn response_json(plan: &SyncPlan, status: &str, readback: Option<&super::Readback>) -> serde_json::Value {
+        let paths = ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new() };
         match &sync_response(plan, status, 1, readback, &paths).content[0] {
             ToolContent::Text { text } => serde_json::from_str(text).unwrap(),
             _ => panic!("not JSON text"),
@@ -6957,12 +7446,23 @@ mod tests {
         assert_eq!(dry["diff"]["verified"], serde_json::Value::Null);
         assert!(dry["changes"][0].get("pad_nets").is_none(), "compact rows by default");
         assert_eq!(dry["changes"][0]["pads_changed"], 1);
-        let clean = response_json(&plan, "applied", Some(&[]));
+        let mut held = FootprintShape::default();
+        held.pad_nets.insert("1".into(), "GND".into());
+        held.pad_nets.insert("2".into(), "GND".into());
+        let clean = super::Readback { footprints: BTreeMap::from([("R1".to_string(), held)]), ..super::Readback::default() };
+        let clean = response_json(&plan, "applied", Some(&clean));
         assert_eq!(clean["diff"]["verified"], true);
         assert_eq!(clean["diff"]["basis"], "readback");
-        let off = response_json(&plan, "applied", Some(&["R1 pad 1: sent net GND, board now has VCC".to_string()]));
+        assert_eq!(clean["diff"]["pad_nets_changed"]["count"], 1);
+        // The lists come from the read-back: a footprint the board does not
+        // hold is not reported as updated, and its pad change is not listed.
+        let off = super::Readback { mismatches: vec!["R1: sent, but no footprint carries this reference after the apply".into()], ..super::Readback::default() };
+        let off = response_json(&plan, "applied", Some(&off));
         assert_eq!(off["diff"]["verified"], false);
+        assert_eq!(off["diff"]["footprints"]["updated_count"], 0);
+        assert_eq!(off["diff"]["pad_nets_changed"]["count"], 0);
         assert_eq!(off["needs_action"][0]["action"], "inspect_readback");
+        assert!(off["needs_action"][0]["why"].as_str().unwrap().contains("R1"));
     }
 
     /// A `kicad-cli` export of `components`: reference, footprint, pad →
@@ -7078,7 +7578,7 @@ mod tests {
         let footprint = sync.footprint("C1");
         let (fields, _) = footprint_fields_and_zones(&footprint);
         assert_eq!(fields.get("MPN").map(String::as_str), Some("CL10B104KB8NNNC"));
-        let shape = footprint_shapes(std::iter::once(&konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")));
+        let shape = sent_shapes(std::iter::once(&konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")));
         assert_eq!(shape["C1"].pad_nets.get("1").map(String::as_str), Some("GND"));
         assert_eq!(sync.zone_net("z-gnd"), "GND", "the pour stays on its net");
     }
@@ -7245,18 +7745,104 @@ mod tests {
         format!("(export (components\n{components}) (nets\n{nets}))")
     }
 
-    /// The board text after an apply of `plan`, as KiCad would save it: the
-    /// changed pads' nets, and each re-netted zone's net.
-    fn applied_text(text: &str, plan: &SyncPlan) -> String {
-        let edit = crate::tools::pin_swap::board::BoardEdit {
-            pads: plan.pad_changes.iter().map(|c| ((c.reference.clone(), c.pad.clone()), c.to.clone())).collect(),
-            rip: BTreeSet::new(),
-        };
+    /// KiCad's zone list for a board text: each zone as KiCad 10 sends it,
+    /// with its net (`ZONE::Serialize`).
+    fn zone_items_of(text: &str) -> Vec<prost_types::Any> {
+        let tree = konnect_sexp::parse_sexp(text).unwrap();
+        super::super::pcb_routing::zone_records(&tree)
+            .into_iter()
+            .map(|record| {
+                let net = record.net.clone().unwrap_or_default();
+                let mut zone = konnect_ipc::builders::build_zone(
+                    &konnect_ipc::builders::ZoneSpec {
+                        layer: "In1.Cu",
+                        net_name: &net,
+                        points: &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)],
+                        clearance_mm: 0.2,
+                        min_thickness_mm: 0.2,
+                        name: "",
+                        priority: 0,
+                        connection: konnect_ipc::gen::kiapi::board::types::ZoneConnectionStyle::ZcsThermal,
+                    },
+                    0,
+                );
+                zone.id = Some(konnect_ipc::gen::kiapi::common::types::Kiid { value: record.uuid.clone() });
+                zone.filled = true;
+                konnect_ipc::builders::pack_any(&zone, "kiapi.board.types.Zone")
+            })
+            .collect()
+    }
+
+    /// The live footprint item KiCad would send for `footprint` (its pads
+    /// and nets; geometry does not matter here).
+    fn live_item_of(footprint: &BoardFootprint) -> prost_types::Any {
+        let pads: Vec<konnect_ipc::IpcPadDefinition> = footprint
+            .pad_numbers
+            .iter()
+            .filter(|n| !n.is_empty())
+            .map(|number| konnect_ipc::IpcPadDefinition {
+                number: number.clone(),
+                pad_type: "smd".to_string(),
+                shape: "rect".to_string(),
+                x: 0.0,
+                y: 0.0,
+                rotation: 0.0,
+                size_x: 0.5,
+                size_y: 0.5,
+                drill_x: None,
+                drill_y: None,
+                drill_oval: false,
+                layers: vec!["F.Cu".to_string()],
+                roundrect_ratio: 0.0,
+            })
+            .collect();
+        let item = konnect_ipc::KiCadIpcClient::build_footprint_item(
+            &footprint.footprint_id, &footprint.reference, &footprint.value, &pads, &[], &konnect_ipc::IpcFieldPlacement::default(),
+            footprint.position.x, footprint.position.y, footprint.rotation, "F.Cu",
+        )
+        .unwrap();
+        let mut instance = konnect_ipc::gen::kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        instance.id = Some(konnect_ipc::gen::kiapi::common::types::Kiid { value: footprint.kiid.clone() });
+        for child in &mut instance.definition.as_mut().unwrap().items {
+            if let Ok(mut pad) = konnect_ipc::gen::kiapi::board::types::Pad::decode(child.value.as_slice()) {
+                pad.net = footprint.pad_nets.get(&pad.number).map(|n| konnect_ipc::gen::kiapi::board::types::Net { code: None, name: n.clone() });
+                *child = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
+            }
+        }
+        konnect_ipc::builders::pack_any(&instance, "kiapi.board.types.FootprintInstance")
+    }
+
+    /// The board text after the apply, from the bytes the apply really sends
+    /// (review M3): `update_footprint_item` for each updated footprint and
+    /// `zone_renet_items` for each pour, decoded and written into the text as
+    /// KiCad would save them.
+    fn applied_text(text: &str, board: &BoardState, plan: &SyncPlan, zone_items: &BTreeMap<String, prost_types::Any>) -> String {
+        use konnect_ipc::gen::kiapi::board::types::{zone::Settings, FootprintInstance, Pad, Zone};
+        let mut pads = BTreeMap::new();
+        for change in &plan.changes {
+            let PlannedChange::Update { kiid, .. } = change else { continue };
+            let footprint = board.footprints.iter().find(|f| &f.kiid == kiid).unwrap();
+            let sent = update_footprint_item(&live_item_of(footprint), change, &BTreeMap::new(), &UpdateExtras::default()).unwrap();
+            let sent = FootprintInstance::decode(sent.value.as_slice()).unwrap();
+            for child in &sent.definition.unwrap().items {
+                let pad = Pad::decode(child.value.as_slice()).unwrap();
+                let net = pad.net.map(|n| n.name).unwrap_or_default();
+                if footprint.pad_nets.get(&pad.number).map(String::as_str).unwrap_or("") != net {
+                    pads.insert((footprint.reference.clone(), pad.number.clone()), net);
+                }
+            }
+        }
+        let edit = crate::tools::pin_swap::board::BoardEdit { pads, rip: BTreeSet::new() };
         let mut out = crate::tools::pin_swap::board::edit_text(text, &edit).unwrap();
-        for renet in &plan.zones.renetted {
-            let at = out.find(&format!("(uuid \"{}\")", renet.uuid)).unwrap();
+        for item in zone_renet_items(plan, zone_items).unwrap() {
+            let zone = Zone::decode(item.value.as_slice()).unwrap();
+            let uuid = zone.id.unwrap().value;
+            let Some(Settings::CopperSettings(copper)) = zone.settings else { panic!("a copper zone") };
+            let net = copper.net.unwrap().name;
+            let at = out.find(&format!("(uuid \"{uuid}\")")).unwrap();
             let (start, end) = konnect_sexp::writer::find_enclosing_block(&out, "zone", at).unwrap();
-            let block = out[start..end].replacen(&format!("(net \"{}\")", renet.from), &format!("(net \"{}\")", renet.to), 1);
+            let old = board.zones.iter().find(|z| z.uuid == uuid).unwrap().net.clone().unwrap();
+            let block = out[start..end].replacen(&format!("(net \"{old}\")"), &format!("(net \"{net}\")"), 1);
             out.replace_range(start..end, &block);
         }
         out
@@ -7288,7 +7874,15 @@ mod tests {
             _ => net.to_string(),
         });
         let design = parse_exported_netlist(&schematic).unwrap();
-        let board = board_state_of(BOARD);
+        // Zones as the live snapshot reads them: KiCad's list, checked
+        // against the text by `board_zones` (review M3).
+        let zone_list = zone_items_of(BOARD);
+        let (live_zones, zone_items) = board_zones(&zone_list, &konnect_sexp::parse_sexp(BOARD).unwrap());
+        assert!(live_zones.iter().all(|z| z.certain) && live_zones.len() == 2);
+        let mut board = board_state_of(BOARD);
+        for zone in &mut board.zones {
+            zone.certain = live_zones.iter().find(|z| z.uuid == zone.uuid).unwrap().certain;
+        }
         assert!(board.routed_nets.get("GND").is_none() && board.routed_nets.get("+3V3").is_none(), "the fixture's plane nets carry no copper");
 
         // 1. Pass 29's sync check: which pads disagree.
@@ -7312,7 +7906,7 @@ mod tests {
         assert_eq!(actions, ["apply", "refill_zones"]);
 
         // 3. Applied: the sync check agrees with the board.
-        let after_text = applied_text(BOARD, &plan);
+        let after_text = applied_text(BOARD, &board, &plan, &zone_items);
         let after = crate::tools::schematic_sync::compare(&crate::tools::pin_swap::board::pad_nets(&after_text).unwrap(), &sch_nets);
         assert!(after.is_empty(), "{after:?}");
 
@@ -7327,6 +7921,21 @@ mod tests {
         let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None };
         let check = analyse(&model, &NetRules::for_board(&path).unwrap(), &mst_airwires(&model), None, &options).unwrap();
         assert!(check["verdict"].is_string(), "{check:#}");
+        // The pre-check's open plane pads follow the rename pad for pad: the
+        // +3V3 pads the pre-check sent to fan-out before are the +3V3_MCU
+        // pads it sends now, and nothing else changed.
+        let open_of = |status: &PlaneStatus, net: &str| -> BTreeSet<String> {
+            status.unconnected_left_to_planes().iter().filter(|p| p.net == net).map(|p| p.pad.clone()).collect()
+        };
+        let before_status = PlaneStatus::read(&konnect_sexp::parse_sexp(BOARD).unwrap(), &intent);
+        assert!(!open_of(&before_status, "+3V3").is_empty());
+        assert_eq!(open_of(&status, "+3V3_MCU"), open_of(&before_status, "+3V3"));
+        assert!(open_of(&status, "+3V3").is_empty());
+        // J3.10 joins GND's open pads: the stale GND fill still clears it,
+        // which is what the sync's `refill_zones` advice is for.
+        let mut gnd = open_of(&before_status, "GND");
+        gnd.insert("J3.10".to_string());
+        assert_eq!(open_of(&status, "GND"), gnd);
         let j3: Vec<_> = model.pads.iter().filter(|p| p.reference == "J3" && p.number == "10").collect();
         assert_eq!(j3.len(), 1);
         assert_eq!(j3[0].net.as_deref(), Some("GND"));
@@ -7335,5 +7944,127 @@ mod tests {
         //    synced board has nothing left to do.
         let again = plan_sync("chain", &design, &board_state_of(&after_text));
         assert_eq!(again.status, PlanStatus::Noop, "{:#?} {:#?}", again.diagnostics, again.changes);
+    }
+
+    // ─── Pass 30 review fixes (H1, M1, M2, M3) through `tools/call` ──────
+
+    impl ServedSync {
+        /// A dry run then its apply, both with `extra` arguments.
+        async fn apply_with(&self, netlist: &str, extra: serde_json::Value) -> (serde_json::Value, serde_json::Value) {
+            std::fs::write(&self.exported, netlist).unwrap();
+            let mut args = serde_json::json!({"schematic": self.schematic.to_string_lossy(), "board": self.board.to_string_lossy()});
+            for (key, value) in extra.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            let (is_error, plan) = self.call(args.clone()).await;
+            assert!(!is_error, "{plan:#}");
+            assert_eq!(plan["status"], "ready", "{plan:#}");
+            args["dry_run"] = serde_json::json!(false);
+            args["expected_plan_revision"] = plan["plan_revision"].clone();
+            let (is_error, applied) = self.call(args).await;
+            assert!(!is_error, "{applied:#}");
+            (plan, applied)
+        }
+
+        /// The user deletes `reference`'s own zones in KiCad.
+        fn delete_footprint_zones(&self, reference: &str) {
+            let mut held = self.created.lock().unwrap();
+            for item in held.iter_mut() {
+                let mut footprint = konnect_ipc::gen::kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
+                if field_text(&footprint.reference_field) != reference {
+                    continue;
+                }
+                footprint.definition.as_mut().unwrap().items.retain(|c| !konnect_ipc::builders::any_is(c, "kiapi.board.types.Zone"));
+                *item = konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance");
+            }
+        }
+    }
+
+    fn tag_connect_netlist() -> String {
+        netlist_with(&[("J1", TAG_CONNECT, &[("1", "VCC"), ("2", "SWDIO"), ("3", "NRST"), ("4", "SWCLK"), ("5", "GND"), ("6", "SWO")], &[])])
+    }
+
+    /// H1 (user decision): a footprint whose own zones the user deleted is
+    /// reported, the sync is a `noop` and stays one; the zones come back
+    /// only with `restore_footprint_zones`, which the served schema checks.
+    #[tokio::test]
+    async fn served_sync_leaves_deleted_footprint_zones_alone_unless_asked() {
+        let sync = ServedSync::new().await;
+        let netlist = tag_connect_netlist();
+        sync.apply_ready(&netlist).await;
+        sync.delete_footprint_zones("J1");
+
+        let plan = sync.dry_run(&netlist).await;
+        assert_eq!(plan["status"], "noop", "{plan:#}");
+        assert_eq!(plan["diff"]["embedded_zones"]["missing"][0]["reference"], "J1");
+        let report = plan["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "restore_footprint_zones").expect("reported");
+        assert_eq!(report["args"]["restore_footprint_zones"], serde_json::json!(["J1"]));
+        assert_eq!(sync.dry_run(&netlist).await["status"], "noop", "the second sync is a noop too");
+        assert_eq!(footprint_fields_and_zones(&sync.footprint("J1")).1, 0, "nothing was put back");
+
+        let (is_error, body) = sync
+            .call(serde_json::json!({"schematic": sync.schematic.to_string_lossy(), "board": sync.board.to_string_lossy(), "restore_footprint_zones": 5}))
+            .await;
+        assert!(is_error && body.to_string().contains("restore_footprint_zones"), "{body:#}");
+
+        let (plan, applied) = sync.apply_with(&netlist, serde_json::json!({"restore_footprint_zones": ["J1"]})).await;
+        assert_eq!(plan["diff"]["embedded_zones"]["restored"][0]["reference"], "J1");
+        assert_eq!(applied["diff"]["verified"], true, "{applied:#}");
+        assert_eq!(applied["diff"]["embedded_zones"]["restored"], serde_json::json!([{"reference": "J1", "count": 1}]));
+        assert_eq!(footprint_fields_and_zones(&sync.footprint("J1")).1, 1);
+    }
+
+    /// M1/M3: the read-back fails, naming the footprint, when KiCad drops
+    /// the footprint, keeps a keep-out's count but not its rules, or drops a
+    /// copied field; and the diff lists only what the board holds.
+    #[tokio::test]
+    async fn served_sync_readback_fails_when_the_board_differs() {
+        for (mode, expect) in [
+            (Readback::Missing, "J1: sent, but no footprint carries this reference"),
+            (Readback::LoosenedKeepouts, "J1: sent zones [keep-out of vias+pour+footprints on F.Cu], board now has [keep-out of pour+footprints on F.Cu]"),
+            (Readback::WithoutFields, "J1 field LCSC"),
+        ] {
+            let sync = ServedSync::reading_back(mode).await;
+            let netlist = netlist_with(&[("J1", TAG_CONNECT, &[("1", "VCC"), ("2", "SWDIO"), ("3", "NRST"), ("4", "SWCLK"), ("5", "GND"), ("6", "SWO")], &[("LCSC", "C2905426")])]);
+            let applied = sync.apply(&netlist).await;
+            assert_eq!(applied["status"], "applied");
+            assert_eq!(applied["diff"]["verified"], false, "{mode:?}: {applied:#}");
+            let mismatches = applied["diff"]["mismatches"].to_string();
+            assert!(mismatches.contains(expect), "{mode:?}: {mismatches}");
+            assert_eq!(applied["needs_action"][0]["action"], "inspect_readback");
+            assert!(applied["needs_action"][0]["why"].as_str().unwrap().contains("J1"));
+            match mode {
+                Readback::Missing => assert_eq!(applied["diff"]["footprints"]["added_count"], 0, "not listed as added"),
+                Readback::WithoutFields => assert_eq!(applied["diff"]["fields_copied"]["count"], 0, "not listed as copied"),
+                _ => {}
+            }
+        }
+    }
+
+    /// M2: an added footprint whose library has an arc-outlined keep-out and
+    /// an unplaceable placement area is added with the keep-out (as an arc)
+    /// and without the placement area, which is reported.
+    #[tokio::test]
+    async fn served_sync_adds_a_footprint_whose_library_zone_cannot_be_placed() {
+        let sync = ServedSync::new().await;
+        let library = sync.board.parent().unwrap().join("Connector.pretty");
+        let source = std::fs::read_to_string(library.join("Tag-Connect_TC2030-IDC-NL_2x03_P1.27mm_Vertical.kicad_mod")).unwrap();
+        let extra = r#"	(zone (layer "F.Cu") (name "arc keep-out") (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour not_allowed) (footprints allowed)) (polygon (pts (xy -2 2) (xy 0 2) (arc (start 0 2) (mid 1 3) (end 0 4)) (xy -2 4))))
+	(zone (layer "F.Cu") (name "placement area") (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour allowed) (footprints allowed)) (placement (enabled yes) (sheetname "/A")) (polygon (pts (xy -3 -3) (xy 3 -3) (xy 3 3))))
+	(embedded_fonts no)"#;
+        std::fs::write(library.join("Arc_Keepout.kicad_mod"), source.replacen("\t(embedded_fonts no)", extra, 1).replace("Tag-Connect_TC2030-IDC-NL_2x03_P1.27mm_Vertical", "Arc_Keepout")).unwrap();
+        let pads: &[(&str, &str)] = &[("1", "VCC"), ("2", "SWDIO"), ("3", "NRST"), ("4", "SWCLK"), ("5", "GND"), ("6", "SWO")];
+        let applied = sync.apply_ready(&netlist_with(&[("J1", "Connector:Arc_Keepout", pads, &[])])).await;
+        assert_eq!(applied["diff"]["verified"], true, "{applied:#}");
+        assert_eq!(applied["diff"]["embedded_zones"]["added"], serde_json::json!([{"reference": "J1", "count": 2}]));
+        assert!(applied["diff"]["embedded_zones"]["not_added"][0]["reason"].as_str().unwrap().contains("placement"), "{applied:#}");
+        assert!(applied["needs_action"].as_array().unwrap().iter().any(|a| a["action"] == "add_missing_keepouts"));
+        let arcs = sync.footprint("J1").definition.unwrap().items.iter()
+            .filter(|c| konnect_ipc::builders::any_is(c, "kiapi.board.types.Zone"))
+            .map(|c| konnect_ipc::gen::kiapi::board::types::Zone::decode(c.value.as_slice()).unwrap())
+            .flat_map(|z| z.outline.unwrap().polygons[0].outline.clone().unwrap().nodes)
+            .filter(|n| matches!(n.geometry, Some(konnect_ipc::gen::kiapi::common::types::poly_line_node::Geometry::Arc(_))))
+            .count();
+        assert_eq!(arcs, 1, "the arc is sent as an arc");
     }
 }

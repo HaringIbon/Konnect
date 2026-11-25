@@ -195,7 +195,8 @@ pub fn tools() -> Vec<ToolDef> {
              names the item classes KiCad would not list, so a partial or unmeasured board \
              is never reported as complete or empty. Pad-net changes are allowed with pours \
              in place (a pour whose net is renamed follows it; stale fills are reported for \
-             refill_zones); footprints carry their library keep-outs and zones; symbol fields \
+             refill_zones); added footprints carry their library keep-outs and zones (existing ones \
+             missing theirs are reported, restored only with restore_footprint_zones); symbol fields \
              (LCSC, MPN, Datasheet, …) are copied hidden as KiCad does. `needs_action` and a \
              `diff` lead the response; after an apply the diff is read back from the board.",
             json!({
@@ -205,7 +206,14 @@ pub fn tools() -> Vec<ToolDef> {
                     "board": { "type": "string", "description": "Matching .kicad_pcb path currently open in KiCad" },
                     "dry_run": { "type": "boolean", "description": "Plan without changing the board", "default": true },
                     "expected_plan_revision": { "type": "string", "description": "Required for apply; exact revision returned by the latest dry run" },
-                    "verbosity": { "type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary: diff lists capped at 20 and compact changes rows; full: every row, and each change's pad_nets map" }
+                    "verbosity": { "type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary: diff lists capped at 20 and compact changes rows; full: every row, and each change's pad_nets map" },
+                    "restore_footprint_zones": {
+                        "description": "Opt-in: put a library footprint's zones and keep-outs back on existing footprints that have none (reported under embedded_zones.missing and needs_action[restore_footprint_zones]). \"all\", or the references to restore. Without it existing footprints are never given zones; added footprints always carry theirs.",
+                        "oneOf": [
+                            { "type": "string", "enum": ["all"] },
+                            { "type": "array", "items": { "type": "string" } }
+                        ]
+                    }
                 },
                 "required": ["schematic", "board"]
             }),
