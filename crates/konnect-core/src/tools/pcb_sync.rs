@@ -8067,4 +8067,25 @@ mod tests {
             .count();
         assert_eq!(arcs, 1, "the arc is sent as an arc");
     }
+
+    /// L8: a new field takes the project's Fab text defaults, as KiCad's
+    /// `StyleFromSettings` does; without a project, KiCad's 1 mm / 0.15 mm.
+    #[test]
+    fn new_fields_use_the_projects_fab_text_style() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        assert_eq!(FieldStyle::of_project(&board), FieldStyle::default());
+        std::fs::write(
+            board.with_extension("kicad_pro"),
+            r#"{"board": {"design_settings": {"defaults": {"fab_text_size_h": 0.8, "fab_text_size_v": 0.7, "fab_text_thickness": 0.12, "fab_text_italic": true, "fab_text_upright": true}}}}"#,
+        )
+        .unwrap();
+        let style = FieldStyle::of_project(&board);
+        assert_eq!(style, FieldStyle { width: 0.8, height: 0.7, thickness: 0.12, italic: true, keep_upright: true });
+        let field = new_field("MPN", "X", super::super::library_footprint::FootprintPose { x: 0.0, y: 0.0, rotation: 0.0, bottom: false }, &style);
+        let attributes = field.text.unwrap().text.unwrap().attributes.unwrap();
+        assert_eq!(attributes.size, Some(konnect_ipc::builders::vec2(0.8, 0.7)));
+        assert_eq!(attributes.stroke_width, Some(konnect_ipc::builders::distance(0.12)));
+        assert!(attributes.italic && attributes.keep_upright);
+    }
 }

@@ -2314,6 +2314,6 @@ The originals in `boards/` are untouched (md5 before and after).
 | L5 | **Documented, not changed:** footprint `variants` and `symbol_units` are carried byte for byte but not synced from the symbol. A per-variant field override can survive beside the base field the sync changed | — |
 | L6 | When the design intent names a net that no pad carries after the sync, `needs_action[update_design_intent]` lists it; `diff.removed_nets` lists all such nets | — |
 | L7 | An unreadable library is reported only to a caller who opted in for that footprint | restore test |
-| L8 | New fields use the project's Fab text defaults (`board.design_settings.defaults.fab_text_*`: size, thickness, italic, upright), else 1 mm and 0.15 mm, as KiCad's `StyleFromSettings` does | field placement test (defaults) |
+| L8 | New fields use the project's Fab text defaults (`board.design_settings.defaults.fab_text_*`: size, thickness, italic, upright), else 1 mm and 0.15 mm, as KiCad's `StyleFromSettings` does | `new_fields_use_the_projects_fab_text_style` |
 
-**Counts:** `konnect-core --lib` 2146 passed, 0 failed, 26 ignored; `konnect-ipc --lib` 84 passed, 1 ignored.
+**Counts:** `konnect-core --lib` 2147 passed, 0 failed, 26 ignored; `konnect-ipc --lib` 84 passed, 1 ignored.
