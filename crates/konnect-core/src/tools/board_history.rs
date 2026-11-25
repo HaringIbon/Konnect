@@ -119,6 +119,11 @@ fn sanitize(label: &str) -> String {
 /// intent the design tools write change as much as the board does.
 const SIDECARS: [&str; 3] = ["kicad_pro", "kicad_dru", "intent.json"];
 
+/// Every sidecar a restore puts back: [`SIDECARS`] plus the schematic, which
+/// only a pin-swap checkpoint carries (Pass 29: a swap changes the schematic
+/// and the board together, so going back must restore both).
+const RESTORED_SIDECARS: [&str; 4] = ["kicad_pro", "kicad_dru", "intent.json", "kicad_sch"];
+
 fn sidecar_path(board: &Path, suffix: &str) -> PathBuf {
     let stem = board.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     board.with_file_name(format!("{stem}.{suffix}"))
@@ -130,6 +135,39 @@ fn valid_id(id: &str) -> bool {
 }
 
 pub(crate) fn write_checkpoint(board: &Path, content: &str, label: &str, source: &str) -> anyhow::Result<String> {
+    write_checkpoint_with(board, content, label, source, &[])
+}
+
+/// A checkpoint that also carries the schematic beside the board
+/// (`<stem>.kicad_sch`), for `apply_pin_swaps` (Pass 29): restoring it puts
+/// the schematic back with the ordinary writer (refused, and listed in
+/// `not_restored`, while KiCad's schematic editor holds it).
+pub(crate) fn write_checkpoint_with_schematic(board: &Path, content: &str, label: &str, source: &str) -> anyhow::Result<String> {
+    write_checkpoint_with(board, content, label, source, &["kicad_sch"])
+}
+
+/// The schematic a checkpoint of `board` can carry.
+pub(crate) fn checkpoint_schematic_path(board: &Path) -> PathBuf {
+    sidecar_path(board, "kicad_sch")
+}
+
+/// Restore a checkpoint as `restore_checkpoint` does, from another tool's
+/// failure path (`apply_pin_swaps` after a board commit it could not verify).
+/// Returns the outcome in one line.
+pub(crate) async fn restore_for_recovery(ctx: &ToolContext, board: &Path, id: &str) -> String {
+    match handle_restore(&json!({"board": board, "checkpoint": id}), ctx).await {
+        Ok(result) => {
+            let text = result.content.iter().find_map(|c| match c {
+                crate::mcp::protocol::ToolContent::Text { text } => Some(text.clone()),
+                _ => None,
+            }).unwrap_or_default();
+            format!("{}{}", if result.is_error { "failed: " } else { "" }, text.chars().take(400).collect::<String>())
+        }
+        Err(e) => format!("failed: {e:#}"),
+    }
+}
+
+fn write_checkpoint_with(board: &Path, content: &str, label: &str, source: &str, extra: &[&str]) -> anyhow::Result<String> {
     let dir = checkpoint_dir(board);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     // Checkpoints are local state: `.konnect/checkpoints/` ignores itself
@@ -146,7 +184,7 @@ pub(crate) fn write_checkpoint(board: &Path, content: &str, label: &str, source:
     }
     konnect_sexp::write_new_atomic(&dir.join(format!("{id}.kicad_pcb")), content)?;
     let mut sidecars = serde_json::Map::new();
-    for suffix in SIDECARS {
+    for suffix in SIDECARS.iter().chain(extra) {
         if let Ok(text) = std::fs::read_to_string(sidecar_path(board, suffix)) {
             konnect_sexp::write_new_atomic(&dir.join(format!("{id}.{suffix}")), &text)?;
             sidecars.insert(suffix.to_string(), json!(sha256(&text)));
@@ -721,7 +759,7 @@ async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
         }
     };
     let mut sidecars: Vec<(PathBuf, String)> = Vec::new();
-    for suffix in SIDECARS {
+    for suffix in RESTORED_SIDECARS {
         let Some(recorded) = meta["sidecars"][suffix].as_str() else { continue };
         let text = std::fs::read_to_string(dir.join(format!("{id}.{suffix}")))
             .with_context(|| format!("read the checkpoint's {suffix}"))?;
@@ -740,7 +778,22 @@ async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
         })
         .await?;
         match live {
-            Ok(crate::tools::BoardBinding::Bound(outcome)) => return Ok(live_restore_result(&file, &id, &sidecars, outcome)),
+            Ok(crate::tools::BoardBinding::Bound(outcome)) => {
+                // A pin-swap checkpoint carries the schematic: put it back
+                // with the ordinary writer, so schematic and board agree
+                // again (Pass 29). KiCad's schematic lock refuses it, and
+                // the result then lists it in not_restored.
+                if matches!(outcome.outcome, LiveOutcome::Restored) {
+                    for (path, text) in sidecars.iter().filter(|(p, _)| p.extension().is_some_and(|e| e == "kicad_sch")) {
+                        if let Ok(now) = konnect_sexp::writer::read_consistent(path) {
+                            if &now != text {
+                                let _ = konnect_sexp::writer::write_atomic_if_unchanged(path, &now, text);
+                            }
+                        }
+                    }
+                }
+                return Ok(live_restore_result(&file, &id, &sidecars, outcome));
+            }
             // Review M2: KiCad runs without a PCB editor (the project manager
             // alone answers AS_UNHANDLED) or cannot name its documents: no
             // editor holds the board, so the file restore below applies, as
