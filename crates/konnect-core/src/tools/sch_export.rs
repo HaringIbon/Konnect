@@ -193,14 +193,19 @@ pub fn tools() -> Vec<ToolDef> {
              run a conflict whose diagnostics name the footprint and every part that needs it. \
              Added footprints are staged beside the board as KiCad measured it; `staging` \
              names the item classes KiCad would not list, so a partial or unmeasured board \
-             is never reported as complete or empty.",
+             is never reported as complete or empty. Pad-net changes are allowed with pours \
+             in place (a pour whose net is renamed follows it; stale fills are reported for \
+             refill_zones); footprints carry their library keep-outs and zones; symbol fields \
+             (LCSC, MPN, Datasheet, …) are copied hidden as KiCad does. `needs_action` and a \
+             `diff` lead the response; after an apply the diff is read back from the board.",
             json!({
                 "type": "object",
                 "properties": {
                     "schematic": { "type": "string", "description": "Saved root .kicad_sch path" },
                     "board": { "type": "string", "description": "Matching .kicad_pcb path currently open in KiCad" },
                     "dry_run": { "type": "boolean", "description": "Plan without changing the board", "default": true },
-                    "expected_plan_revision": { "type": "string", "description": "Required for apply; exact revision returned by the latest dry run" }
+                    "expected_plan_revision": { "type": "string", "description": "Required for apply; exact revision returned by the latest dry run" },
+                    "verbosity": { "type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary: diff lists capped at 20 and compact changes rows; full: every row, and each change's pad_nets map" }
                 },
                 "required": ["schematic", "board"]
             }),
