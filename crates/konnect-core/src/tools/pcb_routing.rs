@@ -134,9 +134,9 @@ pub fn tools() -> Vec<ToolDef> {
             "delete_zones",
             "Delete copper zones (pours, planes) and rule-area keep-outs from the live board in one \
              undo step, selected by net, layer and/or name (all three filters must match; no \
-             filter selects every zone). Dry run by default: lists what would go. KiCad's zone \
-             API does not expose nets, so zones are matched in the board's own saved text and \
-             deleted by UUID.",
+             filter selects every zone). Dry run by default: lists what would go. Zones are \
+             matched in the board text KiCad serialises from memory and deleted by UUID \
+             (board-level zones only; a footprint's own zones are never touched).",
             json!({
                 "type": "object",
                 "properties": {

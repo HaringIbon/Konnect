@@ -561,7 +561,7 @@ The STM32F072 + Feather nRF52840 USB-C board (`~/Projects/kicad/stm32_demo/build
 
 - **New tool, `delete_zones`** (`pcb_routing`): it deletes copper zones and rule-area keep-outs from the live board in one undo step.
   - Zones are selected by net, layer and/or name; dry run by default.
-  - KiCad 10's zone protobuf has no net, so zones are matched in the live board's saved text, checked against KiCad's own zone list, and deleted by UUID.
+  - KiCad 10's zone protobuf has no net *(overturned in Pass 30: `ZONE::Serialize` does send the net name)*, so zones are matched in the live board's saved text, checked against KiCad's own zone list, and deleted by UUID.
   - Shrinking the demo board needed it: the old plane pours had to go, and only `delete_graphics` existed, which doesn't cover zones.
 - **Demo board compacted:** from 76.5 × 58 mm to 55 × 46 mm (−43%).
   - Low-profile parts sit under the Feather.
@@ -579,7 +579,7 @@ The STM32F072 + Feather nRF52840 USB-C board (`~/Projects/kicad/stm32_demo/build
 - **Test:** `rotated_pins_keep_their_names` inserts a `(rotate 90)` into the 4-layer fixture. The manifest must come out identical to the unrotated one.
 - **Found while building:** `boards/stm32_nrf_module`, the two-sided castellated-module board.
 - **Noted, not changed:**
-  - `update_pcb_from_schematic` refuses every pad-net change on a board that has zones. KiCad 10's zone protobuf hides the net, so the check fails closed. Workaround: delete the pours first, sync, then pour again.
+  - `update_pcb_from_schematic` refuses every pad-net change on a board that has zones. KiCad 10's zone protobuf hides the net, so the check fails closed. Workaround: delete the pours first, sync, then pour again. *(Overturned in Pass 30: the protobuf carries the net, and the sync now allows these changes.)*
   - `add_board_outline` appends a second outline rather than replacing the old one; its description says so. Workaround: clear Edge.Cuts with `delete_graphics` first.
 
 ## Pass 13: keep-out areas, layer retyping, `mixed` routing layers
