@@ -1,7 +1,7 @@
 //! Pass 29 tests: the optimiser's parts, and chained tests through the MCP
 //! handler that follow the tools' own advice (suggest -> apply -> check).
 
-use super::groups::{self, protected_net};
+use super::groups::protected_net;
 use super::optimise::{self, hungarian, Changes};
 use super::*;
 use crate::tools::design_intent::{PinDataFiles, SwapGroup};
@@ -132,10 +132,10 @@ fn hungarian_finds_the_minimum_cost_assignment() {
 fn plane_power_usb_debug_boot_and_crystal_nets_never_move() {
     let intent: crate::tools::design_intent::DesignIntent = serde_json::from_value(json!({"nets": {"VDD_CORE": {"role": "power"}, "/CLK": {"role": "clock"}, "/D_P": {"role": "diff_pair", "pair": "/D_N"}, "/D_N": {"role": "diff_pair", "pair": "/D_P"}}})).unwrap();
     let model = model_of(&board_text(["/C", "/B", "/A", "x"], ""), &intent);
-    for net in ["GND", "+3V3", "VDD_CORE", "/CLK", "/D_P", "/USB_DM", "/SWDIO", "/NRF_SWDCLK", "/BOOT0", "/NRST", "/NRF_RESET", "/XTAL_IN", "/OSC32"] {
+    for net in ["GND", "+3V3", "VDD_CORE", "/CLK", "/D_P", "/USB_DM", "/SWDIO", "/NRF_SWDCLK", "/BOOT0", "/NRST", "/NRF_RESET", "/NRF_RST", "/XTAL_IN", "/OSC32"] {
         assert!(protected_net(net, &intent, &model, false).is_some(), "{net} must be protected");
     }
-    for net in ["/NRF_RX", "/NRF_RST", "/PA0", "/STATUS_LED", "/NRF_IRQ"] {
+    for net in ["/NRF_RX", "/PA0", "/STATUS_LED", "/NRF_IRQ", "/FIRST"] {
         assert!(protected_net(net, &intent, &model, false).is_none(), "{net} may move");
     }
     // A whole ESD channel may carry USB and pair nets, never a supply.
@@ -149,7 +149,7 @@ fn groups_resolve_free_pads_movable_nets_and_refusals() {
     let text = board_text(["/C", "/B", "GND", "unconnected-(J1-P4-Pad4)"], "");
     let intent = intent_with(vec![connector_group()]);
     let model = model_of(&text, &intent);
-    let d = &groups::resolve(&intent, &model, Path::new("."))[0];
+    let d = &prepare(&intent, &model, Path::new("."), None).domains[0];
     assert!(d.error.is_none(), "{:?}", d.error);
     assert_eq!(d.current.get("4"), Some(&None), "an unconnected-(…) pad is free");
     assert!(d.movable.contains("/C") && !d.movable.contains("GND"));
@@ -158,7 +158,7 @@ fn groups_resolve_free_pads_movable_nets_and_refusals() {
     // ESD channels: 2 channels, reversible: 2! * 2^2 = 8 configurations.
     let esd = SwapGroup { id: "esd".into(), kind: "esd_channels".into(), part: "U1".into(), channels: vec![vec!["1".into(), "2".into()], vec!["3".into(), "4".into()]], reversible: true, source: "s".into(), ..Default::default() };
     let intent = intent_with(vec![esd]);
-    let d = &groups::resolve(&intent, &model, Path::new("."))[0];
+    let d = &prepare(&intent, &model, Path::new("."), None).domains[0];
     assert_eq!(d.configs.len(), 8, "{:?}", d.error);
 }
 
@@ -179,13 +179,14 @@ fn a_peripheral_group_moves_its_signals_jointly_on_one_instance() {
         kind: "peripheral".into(),
         part: "U1".into(),
         signals: [("/TX".to_string(), "USART1_TX".to_string()), ("/RX".to_string(), "USART1_RX".to_string())].into(),
-        pin_data: Some(PinDataFiles { mcu: "mcu.xml".into(), gpio: Some("gpio.xml".into()) }),
+        pin_data: Some(PinDataFiles { mcu: "mcu.xml".into(), gpio: Some("gpio.xml".into()), datasheet: None }),
+        pads: vec!["1".into(), "2".into(), "3".into(), "4".into()],
         source: "test".into(),
         ..Default::default()
     };
     let intent = intent_with(vec![group]);
     let model = model_of(&text, &intent);
-    let d = &groups::resolve(&intent, &model, dir.path())[0];
+    let d = &prepare(&intent, &model, dir.path(), None).domains[0];
     assert!(d.error.is_none(), "{:?}", d.error);
     // TX on 1 or 3, RX on 2 or 4: four configurations, the current one included.
     assert_eq!(d.configs.len(), 4);
@@ -198,7 +199,8 @@ fn a_peripheral_group_moves_its_signals_jointly_on_one_instance() {
     let (changes, group_of) = validate(&args, std::slice::from_ref(d)).unwrap();
     let before = model.pads.iter().map(|p| ((p.reference.clone(), p.number.clone()), p.net.clone().filter(|n| !is_free(Some(n))))).collect();
     let notes = firmware_notes(&changes, &group_of, std::slice::from_ref(d), &before, &names);
-    assert_eq!(notes, vec!["/TX: U1 pin 3 (PB6) as USART1_TX AF0 -> U1 pin 1 (PA9) as USART1_TX AF1".to_string()]);
+    assert_eq!(notes[0], "/TX: U1 pin 3 (PB6) as USART1_TX AF0 -> U1 pin 1 (PA9) as USART1_TX AF1");
+    assert!(notes.iter().any(|n| n.contains("NOT checked: no pin_data.datasheet")), "{notes:?}");
     // Two nets on one pad, or a pad outside the configurations, are refused.
     let bad = json!({"assignments": [{"pad": "U1.2", "net": "/TX", "group": "uart"}, {"pad": "U1.3", "net": null, "group": "uart"}]});
     assert!(validate(&bad, std::slice::from_ref(d)).unwrap_err().contains("configurations"));
@@ -209,7 +211,7 @@ fn validation_takes_only_permutations_inside_a_declared_group() {
     let text = board_text(["/C", "/B", "/A", "unconnected-(J1-P4-Pad4)"], "");
     let intent = intent_with(vec![connector_group()]);
     let model = model_of(&text, &intent);
-    let domains = groups::resolve(&intent, &model, Path::new("."));
+    let domains = prepare(&intent, &model, Path::new("."), None).domains;
     let ok = json!({"assignments": [{"pad": "J1.1", "net": "/A", "group": "J1_free"}, {"pad": "J1.3", "net": "/C", "group": "J1_free"}]});
     let (changes, _) = validate(&ok, &domains).unwrap();
     assert_eq!(changes.len(), 2);
@@ -231,7 +233,7 @@ fn the_proxy_and_the_recheck_agree_that_the_reordered_header_is_better() {
     let intent = intent_with(vec![connector_group()]);
     let mut model = model_of(&text, &intent);
     let rules = NetRules::from_project(None);
-    let domains = groups::resolve(&intent, &model, Path::new("."));
+    let domains = prepare(&intent, &model, Path::new("."), None).domains;
     let pads: BTreeSet<PadKey> = domains[0].current.keys().map(|p| key("J1", p)).collect();
     let mut order = Changes::new();
     order.insert(key("J1", "1"), Some("/A".into()));
@@ -241,7 +243,7 @@ fn the_proxy_and_the_recheck_agree_that_the_reordered_header_is_better() {
         assert_eq!((proxy.base_score.blocked, proxy.base_score.crossings), (3, 3));
         let s = proxy.score(&order).unwrap();
         assert_eq!((s.blocked, s.crossings, s.reopened), (1, 0, 0));
-        let cands = optimise::candidates(&model, &domains, &proxy, &BTreeSet::new());
+        let (cands, _) = optimise::candidates(&model, &domains, &proxy, &BTreeSet::new());
         assert!(cands.iter().any(|c| c.changes == order), "{cands:?}");
     }
     let base = optimise::metrics_of(&model, &rules).unwrap();
@@ -347,15 +349,19 @@ async fn the_schemas_take_what_the_tools_hand_out() {
     // set_design_intent takes every swap_groups field (closed schemas).
     let (dir, board) = project(vec![]);
     let h = handler().await;
+    // Every field passes the closed schema: this one is refused only when
+    // it is resolved on the board (its pin data files do not exist).
+    let every_field = json!([{"id": "uart", "kind": "peripheral", "part": "U1", "pads": ["1", "2"], "signals": {"/A": "USART1_TX"}, "instances": ["USART1"], "pin_data": {"mcu": "m.xml", "gpio": "g.xml", "datasheet": "ds.txt"}, "signal_level_v": 3.3, "device": "nRF52840", "slow_nets": ["/B"], "allow_pads": [{"pad": "2", "source": "no crystal fitted"}], "source": "ST"}]);
+    let r = raw(&h, 1, "set_design_intent", json!({"project": board, "swap_groups": every_field})).await;
+    assert!(r.to_string().contains("do not resolve on the saved board") && r.to_string().contains("pin_data.mcu"), "{r}");
     let groups = json!([
         {"id": "J1_free", "kind": "connector", "part": "J1", "pads": ["1", "2", "3", "4"], "source": "user"},
         {"id": "esd", "kind": "esd_channels", "part": "U1", "channels": [["1", "2"], ["3", "4"]], "reversible": true, "source": "datasheet"},
-        {"id": "uart", "kind": "peripheral", "part": "U1", "signals": {"/A": "USART1_TX"}, "instances": ["USART1"], "pin_data": {"mcu": "m.xml", "gpio": "g.xml"}, "source": "ST"},
     ]);
     let set = call(&h, 1, "set_design_intent", json!({"project": board, "swap_groups": groups})).await;
     assert_eq!(set["path"], json!(dir.path().join("t.intent.json")));
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("t.intent.json")).unwrap()).unwrap();
-    assert_eq!(saved["swap_groups"].as_array().unwrap().len(), 3);
+    assert_eq!(saved["swap_groups"].as_array().unwrap().len(), 2);
     // A group naming a pad the board lacks, or without a source, is refused.
     let bad = raw(&h, 2, "set_design_intent", json!({"project": board, "swap_groups": [{"id": "x", "kind": "connector", "part": "J1", "pads": ["1", "9"], "source": "s"}]})).await;
     assert_eq!(bad["isError"], true);
@@ -422,6 +428,12 @@ async fn suggest_apply_check_follows_the_tools_own_advice_and_remembers_the_undo
     let undone = call(&h, 6, "suggest_pin_swaps", json!({"board": board})).await;
     assert_eq!(undone["tried_swaps"], json!([applied["swap_key"]]), "{undone}");
     assert!(undone["best"].is_null() || undone["best"]["apply_args"] != best["apply_args"], "the undone swap is not proposed again");
+    // Review M2: nor any part of it holding half or more of its moves.
+    let tried: BTreeSet<String> = [applied["swap_key"].as_str().unwrap().to_string()].into();
+    for c in std::iter::once(&undone["best"]).chain(undone["alternatives"].as_array().unwrap()).filter(|c| !c.is_null()) {
+        let changes: Changes = c["apply_args"]["assignments"].as_array().unwrap().iter().map(|a| (parse_pad(a["pad"].as_str().unwrap()).unwrap(), a["net"].as_str().map(str::to_string))).collect();
+        assert!(!optimise::repeats_tried(&changes, &tried), "{c}");
+    }
     let check = call(&h, 7, "check_routability", json!({"board": board, "airwires": "mst"})).await;
     assert_eq!(check["rip_up_state"]["source"], "route_log_rewound", "{}", check["rip_up_state"]);
     assert_eq!(check["rip_up_state"]["tried_swaps"], json!([applied["swap_key"]]));
@@ -627,11 +639,279 @@ fn the_no_swap_decision_says_why() {
     let metrics = |open: &[&str]| optimise::Metrics { verdict: "tight".into(), doomed: 0, blocked: 1, blocked_nets: BTreeSet::new(), escape_reasons: 0, crossings: 0, vias: 0, length_mm: 0.0, open_nets: open.iter().map(|s| s.to_string()).collect(), airwires: open.len() };
     let intent = intent_with(vec![connector_group()]);
     let model = model_of(&board_text(["/C", "/B", "/A", "x"], ""), &intent);
-    let domains = groups::resolve(&intent, &model, Path::new("."));
-    let done = Suggestion { baseline: metrics(&[]), ranked: vec![], domains: domains.clone(), considered: 0, verified: 0 };
+    let domains = prepare(&intent, &model, Path::new("."), None).domains;
+    let done = Suggestion { baseline: metrics(&[]), ranked: vec![], domains: domains.clone(), considered: 0, verified: 0, overlap_dropped: 0 };
     let r = render(&done, &model, Path::new("b.kicad_pcb"), None, "sha", &BTreeMap::new(), 3);
     assert!(r.best.is_none() && r.decision.starts_with("No swap needed"), "{}", r.decision);
-    let stuck = Suggestion { baseline: metrics(&["/A", "/SWDIO"]), ranked: vec![], domains, considered: 4, verified: 4 };
+    let stuck = Suggestion { baseline: metrics(&["/A", "/SWDIO"]), ranked: vec![], domains, considered: 4, verified: 4, overlap_dropped: 0 };
     let r = render(&stuck, &model, Path::new("b.kicad_pcb"), None, "sha", &BTreeMap::new(), 3);
     assert!(r.decision.starts_with("No swap improves") && r.decision.contains("cannot move): /SWDIO") && r.decision.contains("Move a part"), "{}", r.decision);
+}
+
+// ─── Pass 29 review ─────────────────────────────────────────────────────────
+
+async fn handler_with_cli(cli: &str) -> crate::mcp::handler::McpHandler {
+    crate::mcp::handler::McpHandler::new(ServerConfig { kicad_cli: cli.into(), kicad_binary: String::new(), ipc_address: String::new(), project_dir: None, jlcpcb_db_path: None, auto_load_toolsets: true, eager_toolsets: true }).await.unwrap()
+}
+
+fn kicad_cli_present() -> bool {
+    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("kicad-cli").is_file()))
+}
+
+fn actions(out: &Value) -> Vec<String> {
+    out["needs_action"].as_array().unwrap().iter().map(|a| a["action"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn h1_a_board_only_undo_is_reported_with_the_step_that_resyncs_and_following_it_brings_both_back() {
+    // swap -> a Ctrl-Z-like revert of the board only -> the pre-check says
+    // the schematic disagrees, names restore_checkpoint only 'schematic' ->
+    // follow it -> in sync, and the next suggestion works again.
+    if !kicad_cli_present() {
+        return;
+    }
+    let (dir, board) = project(vec![connector_group()]);
+    let sch = dir.path().join("t.kicad_sch");
+    let original_sch = std::fs::read_to_string(&sch).unwrap();
+    let original_board = std::fs::read_to_string(&board).unwrap();
+    let h = handler().await;
+    call(&h, 1, "check_routability", json!({"board": board, "airwires": "mst"})).await;
+    let s = call(&h, 2, "suggest_pin_swaps", json!({"board": board})).await;
+    let applied = call(&h, 3, "apply_pin_swaps", s["best"]["apply_args"].clone()).await;
+    assert_eq!(applied["applied"], true);
+    // Ctrl-Z in KiCad: the board goes back, the schematic does not, and no
+    // Konnect call is logged for it.
+    std::fs::write(&board, &original_board).unwrap();
+    let check = call(&h, 4, "check_routability", json!({"board": board, "airwires": "mst"})).await;
+    assert_eq!(actions(&check)[0], "resync_schematic", "{:?}", actions(&check));
+    let resync = &check["needs_action"][0];
+    assert!(resync["mismatched_count"].as_u64().unwrap() >= 2, "{resync}");
+    assert_eq!(resync["tool"], "restore_checkpoint");
+    assert_eq!(resync["args"]["only"], "schematic");
+    assert!(resync["why"].as_str().unwrap().contains("Do not use update_pcb_from_schematic"), "{resync}");
+    assert!(check["recommendation"].as_str().unwrap().starts_with("FIRST RESYNC THE SCHEMATIC"));
+    assert!(!check.to_string().contains("\"available\":true"), "no swap is named while out of sync");
+    // suggest and apply refuse too, naming the same step.
+    let s2 = call(&h, 5, "suggest_pin_swaps", json!({"board": board})).await;
+    assert!(s2["decision"].as_str().unwrap().starts_with("Resync first"), "{s2}");
+    let refused = raw(&h, 6, "apply_pin_swaps", applied_args_again(&s)).await;
+    assert!(refused.to_string().contains("disagree") && !refused.to_string().contains("update_pcb_from_schematic first"), "{refused}");
+    // Follow the step.
+    let fixed = call(&h, 7, "restore_checkpoint", resync["args"].clone()).await;
+    assert_eq!(fixed["schematic_sync"]["in_sync"], true, "{fixed}");
+    assert_eq!(std::fs::read_to_string(&sch).unwrap(), original_sch);
+    let after = call(&h, 8, "check_routability", json!({"board": board, "airwires": "mst"})).await;
+    assert!(!actions(&after).contains(&"resync_schematic".to_string()));
+    assert_eq!(after["schematic_sync"]["in_sync"], true);
+}
+
+fn applied_args_again(s: &Value) -> Value {
+    let mut a = s["best"]["apply_args"].clone();
+    a.as_object_mut().unwrap().remove("expected_plan_revision");
+    a
+}
+
+#[tokio::test]
+async fn h1_restoring_an_older_checkpoint_after_a_swap_puts_both_back_in_sync() {
+    if !kicad_cli_present() {
+        return;
+    }
+    let (dir, board) = project(vec![connector_group()]);
+    let sch = dir.path().join("t.kicad_sch");
+    let original_sch = std::fs::read_to_string(&sch).unwrap();
+    let h = handler().await;
+    let older = call(&h, 1, "checkpoint_board", json!({"board": board, "label": "older"})).await;
+    let s = call(&h, 2, "suggest_pin_swaps", json!({"board": board})).await;
+    call(&h, 3, "apply_pin_swaps", s["best"]["apply_args"].clone()).await;
+    let restored = call(&h, 4, "restore_checkpoint", json!({"board": board, "checkpoint": older["checkpoint"]})).await;
+    assert_eq!(restored["schematic_sync"]["in_sync"], true, "{restored}");
+    assert!(restored.get("warning").is_none(), "{restored}");
+    assert_eq!(std::fs::read_to_string(&sch).unwrap(), original_sch);
+    // A checkpoint holding only the board (written before this fix) is
+    // still restorable, with a warning and the sync check saying it is off.
+    let applied = call(&h, 5, "apply_pin_swaps", s["best"]["apply_args"].clone()).await;
+    let id = applied["checkpoint_before"].as_str().unwrap().to_string();
+    let cp = dir.path().join(".konnect/checkpoints/t");
+    std::fs::remove_file(cp.join(format!("{id}.kicad_sch"))).unwrap();
+    let meta_path = cp.join(format!("{id}.json"));
+    let mut meta: Value = serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+    meta["sidecars"].as_object_mut().unwrap().remove("kicad_sch");
+    std::fs::write(&meta_path, meta.to_string()).unwrap();
+    let legacy = call(&h, 6, "restore_checkpoint", json!({"board": board, "checkpoint": id})).await;
+    assert!(legacy["warning"].as_str().unwrap().contains("DISAGREE"), "{legacy}");
+    assert_eq!(legacy["schematic_sync"]["in_sync"], false);
+    assert_eq!(legacy["schematic_sync"]["fix"]["args"]["only"], "schematic", "{}", legacy["schematic_sync"]);
+}
+
+#[tokio::test]
+async fn m1_a_label_on_the_new_stub_that_merges_a_net_is_refused_and_nothing_changes() {
+    if !kicad_cli_present() {
+        return;
+    }
+    // Move /B from J1.2 to the free J1.4: its stub runs left from (147.32,
+    // 101.6). A stray label of /A sits on that stub's path.
+    let (dir, board) = project(vec![connector_group()]);
+    let sch = dir.path().join("t.kicad_sch");
+    let text = std::fs::read_to_string(&sch).unwrap().replace("(sheet_instances", "(label \"A\" (at 146.05 101.6 0) (effects (font (size 1.27 1.27)) (justify left bottom)) (uuid \"stray\"))\n\t(sheet_instances");
+    std::fs::write(&sch, &text).unwrap();
+    let before_board = std::fs::read_to_string(&board).unwrap();
+    let h = handler().await;
+    let args = json!({"board": board, "assignments": [{"pad": "J1.2", "net": null, "group": "J1_free"}, {"pad": "J1.4", "net": "/B", "group": "J1_free"}], "dry_run": false});
+    let r = raw(&h, 1, "apply_pin_swaps", args.clone()).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("taken") || r.to_string().contains("merges"), "{r}");
+    assert_eq!(std::fs::read_to_string(&sch).unwrap(), text);
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), before_board);
+    let left = std::fs::read_dir(dir.path().join(".konnect/checkpoints/t")).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 0, "a refused apply leaves no checkpoint (Low 10)");
+    // A kicad-cli that exists but fails refuses instead of skipping the check.
+    std::fs::write(&sch, schematic_text([Some("C"), Some("B"), Some("A"), None])).unwrap();
+    let failing = handler_with_cli("/bin/false").await;
+    let r = raw(&failing, 2, "apply_pin_swaps", args.clone()).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("netlist export failed"), "{r}");
+    // A kicad-cli that is not there: applied, and the response says what
+    // was not checked.
+    let missing = handler_with_cli("/nonexistent/kicad-cli").await;
+    let done = {
+        let result = raw(&missing, 3, "apply_pin_swaps", args).await;
+        assert_ne!(result["isError"], true, "{result}");
+        serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    assert!(done["verified"]["schematic"].as_str().unwrap().starts_with("NOT CHECKED BY KICAD"), "{}", done["verified"]);
+}
+
+#[test]
+fn m2_a_candidate_repeating_half_or_more_of_a_tried_swap_is_dropped() {
+    let tried: BTreeSet<String> = ["J5.3=/PA1;J5.4=/PA0;J6.3=/PB5;J6.5=/PB9".to_string()].into();
+    let ch = |pairs: &[(&str, &str, Option<&str>)]| -> Changes { pairs.iter().map(|(r, p, n)| (key(r, p), n.map(str::to_string))).collect() };
+    // The J5 half: 2 of 2 moves were tried.
+    assert!(optimise::repeats_tried(&ch(&[("J5", "3", Some("/PA1")), ("J5", "4", Some("/PA0"))]), &tried));
+    // Half of it plus one new move pair: 1 of 2 counts as half.
+    assert!(optimise::repeats_tried(&ch(&[("J5", "3", Some("/PA1")), ("J5", "9", Some("/PA9"))]), &tried));
+    // A different swap of the same pads.
+    assert!(!optimise::repeats_tried(&ch(&[("J5", "3", Some("/PA2")), ("J5", "5", Some("/PA1")), ("J5", "6", Some("/PA3"))]), &tried));
+}
+
+#[test]
+fn m3_only_a_swap_that_frees_an_airwire_or_cuts_crossings_without_vias_is_recommended() {
+    let m = |blocked: usize, blocked_nets: &[&str], crossings: usize, vias: usize, length: f64| optimise::Metrics {
+        verdict: "tight".into(), doomed: 0, blocked, blocked_nets: blocked_nets.iter().map(|s| s.to_string()).collect(), escape_reasons: 0, crossings, vias, length_mm: length, open_nets: ["/A".to_string()].into(), airwires: 1,
+    };
+    let base = m(2, &["/A", "/B"], 10, 8, 100.0);
+    assert!(not_recommended(&m(2, &["/A", "/B"], 10, 8, 90.0), &base).unwrap().contains("airwire length only"));
+    assert!(not_recommended(&m(2, &["/A", "/B"], 7, 9, 99.0), &base).unwrap().contains("trades crossings"));
+    assert!(not_recommended(&m(1, &["/A"], 10, 8, 100.0), &base).is_none(), "frees /B");
+    assert!(not_recommended(&m(2, &["/A", "/B"], 7, 8, 100.0), &base).is_none(), "fewer crossings, no more vias");
+}
+
+#[test]
+fn d3_both_channels_of_a_differential_pair_flip_and_move_together() {
+    // Channel 0 = pads 1/2 carries /X_P and /Y_P, channel 1 = pads 3/4 the
+    // _N halves: the channels are linked.
+    let text = board_text(["/C", "/B", "/A", "x"], "")
+        .replace("(net \"/A\") (uuid \"U1-p1\")", "(net \"/X_P\") (uuid \"U1-p1\")")
+        .replace("(net \"/B\") (uuid \"U1-p2\")", "(net \"/Y_P\") (uuid \"U1-p2\")")
+        .replace("(net \"/C\") (uuid \"U1-p3\")", "(net \"/X_N\") (uuid \"U1-p3\")")
+        .replace("(net \"unconnected-(U1-P4-Pad4)\") (uuid \"U1-p4\")", "(net \"/Y_N\") (uuid \"U1-p4\")");
+    let esd = SwapGroup { id: "esd".into(), kind: "esd_channels".into(), part: "U1".into(), channels: vec![vec!["1".into(), "2".into()], vec!["3".into(), "4".into()]], reversible: true, source: "s".into(), ..Default::default() };
+    let intent = intent_with(vec![esd]);
+    let model = model_of(&text, &intent);
+    let d = &prepare(&intent, &model, Path::new("."), None).domains[0];
+    assert_eq!(d.linked_channels, vec![(0, 1)]);
+    // 2 permutations x (no flip, both flipped) = 4, not 8.
+    assert_eq!(d.configs.len(), 4, "{:?}", d.configs);
+    assert!(d.refused.iter().any(|r| r["reason"].as_str().unwrap().contains("D3")));
+    let half = json!({"assignments": [{"pad": "U1.1", "net": "/Y_P", "group": "esd"}, {"pad": "U1.2", "net": "/X_P", "group": "esd"}]});
+    let e = validate(&half, std::slice::from_ref(d)).unwrap_err();
+    assert!(e.contains("differential pair") && e.contains("D3"), "{e}");
+    let both = json!({"assignments": [{"pad": "U1.1", "net": "/Y_P", "group": "esd"}, {"pad": "U1.2", "net": "/X_P", "group": "esd"}, {"pad": "U1.3", "net": "/Y_N", "group": "esd"}, {"pad": "U1.4", "net": "/X_N", "group": "esd"}]});
+    assert!(validate(&both, std::slice::from_ref(d)).is_ok());
+}
+
+#[test]
+fn m4_a_net_leaves_a_5v_tolerant_pin_only_at_3v3_and_fast_nets_stay_off_low_frequency_nrf_pins() {
+    // ST: TX on PB6 (FTf) may go to PA9 only if PA9 is FT too; here PA9 is TTa.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("mcu.xml"), r#"<Mcu RefName="T"><Pin Name="PA9" Position="1" Type="I/O"><Signal Name="USART1_TX"/></Pin><Pin Name="PA10" Position="2" Type="I/O"><Signal Name="USART1_RX"/></Pin><Pin Name="PB6" Position="3" Type="I/O"><Signal Name="USART1_TX"/></Pin><Pin Name="PB7" Position="4" Type="I/O"><Signal Name="USART1_RX"/></Pin></Mcu>"#).unwrap();
+    std::fs::write(dir.path().join("ds.txt"), " PA9 I/O TTa - x\n PA10 I/O FT - x\n PB6 I/O FTf - x\n PB7 I/O FTf - x\n").unwrap();
+    let text = board_text(["/C", "/B", "/A", "x"], "").replace("(net \"/A\") (uuid \"U1-p1\")", "(net \"unconnected-(U1-PA9-Pad1)\") (uuid \"U1-p1\")").replace("(net \"/B\") (uuid \"U1-p2\")", "(net \"unconnected-(U1-PA10-Pad2)\") (uuid \"U1-p2\")").replace("(net \"/C\") (uuid \"U1-p3\")", "(net \"/TX\") (uuid \"U1-p3\")").replace("(net \"unconnected-(U1-P4-Pad4)\") (uuid \"U1-p4\")", "(net \"/RX\") (uuid \"U1-p4\")");
+    let mut group = SwapGroup {
+        id: "uart".into(),
+        kind: "peripheral".into(),
+        part: "U1".into(),
+        signals: [("/TX".to_string(), "USART1_TX".to_string()), ("/RX".to_string(), "USART1_RX".to_string())].into(),
+        pin_data: Some(PinDataFiles { mcu: "mcu.xml".into(), gpio: None, datasheet: Some("ds.txt".into()) }),
+        pads: vec!["1".into(), "2".into(), "3".into(), "4".into()],
+        source: "test".into(),
+        ..Default::default()
+    };
+    let resolve = |g: &SwapGroup| {
+        let intent = intent_with(vec![g.clone()]);
+        let model = model_of(&text, &intent);
+        prepare(&intent, &model, dir.path(), None).domains.remove(0)
+    };
+    let d = resolve(&group);
+    assert!(d.configs.iter().all(|c| c.get("1") != Some(&Some("/TX".to_string()))), "TX never on the TTa pin: {:?}", d.configs);
+    assert!(d.limits["io_structure"].as_str().unwrap().starts_with("checked"));
+    assert_eq!(d.configs.len(), 2, "RX may go to FT PA10");
+    group.signal_level_v = Some(3.3);
+    assert_eq!(resolve(&group).configs.len(), 4, "a 3.3 V signal may use TTa pins");
+    // The signal must be on its declared pin (review Low 3).
+    let mut wrong = group.clone();
+    wrong.signals = [("/TX".to_string(), "USART1_RX".to_string())].into();
+    assert!(resolve(&wrong).error.unwrap().contains("does not carry USART1_RX"));
+    // nRF52840: J1 stands in for the module; its pads are named by the
+    // board's unconnected nets. P0.02 is low-frequency only.
+    let nrf = board_text(["/FAST", "/LED", "unconnected-(J1-P0.02-Pad3)", "unconnected-(J1-P0.08-Pad4)"], "");
+    let g = SwapGroup { id: "nrf".into(), kind: "gpio".into(), part: "J1".into(), pads: vec!["1".into(), "2".into(), "3".into(), "4".into()], device: Some("nRF52840".into()), slow_nets: vec!["/LED".into()], source: "PS".into(), ..Default::default() };
+    let intent = intent_with(vec![g]);
+    let model = model_of(&nrf, &intent);
+    let d = prepare(&intent, &model, Path::new("."), None).domains.remove(0);
+    assert!(!d.admits("/FAST", "3"), "a fast net stays off P0.02");
+    assert!(d.admits("/FAST", "4") && d.admits("/LED", "3"));
+    assert!(d.limits["pin_speed"].as_str().unwrap().starts_with("checked"));
+    let e = validate(&json!({"assignments": [{"pad": "J1.1", "net": null, "group": "nrf"}, {"pad": "J1.3", "net": "/FAST", "group": "nrf"}]}), std::slice::from_ref(&d)).unwrap_err();
+    assert!(e.contains("low-frequency"), "{e}");
+}
+
+#[tokio::test]
+async fn review_lows_holes_unknown_groups_and_a_checkpoint_that_cannot_be_written() {
+    // A pad with no number (a non-plated hole) is never a target.
+    let text = board_text(["/C", "/B", "/A", "x"], "").replace("(pad \"4\" smd rect (at 0 3) (size 1 0.8) (layers \"F.Cu\") (net \"x\") (uuid \"J1-p4\"))", "(pad \"\" np_thru_hole circle (at 0 3) (size 1 1) (drill 1) (layers \"*.Cu\") (uuid \"J1-h\"))");
+    let g = SwapGroup { id: "h".into(), kind: "connector".into(), part: "J1".into(), pads: vec!["1".into(), "2".into(), "3".into(), "".into()], source: "s".into(), ..Default::default() };
+    let intent = intent_with(vec![g]);
+    let d = prepare(&intent, &model_of(&text, &intent), Path::new("."), None).domains.remove(0);
+    assert!(!d.current.contains_key(""), "{:?}", d.current);
+    assert!(d.refused.iter().any(|r| r["reason"].as_str().unwrap().contains("non-plated hole")));
+    // An unknown group id is an error.
+    let (dir, board) = project(vec![connector_group()]);
+    let h = handler().await;
+    let r = raw(&h, 1, "suggest_pin_swaps", json!({"board": board, "groups": ["nope"]})).await;
+    assert_eq!(r["isError"], true);
+    assert!(r.to_string().contains("no swap group 'nope'"), "{r}");
+    // A checkpoint that cannot be written stops the apply (review Low 9).
+    std::fs::create_dir_all(dir.path().join(".konnect")).unwrap();
+    std::fs::write(dir.path().join(".konnect/checkpoints"), "not a directory").unwrap();
+    let before = std::fs::read_to_string(&board).unwrap();
+    let r = raw(&h, 2, "apply_pin_swaps", json!({"board": board, "assignments": [{"pad": "J1.1", "net": "/A", "group": "J1_free"}, {"pad": "J1.3", "net": "/C", "group": "J1_free"}], "dry_run": false})).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("checkpoint"), "{r}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), before);
+}
+
+#[test]
+fn m1_every_pin_of_the_netlist_is_held_to_the_plan() {
+    let n = |pairs: &[(&str, &str, &str)]| -> BTreeMap<PadKey, String> { pairs.iter().map(|(r, p, net)| (key(r, p), net.to_string())).collect() };
+    let n0 = n(&[("U1", "12", "unconnected-(U1-PA2-Pad12)"), ("U1", "20", "/STATUS_LED"), ("D1", "2", "/VBUS_F"), ("F1", "2", "/VBUS_F")]);
+    let mut changes = Changes::new();
+    changes.insert(key("U1", "12"), Some("/STATUS_LED".into()));
+    changes.insert(key("U1", "20"), None);
+    // As planned.
+    let good = n(&[("U1", "12", "/STATUS_LED"), ("U1", "20", "unconnected-(U1-PB2-Pad20)"), ("D1", "2", "/VBUS_F"), ("F1", "2", "/VBUS_F")]);
+    assert!(unplanned_netlist_changes(&n0, &good, &changes).is_empty());
+    // The review's merge: VBUS_F swallowed by STATUS_LED on pins the plan
+    // never touched.
+    let merged = n(&[("U1", "12", "/STATUS_LED"), ("U1", "20", "unconnected-(U1-PB2-Pad20)"), ("D1", "2", "/STATUS_LED"), ("F1", "2", "/STATUS_LED")]);
+    assert_eq!(unplanned_netlist_changes(&n0, &merged, &changes), vec!["D1.2: /VBUS_F -> /STATUS_LED".to_string(), "F1.2: /VBUS_F -> /STATUS_LED".to_string()]);
 }
