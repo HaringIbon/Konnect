@@ -34,11 +34,17 @@ pub(crate) fn kicad_cli(ctx: &ToolContext) -> (String, bool) {
     (cli, exists)
 }
 
+/// Upper bound for one netlist export by the sync check and the apply's verify.
+const NETLIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// KiCad's netlist of a schematic: `(ref, pad)` → net. `Err` when the export
 /// or its parse fails.
 pub(crate) async fn netlist(cli: &str, schematic: &Path) -> Result<BTreeMap<PadKey, String>, String> {
     let temp = tempfile::Builder::new().suffix(".net").tempfile().map_err(|e| e.to_string())?;
-    crate::tools::cli::export_netlist(cli, schematic, temp.path(), "kicadsexpr").await.map_err(|e| format!("KiCad's netlist export failed: {e:#}"))?;
+    // The sync check runs on every pre-check, so a hung kicad-cli must not
+    // stall it: a netlist export takes ~1 s on the benchmark boards (Pass 29
+    // final check F1).
+    crate::tools::cli::export_netlist_within(cli, schematic, temp.path(), "kicadsexpr", NETLIST_TIMEOUT).await.map_err(|e| format!("KiCad's netlist export failed: {e:#}"))?;
     let text = std::fs::read_to_string(temp.path()).map_err(|e| e.to_string())?;
     crate::tools::pcb_sync::netlist_pad_nets(&text).map_err(|e| format!("the exported netlist does not parse: {e:#}"))
 }

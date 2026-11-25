@@ -2194,3 +2194,11 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
   - `set_design_intent {notes}` works, with the warning; `{swap_groups: []}` works.
 - **`mstate/`.** After the swap that leaves `stm_uart` with no other pad, an unrelated `set_design_intent` works and names it as disabled.
 - **Originals:** the md5 sums are unchanged. No pcbnew or Xvfb was started.
+
+## Pass 29 final check (Opus final check of the re-review fixes: go)
+
+- **F1, fixed:** the sync check and the apply's netlist verify run `kicad-cli` with a 30 s timeout (`schematic_sync::NETLIST_TIMEOUT`, through the new `cli::export_netlist_within`) instead of the 600 s export timeout, so a hung `kicad-cli` cannot stall every pre-check. Every `kicad-cli` child is now spawned with `kill_on_drop(true)`, so a timed-out process is killed rather than left running.
+- **Deferred (Lows):**
+  - **F2:** any board change after a Ctrl-Z (a zone refill, say) turns the undone swap's pads into a question to the user instead of a resync. It is safe, but costs one question.
+  - **F3:** `suggest_pin_swaps` asked only for a disabled group answers "No swap improves the board". The reason is only in `swap_group_warnings`.
+  - **F4:** duplicate group ids in a hand-edited intent file are no longer caught on load.
