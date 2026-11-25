@@ -535,6 +535,7 @@ fn kicad_holding(board: &Path, live: std::sync::Arc<std::sync::Mutex<String>>, c
             "kiapi.board.types.FootprintInstance",
         )
     };
+    let file = board.to_path_buf();
     crate::tools::pcb_board::board_mock::spawn_kicad_holding_board(board, move |command| {
         let name = command.type_url.rsplit('.').next().unwrap();
         match name {
@@ -572,6 +573,10 @@ fn kicad_holding(board: &Path, live: std::sync::Arc<std::sync::Mutex<String>>, c
                 let ok = kiapi::common::commands::ItemUpdateResult { status: Some(kiapi::common::commands::ItemStatus { code: kiapi::common::commands::ItemStatusCode::IscOk as i32, error_message: String::new() }), item: None };
                 Some(pack(&kiapi::common::commands::UpdateItemsResponse { header: None, status: kiapi::common::types::ItemRequestStatus::IrsOk as i32, updated_items: vec![ok; n] }, "kiapi.common.commands.UpdateItemsResponse"))
             }
+            "RevertDocument" => {
+                *live.lock().unwrap() = std::fs::read_to_string(&file).unwrap();
+                None
+            }
             other => panic!("unexpected IPC command {other}"),
         }
     })
@@ -606,6 +611,15 @@ async fn live_the_board_side_is_one_kicad_commit_read_back_from_kicad() {
     let swap = events.iter().find(|e| e.kind == "pin_swap").unwrap();
     assert_eq!((swap.undo_entries, swap.checkpoint.is_some()), (Some(1), true));
     assert_eq!(swap.board_sha256.as_deref(), Some(crate::tools::route_log::sha256_hex(&live.lock().unwrap()).as_str()));
+    // Undo through the named checkpoint while KiCad holds the board: KiCad
+    // reloads the board, and the schematic is put back beside it.
+    let sch = dir.path().join("t.kicad_sch");
+    assert_ne!(std::fs::read_to_string(&sch).unwrap(), schematic_text([Some("C"), Some("B"), Some("A"), None]));
+    let restored = call(&h, 3, "restore_checkpoint", json!({"board": board, "checkpoint": applied["checkpoint_before"]})).await;
+    assert!(restored["method"].as_str().unwrap().contains("RevertDocument"), "{restored}");
+    assert_eq!(*live.lock().unwrap(), saved, "KiCad holds the board as before the swap");
+    assert_eq!(std::fs::read_to_string(&sch).unwrap(), schematic_text([Some("C"), Some("B"), Some("A"), None]), "the schematic is back too");
+    assert!(restored["files"].to_string().contains("t.kicad_sch") && restored["not_restored"] == json!([]), "{restored}");
 }
 
 #[test]

@@ -634,7 +634,7 @@ fn restore_into_open_board(
 
 /// The response for a restore into the open board: on success the
 /// checkpoints; on failure what is on disk and what KiCad shows (M1).
-fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], done: LiveRestore) -> CallToolResult {
+fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], schematics: &[String], done: LiveRestore) -> CallToolResult {
     let LiveRestore { live_before, saved_before, outcome } = done;
     let before = match &saved_before {
         Some(saved) => format!("KiCad's board before the restore is checkpoint '{live_before}', the board file before it is checkpoint '{saved}'"),
@@ -650,7 +650,7 @@ fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], d
             return CallToolResult::json(&json!({
                 "restored": id,
                 "method": "live: board file written, KiCad reloaded it (RevertDocument)",
-                "files": [board.display().to_string()],
+                "files": std::iter::once(board.display().to_string()).chain(schematics.iter().cloned()).collect::<Vec<_>>(),
                 "previous_state_checkpoint": live_before,
                 "saved_file_checkpoint": saved_before,
                 "editor_lock": "KiCad holds this board (checked over IPC), so the board file was written past KiCad's editor lock, which was left in place",
@@ -783,16 +783,17 @@ async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
                 // with the ordinary writer, so schematic and board agree
                 // again (Pass 29). KiCad's schematic lock refuses it, and
                 // the result then lists it in not_restored.
+                let mut schematics = Vec::new();
                 if matches!(outcome.outcome, LiveOutcome::Restored) {
                     for (path, text) in sidecars.iter().filter(|(p, _)| p.extension().is_some_and(|e| e == "kicad_sch")) {
                         if let Ok(now) = konnect_sexp::writer::read_consistent(path) {
-                            if &now != text {
-                                let _ = konnect_sexp::writer::write_atomic_if_unchanged(path, &now, text);
+                            if &now != text && konnect_sexp::writer::write_atomic_if_unchanged(path, &now, text).is_ok() {
+                                schematics.push(path.display().to_string());
                             }
                         }
                     }
                 }
-                return Ok(live_restore_result(&file, &id, &sidecars, outcome));
+                return Ok(live_restore_result(&file, &id, &sidecars, &schematics, outcome));
             }
             // Review M2: KiCad runs without a PCB editor (the project manager
             // alone answers AS_UNHANDLED) or cannot name its documents: no
