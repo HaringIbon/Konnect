@@ -397,7 +397,8 @@ async fn run_cli_captured(cli: &str, args: &[&str], timeout_dur: Duration) -> Re
 
     let exe = resolve_cli_executable(cli);
     let mut cmd = Command::new(&exe);
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // A timed-out kicad-cli is killed, not left running (Pass 29 final check F1).
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
 
     #[cfg(test)]
     let child = test_support::spawn_cli(&mut cmd)
@@ -1414,6 +1415,18 @@ pub async fn export_netlist(
     output: &Path,
     format: &str,
 ) -> Result<()> {
+    export_netlist_within(cli, schematic, output, format, LONG_TIMEOUT).await
+}
+
+/// [`export_netlist`] with a caller-chosen timeout, for checks that run on
+/// every call and must not stall on a hung kicad-cli.
+pub async fn export_netlist_within(
+    cli: &str,
+    schematic: &Path,
+    output: &Path,
+    format: &str,
+    timeout_dur: Duration,
+) -> Result<()> {
     // Map friendly names to v10 format values
     let lower = format.to_lowercase();
     let v10_format = match lower.as_str() {
@@ -1436,7 +1449,7 @@ pub async fn export_netlist(
         v10_format,
         schematic.to_str().unwrap(),
     ];
-    run_cli(cli, &args, LONG_TIMEOUT).await?;
+    run_cli(cli, &args, timeout_dur).await?;
     Ok(())
 }
 

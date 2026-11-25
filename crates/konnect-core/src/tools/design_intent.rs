@@ -125,8 +125,170 @@ pub struct DesignIntent {
     /// The `plane_connection` check reports them as `excepted`, with the reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plane_exceptions: Vec<PlaneException>,
+    /// Pins whose nets may be reassigned to improve routability (Pass 29):
+    /// `suggest_pin_swaps` and `apply_pin_swaps` move nets only inside these
+    /// groups, each declared with its source.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swap_groups: Vec<SwapGroup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+}
+
+/// The kinds of [`SwapGroup`].
+pub(crate) const SWAP_KINDS: &[&str] = &["gpio", "connector", "peripheral", "esd_channels"];
+
+/// A set of interchangeable pins of one part (Pass 29), declared with its
+/// source, as Altium's swap groups are declared on the part
+/// (`altium-pin-pair-part-swapping`):
+/// - `gpio` / `connector`: every net on one of `pads` may move to any other
+///   of `pads`; a listed pad with no net (a no-connect, KiCad's
+///   `unconnected-(…)`) is a free target. Unlisted pads never change.
+/// - `peripheral`: the nets in `signals` (net → the MCU signal it needs, e.g.
+///   `USART1_TX`) move together to pads that carry those signals in ST's open
+///   pin data (`pin_data`), all on one instance from `instances` (default:
+///   the instance the signals name).
+/// - `esd_channels`: the channels (pads that move together, e.g. `["1","6"]`
+///   for a USBLC6-2 I/O line) may be permuted; `reversible` lets the two
+///   ends of a channel trade places (one node inside the part).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SwapGroup {
+    pub id: String,
+    pub kind: String,
+    pub part: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pads: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signals: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instances: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_data: Option<PinDataFiles>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reversible: bool,
+    /// The logic level of the group's nets, volts (Pass 29 review, M4): a
+    /// net leaves a 5 V-tolerant (FT) pin for one that is not only when this
+    /// says the signal is at most 3.6 V.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_level_v: Option<f64>,
+    /// A device whose pin rules Konnect knows: `nRF52840` (low-frequency-only
+    /// pins, nRF52840 PS §4.1 Table 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// Nets slow enough for low-frequency-only pins (LEDs, resets, IRQs);
+    /// every other net of the group stays off them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slow_nets: Vec<String>,
+    /// Pads whose protection (oscillator, debug, USB function) is waived, each
+    /// with its source, e.g. PF0/PF1 with no crystal fitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_pads: Vec<AllowedPad>,
+    pub source: String,
+}
+
+/// A protected pin the user declared usable, with why.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AllowedPad {
+    pub pad: String,
+    pub source: String,
+}
+
+/// Devices whose pin rules Konnect models.
+pub(crate) const SWAP_DEVICES: &[&str] = &["nRF52840"];
+
+/// ST open pin data files for a `peripheral` group, relative to the project
+/// directory or absolute: the MCU XML (`mcu/<RefName>.xml`: pin names and
+/// signals) and the GPIO IP XML (`mcu/IP/GPIO-…_Modes.xml`: alternate-function
+/// numbers; optional, without it no AF number is reported).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PinDataFiles {
+    pub mcu: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpio: Option<String>,
+    /// The datasheet's text (e.g. the doc DB's `text/st-ds9826-stm32f072xb.txt`):
+    /// its pin table gives each pin's I/O structure (FT, FTf, TTa, …), which
+    /// the open pin data lacks. Without it, 5 V tolerance is not checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datasheet: Option<String>,
+}
+
+impl SwapGroup {
+    /// Schema-level validation (no board needed).
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if self.id.trim().is_empty() {
+            return Err("an id is required".into());
+        }
+        if self.source.trim().is_empty() {
+            return Err("a source is required (datasheet section, pin data file, or the user's decision)".into());
+        }
+        if !SWAP_KINDS.contains(&self.kind.as_str()) {
+            return Err(format!("kind must be one of {SWAP_KINDS:?}"));
+        }
+        self.validate_common()?;
+        if self.part.trim().is_empty() || self.part.contains('.') {
+            return Err(format!("part '{}' must be a reference such as U1", self.part));
+        }
+        let distinct = |v: &[String]| v.iter().collect::<BTreeSet<_>>().len() == v.len();
+        match self.kind.as_str() {
+            "gpio" | "connector" => {
+                if self.pads.len() < 2 || !distinct(&self.pads) {
+                    return Err("pads must list at least two distinct pad numbers".into());
+                }
+            }
+            "peripheral" => {
+                // Review M4 / D1: target pads are listed, never inferred.
+                if self.pads.is_empty() || !distinct(&self.pads) {
+                    return Err("pads must list the pads the signals may move to (their current pads included); free MCU pins are never inferred (an intent written before the Pass 29 review: add pads with set_design_intent)".into());
+                }
+                if self.signals.is_empty() {
+                    return Err("signals must map each net to the MCU signal it needs, e.g. {\"/TX\": \"USART1_TX\"}".into());
+                }
+                if self.pin_data.as_ref().is_none_or(|p| p.mcu.trim().is_empty()) {
+                    return Err("pin_data.mcu (ST open pin data MCU XML) is required".into());
+                }
+                if let Some(bad) = self.signals.values().find(|s| !s.contains('_')) {
+                    return Err(format!("signal '{bad}' must be INSTANCE_FUNCTION, e.g. USART1_TX"));
+                }
+            }
+            _ => {
+                if self.channels.len() < 2 || self.channels.iter().any(|c| c.is_empty() || c.len() != self.channels[0].len()) {
+                    return Err("channels must list at least two channels of the same number of pads".into());
+                }
+                let all: Vec<String> = self.channels.iter().flatten().cloned().collect();
+                if !distinct(&all) {
+                    return Err("a pad may belong to one channel only".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The checks that do not depend on the kind.
+    pub(crate) fn validate_common(&self) -> Result<(), String> {
+        if let Some(d) = &self.device {
+            if !SWAP_DEVICES.contains(&d.as_str()) {
+                return Err(format!("device must be one of {SWAP_DEVICES:?}"));
+            }
+        }
+        if let Some(v) = self.signal_level_v {
+            if !(v.is_finite() && v > 0.0) {
+                return Err("signal_level_v must be > 0".into());
+            }
+        }
+        if let Some(a) = self.allow_pads.iter().find(|a| a.source.trim().is_empty()) {
+            return Err(format!("allow_pads {}: a source is required", a.pad));
+        }
+        Ok(())
+    }
+
+    /// Every pad this group names (its `pads` and channel pads).
+    pub(crate) fn named_pads(&self) -> Vec<String> {
+        self.pads.iter().chain(self.channels.iter().flatten()).cloned().collect()
+    }
 }
 
 /// An explicit, structured exception to the plane-connection rule. Each kind
@@ -634,6 +796,10 @@ impl DesignIntent {
         for (i, e) in self.plane_exceptions.iter().enumerate() {
             e.validate().map_err(|m| format!("plane_exceptions[{i}] ({}): {m}", e.kind()))?;
         }
+        // Swap groups are not checked here (Pass 29 re-review, R-M1): a
+        // group that is invalid (an older file) or stale is disabled with a
+        // warning when used, and never blocks loading the intent or an
+        // unrelated edit. New groups are checked by `set_design_intent`.
         if let Some(s) = self.stackup {
             for (name, v) in [("outer_copper_oz", s.outer_copper_oz), ("inner_copper_oz", s.inner_copper_oz), ("outer_dielectric_mm", s.outer_dielectric_mm), ("er", s.er)] {
                 positive(&format!("stackup {name}"), Some(v))?;
@@ -4787,6 +4953,30 @@ pub(crate) fn plan_ties(tree: &SexpNode, intent: &DesignIntent, clearance: f64) 
 
 /// JSON schema of `plane_exceptions` (separate to keep `json!` within its
 /// recursion limit).
+/// `swap_groups` as `set_design_intent` takes it (Pass 29).
+pub(crate) fn swap_groups_schema() -> Value {
+    json!({ "type": "array", "description": "Replaces the list. Pins whose nets suggest_pin_swaps / apply_pin_swaps may reassign. A pad is free when it is listed and has no net in the schematic (no-connect); listed pads with a net make that net movable inside the group; unlisted pads never change. Plane, power, diff-pair, clock, USB, SWD/JTAG, boot, reset and crystal nets never move (except whole ESD channels).", "items": {
+        "type": "object",
+        "properties": {
+            "id": { "type": "string" },
+            "kind": { "type": "string", "enum": SWAP_KINDS, "description": "gpio | connector: any listed pad takes any net on the listed pads; peripheral: nets move jointly to pads carrying their ST signals on one instance; esd_channels: channels permute" },
+            "part": { "type": "string", "description": "Reference, e.g. U1" },
+            "pads": { "type": "array", "items": { "type": "string" }, "description": "gpio/connector: the interchangeable pad numbers (used and free); peripheral: the pads the signals may move to (required). List only pads every net of the group may use (e.g. no low-frequency-only pins for a UART unless the group has device)" },
+            "signals": { "type": "object", "additionalProperties": { "type": "string" }, "description": "peripheral: net -> MCU signal it needs, e.g. {\"/NRF_RX\": \"USART1_TX\"}" },
+            "instances": { "type": "array", "items": { "type": "string" }, "description": "peripheral: instances the signals may move to, e.g. [\"USART1\", \"USART2\"] (default: only the one named)" },
+            "pin_data": { "type": "object", "properties": { "mcu": { "type": "string" }, "gpio": { "type": "string" }, "datasheet": { "type": "string", "description": "The datasheet's text (its pin table's I/O structure column: FT, FTf, TTa…)" } }, "required": ["mcu"], "description": "peripheral: ST STM32_open_pin_data files, relative to the project directory: mcu/<RefName>.xml and (for AF numbers) mcu/IP/GPIO-<version>_Modes.xml" },
+            "channels": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "esd_channels: pads that move together, e.g. [[\"1\",\"6\"],[\"3\",\"4\"]]" },
+            "reversible": { "type": "boolean", "description": "esd_channels: the pads of one channel are one internal node per the part's datasheet (may trade places); both channels of a differential pair always flip and move together" },
+            "signal_level_v": { "type": "number", "description": "The nets' logic level, V: needed to move a net off a 5 V-tolerant (FT) pin to one that is not (checked when pin_data.datasheet is given)" },
+            "device": { "type": "string", "enum": SWAP_DEVICES, "description": "nRF52840: low-frequency-only pins (PS §4.1 Table 2) take only slow_nets" },
+            "slow_nets": { "type": "array", "items": { "type": "string" }, "description": "Nets slow enough for low-frequency-only pins (LEDs, resets, IRQs); every other net stays off them" },
+            "allow_pads": { "type": "array", "items": { "type": "object", "properties": { "pad": { "type": "string" }, "source": { "type": "string" } }, "required": ["pad", "source"] }, "description": "Pads whose oscillator, debug or USB protection is waived, each with its source (e.g. PF0/PF1 with no crystal)" },
+            "source": { "type": "string", "description": "Required: datasheet section, pin data file, or the user's decision" }
+        },
+        "required": ["id", "kind", "part", "source"]
+    } })
+}
+
 fn plane_exceptions_schema() -> Value {
     json!({ "type": "array", "description": "Replaces the list. Structured exceptions to the own-via rule; check_design_intent verifies each kind's alternative rule (excepted_pass / excepted_fail / excepted_unverified)", "items": {
                         "type": "object",
@@ -4889,7 +5079,11 @@ pub fn tools() -> Vec<ToolDef> {
              analog_net: 'AGND', digital_net: 'GND', tie: 'U5.4|U5.9' or 'NT1', converter?, max_tie_mm?, \
              allowed_bridges?, source}; {kind: no_plane, net: 'GND', star_point?: 'J1.2', \
              max_path_mm?, source}; {kind: vendor_reference_ground, pad: 'C3.2', via_pin: 'U1.F23', \
-             max_path_mm?, source}; {kind: datasheet, pad: 'U2.5'|'U2', net?, rule, source}. Parts, pins and nets must \
+             max_path_mm?, source}; {kind: datasheet, pad: 'U2.5'|'U2', net?, rule, source}. swap_groups replaces \
+             the list of pins whose nets suggest_pin_swaps may reassign: {id, kind: gpio|connector, part, pads, source}, \
+             {id, kind: peripheral, part, signals: {net: 'USART1_TX'}, instances?, pin_data: {mcu, gpio?}, source}, \
+             {id, kind: esd_channels, part, channels: [['1','6'],['3','4']], reversible?, source}; a listed pad \
+             with no net is free. Parts, pins and nets must \
              exist on the saved board. Validated before writing; revision-checked write.",
             json!({
                 "type": "object",
@@ -4957,6 +5151,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "plane_layers": { "type": "array", "items": { "type": "string" }, "description": "Copper layers planned as reference planes, e.g. [\"In1.Cu\", \"In2.Cu\"], before their pours exist" },
                     "max_plane_stub_mm": { "type": ["number", "null"], "description": "Longest connecting trace (track outside the pad and the via) from an SMD pad on a plane net to its via to the plane, for nets without their own value; null restores the default (0.5 nH / L′ of a 0.3 mm outer trace, ≈ 1.5 mm on JLC04161H-7628)" },
                     "plane_exceptions": plane_exceptions_schema(),
+                    "swap_groups": swap_groups_schema(),
                     "notes": { "type": "array", "items": { "type": "string" } }
                 },
                 "required": ["project"]
@@ -5251,12 +5446,35 @@ fn handle_set_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
             Err(e) => return Ok(invalid("plane_exceptions", &e.to_string())),
         }
     }
+    // The groups before this call: unchanged ones are not re-judged (R-M1).
+    let old_groups = intent.swap_groups.clone();
+    let sets_groups = !args["swap_groups"].is_null();
+    if sets_groups {
+        match serde_json::from_value::<Vec<SwapGroup>>(args["swap_groups"].clone()) {
+            Ok(list) => intent.swap_groups = list,
+            Err(e) => return Ok(invalid("swap_groups", &e.to_string())),
+        }
+        // New or changed groups must be valid and unique.
+        let mut ids = BTreeSet::new();
+        for (i, g) in intent.swap_groups.iter().enumerate() {
+            if !ids.insert(g.id.clone()) {
+                return Ok(invalid("swap_groups", &format!("swap_groups[{i}]: id '{}' is used twice", g.id)));
+            }
+            if !old_groups.contains(g) {
+                if let Err(m) = g.validate() {
+                    return Ok(invalid("swap_groups", &format!("swap_groups[{i}] ('{}'): {m}", g.id)));
+                }
+            }
+        }
+    }
     if let Some(notes) = args["notes"].as_array() {
         intent.notes = notes.iter().filter_map(|n| n.as_str().map(str::to_string)).collect();
     }
     if let Err(reason) = intent.validate() {
-        return Ok(invalid("nets", &reason));
+        let field = if reason.starts_with("swap_groups") { "swap_groups" } else { "nets" };
+        return Ok(invalid(field, &reason));
     }
+    let mut swap_warnings: Vec<String> = Vec::new();
     // Exceptions must name parts, pins and nets the board has.
     if let Some(tree) = saved_board(&stem) {
         let pads = copper_pads(&tree);
@@ -5266,6 +5484,39 @@ fn handle_set_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
             if !unknown.is_empty() {
                 return Ok(invalid("plane_exceptions", &format!("plane_exceptions[{i}] ({}): the saved board has no {}", e.kind(), unknown.join(", "))));
             }
+        }
+        // New or changed swap groups must name a part and pads the board
+        // has (Pass 29); unchanged ones only warn (R-M1).
+        for (i, g) in intent.swap_groups.iter().enumerate().filter(|(_, g)| sets_groups && !old_groups.contains(g)) {
+            if !pads.iter().any(|p| p.reference == g.part) {
+                return Ok(invalid("swap_groups", &format!("swap_groups[{i}] ('{}'): the saved board has no part {}", g.id, g.part)));
+            }
+            let missing: Vec<String> = g.named_pads().into_iter().filter(|n| !pads.iter().any(|p| p.reference == g.part && &p.number == n)).collect();
+            if !missing.is_empty() {
+                return Ok(invalid("swap_groups", &format!("swap_groups[{i}] ('{}'): {} has no pad {}", g.id, g.part, missing.join(", "))));
+            }
+        }
+        // Review Low 2: every group must resolve on the saved board (pin
+        // data readable, signals on their pins, nothing protected in a
+        // channel), so the errors come here, not later as empty searches.
+        // Re-review R-M1: only groups this call adds or changes are refused;
+        // a group the call does not touch, or that a swap made stale, is
+        // disabled and named in swap_group_warnings.
+        if !intent.swap_groups.is_empty() {
+            let model = crate::tools::routability::BoardModel::read_with_intent(&tree, &intent);
+            let project_dir = stem.parent().map(Path::to_path_buf).unwrap_or_default();
+            let sch = std::fs::read_to_string(stem.with_extension("kicad_sch")).ok();
+            let prepared = crate::tools::pin_swap::prepare(&intent, &model, &project_dir, sch.as_deref());
+            let errors: Vec<String> = prepared
+                .domains
+                .iter()
+                .filter(|d| sets_groups && !old_groups.contains(&d.group))
+                .filter_map(|d| d.error.as_ref().map(|e| format!("'{}': {e}", d.group.id)))
+                .collect();
+            if !errors.is_empty() {
+                return Ok(invalid("swap_groups", &format!("these new or changed swap groups do not resolve on the saved board: {}", errors.join("; "))));
+            }
+            swap_warnings.extend(prepared.domains.iter().filter_map(|d| d.error.as_ref().map(|e| format!("swap group '{}' is disabled: {e}", d.group.id))));
         }
     }
     let path = intent_path(&stem);
@@ -5282,6 +5533,7 @@ fn handle_set_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
         "requirements": requirements_on(&intent, board.as_ref()),
         "tie_requirements": tie_requirements(&intent, board.as_ref()),
         "plane_connection": plane_requirements(&intent, board.as_ref()),
+        "swap_group_warnings": swap_warnings,
     })))
 }
 

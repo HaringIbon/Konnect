@@ -203,6 +203,8 @@ mod tests {
                         "copy_routing_pattern/properties/net_map" |
                         "apply_template/properties/net_mappings" |
                         "set_design_intent/properties/nets" |
+                        // Pass 29: net -> MCU signal, keyed by the caller's nets.
+                        "set_design_intent/properties/swap_groups/items/properties/signals" |
                         "assign_lcsc_parts/properties/parts"
                     ),
                         "unreviewed open input record: {path}"

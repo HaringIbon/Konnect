@@ -61,13 +61,18 @@ pub(crate) fn tools() -> Vec<ToolDef> {
              (kept as 'pre-restore'; the saved file as 'pre-restore-saved' when it differs), \
              KiCad's undo history starts afresh, and only the board is restored (project, rules and \
              intent files that differ are named; close the project in KiCad and restore again to \
-             restore them). If KiCad does not reload (busy, an error), the previous board file is \
+             restore them). Every checkpoint also carries the schematic, which is put back with \
+             the ordinary writer, and the response's schematic_sync compares KiCad's netlist of the \
+             schematic with the board (with the step that resyncs when they disagree; only: \
+             'schematic' restores just the schematic). If KiCad does not reload (busy, an error), the previous board file is \
              put back and the response says what disk and editor hold. Revision-checked write.",
             json!({
                 "type": "object",
                 "properties": {
                     "board": { "type": "string" },
-                    "checkpoint": { "type": "string" }
+                    "checkpoint": { "type": "string" },
+                    "only": { "type": "string", "enum": ["schematic"], "description": "Restore only the checkpoint's schematic and leave the board as it is; a safety checkpoint of the current schematic is taken first and named" },
+                    "pads": { "type": "array", "items": { "type": "string" }, "description": "With only 'schematic': put back only these pads' labels (REF.PAD), as the checkpoint's schematic has them (the step resync_schematic names); every other pin must keep its net" }
                 },
                 "required": ["board", "checkpoint"]
             }),
@@ -116,8 +121,11 @@ fn sanitize(label: &str) -> String {
 }
 
 /// The project files saved beside each checkpoint, by suffix: the rules and
-/// intent the design tools write change as much as the board does.
-const SIDECARS: [&str; 3] = ["kicad_pro", "kicad_dru", "intent.json"];
+/// intent the design tools write change as much as the board does, and the
+/// schematic (Pass 29 review, H1, user decision): a pin swap changes it with
+/// the board, so every restore must put both back. Checkpoints written
+/// before carry no schematic; restoring one says so and checks the sync.
+const SIDECARS: [&str; 4] = ["kicad_pro", "kicad_dru", "intent.json", "kicad_sch"];
 
 fn sidecar_path(board: &Path, suffix: &str) -> PathBuf {
     let stem = board.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -130,6 +138,43 @@ fn valid_id(id: &str) -> bool {
 }
 
 pub(crate) fn write_checkpoint(board: &Path, content: &str, label: &str, source: &str) -> anyhow::Result<String> {
+    write_checkpoint_with(board, content, label, source)
+}
+
+/// The schematic a checkpoint of `board` carries.
+pub(crate) fn checkpoint_schematic_path(board: &Path) -> PathBuf {
+    sidecar_path(board, "kicad_sch")
+}
+
+/// Remove a checkpoint a refused call wrote and never used (Pass 29 review,
+/// Low 10: nothing changed, so nothing to go back to).
+pub(crate) fn discard_checkpoint(board: &Path, id: &str) {
+    if !valid_id(id) {
+        return;
+    }
+    let dir = checkpoint_dir(board);
+    for suffix in ["kicad_pcb", "json"].iter().chain(SIDECARS.iter()) {
+        let _ = std::fs::remove_file(dir.join(format!("{id}.{suffix}")));
+    }
+}
+
+/// Restore a checkpoint as `restore_checkpoint` does, from another tool's
+/// failure path (`apply_pin_swaps` after a board commit it could not verify).
+/// Returns the outcome in one line.
+pub(crate) async fn restore_for_recovery(ctx: &ToolContext, board: &Path, id: &str) -> String {
+    match handle_restore(&json!({"board": board, "checkpoint": id}), ctx).await {
+        Ok(result) => {
+            let text = result.content.iter().find_map(|c| match c {
+                crate::mcp::protocol::ToolContent::Text { text } => Some(text.clone()),
+                _ => None,
+            }).unwrap_or_default();
+            format!("{}{}", if result.is_error { "failed: " } else { "" }, text.chars().take(400).collect::<String>())
+        }
+        Err(e) => format!("failed: {e:#}"),
+    }
+}
+
+fn write_checkpoint_with(board: &Path, content: &str, label: &str, source: &str) -> anyhow::Result<String> {
     let dir = checkpoint_dir(board);
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     // Checkpoints are local state: `.konnect/checkpoints/` ignores itself
@@ -596,7 +641,7 @@ fn restore_into_open_board(
 
 /// The response for a restore into the open board: on success the
 /// checkpoints; on failure what is on disk and what KiCad shows (M1).
-fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], done: LiveRestore) -> CallToolResult {
+fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], schematics: &[String], done: LiveRestore) -> CallToolResult {
     let LiveRestore { live_before, saved_before, outcome } = done;
     let before = match &saved_before {
         Some(saved) => format!("KiCad's board before the restore is checkpoint '{live_before}', the board file before it is checkpoint '{saved}'"),
@@ -612,7 +657,7 @@ fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], d
             return CallToolResult::json(&json!({
                 "restored": id,
                 "method": "live: board file written, KiCad reloaded it (RevertDocument)",
-                "files": [board.display().to_string()],
+                "files": std::iter::once(board.display().to_string()).chain(schematics.iter().cloned()).collect::<Vec<_>>(),
                 "previous_state_checkpoint": live_before,
                 "saved_file_checkpoint": saved_before,
                 "editor_lock": "KiCad holds this board (checked over IPC), so the board file was written past KiCad's editor lock, which was left in place",
@@ -679,7 +724,184 @@ fn sentence(clause: &str) -> String {
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
+/// `restore_checkpoint`: the restore itself ([`restore_inner`]), or only the
+/// schematic (`only: "schematic"`), then a sync check of the schematic
+/// against the board (Pass 29 review, H1).
 async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
+    let board = get_path(args, "board")?;
+    let id = args["checkpoint"].as_str().unwrap_or_default().to_string();
+    let schematic_only = match args["only"].as_str() {
+        None => false,
+        Some("schematic") => true,
+        Some(other) => {
+            return Ok(CallToolResult::error_kind(
+                ToolErrorKind::InvalidArgument { field: "only".into(), reason: format!("'{other}' is not 'schematic'") },
+                "only must be 'schematic'",
+            ))
+        }
+    };
+    let pads: Option<Vec<String>> = args["pads"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
+    if pads.is_some() && !schematic_only {
+        return Ok(CallToolResult::error_kind(
+            ToolErrorKind::InvalidArgument { field: "pads".into(), reason: "pads restores labels, so it needs only: 'schematic'".into() },
+            "pads needs only: 'schematic'",
+        ));
+    }
+    let dir = checkpoint_dir(&board);
+    let meta: Value = std::fs::read_to_string(dir.join(format!("{id}.json"))).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let result = if schematic_only { restore_schematic_only(ctx, &board, &id, &meta, pads.as_deref()).await? } else { restore_inner(args, ctx).await? };
+    if result.is_error {
+        return Ok(result);
+    }
+    // The board as it is now (KiCad's when it holds it), for the sync check.
+    let live = crate::tools::with_board_ipc_classified(ctx, &board, |client, document| client.save_document_to_string_in(document)).await?;
+    let text = match live {
+        Ok(t) => Some(t),
+        Err(_) => konnect_sexp::writer::read_consistent(&board).ok(),
+    };
+    let Some(text) = text else { return Ok(result) };
+    let schematic = crate::tools::schematic_sync::schematic_of(&board);
+    let report = crate::tools::schematic_sync::check(ctx, &text, &schematic).await;
+    let mut body: Value = result
+        .content
+        .iter()
+        .find_map(|c| match c {
+            crate::mcp::protocol::ToolContent::Text { text } => serde_json::from_str(text).ok(),
+            _ => None,
+        })
+        .unwrap_or(Value::Null);
+    if !body.is_object() {
+        return Ok(result);
+    }
+    if !schematic_only && schematic.is_file() && !meta["sidecars"]["kicad_sch"].is_string() {
+        body["warning"] = json!("this checkpoint holds only the board (written before checkpoints carried the schematic): the schematic was not restored; schematic_sync says whether it still matches the board");
+    }
+    let mut sync = report.json();
+    if report.in_sync == Some(false) {
+        let sha = crate::tools::route_log::sha256_hex(&text);
+        let actions = crate::tools::schematic_sync::plan_resync(&board, &report, &crate::tools::route_log::read(&board), &sha);
+        body["warning"] = json!(format!(
+            "THE SCHEMATIC AND THE BOARD DISAGREE on {} pad(s) after this restore: {}",
+            report.mismatched.len(),
+            crate::tools::schematic_sync::headline(&actions).unwrap_or_default()
+        ));
+        sync["actions"] = json!(actions);
+    }
+    body["schematic_sync"] = sync;
+    Ok(CallToolResult::json(&body))
+}
+
+/// Put back a checkpoint's schematic, or only the labels of `pads` (the
+/// step `resync_schematic` names); the board is not touched. A safety
+/// checkpoint of the current schematic comes first (re-review R-H1), and
+/// KiCad's schematic lock refuses the write.
+async fn restore_schematic_only(ctx: &ToolContext, board: &Path, id: &str, meta: &Value, pads: Option<&[String]>) -> anyhow::Result<CallToolResult> {
+    let refuse = |reason: String| {
+        CallToolResult::error_kind(ToolErrorKind::InvalidArgument { field: "checkpoint".into(), reason: reason.clone() }, format!("checkpoint '{id}': {reason}"))
+    };
+    if !valid_id(id) {
+        return Ok(refuse("not a checkpoint id (letters, digits, '-' and '_' only)".into()));
+    }
+    let Some(recorded) = meta["sidecars"]["kicad_sch"].as_str() else {
+        return Ok(refuse("it holds no schematic".into()));
+    };
+    let stored = checkpoint_dir(board).join(format!("{id}.kicad_sch"));
+    let Ok(text) = std::fs::read_to_string(&stored) else {
+        return Ok(refuse("its schematic file is missing".into()));
+    };
+    if sha256(&text) != recorded {
+        return Ok(refuse("its schematic does not match the recorded sha256".into()));
+    }
+    let resolved = board.canonicalize().unwrap_or_else(|_| board.to_path_buf());
+    let path = sidecar_path(&resolved, "kicad_sch");
+    let now = std::fs::read_to_string(&path).unwrap_or_default();
+    // The new schematic: the stored one, or the current one with only the
+    // named pads' labels put back as the stored one has them.
+    let (new, edits, verify) = match pads {
+        None => (text.clone(), Value::Null, None),
+        Some(pads) => {
+            let (cli, exists) = crate::tools::schematic_sync::kicad_cli(ctx);
+            if !exists {
+                return Ok(CallToolResult::error(format!("restoring single pads needs KiCad's netlist ({cli} was not found); nothing changed")));
+            }
+            let then = match crate::tools::schematic_sync::netlist(&cli, &stored).await {
+                Ok(n) => n,
+                Err(e) => return Ok(CallToolResult::error(format!("{e} (the checkpoint's schematic); nothing changed"))),
+            };
+            let current = match crate::tools::schematic_sync::netlist(&cli, &path).await {
+                Ok(n) => n,
+                Err(e) => return Ok(CallToolResult::error(format!("{e} (the current schematic); nothing changed"))),
+            };
+            let free = |n: &String| n.starts_with("unconnected-");
+            let mut changes = crate::tools::pin_swap::optimise::Changes::new();
+            let mut before = BTreeMap::new();
+            for pad in pads {
+                let Some((r, n)) = pad.rsplit_once('.') else { return Ok(refuse(format!("pad '{pad}' must be REF.PAD"))) };
+                let key = (r.to_string(), n.to_string());
+                let (Some(was), Some(now_net)) = (then.get(&key), current.get(&key)) else {
+                    return Ok(refuse(format!("{pad} is not a pin of both schematics")));
+                };
+                if was == now_net || (free(was) && free(now_net)) {
+                    continue;
+                }
+                changes.insert(key.clone(), Some(was.clone()).filter(|n| !free(n)));
+                before.insert(key, Some(now_net.clone()).filter(|n| !free(n)));
+            }
+            if changes.is_empty() {
+                (now.clone(), json!([]), None)
+            } else {
+                match crate::tools::pin_swap::schematic::plan(&now, &changes, &before) {
+                    Ok(plan) => (plan.new_content, json!(plan.edits), Some((current, changes))),
+                    Err(e) => return Ok(CallToolResult::error(format!("the labels of these pads cannot be put back automatically ({e}); nothing changed"))),
+                }
+            }
+        }
+    };
+    if now == new {
+        return Ok(CallToolResult::json(&json!({"restored": id, "only": "schematic", "files": [], "note": "the schematic already matched; nothing was written"})));
+    }
+    // The safety copy: the board as saved, with the current schematic.
+    let board_text = konnect_sexp::writer::read_consistent(&resolved).unwrap_or_default();
+    let safety = match write_checkpoint(board, &board_text, "pre-restore-schematic", "saved file") {
+        Ok(s) => s,
+        Err(e) => return Ok(CallToolResult::error(format!("the safety checkpoint of the current schematic could not be written ({e:#}); nothing changed"))),
+    };
+    if let Err(e) = konnect_sexp::writer::write_atomic_if_unchanged(&path, &now, &new) {
+        discard_checkpoint(board, &safety);
+        let locked = matches!(e, konnect_sexp::SexpError::KiCadEditorLocked { .. });
+        return Ok(CallToolResult::error(if locked {
+            "the schematic was not restored: KiCad's schematic editor has it open (its lock refuses the write). Ask the user to save and close the schematic editor (Eeschema), then call restore_checkpoint again; nothing changed".to_string()
+        } else {
+            format!("the schematic was not restored: {e}; nothing changed")
+        }));
+    }
+    // Single pads: KiCad's netlist of the result must change exactly them.
+    if let Some((current, changes)) = verify {
+        let (cli, _) = crate::tools::schematic_sync::kicad_cli(ctx);
+        let wrong = match crate::tools::schematic_sync::netlist(&cli, &path).await {
+            Ok(after) => crate::tools::pin_swap::unplanned_netlist_changes(&current, &after, &changes),
+            Err(e) => vec![e],
+        };
+        if !wrong.is_empty() {
+            let back = konnect_sexp::writer::write_atomic_if_unchanged(&path, &new, &now);
+            return Ok(CallToolResult::error(format!(
+                "the restored labels changed more than the named pads ({}); the schematic was put back: {back:?}; the safety copy is checkpoint '{safety}'",
+                wrong.into_iter().take(6).collect::<Vec<_>>().join("; ")
+            )));
+        }
+    }
+    Ok(CallToolResult::json(&json!({
+        "restored": id,
+        "only": "schematic",
+        "pads": pads,
+        "schematic_edits": edits,
+        "files": [path],
+        "previous_state_checkpoint": safety,
+        "note": format!("only the schematic was changed; the board was not touched. The schematic as it was is kept in checkpoint '{safety}' (restore_checkpoint with only 'schematic' puts it back)"),
+    })))
+}
+
+async fn restore_inner(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
     // `board`: the path as given, which keys the checkpoints (as
     // checkpoint_board, rip_up_nets and apply_specctra_ses store them).
     // `file`: that path resolved once, the board file this call reads,
@@ -740,7 +962,23 @@ async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
         })
         .await?;
         match live {
-            Ok(crate::tools::BoardBinding::Bound(outcome)) => return Ok(live_restore_result(&file, &id, &sidecars, outcome)),
+            Ok(crate::tools::BoardBinding::Bound(outcome)) => {
+                // A pin-swap checkpoint carries the schematic: put it back
+                // with the ordinary writer, so schematic and board agree
+                // again (Pass 29). KiCad's schematic lock refuses it, and
+                // the result then lists it in not_restored.
+                let mut schematics = Vec::new();
+                if matches!(outcome.outcome, LiveOutcome::Restored) {
+                    for (path, text) in sidecars.iter().filter(|(p, _)| p.extension().is_some_and(|e| e == "kicad_sch")) {
+                        if let Ok(now) = konnect_sexp::writer::read_consistent(path) {
+                            if &now != text && konnect_sexp::writer::write_atomic_if_unchanged(path, &now, text).is_ok() {
+                                schematics.push(path.display().to_string());
+                            }
+                        }
+                    }
+                }
+                return Ok(live_restore_result(&file, &id, &sidecars, &schematics, outcome));
+            }
             // Review M2: KiCad runs without a PCB editor (the project manager
             // alone answers AS_UNHANDLED) or cannot name its documents: no
             // editor holds the board, so the file restore below applies, as
@@ -793,7 +1031,7 @@ async fn handle_restore(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
             "restored": id,
             "files": restored_files,
             "previous_state_checkpoint": safety,
-            "note": if meta.get("sidecars").is_some() { "board, project, rules and intent restored together" } else { "an older checkpoint: only the board was saved, so only the board was restored" },
+            "note": if meta.get("sidecars").is_some() { "board, schematic, project, rules and intent restored together (those the checkpoint holds)" } else { "an older checkpoint: only the board was saved, so only the board was restored" },
         }))),
         Err(failure) if failure.journal.is_none() => Ok(CallToolResult::error_kind(
             ToolErrorKind::Conflict { paths: restored_files },

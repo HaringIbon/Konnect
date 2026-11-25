@@ -100,9 +100,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "placement",
-        description: "Placement quality and automation: score with named deductions, routability pre-check (doomed/tight/fine), plan decoupling rows and BGA fanouts, first placement, force-directed refinement",
+        description: "Placement quality and automation: score with named deductions, routability pre-check (doomed/tight/fine), pin-swap optimiser (suggest/apply), plan decoupling rows and BGA fanouts, first placement, force-directed refinement",
         category: "pcb",
-        tool_count: 6,
+        tool_count: 8,
     },
     ToolsetMeta {
         name: "pcb_export",
@@ -193,6 +193,7 @@ fn build_tools_for(name: &str) -> Option<Vec<ToolDef>> {
         "placement" => Some({
             let mut tools = placement::tools();
             tools.extend(routability::tools());
+            tools.extend(pin_swap::tools());
             tools
         }),
         "design_intent" => Some(design_intent::tools()),

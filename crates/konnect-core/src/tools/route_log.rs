@@ -13,7 +13,10 @@
 //!   rip-up it proposed, its round, its scope: the whole board or a group);
 //! - `rip_up`: the nets `rip_up_nets` actually deleted copper of;
 //! - `import`: the nets `apply_specctra_ses` imported, and those still open;
-//! - `tool`: another Konnect tool call that may have changed the board.
+//! - `tool`: another Konnect tool call that may have changed the board;
+//! - `pin_swap`: an applied `apply_pin_swaps` (Pass 29), with the board's
+//!   hash before and after and the swap, so a swap undone back to its
+//!   starting state is remembered as tried from it ([`tried_swaps`]).
 //!
 //! Every event that can carries the board's hash after it (`board_sha256`).
 //! A board on disk that matches no logged state, with no logged call to
@@ -87,6 +90,13 @@ pub(crate) struct Event {
     /// (`routability::tried_basis`). Internal, never in a response.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tried_basis: BTreeMap<String, String>,
+    /// `pin_swap` (Pass 29): the board's hash before the swap, so a return
+    /// to that state (a restore, Ctrl-Z) marks the swap as tried from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_sha256: Option<String>,
+    /// `pin_swap`: the applied swap, as `optimise::swap_key` writes it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swaps: Vec<String>,
 }
 
 /// `<board dir>/.konnect/route-log/<stem>.json` (the board path resolved
@@ -260,7 +270,7 @@ pub(crate) fn append(board: &Path, mut event: Event) -> anyhow::Result<()> {
 /// tool missing here is checked after its call: logged only if the board's
 /// hash changed, so a missing entry costs one board read, never a wrong log.
 const NOT_LOGGED: &[&str] = &[
-    "rip_up_nets", "apply_specctra_ses", "check_routability",
+    "rip_up_nets", "apply_specctra_ses", "check_routability", "apply_pin_swaps", "suggest_pin_swaps",
     "audit_manufacturing", "check_clearance", "checkpoint_board", "diff_board", "estimate_cost",
     "export_3d", "export_dxf", "export_gencad", "export_gerber", "export_ipc2581", "export_manufacturing_package",
     "export_netlist", "export_odb", "export_pdf", "export_position_file", "export_specctra_dsn", "export_svg",
@@ -333,6 +343,7 @@ fn call_name(e: &Event) -> String {
     e.tool.clone().unwrap_or_else(|| match e.kind.as_str() {
         "rip_up" => "rip_up_nets".into(),
         "import" => "apply_specctra_ses".into(),
+        "pin_swap" => "apply_pin_swaps".into(),
         "precheck" => "check_routability".into(),
         other => other.into(),
     })
@@ -340,7 +351,19 @@ fn call_name(e: &Event) -> String {
 
 /// Events that change the board (a pre-check only reads it).
 fn changes_board(e: &Event) -> bool {
-    matches!(e.kind.as_str(), "rip_up" | "import" | "tool")
+    matches!(e.kind.as_str(), "rip_up" | "import" | "tool" | "pin_swap")
+}
+
+/// Swaps tried from the board state `board_sha256` (Pass 29): every logged
+/// `pin_swap` that started from this state while the board is no longer in
+/// the state it left, i.e. it was undone (a restore, Ctrl-Z) back here.
+/// The optimiser never proposes them again from this state.
+pub(crate) fn tried_swaps(events: &[Event], board_sha256: &str) -> BTreeSet<String> {
+    events
+        .iter()
+        .filter(|e| e.kind == "pin_swap" && e.before_sha256.as_deref() == Some(board_sha256) && e.board_sha256.as_deref() != Some(board_sha256))
+        .flat_map(|e| e.swaps.iter().cloned())
+        .collect()
 }
 
 fn same_scope<'a>(scope: &'a str) -> impl Fn(&Event) -> bool + 'a {
@@ -549,14 +572,21 @@ fn rewound(events: &[Event], j: usize, scope: &str) -> Option<Value> {
             None => json!({"source": "route_log_rewound", "round": 0, "rerouted": false, "board_unchanged_since_last_precheck": false}),
         },
     };
+    let swaps: BTreeSet<String> = undone.iter().filter(|e| e.kind == "pin_swap").flat_map(|e| e.swaps.iter().cloned()).collect();
+    if !swaps.is_empty() {
+        state["tried_swaps"] = json!(swaps);
+    }
     let names: Vec<String> = undone.iter().map(|e| call_name(e)).collect();
-    let note = format!(
+    let mut note = format!(
         "the board is back in a state the route log knows (after a {} call){}. {} net(s) ripped or rerouted from this state ({}) are not proposed again",
         call_name(&events[j]),
         if undone.is_empty() { String::new() } else { format!(": the {} later call(s) that changed it ({}) were undone", undone.len(), names.join(", ")) },
         tried.len(),
         tried.iter().cloned().collect::<Vec<_>>().join(", ")
     );
+    if !swaps.is_empty() {
+        note.push_str(&format!("; the {} pin swap(s) undone back to it (rip_up_state.tried_swaps) are not proposed again either, nor any swap that repeats half or more of their moves", swaps.len()));
+    }
     state["tried"] = json!(tried);
     state["rewind_note"] = json!(note);
     Some(state)
