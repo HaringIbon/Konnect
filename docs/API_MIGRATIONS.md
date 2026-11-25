@@ -2809,3 +2809,30 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
   - `/NRF_RST`-style nets (`RST` token) are now protected.
   - ST pin protection is by role in every family: SWD, oscillator and USB data pins. JTAG-only and trace pins (PA15, PB3, PB4, PE2–6 on the H5) are no longer protected.
 - **Route log:** the rewind note adds "nor any swap that repeats half or more of their moves".
+
+## Unreleased (fork): Pass 29 re-review fixes
+
+- **Schematic and board mismatch** (R-H1, user decision): there is no `schematic_sync.fix` any more. A mismatch now gives `actions` in `schematic_sync` (restore, suggest, apply) and `needs_action` entries in `check_routability`:
+  - `resync_schematic`, only for the pads that a pin swap undone from this board state explains. Fields: `count`, `pads [{pad, schematic, board}]`, `tool: "restore_checkpoint"`, and `args: {board, checkpoint, only: "schematic", pads}`. The checkpoint is the one taken before that swap.
+  - `ask_user_schematic_or_board`, for every other pad. Fields: `count`, `pads` with both nets, and `tool: null`. The AI asks the user which side is right; nothing is restored.
+  - Recommendation heads: "FIRST RESYNC THE SCHEMATIC …" and "THE SCHEMATIC AND THE BOARD DISAGREE … ask the user".
+- **`check_routability`:** `schematic_sync` is on every call whenever a schematic sits beside the board, for information. When `kicad-cli` is missing it says the check was skipped (`in_sync: null`). It never blocks the analysis.
+- **`restore_checkpoint`:**
+  - New input `pads` (`REF.PAD` list, only with `only: "schematic"`): puts back just those pads' labels, as the checkpoint's schematic has them. KiCad's netlist of the result must change exactly those pins.
+  - A schematic-only restore first writes a `pre-restore-schematic` checkpoint holding the current schematic, and names it in `previous_state_checkpoint`.
+  - Under the schematic editor's lock, the message asks the user to save and close Eeschema.
+- **`suggest_pin_swaps`:**
+  - The out-of-sync decision now names the split ("No swap while the schematic and the board disagree …").
+  - New field `swap_group_warnings`.
+  - `search.tried_rule` changed: a candidate is dropped when it carries half or more of the moves of a swap undone from this state.
+- **`check_routability` `pin_swap`:** carries `swap_group_warnings`.
+- **`set_design_intent` and loading the intent** (R-M1):
+  - Swap groups no longer make the intent fail to load.
+  - An invalid or stale group (an older `peripheral` group without `pads`, a group a swap made stale, a repeated id) is disabled, ignored by the swap tools, and named in `swap_group_warnings`.
+  - Only groups that the call adds or changes are refused.
+  - A rewrite, including `swap_groups: []`, always works.
+  - The response gains `swap_group_warnings`.
+- **Protection** (R-M2): nets named `JTDI`, `JTDO`, `JTMS`, `JTCK`, `NJTRST`, `JTRST` or `TRACE*` are protected. So is a net whose name echoes the ST debug function of the pin it sits on.
+- **`limits`:** gains `boot_strap` ("NOT checked" on MCU groups).
+- **ESD channels:** on parts with 4 or more channels, a pair also stays on adjacent channels.
+- **5 V tolerance:** a current pin with no parsed I/O structure counts as 5 V tolerant.

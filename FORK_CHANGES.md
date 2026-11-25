@@ -2155,3 +2155,42 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
 - The pair's length and skew limits after an ESD channel swap are not re-checked; `limits.pairs` says so.
 - Drive strength and speed classes other than the nRF52840 rule are only stated, not modelled.
 - Root-sheet schematics only.
+
+## Pass 29 re-review fixes (Opus re-review of the review fixes)
+
+**Problem (`reviews/pass29-opus-rereview.md`, no-go on one new High):**
+- **R-H1:** the H1 resync step treated every mismatch as "the board is right". It reverted the schematic with no safety copy, so a user's schematic edit made after a swap was lost for good (the reviewer's `ue/` run).
+- **R-M1:** `set_design_intent` refused unrelated edits once a group went stale, and an intent written before `pads` was required could not be loaded or rewritten. `check_routability` then ran silently without the intent.
+- **R-M2:** ST's own JTAG and trace names were not protected.
+- Six Lows.
+
+**User decisions (binding):** R-H1: report and ask, with a restore only for what an undone swap explains, a safety copy on every schematic-only restore, and the sync check on every pre-check. R-M1: stale and older groups load disabled with a warning.
+
+| # | Fix | Test |
+|---|---|---|
+| R-H1 | **Split.** `schematic_sync::plan_resync` splits a mismatch. **Explained pads:** pads that a pin swap logged from this exact board state (and so undone on the board) explains get `resync_schematic`. It restores only those pads' labels from the swap's own checkpoint (`restore_checkpoint` with `only: "schematic"` and `pads`), with "do not use update_pcb_from_schematic". **Every other pad** gets `ask_user_schematic_or_board`: both nets per pad, and "ask the user which side is right" (schematic right: `update_pcb_from_schematic`; board right: change the labels). There is no tool and nothing is restored. **Mixed cases** give both. **Safety copy:** every schematic-only restore first writes a `pre-restore-schematic` checkpoint of the current schematic and names it. **Pad restore:** it reuses the pin-swap schematic plan and is checked by KiCad's netlist (exactly the named pins change). **Every pre-check** runs the sync check, for information (it says when `kicad-cli` is missing, and never blocks the analysis). Suggest and apply refuse with the same split | `r_h1_a_users_schematic_edit_after_a_swap_is_reported_and_asked_about_never_restored`, `r_h1_an_undone_swap_plus_a_user_edit_splits_into_a_pad_restore_and_a_question`, `r_h1_the_precheck_checks_sync_on_every_call_and_says_when_it_was_skipped`; the Ctrl-Z chain now asserts the safety copy |
+| R-M1 | `DesignIntent::validate` no longer checks swap groups, so an older or stale group never blocks loading or an unrelated edit. `set_design_intent` refuses only groups the call adds or changes. A rewrite, including to `[]`, works. Disabled groups (schema-invalid, stale on the board, repeated id) are ignored by the swap tools and named in `swap_group_warnings` (set, suggest, the pre-check's `pin_swap`) | `r_m1_an_older_intent_loads_with_its_stale_group_disabled_and_every_edit_works`, `r_m1_a_group_a_swap_made_stale_does_not_block_unrelated_edits` |
+| R-M2 | Net names with JTDI, JTDO, JTMS, JTCK, NJTRST, JTRST or a TRACE* token are protected (`st-open-pin-data-stm32h563vgtx` pin names). A net on a pin whose ST debug function (`SYS_*`/`DEBUG_*` JTAG, SWD, trace) its name echoes stays put unless `allow_pads` waives the pad | `r_m2_st_debug_names_and_pin_functions_are_protected` |
+| Low 1 | The M2 rule counts against the undone swap's moves: dropped when the candidate carries half or more of them. A whole small undone swap inside a large candidate is a repeat; one move of a 28-move swap is a new experiment | `m2_…` updated |
+| Low 2 | On 4 or more channels, a pair's two channels stay adjacent (in the listed order) | `r_low_a_pair_keeps_adjacent_channels_on_a_four_channel_part` |
+| Low 3 | A current pin whose I/O structure the datasheet text did not give counts as 5 V tolerant (never skipped). The DS14258 two-line rows now parse: 140 pins, including PA13 and PB3 | `r_low_an_unparsed_current_pin_counts_as_five_volt_tolerant`, the datasheet test |
+| Low 4 | The schematic lock refusal asks the user to save and close Eeschema | — |
+| Low 6 | BOOT1 on PB2 (F1/F2/F4): ST's open pin data lists PB2 as plain GPIO (`st-open-pin-data-stm32f401cbu`), and st.com answered 502 for the datasheet. So `limits.boot_strap` says it is not checked; only BOOT* net names protect it | — |
+| Low 5 | `/NRF_RST`: kept as a reset net (spec); `refused` says why | — |
+
+**Tests:** `konnect-core --lib` 2123 passed, 0 failed, 26 ignored (+9). Workspace: see `reviews/pass29-report.md`.
+
+**Re-run (file mode, `reviews/pass29-fix-artefacts/rereview/`):**
+- **`ue/`, the reviewer's scenario.** J5 swap, then a checkpoint, then the user renames PB13 to PB13_USER.
+  - The pre-check leads with `ask_user_schematic_or_board`: 2 pads (J6.15 and U1.26: schematic `/PB13_USER`, board `/PB13`). There is no restore and no tool.
+  - Suggest says the same, and the edit survives.
+  - The reviewer's own hand restore (U2) now writes `pre-restore-schematic` and names it. Restoring that copy brings `PB13_USER` back: md5 equals the user's edit.
+- **`ue_mixed/`.** A J5.5/J5.6 swap, then a board-only revert, then the user's edit.
+  - The pre-check gives `resync_schematic` for J5.5 and J5.6 only, plus `ask_user_schematic_or_board` for J6.15 and U1.26.
+  - Following the resync leaves only the question, and the user's edit is kept.
+- **`old_intent/`** (the reviewer's b5c30ce intent).
+  - `check_routability` loads the intent (no `intent_note`).
+  - Suggest names `stm_uart` as disabled ("add pads"), and the other groups still work.
+  - `set_design_intent {notes}` works, with the warning; `{swap_groups: []}` works.
+- **`mstate/`.** After the swap that leaves `stm_uart` with no other pad, an unrelated `set_design_intent` works and names it as disabled.
+- **Originals:** the md5 sums are unchanged. No pcbnew or Xvfb was started.
