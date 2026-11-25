@@ -7,6 +7,7 @@ mod endpoint;
 pub mod socket;
 pub mod transform;
 pub mod types;
+pub mod wire;
 
 pub use client::{
     is_transport_unreachable, unreachable_reason, ApiStatusError, BoardTargetError,

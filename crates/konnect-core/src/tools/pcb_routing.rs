@@ -134,9 +134,9 @@ pub fn tools() -> Vec<ToolDef> {
             "delete_zones",
             "Delete copper zones (pours, planes) and rule-area keep-outs from the live board in one \
              undo step, selected by net, layer and/or name (all three filters must match; no \
-             filter selects every zone). Dry run by default: lists what would go. KiCad's zone \
-             API does not expose nets, so zones are matched in the board's own saved text and \
-             deleted by UUID.",
+             filter selects every zone). Dry run by default: lists what would go. Zones are \
+             matched in the board text KiCad serialises from memory and deleted by UUID \
+             (board-level zones only; a footprint's own zones are never touched).",
             json!({
                 "type": "object",
                 "properties": {
@@ -1420,15 +1420,16 @@ fn plan_saved(
 
 /// A zone as the board file records it.
 #[derive(Debug, Clone, serde::Serialize)]
-struct ZoneRecord {
-    uuid: String,
-    net: Option<String>,
+pub(crate) struct ZoneRecord {
+    pub(crate) uuid: String,
+    pub(crate) net: Option<String>,
     layers: Vec<String>,
     name: Option<String>,
     keepout: bool,
 }
 
-fn zone_records(tree: &konnect_sexp::SexpNode) -> Vec<ZoneRecord> {
+/// Also read by `update_pcb_from_schematic` to confirm each zone's net (Pass 30).
+pub(crate) fn zone_records(tree: &konnect_sexp::SexpNode) -> Vec<ZoneRecord> {
     tree.find_all("zone")
         .into_iter()
         .filter_map(|zone| {
