@@ -2202,3 +2202,93 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
   - **F2:** any board change after a Ctrl-Z (a zone refill, say) turns the undone swap's pads into a question to the user instead of a resync. It is safe, but costs one question.
   - **F3:** `suggest_pin_swaps` asked only for a disabled group answers "No swap improves the board". The reason is only in `swap_group_warnings`.
   - **F4:** duplicate group ids in a hand-edited intent file are no longer caught on load.
+
+## Pass 30: sync fixes (Tier 3, item 2)
+
+**Problem (WORKFLOW §3.3, §5 item 7):** `update_pcb_from_schematic` forced three board-script work-arounds.
+- **Pad-net changes were refused while any zone existed.** The snapshot counted every net as routed because "KiCad 10's zone protobuf hides the net". Board scripts therefore deleted the pours, synced, and poured again.
+- **Footprint keep-outs and zones were dropped**, for example the MDBT50Q antenna and the TC2030 pad field. Board scripts re-created them with `add_keepout_area` in `extras`.
+- **Custom symbol fields (LCSC, MPN, Datasheet, Description) were not copied.** This caused 37 `footprint_symbol_field_mismatch` parity warnings on the module board.
+- **Fable's Tier 3 input:** the sync should return a verified diff.
+
+**Design note:** `reviews/pass30-design.md`. **Report:** `reviews/pass30-report.md`.
+
+**Research (doc DB):**
+- `kicad-10-0-8-board-netlist-updater`: the behaviour Konnect now follows.
+  - `updateFootprintParameters` copies fields: hidden, on F.Fab or B.Fab, at the footprint position and angle. It leaves out Reference, Value, Footprint and Component Class, and keeps fields that are not in the symbol.
+  - `updateCopperZoneNets` re-nets a zone whose net is dead to the new net of a pad it was connected to, or through the old→new net map. With neither, it only warns.
+- `kicad-10-doc-schematic-to-pcb`: the dialog options "Update footprint fields from symbols" and "Remove footprint fields not found in symbols".
+- `kicad-10-0-8-zone`, `kicad-10-0-8-board-connected-item`, `kicad-9-0-0-zone`: `ZONE::Serialize` packs the zone net name (`PackNet`); KiCad 9.0.0 packed the code and the name. `ZONE::Deserialize` and `ZONE::Flip` are in the same file.
+  - The real KiCad 10 capture `issue_474_copper_zone_0.ipc.bin` carries `GND`, so the "hides the net" claim was wrong.
+- `kicad-10-0-8-footprint`: `FOOTPRINT::Serialize` and `FOOTPRINT::Deserialize` carry user fields and zones as `definition.items`. `FOOTPRINT::Flip` mirrors the footprint in Y about its anchor and negates the orientation.
+- `kicad-10-0-8-api-pcb-utils`, `kicad-10-0-8-pcb-field`, `kicad-10-0-8-template-fieldnames`: a footprint's `Field` children become `FIELD_T::USER`.
+- `kicad-10-0-8-board-types-proto`, `kicad-10-0-8-pad`: KiCad 10.0.7 and later add `Pad` fields 14–16 and `FootprintInstance` fields 18, 20 and 21. `PAD::Deserialize` sets `fab_property` unconditionally.
+- `protobuf-encoding-guide`: "Last One Wins". Concatenated messages merge.
+
+### What changed
+
+| Part | What |
+|---|---|
+| Zone nets (item 1) | The snapshot reads each board zone from KiCad's zone list (`copper_settings.net.name`) and again from the board text KiCad serialises (`SaveDocumentToString`, `pcb_routing::zone_records`, as `delete_zones` reads it). A copper zone is *certain* when both reads agree. Zones are no longer routed copper, but tracks, arcs and vias still refuse a pad-net change (`routed_pad_net_change`). When the plan changes pad nets:<ul><li>an uncertain copper zone refuses the plan (`zone_net_unverified`);</li><li>a zone whose net no pad carries after the plan follows the one net its pads moved to (`zones.renetted`; the update merges the new net into KiCad's own zone bytes);</li><li>several successor nets refuse the plan (`zone_net_ambiguous`);</li><li>no successor while pads carried the net refuses it (`zone_net_removed`; KiCad would only warn);</li><li>a zone already on a net no pad carried is reported (`on_dead_net`), not refused.</li></ul>Filled zones whose net is touched, that are re-netted, or that a restored keep-out overlaps are listed in `stale_fills`, and `refill_zones` follows in `needs_action`. The sync does not refill, as KiCad's does not |
+| Embedded zones (item 2) | **Cause:** the add path built footprints from pads, drawings and Reference/Value only. It was not a protobuf gap. **Fix:** new `library_footprint::zones` reads a library's `(zone …)` blocks: rule areas with their five keep-out flags, net-less copper zones, and `*.Cu` expanded. `LibraryZone::to_zone` places each zone at the footprint's pose: rotated, and mirrored in Y on the bottom side as `FOOTPRINT::Flip` does. Inner layers pass through on the bottom side only when the zone covers every board inner layer.<ul><li>**Additions** carry their library zones.</li><li>**Updates** keep the live zones untouched.</li><li>**A matched footprint with no zone** gets its library's zones back (`embedded_zones.restored`).</li><li>**A zone that cannot be placed exactly** (arc outline, placement rule area) refuses the addition (`unsupported_library_footprint`). A restore that cannot be done is listed in `not_restored`</li></ul> |
+| Fields (item 3) | `parse_exported_netlist` reads `(fields …)`. Datasheet and Description go into their own footprint fields; every other field becomes a user `Field` child of the footprint. An existing field gets new text and keeps its position, layer and visibility. A missing field is created hidden on F.Fab or B.Fab, at the anchor and angle, in 1 mm text with a 0.15 mm stroke. Footprint-only fields are kept, and Reference and Value are never touched. A footprint is updated when a field differs, even if nothing else changed |
+| Verified diff | Every response now starts with `status`, `needs_action` (`apply` with its args, `refill_zones`, `resolve_refusals`, `inspect_readback`, `review_dead_net_zones`) and `diff`: footprints added, updated and removed (always empty), pad nets changed, zones (re-netted, left alone, on a dead net, stale fills, `refill_needed`), embedded zones (added, restored, kept, not restored), fields copied, refused, and the read-back mismatches. After an apply the board is read back over IPC: each sent footprint's pad nets, fields and zone count, and each re-netted zone's net. `verified` is true only when nothing differs. A dry run gives the same diff with `basis: "plan"`. The plan revision also hashes zones, footprint fields and zone counts |
+| `verbosity` | New argument, `summary` (default) or `full`. In summary mode, lists are capped at 20 and `changes[]` rows are compact (`pads_changed`, `fields_changed`, `restore_zones`, with no `pad_nets` map) |
+| Unknown protobuf fields | New `konnect_ipc::wire`. `carry_unknown_fields` copies back, byte for byte, the fields above the vendored maximum of a re-encoded `FootprintInstance` (18, 20, 21) or `Pad` (14–16); this applies to the sync and to `apply_pin_swaps`. `merge_patch` sets a value by protobuf merge. Before this, every pad the sync re-sent lost its fab property, teardrop settings and zone-layer overrides, and the footprint lost its variants, embedded files and unit info |
+
+### Tests
+
+**konnect-ipc `wire`:** 4 tests.
+- prost drops pad field 16 and the carry keeps it;
+- the max-field constants match the vendored proto;
+- a merge patch sets the zone net and keeps unknown nested field 11;
+- malformed bytes are an error.
+
+**`library_footprint`:** 3 tests.
+- the Raytac and TC2030 zones are read with their layers and rules;
+- placement at 0°, at 90° and on the bottom; an inner-only zone is refused on the bottom;
+- an arc outline and a placement area are refused.
+
+**`pcb_sync`:** 16 tests.
+- **Planner:**
+  - a pad joining a pour's net (still refused with tracks);
+  - a renamed pour net;
+  - ambiguous and removed nets;
+  - an orphan pour;
+  - an uncertain zone blocks only pad-net changes;
+  - zone certainty, from the real KiCad 10 capture against the text;
+  - field export and field diff;
+  - field placement;
+  - restore at 90°, kept, and not restorable on the bottom;
+  - diff verification;
+  - the update keeps unknown fields.
+- **Through `tools/call` (`ServedSync` mock, now with zones, the live text and stored updates):**
+  - a pad moves onto a pour's net with the pour in place: the dry run is ready, stale fill, apply, verified read-back;
+  - a pour re-netted and read back, then a second sync is `noop`;
+  - an added Tag-Connect carries its library keep-out, placed and with its rules;
+  - `verbosity` is refused by the served schema, and `full` keeps `pad_nets`.
+- **Chained test** (`sync_with_pours_in_place_agrees_with_the_sync_check_and_the_precheck`), on `stm32_demo_ripped` with both pours in place. The schematic moves a free header pin onto GND and renames +3V3.
+  1. Pass 29's `schematic_sync::compare` names exactly the pads the sync changes.
+  2. The sync is ready, re-nets the +3V3 pour and names both fills stale; `needs_action` is `[apply, refill_zones]`.
+  3. After the apply the sync check is empty.
+  4. The pre-check (`PlaneStatus`, `routability::analyse`) sees `+3V3_MCU` as a plane net, `+3V3` gone, and the pin on GND.
+  5. A second sync is `noop`.
+
+**Counts:** `konnect-core --lib` 2143 passed, 0 failed, 26 ignored (baseline 2123); `konnect-ipc --lib` 85 passed.
+
+### Live (KiCad 10.0.8 pcbnew on Xvfb, debug build, copies in `reviews/pass30-artefacts/`)
+
+| Copy | Before the sync | Sync | DRC before → after (zones refilled, with parity) |
+|---|---|---|---|
+| `routed` (the module as built, the route-phase sync) | `extras` keep-outs deleted first | Ready, 0 pad changes, 37 footprints with fields copied, keep-outs restored on U4 (2), J2 and J7. Apply `verified: true`; a second sync is `noop`; the pre-check's sync check `in_sync: true` | 106 violations, 7 errors, 5 unconnected → **the same, per type**. Parity 39 → 2: field mismatches 37 → 0; the two left are J2/J7 "exclude from BOM", an attribute this pass does not sync |
+| `setup` (tracks and vias stripped, **GND and +3V3 pours kept**, `NRF_IRQ` renamed `NRF_INT` in the schematic, a test pour on `/NRF_IRQ`, U4 flipped to the bottom) | No `delete_zones` of the planes | Ready: 2 pads re-netted with the pours in place, the test pour re-netted `/NRF_IRQ` → `/NRF_INT`, 3 stale fills, 37 fields, U4's keep-outs restored **on the bottom**. Apply `verified: true`. U4's saved zones match the bottom transform. After KiCad's own flip back to the top, they match the library's top placement exactly. A second sync is `noop` | 106 / 7 / 101 → **the same, per type**. Parity 41 → 2: `net_conflict` 2 → 0, field mismatches 37 → 0 |
+
+The originals in `boards/` are untouched (md5 before and after).
+
+### Known limits
+
+- **Exclude from BOM, exclude from position files, jumpers:** these attributes are not synced. The two J2/J7 parity warnings remain.
+- **`lib_footprint_mismatch` warnings:** U4, J2, J7 and J1 keep them; they predate this pass (pads rebuilt by the add path). A restored rule area gets KiCad's default minimum thickness and border style, because the Zone proto has no thickness for rule areas.
+- **Vias on a dead net:** KiCad re-nets these; Konnect still refuses (tracks and vias are routed copper).
+- **Other placement tools:** `place_component` and `update_footprints_from_library` still place footprints without their zones.
+- **Proto:** the vendored proto stays at the pre-10.0.7 schema. Only the fields re-sent by the sync and the pin swap are carried.

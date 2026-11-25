@@ -2836,3 +2836,35 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`limits`:** gains `boot_strap` ("NOT checked" on MCU groups).
 - **ESD channels:** on parts with 4 or more channels, a pair also stays on adjacent channels.
 - **5 V tolerance:** a current pin with no parsed I/O structure counts as 5 V tolerant.
+
+## Unreleased (fork): sync fixes (Pass 30)
+
+**`update_pcb_from_schematic`, behaviour:**
+- **Pad-net changes with zones present:** they are now planned. Zones no longer count as routed copper; tracks, arcs and vias still refuse (`routed_pad_net_change`).
+- **New refusals**, only when the plan changes pad nets:
+  - `zone_net_unverified`: KiCad's zone list and its serialised board text disagree on a copper zone;
+  - `zone_net_ambiguous`: a pour's pads move to several nets;
+  - `zone_net_removed`: the plan leaves a pour with no pad on its net and no successor.
+- **Zone re-netting:** a pour whose net dies follows the single net its pads moved to, in the same commit.
+- **Embedded zones:** added footprints now carry their library zones and keep-outs. A matched footprint with no zone gets its library's zones back. A library zone that cannot be placed exactly makes the addition `unsupported_library_footprint`.
+- **Fields:** symbol fields are copied (Datasheet and Description into their own fields; others as hidden Fab user fields). A footprint whose fields differ is now an update, so the first sync on an existing board updates most footprints.
+
+**Request:** new optional `verbosity` (`"summary"` default, `"full"`).
+
+**Response:**
+- New leading keys `needs_action` (array of `{action, tool, args?, count?, why}`) and `diff`:
+  - `{basis, verified, footprints, pad_nets_changed, zones, embedded_zones, fields_copied, refused, mismatches}`;
+  - `verified` is `null` for a plan and a boolean after an apply.
+- **`changes[]` in summary mode:** rows are compact.
+  - Add: `{kind, reference, footprint_id, pads_with_nets, position, fields}`.
+  - Update: `{kind, reference, kiid, pads_changed, fields_changed, restore_zones}`.
+  - The full `PlannedChange` (now with `fields`, `fields_changed`, `restore_zones`) needs `verbosity: "full"`.
+  - **Callers that read `changes[].pad_nets` must pass `verbosity: "full"`.** A truthiness test on `changes` works unchanged.
+- **`undo`:** now set only after an apply. Its condition is unchanged.
+- **Read-back mismatches** (pad nets, fields, zone counts, zone nets) are added to `diagnostics` as `board_readback_differs`, as before for pads, drawings and models.
+
+**Internal:**
+- `konnect_ipc::wire` (`carry_unknown_fields`, `merge_patch`, `fields`);
+- `library_footprint::{zones, LibraryZone, FootprintPose}`;
+- `pcb_routing::{zone_records, ZoneRecord}` are `pub(crate)`.
+- **`apply_pin_swaps`:** keeps pad and footprint fields that the vendored proto lacks.
