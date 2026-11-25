@@ -870,7 +870,7 @@ async fn restore_schematic_only(ctx: &ToolContext, board: &Path, id: &str, meta:
         discard_checkpoint(board, &safety);
         let locked = matches!(e, konnect_sexp::SexpError::KiCadEditorLocked { .. });
         return Ok(CallToolResult::error(if locked {
-            format!("the schematic was not restored: KiCad's schematic editor has it open (its lock refuses the write). Ask the user to save and close the schematic editor (Eeschema), then call restore_checkpoint again; nothing changed")
+            "the schematic was not restored: KiCad's schematic editor has it open (its lock refuses the write). Ask the user to save and close the schematic editor (Eeschema), then call restore_checkpoint again; nothing changed".to_string()
         } else {
             format!("the schematic was not restored: {e}; nothing changed")
         }));

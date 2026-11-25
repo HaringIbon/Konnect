@@ -249,7 +249,7 @@ fn limits(d: &Domain) -> Value {
         (true, _) => "NOT checked: drive strength and speed class (e.g. low-frequency-only or 3 mA pins); list only pads every net of the group may use".into(),
     };
     let boot = if mcu {
-        "NOT checked: boot-strap GPIOs (e.g. BOOT1 on PB2 in STM32F1/F2/F4, sampled at reset) are protected only by their net's name (BOOT*); list such a pin only if its use allows it"
+        "NOT checked: boot-strap GPIOs (e.g. BOOT1 on PB2 in STM32F1/F2/F4, sampled at reset) are protected only by their net's name (BOOT*): ST's open pin data lists PB2 as plain GPIO (st-open-pin-data-stm32f401cbu); list such a pin only if its use allows it"
     } else {
         "n/a"
     };
