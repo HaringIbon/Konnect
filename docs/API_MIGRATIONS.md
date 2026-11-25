@@ -2756,7 +2756,7 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
   - `apply_pin_swaps`: `board`, `assignments` (`[{pad, net | null, group}]`), optional `schematic`, `attached_copper` (`refuse` (default) | `rip_up`), `expected_plan_revision`, `dry_run` (default true), `verbosity`. The response carries `diff`, `schematic_edits`, `rips_up`, `predicted`, `firmware`, and, when applied, `method`, `verified`, `checkpoint_before`, `undo`, `swap_key` and a `check_routability` head. Board access: `LivePreferredWithFallback`.
 - **`set_design_intent`:** new `swap_groups` (replaces the list): `{id, kind: gpio|connector|peripheral|esd_channels, part, pads?, signals?, instances?, pin_data?: {mcu, gpio?}, channels?, reversible?, source}`. The intent file gains `swap_groups`. An older Konnect refuses an intent that has it (`deny_unknown_fields`).
 - **`check_routability`:**
-  - `needs_action[stop_rip_up].pin_swap` was the string "not available yet (Tier 3)". It is now an object: `{available: true, tool: "apply_pin_swaps", decision, moves, metrics, frees, rips_up, firmware, apply_args, tried_swaps}` or `{available: false, why}`. The same field is added to `route_by_hand` and `blocked_by_protected_or_recent_nets`.
+  - `needs_action[stop_rip_up].pin_swap` was the string "not available yet (Tier 3)". It is now an object: `{available: true, tool: "apply_pin_swaps", decision, metrics, frees, rips_up, firmware, apply_args, tried_swaps}` (no `moves`: they are in `apply_args`; changed again by the Pass 29 review, below) or `{available: false, why}`. The same field is added to `route_by_hand` and `blocked_by_protected_or_recent_nets`.
   - When a swap is available, the recommendation ends with a sentence naming it.
   - `rip_up_state` may carry `tried_swaps`, which `previous_state` accepts too.
 - **Route log:** new event kind `pin_swap`, with `before_sha256` and `swaps`. It counts as a board change (`calls_since`, undo counts), and a rewind lists the swaps it undid (`tried_swaps`, plus a sentence in `rewind_note`).
@@ -2766,3 +2766,46 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 
   Older checkpoints are unaffected. A live restore lists the schematic it put back in `files`.
 - **Internal:** `routability::net_mst_airwires`; `ViaItem.locked`; `pcb_sync::netlist_pad_nets`.
+
+## Unreleased (fork): Pass 29 review fixes
+
+- **Checkpoints and `restore_checkpoint`** (H1):
+  - Every checkpoint now carries the schematic beside the board (`<stem>.kicad_sch`), whichever tool takes it, and a restore puts both back. A checkpoint written before this carries only the board. It stays restorable, and the response then has `warning`.
+  - New input `only: "schematic"`: restores just the checkpoint's schematic and leaves the board untouched.
+  - New response field `schematic_sync`: `{in_sync, mismatched_count, mismatched: [{pad, board, schematic}], note}`, from KiCad's netlist export compared with the board. When the two disagree it adds `fix`, `{tool, args, why, do_not}`, plus a loud `warning`.
+- **`check_routability`** (H1):
+  - Once the route log holds a `pin_swap`, the response has `schematic_sync`.
+  - When the two disagree, a new first `needs_action` entry `resync_schematic` gives the mismatched pads, the restore step (`tool`, `args`) and why. The recommendation starts with "FIRST RESYNC THE SCHEMATIC", and no swap is named.
+  - The `undo_last_round` Ctrl-Z text warns that Ctrl-Z undoes "Swap pins" on the board only.
+- **`pin_swap` in `check_routability`** (M3, Low 8):
+  - It is named only when `recommended`.
+  - New fields: `recommended`, and `deltas` (`blocked_everywhere`, `crossings`, `vias_estimate`, `airwire_length_mm`, `reopened_nets`).
+  - The `[before, after, delta]` `metrics` are gone, so the response carries one vias estimate.
+  - `decision` is new text. When nothing is recommended, `why` carries no numbers.
+- **`suggest_pin_swaps`:**
+  - `best` and `alternatives` hold only recommended candidates (M3).
+  - New `marginal`: better on the metrics, but not recommended (`not_recommended` says why, and there are no `apply_args`).
+  - Every candidate has `recommended`.
+  - `rips_up` may carry `also_disconnects` and `note` (the D2 caveat).
+  - Each `groups[]` entry has `limits` (`io_structure`, `pin_speed`, and for ESD groups `pairs`): what was checked, or "NOT checked".
+  - `search` gains `dropped_as_repeats_of_tried` and `tried_rule` (M2).
+  - It refuses unknown `groups` ids (Low 4).
+  - While the schematic and the board disagree it answers "Resync first", with `schematic_sync`.
+- **`apply_pin_swaps`:**
+  - It refuses when the schematic disagrees with the board (`schematic_sync`, with `fix`), when the checkpoint cannot be written, and when `kicad-cli` exists but fails.
+  - `verified.schematic` now covers every pin of KiCad's netlist (M1). It reads "NOT CHECKED BY KICAD …" only when `kicad-cli` is missing.
+  - A refused apply leaves no checkpoint.
+  - In its `check_routability` head, `needs_action[].pin_swap` is shortened to `{available, recommended, decision}`.
+- **`swap_groups`** (M4, D3, Lows):
+  - `peripheral` groups require `pads`.
+  - New fields: `signal_level_v`, `device` (`nRF52840`), `slow_nets`, `allow_pads: [{pad, source}]`, and `pin_data.datasheet`.
+  - `set_design_intent` resolves every group on the saved board and refuses those that do not resolve.
+  - Several groups are now refused, or lose pads or configurations, where they were accepted before:
+    - a peripheral net whose current pin lacks its declared signal;
+    - a pad with no number or no schematic pin;
+    - an ESD configuration that flips or moves half a differential pair;
+    - a move from a 5 V-tolerant to a non-tolerant pin without `signal_level_v` ≤ 3.6;
+    - a non-slow net onto an nRF52840 low-frequency pin.
+  - `/NRF_RST`-style nets (`RST` token) are now protected.
+  - ST pin protection is by role in every family: SWD, oscillator and USB data pins. JTAG-only and trace pins (PA15, PB3, PB4, PE2–6 on the H5) are no longer protected.
+- **Route log:** the rewind note adds "nor any swap that repeats half or more of their moves".

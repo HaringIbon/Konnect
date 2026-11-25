@@ -2097,3 +2097,61 @@ Also: `fill_joins_every_drop` and `BoardModel::read` are test-only (a non-test b
 - **`tried_swaps`** is keyed by the exact board hash (any change releases it), unlike the rip-up memory's basis (Pass 28 M3).
 - **ST pin data:** read from the files the intent names; nothing is bundled. AF numbers need the GPIO IP file.
 - **Ranking:** the key counts reopened nets like blocked airwires. That is a judgement, documented in `optimise::Metrics::key`.
+
+## Pass 29 review fixes (Opus review of Pass 29)
+
+**Problem (`reviews/pass29-opus-review.md`, no-go until H1 and M1 are fixed):**
+- **H1:** every way back except the `before-pin-swap` checkpoint (an older checkpoint, KiCad's Ctrl-Z, the `pre-restore` "redo") returned the board and left the schematic swapped, and no tool noticed. The next apply then advised `update_pcb_from_schematic`, which re-applies the undone swap.
+- **M1:** the schematic check covered only the changed pins, and a failing `kicad-cli` counted as "not available". A stray label on a new stub merged `/VBUS_F` into `/STATUS_LED` and was reported as verified.
+- **M2:** halves of an undone swap came back.
+- **M3:** "Apply best" was given for a length-only or mixed gain.
+- **M4:** 5 V tolerance, low-frequency pins and inferred peripheral pins were not modelled or stated.
+- Ten Lows, D2's bused-net caveat, D3's half-pair flip.
+
+**User decisions (binding):**
+- H1: every checkpoint carries the schematic; restore and the rewind compare it with the board.
+- M3: recommend only a swap that frees a blocked airwire or cuts crossings without adding vias.
+- D3: differential pairs move through ESD channels only whole.
+
+| # | Fix | Test |
+|---|---|---|
+| H1 | **Checkpoints and restore.** Every checkpoint (all tools, `pre-restore` included) carries `<stem>.kicad_sch`, and `restore_checkpoint` puts it back. File restore: in the journaled transaction. Live restore: with the ordinary writer after KiCad's reload; the schematic's own lock refuses it, and it is then listed in `not_restored`. **The sync check:** new `tools/schematic_sync.rs` compares KiCad's netlist export of the schematic with the board's pad nets, pin by pin. It runs after every restore, in every pre-check once the route log holds a `pin_swap` (which catches a Ctrl-Z), in suggest, and before any apply. **The resync step:** a mismatch leads `needs_action` as `resync_schematic` and opens the recommendation with "FIRST RESYNC THE SCHEMATIC". It names the pads and the step: `restore_checkpoint` with `only: "schematic"` of the newest checkpoint whose schematic's netlist matches the board, verified by `kicad-cli`. It says "Do not use update_pcb_from_schematic" when the schematic holds an undone swap. **Refusals:** suggest and apply refuse until the two are in sync. **Older checkpoints:** a checkpoint holding only the board stays restorable, with a warning and the sync report. **Ctrl-Z text:** `undo_last_round`'s Ctrl-Z text warns that "Swap pins" is undone on the board only. The `HeldBoard` exception is untouched; its call-site test passes | `h1_a_board_only_undo_is_reported_with_the_step_that_resyncs_and_following_it_brings_both_back`, `h1_restoring_an_older_checkpoint_after_a_swap_puts_both_back_in_sync` (board-only checkpoint included), the mock-KiCad live undo, `schematic_sync::tests` |
+| M1 | **Whole-netlist check.** KiCad's netlist before and after the edit: every changed pin has its planned net, and every other pin keeps its net (`unplanned_netlist_changes`: no merge, no split). **`kicad-cli`:** one that exists but fails refuses, and the schematic is restored. Only a missing binary falls back, and then `verified.schematic` starts "NOT CHECKED BY KICAD". **Stub path:** a label, junction or flag anchored anywhere on a new stub is refused before writing | `m1_a_label_on_the_new_stub_that_merges_a_net_is_refused_and_nothing_changes` (stray label, `/bin/false`, missing binary), `m1_every_pin_of_the_netlist_is_held_to_the_plan` (the review's VBUS_F merge) |
+| M2 | **Rule:** a candidate is dropped when half or more of its moves (`pad = net`) were in one swap undone from this state. Proposing them repeats the undone experiment; a swap sharing less is a different one. `search.dropped_as_repeats_of_tried` counts them. The rewind note says "nor any swap that repeats half or more of their moves", which is now true | `m2_…` unit test; the chained test asserts no proposal repeats ≥ half of the undone swap |
+| M3 | **Recommended** only when it frees a blocked airwire (fewer blocked + reopened, or `frees` non-empty), or cuts crossings without more vias (or the reverse). Anything else goes to `marginal`, with `not_recommended` and no `apply_args`. `stop_rip_up`, `route_by_hand` and `blocked_by_protected_or_recent_nets` name only recommended swaps | `m3_…` |
+| M4 | **5 V tolerance:** `pin_data.datasheet` reads the I/O structure from the ST datasheet's pin table (DS9826, DS14258 in the doc DB). A net on an FT pin moves only to FT pins unless `signal_level_v` ≤ 3.6. **nRF52840:** `device: "nRF52840"` keeps every net not in `slow_nets` off the 21 low-frequency-only pins (`nordic-nrf52840-ops-v0-5` §4.1 Table 2). **D1:** `peripheral` groups require `pads`. **Stated limits:** each group reports `limits` (checked or "NOT checked"), and firmware notes add the NOT-checked lines | `m4_…`, `io_structure_comes_from_the_datasheet_pin_table` (the real DS9826 and DS14258 texts) |
+| D3 | Channels carrying the two halves of a pair (the intent's `pair`, else `_P`/`_N` names) flip and move together. Half-pair configurations are refused ("D3") | `d3_…` |
+| D2 | `rips_up.also_disconnects` names the other pads whose copper goes with the rip-up | live |
+| Low 1 | Pads with no number, or with no schematic pin, are never targets | `review_lows_…` |
+| Low 2 | `set_design_intent` resolves every group on the saved board and refuses those that do not resolve | schema test |
+| Low 3 | A peripheral net's current pin must carry its declared signal | `m4_…` |
+| Low 4 | Unknown `groups` ids are refused | `review_lows_…` |
+| Low 5 | ST protection by role, the same in every family: SWD (`SYS_SWDIO/SWCLK`, `SYS_JTMS-SWDIO`, `DEBUG_JTMS-SWDIO`…), oscillator, USB data. JTAG-only and trace pins are GPIO when listed. `allow_pads` waives a pad with a source. `port_pin` splits on `(` | `st_pin_data` tests |
+| Low 6 | Reset nets include the `RST` token (`/NRF_RST`) | protected-net test |
+| Low 7 | = D3 | |
+| Low 8 | The pre-check's `pin_swap` carries `deltas` only (one vias estimate per response) | live |
+| Low 9 | A checkpoint that cannot be written stops the apply. A board that cannot be read after the commit is "unknown" and is restored through the checkpoint | `review_lows_…` |
+| Low 10 | A refused apply discards its checkpoint. The apply response's post-check shortens `pin_swap` to `{available, recommended, decision}`. API_MIGRATIONS no longer lists `moves` | M1 test |
+
+**Tests:**
+- `konnect-core --lib`: 2114 passed, 0 failed, 26 ignored (+11). One run showed the unrelated `sch_hierarchy::tests::import_sheet_pins_refuses_a_top_edge_import_that_runs_past_the_corner` failing once on a missing temp file; it passed alone three times and in a full rerun.
+- Workspace: see `reviews/pass29-report.md`.
+
+**Live re-run** (KiCad 10.0.8 pcbnew on Xvfb, debug build; `reviews/pass29-fix-artefacts/`):
+
+| Finding | Run | Result |
+|---|---|---|
+| M3 | `stm32_demo` copy, ripped: suggest → apply the 28-move best (crossings 228 → 104) → next proposal | The review's crossings −3 / vias +3 swap is now `marginal` ("trades crossings against vias"). The pre-check names only a 2-move swap: crossings −2, vias ±0 |
+| H1, older checkpoint | `restore_checkpoint` of the `ripped` checkpoint taken before the swap | files are the board and the schematic; `schematic_sync.in_sync: true`; schematic md5 = the original `4c78df48…`; DRC has no `net_conflict` and parity 42 |
+| M2 | suggest from the restored state | `tried_swaps` 1; `dropped_as_repeats_of_tried` 6; the new best (a J6 reorder) shares 5 of its 12 moves with the undone swap, under half |
+| H1, Ctrl-Z | apply that swap, then Ctrl-Z in pcbnew (xdotool), then the pre-check | DRC shows 12 `net_conflict`. The pre-check leads with `resync_schematic`: 12 pads, `restore_checkpoint '…-before-pin-swap'` with `only: "schematic"`, the "do not use update_pcb_from_schematic" warning; no swap named. After following the step: in sync, schematic md5 = the original, no `net_conflict` |
+| M1 | module copy (file mode) with the review's stray `VBUS_F` label on the STATUS_LED stub | refused ("the path or end of its 2.54 mm label stub … is taken"); board and schematic md5 unchanged; no checkpoint left |
+| M1 | `kicad_cli = "/bin/false"` | refused: "KiCad's netlist export failed …; nothing changed"; md5 unchanged |
+| M4 | module copy: `stm_uart` with the DS9826 datasheet; `nrf_gpio` with `device: nRF52840`, `slow_nets: [/NRF_IRQ]` | PA0–PA3 (TTa) refused for the UART nets on PB6/PB7 (FTf), 2 configurations dropped. 19 low-frequency pads refused for `/NRF_RX` and `/NRF_TX`. `limits` say what was and was not checked. The module's length-only gains are now "No swap is worth applying" (marginal) |
+
+**Board safety:** the original boards' md5 sums are unchanged. pcbnew and Xvfb were stopped afterwards.
+
+**Left open:**
+- The pair's length and skew limits after an ESD channel swap are not re-checked; `limits.pairs` says so.
+- Drive strength and speed classes other than the nRF52840 rule are only stated, not modelled.
+- Root-sheet schematics only.
