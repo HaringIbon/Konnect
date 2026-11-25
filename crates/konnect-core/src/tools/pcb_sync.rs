@@ -715,7 +715,7 @@ fn sync_actions(plan: &SyncPlan, status: &str, readback: Option<&[String]>, path
             "tool": "refill_zones",
             "args": {"board": paths.board},
             "why": format!(
-                "{} filled zone(s) ({}) no longer match their pads' nets{}; KiCad's updater does not refill and neither does this sync",
+                "{} filled zone(s) ({}) no longer match the board: a pad joins or leaves their net, their net is renamed, or a restored keep-out overlaps them{}. KiCad's updater does not refill and neither does this sync",
                 plan.zones.stale_fills.len(),
                 plan.zones.stale_fills.iter().map(|z| if z.name.is_empty() { z.uuid.as_str() } else { z.name.as_str() }).collect::<Vec<_>>().join(", "),
                 if status == "applied" { "" } else { " once the plan is applied" }
@@ -2658,7 +2658,17 @@ fn board_zones(
         zones.push(BoardZone {
             uuid: uuid.clone(),
             name: zone.name.clone(),
-            layers: zone.layers.iter().map(|layer| board_layer_name(*layer)).collect(),
+            layers: zone
+                .layers
+                .iter()
+                .map(|layer| {
+                    konnect_ipc::gen::kiapi::board::types::BoardLayer::try_from(*layer)
+                        .ok()
+                        .and_then(konnect_ipc::builders::layer_name)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| board_layer_name(*layer))
+                })
+                .collect(),
             net,
             certain,
             filled: zone.filled,
