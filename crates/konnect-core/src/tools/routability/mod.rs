@@ -25,7 +25,7 @@ pub(crate) mod capacity;
 pub(crate) mod crossings;
 pub(crate) mod escape;
 pub(crate) mod geom;
-mod lone;
+pub(crate) mod lone;
 #[cfg(test)]
 mod tests;
 
@@ -2378,6 +2378,11 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         lone::actions(model, rules, &open, &layers, &protected)
     };
     needs_action.extend(lone_actions.iter().cloned());
+    // MERGE HOOK (Pass 31 `tiebreak`): the lone actions' group in the same
+    // structured shape; at the merge it replaces `tiebreak` when Some, so a
+    // script following `tiebreak` routes the group the advice names.
+    let lone_tiebreak: Option<Value> = lone::tiebreak_group(&lone_actions);
+    let _ = &lone_tiebreak;
     let actions_first = |rest: String| -> String {
         let mut first = Vec::new();
         if !open_plane_pads.is_empty() {

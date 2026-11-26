@@ -195,3 +195,33 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
     }
     out
 }
+
+/// The lone-net actions' grouped pass, in the shape of Pass 31's structured
+/// `tiebreak` field (`{nets, export_args, route_args, import_args, note}`),
+/// so both name one group (coordinator, 2026-11-26). `None` when no
+/// `route_with_neighbours` fired. MERGE HOOK: when this is `Some`, it takes
+/// the place of Pass 31's `tiebreak` in the response (the lone actions take
+/// precedence in the recommendation only when they fire).
+pub(crate) fn tiebreak_group(actions: &[Value]) -> Option<Value> {
+    let nets: BTreeSet<String> = actions
+        .iter()
+        .filter(|a| a["action"] == "route_with_neighbours")
+        .flat_map(|a| a["then_route_group"].as_array().cloned().unwrap_or_default())
+        .filter_map(|n| n.as_str().map(str::to_string))
+        .collect();
+    let rip: BTreeSet<String> = actions
+        .iter()
+        .filter(|a| a["action"] == "route_with_neighbours")
+        .flat_map(|a| a["rip_up_nets"].as_array().cloned().unwrap_or_default())
+        .filter_map(|n| n.as_str().map(str::to_string))
+        .collect();
+    (!nets.is_empty()).then(|| {
+        json!({
+            "nets": nets,
+            "export_args": { "nets": nets },
+            "route_args": { "max_passes": 15 },
+            "import_args": { "accept": "per_net" },
+            "note": format!("after rip_up_nets of {} (needs_action route_with_neighbours, dry run first): a grouped Freerouting pass of these nets, export_specctra_dsn with export_args, route_specctra_dsn with route_args, apply_specctra_ses with import_args", rip.into_iter().collect::<Vec<_>>().join(", ")),
+        })
+    })
+}

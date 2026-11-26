@@ -375,6 +375,11 @@ async fn many_nets_a_reroute_left_open_all_get_advice_and_pairs_go_by_hand() {
     assert_eq!(hand["airwires"][0]["net"], "/USB_D_P", "{hand}");
     let rec = p1["recommendation"].as_str().unwrap();
     assert!(!rec.contains("autoroute.") && rec.contains("not the next step"), "{rec}");
+    // The merge hook: the same group in Pass 31's tiebreak shape.
+    let tb = crate::tools::routability::lone::tiebreak_group(acts).unwrap();
+    assert_eq!(tb["nets"], tb["export_args"]["nets"]);
+    assert_eq!(tb["nets"].as_array().unwrap().len(), 8, "/A../D and their _2 nets: {tb}");
+    assert_eq!((tb["import_args"]["accept"].as_str(), tb["route_args"]["max_passes"].as_u64()), (Some("per_net"), Some(15)));
 }
 
 /// Review M4: at 0.6 mm vias the via-room check refused C12's best five
