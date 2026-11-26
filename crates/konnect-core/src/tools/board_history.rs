@@ -642,8 +642,10 @@ fn restore_into_open_board(
 }
 
 /// Where two board texts differ as KiCad reads them, or `None` when they
-/// hold the same board. Equal byte for byte, or equal as trees with angles
-/// compared modulo 360° (Pass 31, board run #2): `SaveDocumentToString`
+/// hold the same board. Equal byte for byte, or equal as trees (whitespace
+/// aside; a footprint's own `version`/`generator` ignored, which the editor's
+/// text carries and the file does not) with angles compared modulo 360°
+/// (Pass 31, board run #2): `SaveDocumentToString`
 /// writes a text angle as the editor holds it (`FormatAngle(GetTextAngle())`,
 /// docdb `kicad-10-0-8-pcb-io-kicad-sexpr`), and a footprint rotated over IPC
 /// holds `-90`; KiCad's file loader normalises it, so the reload reads `270`.
@@ -679,11 +681,17 @@ fn tree_difference(a: &SexpNode, b: &SexpNode, angle: Option<()>, path: &mut Vec
         (N::Str(x), N::Str(y)) if x == y => None,
         (N::List(xs), N::List(ys)) => {
             let head = a.head().unwrap_or("?").to_string();
+            // A footprint's own version/generator: SaveDocumentToString
+            // writes them, the board file does not (offline exports, Pass 31).
+            let strip = |list: &[SexpNode]| -> Vec<SexpNode> {
+                list.iter().filter(|n| head != "footprint" || !matches!(n.head(), Some("version" | "generator" | "generator_version"))).cloned().collect()
+            };
+            let (xs, ys) = (strip(xs), strip(ys));
             if xs.len() != ys.len() {
                 return Some(format!("{} > {head}: {} vs {} elements", at(path), xs.len(), ys.len()));
             }
             path.push(head.clone());
-            for (i, (x, y)) in xs.iter().zip(ys).enumerate() {
+            for (i, (x, y)) in xs.iter().zip(ys.iter()).enumerate() {
                 let is_angle = (head == "at" && i == 3 && xs.len() >= 4) || (head == "angle" && i == 1 && xs.len() == 2);
                 if let Some(diff) = tree_difference(x, y, is_angle.then_some(()), path) {
                     path.pop();

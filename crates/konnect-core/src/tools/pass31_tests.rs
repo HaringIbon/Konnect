@@ -424,3 +424,29 @@ async fn fab_via_rules_then_route_path_accept_the_fanout_via() {
     assert_eq!(v["layer"], "In1.Cu", "{v}");
     assert!((v["at"]["x"].as_f64().unwrap() - 15.0).abs() < 1.0, "{v}");
 }
+
+/// #14 and #12 through dispatch, KiCad closed: export_specctra_dsn exports
+/// the saved file with KiCad's exporter, marks the job, and a second export
+/// replaces its own job; an edited DSN is not replaced.
+#[tokio::test]
+#[ignore = "needs kicad-cli and KiCad's Python"]
+async fn export_specctra_dsn_works_offline_and_replaces_its_own_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    std::fs::write(&board, two_part_board()).unwrap();
+    let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass31.sock").await;
+    let dsn = dir.path().join("job.dsn");
+    let args = json!({"board": board, "output": dsn});
+    let (err, first) = call(&handler, "export_specctra_dsn", args.clone()).await;
+    assert!(!err, "{first}");
+    assert_eq!(first["basis"], "saved_file", "{first}");
+    let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.path().join("job.dsn.konnect.json")).unwrap()).unwrap();
+    assert_eq!(manifest["source_basis"], "saved_file");
+    assert!(manifest["dsn_sha256"].is_string());
+    let (err, second) = call(&handler, "export_specctra_dsn", args.clone()).await;
+    assert!(!err, "{second}");
+    assert_eq!(second["replaced_previous_job"], true, "{second}");
+    std::fs::write(&dsn, "(pcb edited)").unwrap();
+    let (err, third) = call(&handler, "export_specctra_dsn", args).await;
+    assert!(err, "an edited job is not Konnect's to replace: {third}");
+}

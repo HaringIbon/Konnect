@@ -759,6 +759,7 @@ async fn export_specctra_with_kicad(
     source_snapshot: &str,
     strict_reason: &str,
     group: Option<&crate::specctra::native::RoutingGroup>,
+    saved_file: bool,
 ) -> anyhow::Result<CallToolResult> {
     let python = crate::specctra::native::kicad_python(&ctx.config.kicad_cli);
     let native = match crate::specctra::native::export(&python, board_path, source_snapshot, group).await
@@ -778,13 +779,17 @@ async fn export_specctra_with_kicad(
         }
     };
     // The board must not have changed while KiCad's exporter ran on the copy.
-    let board_for_stability = board_path.to_path_buf();
-    let addr = ctx.config.ipc_address.clone();
-    let stable = with_ipc(addr, move |client| {
-        let document = client.find_open_board(&board_for_stability)?;
-        client.save_document_to_string_in(document)
-    })
-    .await?;
+    let stable = if saved_file {
+        konnect_sexp::writer::read_consistent(board_path).map_err(|e| e.to_string())
+    } else {
+        let board_for_stability = board_path.to_path_buf();
+        let addr = ctx.config.ipc_address.clone();
+        with_ipc(addr, move |client| {
+            let document = client.find_open_board(&board_for_stability)?;
+            client.save_document_to_string_in(document)
+        })
+        .await?
+    };
     if stable.as_deref() != Ok(source_snapshot) {
         return Ok(CallToolResult::error_kind(
             ToolErrorKind::Conflict {
@@ -795,7 +800,18 @@ async fn export_specctra_with_kicad(
     }
 
     let (output, manifest_path) = (output_path.to_path_buf(), manifest_output_path.to_path_buf());
-    let (dsn, manifest) = (native.bundle.dsn.clone(), native.bundle.manifest.clone());
+    let manifest = if saved_file {
+        match serde_json::from_str::<serde_json::Value>(&native.bundle.manifest) {
+            Ok(serde_json::Value::Object(mut map)) => {
+                map.insert("source_basis".into(), serde_json::json!("saved_file"));
+                serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_else(|_| native.bundle.manifest.clone())
+            }
+            _ => native.bundle.manifest.clone(),
+        }
+    } else {
+        native.bundle.manifest.clone()
+    };
+    let (dsn, manifest) = (native.bundle.dsn.clone(), manifest);
     task::spawn_blocking(move || write_specctra_export_pair(&output, &dsn, &manifest_path, &manifest))
         .await
         .map_err(|error| anyhow::anyhow!("Specctra output writer panicked: {error}"))??;
@@ -1195,12 +1211,47 @@ async fn export_specctra_dsn_impl(
     let (source_snapshot, rules) = match export {
         Ok(captured) => captured,
         Err(reason) => {
-            return Ok(CallToolResult::error_kind(
-                ToolErrorKind::HandlerError {
-                    reason: reason.clone(),
-                },
-                format!("Specctra export refused: {reason}"),
-            ));
+            // Pass 31 (board run #14): KiCad closed or holding no editor for
+            // the board: export the saved file with KiCad's own exporter.
+            let probe = crate::tools::with_bound_board_ipc_classified(ctx, &board_path, |_, _| Ok(())).await?;
+            let closed = match probe {
+                Ok(crate::tools::BoardBinding::Unserved { .. }) | Err(konnect_ipc::IpcFailure::Unreachable(_)) => true,
+                Err(konnect_ipc::IpcFailure::Target { error, .. }) => error.proves_not_open(),
+                _ => false,
+            };
+            if !closed || exporter == "strict" {
+                return Ok(CallToolResult::error_kind(
+                    ToolErrorKind::HandlerError {
+                        reason: reason.clone(),
+                    },
+                    format!("Specctra export refused: {reason}{}", if closed { " (with KiCad closed only KiCad's exporter runs: use exporter 'auto' or 'kicad')" } else { "" }),
+                ));
+            }
+            let snapshot = konnect_sexp::writer::read_consistent(&board_path)
+                .map_err(|e| anyhow::anyhow!("read {}: {e}", board_path.display()))?;
+            let mut result = export_specctra_with_kicad(
+                ctx,
+                &board_path,
+                &output_path,
+                &manifest_output_path,
+                &snapshot,
+                "KiCad is closed: the saved board file is exported",
+                group.as_ref(),
+                true,
+            )
+            .await?;
+            if let Some(crate::mcp::protocol::ToolContent::Text { text }) = result.content.first_mut() {
+                if let Ok(mut body) = serde_json::from_str::<serde_json::Value>(text) {
+                    body["basis"] = serde_json::json!("saved_file");
+                    body["basis_note"] = serde_json::json!(if !matches!(crate::tools::live_board::editor_lock(&board_path), crate::tools::live_board::EditorLock::Absent) {
+                        "KiCad's editor lock for this board is present but no KiCad answers: the saved file may be older than an editor's unsaved work"
+                    } else {
+                        "exported from the saved file; apply_specctra_ses accepts this job once KiCad holds this same board (the file unchanged since the export)"
+                    });
+                    *text = body.to_string();
+                }
+            }
+            return Ok(result);
         }
     };
     // The strict exporter first, unless the caller asked for KiCad's or the
@@ -1233,6 +1284,7 @@ async fn export_specctra_dsn_impl(
                 &source_snapshot,
                 &strict_reason,
                 group.as_ref(),
+                false,
             )
             .await;
         }
