@@ -4522,6 +4522,12 @@ fn impedance_profile(
     p
 }
 
+/// [`check_board`] as JSON rows (tests outside this module).
+#[cfg(test)]
+pub(crate) fn check_board_json(tree: &SexpNode, intent: &DesignIntent) -> Vec<Value> {
+    check_board(tree, intent).iter().map(|c| serde_json::to_value(c).unwrap_or(Value::Null)).collect()
+}
+
 fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
     let mut checks = Vec::new();
     let pads = copper_pads(tree);
@@ -4855,6 +4861,10 @@ pub(crate) struct TiePlacement {
     pub distance_mm: f64,
     pub max_mm: f64,
     pub meets: bool,
+    /// Pass 32 (#3): whether the place keeps a via site for every plane
+    /// pad near it (the fan-out planner's own check), when checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via_room: Option<Value>,
 }
 
 type Rect = (f64, f64, f64, f64);
@@ -4890,6 +4900,23 @@ pub(crate) fn tie_radii(tree: &SexpNode, intent: &DesignIntent) -> Vec<(String, 
 /// clear of every other courtyard on that side and inside the outline.
 /// A plan only: apply with `set_component_placements`.
 pub(crate) fn plan_ties(tree: &SexpNode, intent: &DesignIntent, clearance: f64) -> (Vec<TiePlacement>, Vec<Value>) {
+    plan_ties_with(tree, intent, clearance, None)
+}
+
+/// Candidate placements checked for via room, per tie, at most (Pass 32 #3).
+const ROOM_CHECKS: usize = 12;
+
+/// [`plan_ties`] with the fan-out planner as a constraint (Pass 32 #3,
+/// board-run #3: the planner packed C5/C11/C12, then C7, into the strips
+/// U1.8/U1.9/U1.48 need for their plane vias). For each tie the candidate
+/// placements are taken best first; one is accepted when the fan-out
+/// (`fanout::ViaRoom`, its own site search and joint repair) leaves no
+/// plane pad near it without a site that had one with the part away. Later
+/// ties see earlier picks' pads, not only their courtyards. When no
+/// candidate keeps the room, the best is proposed and flagged (`via_room.ok:
+/// false`, the pads it starves).
+pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: f64, room: Option<&crate::tools::fanout::ViaRoom>) -> (Vec<TiePlacement>, Vec<Value>) {
+    let mut board_now = tree.clone();
     let pads = copper_pads(tree);
     let outline = BoardOutline::read(tree);
     let mut courtyards: Vec<Courtyard> = konnect_sexp::board::footprint_courtyards(tree)
@@ -4900,7 +4927,9 @@ pub(crate) fn plan_ties(tree: &SexpNode, intent: &DesignIntent, clearance: f64) 
     let mut plans = Vec::new();
     let mut notes = Vec::new();
     let (layers, planes, _) = stack_and_planes(intent, Some(tree));
+    let _ = &pads;
     for tie in &intent.ties {
+        let pads = copper_pads(&board_now);
         let label = format!("{} → {}{}", tie.part, tie.to, tie.pin.as_deref().map(|p| format!(".{p}")).unwrap_or_default());
         let Some(max_mm) = tie_limits(tie, &layers, &planes).max_mm else {
             notes.push(json!({"tie": label, "status": "skipped", "reason": "the tie has no distance limit"}));
@@ -4949,7 +4978,7 @@ pub(crate) fn plan_ties(tree: &SexpNode, intent: &DesignIntent, clearance: f64) 
         let lateral = (-outward.1, outward.0);
         let others: Vec<Rect> = courtyards.iter().enumerate().filter(|(i, c)| *i != me && c.2 == back).map(|(_, c)| c.1).collect();
         let other_pads: Vec<&CopperPad> = pads.iter().filter(|p| p.reference != tie.part).collect();
-        let mut best: Option<(f64, (f64, f64), f64)> = None;
+        let mut found: Vec<(f64, (f64, f64), f64)> = Vec::new();
         for rotation in [0.0, 90.0, 180.0, 270.0] {
             let offset = to_board(work_center, (0.0, 0.0), rotation);
             let mut s = 0.0;
@@ -4975,9 +5004,55 @@ pub(crate) fn plan_ties(tree: &SexpNode, intent: &DesignIntent, clearance: f64) 
                     let work: Vec<(f64, f64)> = work_shape.iter().map(|p| to_board(*p, origin, rotation)).collect();
                     let d = target.iter().map(|b| polygon_distance(&work, &b.outline)).fold(f64::INFINITY, f64::min);
                     let score = d + 0.02 * (t - 0.25).abs();
-                    if best.is_none_or(|(b, _, _)| score < b) {
-                        best = Some((score, origin, rotation));
-                    }
+                    found.push((score, origin, rotation));
+                }
+            }
+        }
+        // Best first; ties broken by position so the order is stable.
+        found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1 .0.total_cmp(&b.1 .0)).then(a.1 .1.total_cmp(&b.1 .1)).then(a.2.total_cmp(&b.2)));
+        // Pass 32 (#3): the first candidate that leaves the via room.
+        let mut room_note: Option<Value> = None;
+        let mut best: Option<(f64, (f64, f64), f64)> = found.first().copied();
+        if let (Some(room), Some(_)) = (room, found.first()) {
+            let reach = max_mm + 8.0;
+            let region = (pin_center.0 - reach, pin_center.1 - reach, pin_center.0 + reach, pin_center.1 + reach);
+            let away = crate::tools::fanout::tree_without_footprint(&board_now, &tie.part);
+            let baseline = room.no_site(&away, region);
+            let mut checked = 0usize;
+            let mut seen: Vec<((f64, f64), f64)> = Vec::new();
+            let mut first_fail: Option<Vec<String>> = None;
+            let mut accepted: Option<(f64, (f64, f64), f64)> = None;
+            for &(score, origin, rotation) in &found {
+                if checked >= ROOM_CHECKS {
+                    break;
+                }
+                // Distinct places only (the scan repeats near-equal spots).
+                if seen.iter().any(|(o, r)| *r == rotation && (o.0 - origin.0).hypot(o.1 - origin.1) < 0.2) {
+                    continue;
+                }
+                seen.push((origin, rotation));
+                checked += 1;
+                let placed = crate::tools::fanout::tree_with_footprint_at(&board_now, &tie.part, origin.0, origin.1, rotation);
+                let court: Vec<(f64, f64)> = local_courtyard.iter().map(|p| to_board(*p, origin, rotation)).collect();
+                let r = hull(&court);
+                let near = (r.0 - 3.5, r.1 - 3.5, r.2 + 3.5, r.3 + 3.5);
+                let starved: Vec<String> = room.no_site(&placed, near).difference(&baseline).cloned().collect();
+                if starved.is_empty() {
+                    accepted = Some((score, origin, rotation));
+                    room_note = Some(json!({"ok": true, "checked": checked, "note": if checked > 1 { format!("{} better-scored place(s) refused: they leave a plane pad near them without a via site", checked - 1) } else { "the fan-out keeps a via site for every plane pad near it".to_string() }}));
+                    break;
+                }
+                first_fail.get_or_insert(starved);
+            }
+            match accepted {
+                Some(a) => best = Some(a),
+                None => {
+                    room_note = Some(json!({
+                        "ok": false,
+                        "checked": checked,
+                        "starves": first_fail.unwrap_or_default(),
+                        "note": "no place the tie allows (of the best candidates checked) keeps a via site for every plane pad near it: this one is the best for the tie; move another part, or use fanout_to_plane's site_advice after placing",
+                    }));
                 }
             }
         }
@@ -4990,6 +5065,8 @@ pub(crate) fn plan_ties(tree: &SexpNode, intent: &DesignIntent, clearance: f64) 
                 courtyards[me].1 = hull(&court);
                 courtyards[me].3 = origin;
                 courtyards[me].4 = rotation;
+                // Later ties see this part's pads where it now is.
+                board_now = crate::tools::fanout::tree_with_footprint_at(&board_now, &tie.part, origin.0, origin.1, rotation);
                 plans.push(TiePlacement {
                     reference: tie.part.clone(),
                     x: r3(origin.0),
@@ -4999,6 +5076,7 @@ pub(crate) fn plan_ties(tree: &SexpNode, intent: &DesignIntent, clearance: f64) 
                     distance_mm: r3(d),
                     max_mm,
                     meets: d <= max_mm,
+                    via_room: room_note,
                 });
             }
             None => notes.push(json!({"tie": label, "status": "no_site", "reason": "no position clears the other courtyards inside the outline"})),
@@ -5257,12 +5335,18 @@ pub fn tools() -> Vec<ToolDef> {
              side) that puts the part's pad on the pin's net as close to the pin as possible, with \
              its courtyard clear of other courtyards and inside the real board outline, and pads \
              clear of other nets. A plan only: apply with set_component_placements, then re-run \
-             check_design_intent. Later ties see earlier planned positions.",
+             check_design_intent. Later ties see earlier planned positions (pads and courtyards). \
+             via_room (default true): a place is taken only if fanout_to_plane's own planner still \
+             finds a via site for every plane pad near it (best candidates first); each placement \
+             reports via_room.",
             json!({
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
                     "clearance": { "type": "number", "default": 0.2, "description": "Pad-to-pad clearance to other nets, mm" },
+                    "via_room": { "type": "boolean", "default": true, "description": "Keep a via site for every plane pad near each placed part (the fan-out planner as the constraint)" },
+                    "via_size": { "type": "number", "description": "Fan-out via diameter for the via-room check, mm (default: each net's class)" },
+                    "via_drill": { "type": "number", "description": "Fan-out via drill for the via-room check, mm (default: each net's class)" },
                     "board_source": board_source::board_source_schema()
                 },
                 "required": ["project"]
@@ -5676,14 +5760,37 @@ async fn handle_plan_tie_placement(args: &Value, ctx: &ToolContext) -> anyhow::R
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
-    let (plans, notes) = plan_ties(&tree, &intent, clearance);
+    let classes = crate::tools::pcb_routing::netclass_fanout_options(&board);
+    let (via_size, via_drill) = (args["via_size"].as_f64(), args["via_drill"].as_f64());
+    let options_for = move |net: &str| {
+        let mut o = classes(net);
+        if let Some(v) = via_size {
+            o.via_size_mm = v;
+        }
+        if let Some(v) = via_drill {
+            o.via_drill_mm = v;
+        }
+        o
+    };
+    let probe = options_for("");
+    if !(probe.via_drill_mm > 0.0 && probe.via_size_mm > probe.via_drill_mm) {
+        return Ok(invalid("via_size", "need via_size > via_drill > 0"));
+    }
+    let room = if args["via_room"].as_bool().unwrap_or(true) { crate::tools::fanout::ViaRoom::new(&tree, &intent, &options_for) } else { None };
+    let (plans, notes) = plan_ties_with(&tree, &intent, clearance, room.as_ref());
+    let starving: Vec<&String> = plans.iter().filter(|p| p.via_room.as_ref().is_some_and(|v| v["ok"] == false)).map(|p| &p.reference).collect();
     Ok(CallToolResult::json(&json!({
         "board": board,
         "source": from,
         "placements": plans.iter().map(|p| json!({"reference": p.reference, "x": p.x, "y": p.y, "rotation": p.rotation})).collect::<Vec<_>>(),
         "detail": plans,
         "notes": notes,
-        "next_step": "set_component_placements with `placements`, then check_design_intent",
+        "via_room": match (&room, starving.is_empty()) {
+            (None, _) => json!({"checked": false, "why": if args["via_room"].as_bool() == Some(false) { "via_room: false" } else { "no plane nets on the board" }}),
+            (Some(_), true) => json!({"checked": true, "ok": true}),
+            (Some(_), false) => json!({"checked": true, "ok": false, "starving": starving}),
+        },
+        "next_step": "set_component_placements with `placements`, then check_design_intent, then fanout_to_plane",
     })))
 }
 

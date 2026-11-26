@@ -2833,6 +2833,90 @@ fn move_search(ctx: &MoveCtx, target: usize, named: &[String]) -> Result<serde_j
     }))
 }
 
+// ─── Via room for the tie planner (Pass 32 #3) ──────────────────────────────
+
+/// The fan-out planner as the tie planner's constraint: the plane nets,
+/// their sizes and the judge's view of the board (verdicts and limits,
+/// taken once from the board before placement; a part moved keeps its pads'
+/// identities, and a pre-route board has no copper to change them).
+pub(crate) struct ViaRoom<'a> {
+    pub nets: Vec<String>,
+    pub options_for: &'a dyn Fn(&str) -> FanoutOptions,
+    pub li: LowInductance,
+}
+
+impl<'a> ViaRoom<'a> {
+    pub(crate) fn new(tree: &SexpNode, intent: &crate::tools::design_intent::DesignIntent, options_for: &'a dyn Fn(&str) -> FanoutOptions) -> Option<Self> {
+        let nets = crate::tools::plane_status::PlaneNets::read(tree, intent).fanout_nets();
+        if nets.is_empty() {
+            return None;
+        }
+        let before = crate::tools::design_intent::plane_verdicts(tree, intent);
+        let mut li = LowInductance::default();
+        li.absorb(&before);
+        li.ties = crate::tools::design_intent::tie_radii(tree, intent);
+        li.plane_layers = Some(
+            crate::tools::plane_status::PlaneNets::read(tree, intent)
+                .nets
+                .into_values()
+                .map(|n| (n.net, n.layers.into_iter().filter(|l| is_inner(l)).collect()))
+                .collect(),
+        );
+        Some(Self { nets, options_for, li })
+    }
+
+    /// The pads in `region` the fan-out leaves without a site on `tree`.
+    pub(crate) fn no_site(&self, tree: &SexpNode, region: Bbox) -> BTreeSet<String> {
+        let mut li = self.li.clone();
+        li.scope = Some(region);
+        plan_low_inductance(tree, &self.nets, self.options_for, &li).pads.iter().filter(|d| d.action == "no_site").map(|d| d.pad.clone()).collect()
+    }
+}
+
+fn footprint_reference(node: &SexpNode) -> Option<&str> {
+    node.find_all("property").into_iter().find(|p| p.get(1).and_then(SexpNode::as_str) == Some("Reference")).and_then(|p| p.get(2)).and_then(SexpNode::as_str)
+}
+
+/// `tree` with footprint `reference` at `(x, y)`, `rotation` (same side):
+/// its `at`, and its pads' angles turned by the change (KiCad files store
+/// pad angles in board terms; positions are local).
+pub(crate) fn tree_with_footprint_at(tree: &SexpNode, reference: &str, x: f64, y: f64, rotation: f64) -> SexpNode {
+    let mut out = tree.clone();
+    let SexpNode::List(items) = &mut out else { return out };
+    for item in items.iter_mut() {
+        if item.head() != Some("footprint") || footprint_reference(item) != Some(reference) {
+            continue;
+        }
+        let SexpNode::List(children) = item else { continue };
+        let mut old = 0.0;
+        for c in children.iter_mut() {
+            if c.head() == Some("at") {
+                old = c.get_f64(3).unwrap_or(0.0);
+                *c = SexpNode::List(vec![SexpNode::Atom("at".into()), SexpNode::Atom(format!("{x}")), SexpNode::Atom(format!("{y}")), SexpNode::Atom(format!("{rotation}"))]);
+                break;
+            }
+        }
+        let delta = rotation - old;
+        for c in children.iter_mut().filter(|c| c.head() == Some("pad")) {
+            let SexpNode::List(pad) = c else { continue };
+            for a in pad.iter_mut().filter(|a| a.head() == Some("at")) {
+                let (px, py, pa) = (a.get_f64(1).unwrap_or(0.0), a.get_f64(2).unwrap_or(0.0), a.get_f64(3).unwrap_or(0.0));
+                *a = SexpNode::List(vec![SexpNode::Atom("at".into()), SexpNode::Atom(format!("{px}")), SexpNode::Atom(format!("{py}")), SexpNode::Atom(format!("{}", pa + delta))]);
+            }
+        }
+    }
+    out
+}
+
+/// `tree` without footprint `reference` (its pads, body and keep-outs).
+pub(crate) fn tree_without_footprint(tree: &SexpNode, reference: &str) -> SexpNode {
+    let mut out = tree.clone();
+    if let SexpNode::List(items) = &mut out {
+        items.retain(|item| item.head() != Some("footprint") || footprint_reference(item) != Some(reference));
+    }
+    out
+}
+
 /// Does a stub from `a` to `b` (half width `w`) come within `clear` of `pad`?
 fn segment_touches_pad(a: Point, b: Point, w: f64, pad: &PadInfo, clear: f64) -> bool {
     segment_polygon_distance(a, b, &pad.corners()) < w + clear - EPS

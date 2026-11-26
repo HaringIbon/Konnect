@@ -840,7 +840,7 @@ async fn handle_lock_routing(
 /// width raised to any `.kicad_dru` minimum that names the net; the class
 /// via size. A board with no readable project gets the built-in defaults
 /// for every net.
-fn netclass_fanout_options(
+pub(crate) fn netclass_fanout_options(
     board: &Path,
 ) -> impl Fn(&str) -> crate::tools::fanout::FanoutOptions + Send + 'static {
     use crate::tools::fanout::FanoutOptions;
