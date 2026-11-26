@@ -230,6 +230,9 @@ pub(crate) struct Verified {
     pub candidate: Candidate,
     pub metrics: Metrics,
     pub rips: Rips,
+    /// Why it is not advice (`None`: recommended): too small a gain
+    /// ([`not_recommended`]) or a tabu reversal ([`reversal`]).
+    pub why_not: Option<String>,
 }
 
 /// How `suggest` searches.
@@ -242,6 +245,8 @@ pub(crate) struct SuggestOptions<'a> {
     pub only: Option<&'a [String]>,
     /// The net a freed pad gets in the model (KiCad's `unconnected-(…)`).
     pub placeholder: &'a dyn Fn(&PadKey) -> String,
+    /// Pass 32 (#8): the applied swaps, for the tabu rule.
+    pub history: &'a crate::tools::route_log::SwapHistory,
 }
 
 pub(crate) struct Suggestion {
@@ -274,12 +279,15 @@ pub(crate) fn suggest(model: &mut BoardModel, rules: &NetRules, mut domains: Vec
     for (candidate, rips) in cands.into_iter().zip(rips) {
         let metrics = optimise::verify(model, rules, &candidate.changes, &rips, placeholder)?;
         if metrics.better_than(&baseline) {
-            ranked.push(Verified { candidate, metrics, rips });
+            let why_not = not_recommended(&metrics, &baseline).or_else(|| reversal(&candidate.changes, o.history));
+            ranked.push(Verified { candidate, metrics, rips, why_not });
         }
     }
-    // Recommended first (review M3), then by the verified key.
+    // Recommended first (review M3), then by the verified key; ties broken
+    // by the swap key, so equal candidates come out the same every run
+    // (Pass 32 #8).
     ranked.sort_by(|a, b| {
-        let key = |v: &Verified| (not_recommended(&v.metrics, &baseline).is_some(), v.metrics.key(&baseline), v.rips.0.len() + v.rips.1.len(), v.candidate.changes.len());
+        let key = |v: &Verified| (v.why_not.is_some(), v.metrics.key(&baseline), v.rips.0.len() + v.rips.1.len(), v.candidate.changes.len(), optimise::swap_key(&v.candidate.changes));
         key(a).cmp(&key(b))
     });
     Ok(Suggestion { baseline, verified: considered, ranked, domains, considered, overlap_dropped })
@@ -290,18 +298,77 @@ pub(crate) fn suggest(model: &mut BoardModel, rules: &NetRules, mut domains: Vec
 /// or cuts crossings without adding vias (or vias without adding
 /// crossings). Anything else is listed as marginal, never as advice:
 /// `Some(why not)`.
+///
+/// Pass 32 (#8, hysteresis): a cut counts only when it clears a margin,
+/// at least max(2, 10 % of the baseline) crossings or 2 vias
+/// ([`MIN_CROSSINGS_CUT`], [`MIN_VIAS_CUT`]). The board run's advice moved
+/// /NRF_IRQ back and forth on cuts of one or two crossings, which the
+/// estimate does not resolve (`arxiv-2611-02304-global-routing-rrr-history`:
+/// without memory or margin, rip-up-style advice need not converge).
 pub(crate) fn not_recommended(m: &Metrics, base: &Metrics) -> Option<String> {
     let frees = !base.blocked_nets.difference(&m.blocked_nets).collect::<Vec<_>>().is_empty();
     let blocked_down = m.blocked + m.reopened(base).len() < base.blocked;
-    let crossings_down = m.crossings < base.crossings && m.vias <= base.vias;
-    let vias_down = m.vias < base.vias && m.crossings <= base.crossings;
+    let margin = MIN_CROSSINGS_CUT.max((base.crossings as f64 * 0.1).ceil() as usize);
+    let crossings_down = m.crossings + margin <= base.crossings && m.vias <= base.vias;
+    let vias_down = m.vias + MIN_VIAS_CUT <= base.vias && m.crossings <= base.crossings;
     if frees || blocked_down || crossings_down || vias_down {
         return None;
     }
-    Some(if m.crossings < base.crossings || m.vias < base.vias {
+    Some(if (m.crossings < base.crossings && m.vias <= base.vias) || (m.vias < base.vias && m.crossings <= base.crossings) {
+        format!("not recommended: it frees no blocked airwire, and its cut ({} crossings, {} vias) is under the margin (at least {margin} crossings or {MIN_VIAS_CUT} vias): the estimate does not resolve a gain that small", base.crossings as i64 - m.crossings as i64, base.vias as i64 - m.vias as i64)
+    } else if m.crossings < base.crossings || m.vias < base.vias {
         "not recommended: it trades crossings against vias and frees no blocked airwire".into()
     } else {
         "not recommended: it frees no blocked airwire and cuts neither crossings nor vias (a shorter airwire length only)".into()
+    })
+}
+
+/// The hysteresis margins (D4): crossings cut by at least max(2, 10 %),
+/// or vias by at least 2.
+pub(crate) const MIN_CROSSINGS_CUT: usize = 2;
+pub(crate) const MIN_VIAS_CUT: usize = 2;
+
+/// Pass 32 (#8): the stage the advice is valid for. The advice is derived
+/// from this board state only: before the fan-out its plane vias are not
+/// there to fence lanes, before routing no copper is, so earlier advice is
+/// superseded by a later stage's (the board run's NRF_IRQ advice changed
+/// between the pre-route check, the import and the rebuild for this reason).
+pub(crate) fn stage(model: &BoardModel, baseline: &Metrics, sha: &str) -> Value {
+    let open_plane = model.plane.unconnected_left_to_planes().len();
+    // Hand routes are locked (route_path locks by default); autorouted
+    // copper is not.
+    let unlocked_signal = model.tracks.iter().filter(|t| !t.locked && t.seg.net.as_deref().is_some_and(|n| !model.plane.nets.is_plane(n))).count();
+    let (name, provisional, note) = if open_plane > 0 {
+        ("pre_fanout", true, format!("{open_plane} plane pad(s) have no via yet: the fan-out's vias will change the lanes, so this advice is provisional; apply swaps after fanout_to_plane and the hand routes, just before the autoroute"))
+    } else if baseline.open_nets.is_empty() {
+        ("routed", false, "every net is routed: a swap only reopens routed nets".to_string())
+    } else if unlocked_signal == 0 {
+        ("pre_autoroute", false, "fanned out, only locked (hand-routed) signal copper: the stage just before the autoroute, where a swap is cheapest and its advice holds until the board changes".to_string())
+    } else {
+        ("partly_routed", false, format!("{} net(s) open with routed copper on the board: a swap here may rip routed copper (rips_up)", baseline.open_nets.len()))
+    };
+    json!({"stage": name, "provisional": provisional, "valid_for": format!("this board state only (plan_revision {}…)", &sha[..12.min(sha.len())]), "note": note})
+}
+
+/// Pass 32 (#8, tabu): a candidate that puts a net back on a pad an applied
+/// swap moved it off is a reversal, and not advice unless the aspiration
+/// criterion holds: an import after that swap left the net open (the
+/// current assignment was routed and failed). `Some(why not)`.
+pub(crate) fn reversal(changes: &Changes, history: &crate::tools::route_log::SwapHistory) -> Option<String> {
+    let back: Vec<String> = changes
+        .iter()
+        .filter_map(|(k, n)| {
+            let n = n.as_ref()?;
+            history.left.get(n).filter(|pads| pads.contains(&pad_name(k))).map(|_| (n, k))
+        })
+        .filter(|(n, _)| !history.failed.contains(*n))
+        .map(|(n, k)| format!("{n} back to {}", pad_name(k)))
+        .collect();
+    (!back.is_empty()).then(|| {
+        format!(
+            "not recommended: it moves {} — a pad an applied swap moved it off (route log). Tabu until an import with the current assignment leaves the net open (aspiration; wikipedia-tabu-search), so the advice does not oscillate",
+            back.join(", ")
+        )
     })
 }
 
@@ -437,7 +504,7 @@ pub(crate) fn render(s: &Suggestion, model: &BoardModel, board: &Path, schematic
         if let Some(sch) = schematic {
             apply["schematic"] = json!(sch);
         }
-        let why_not = not_recommended(&v.metrics, &s.baseline);
+        let why_not = v.why_not.clone();
         let mut e = json!({
             "rank": rank,
             "kind": c.kind,
@@ -465,7 +532,7 @@ pub(crate) fn render(s: &Suggestion, model: &BoardModel, board: &Path, schematic
         }
         e
     };
-    let (good, marginal): (Vec<&Verified>, Vec<&Verified>) = s.ranked.iter().partition(|v| not_recommended(&v.metrics, &s.baseline).is_none());
+    let (good, marginal): (Vec<&Verified>, Vec<&Verified>) = s.ranked.iter().partition(|v| v.why_not.is_none());
     let full_alternatives = shown > 3;
     let best = good.first().map(|v| entry(1, v, true));
     let others = good.iter().enumerate().skip(1).take(shown.saturating_sub(1)).map(|(i, v)| entry(i + 1, v, full_alternatives)).collect();
@@ -492,7 +559,7 @@ pub(crate) fn render(s: &Suggestion, model: &BoardModel, board: &Path, schematic
             )
         }
         None if !marginal.is_empty() => format!(
-            "No swap is worth applying: {} candidate(s) measure better, but none frees a blocked airwire or cuts crossings without adding vias (listed in marginal, not recommended). Route the blocked airwires by hand (route_path) or move a part.",
+            "No swap is worth applying: {} candidate(s) measure better, but none frees a blocked airwire or clears the margin (at least max(2, 10 %) fewer crossings or 2 fewer vias, the other not worse), or each reverses an applied swap (listed in marginal with why). Route the blocked airwires by hand (route_path) or move a part.",
             marginal.len()
         ),
         None if s.baseline.open_nets.is_empty() => "No swap needed: every net is routed, so a swap would only reopen routed nets.".to_string(),
@@ -569,11 +636,12 @@ async fn handle_suggest(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
     let sch_path = schematic_path(args, &board);
     let sch_text = std::fs::read_to_string(&sch_path).ok();
     let tried = crate::tools::route_log::tried_swaps(&log, &sha);
+    let history = crate::tools::route_log::swap_history(&log);
     let project_dir = board.parent().unwrap_or(Path::new(".")).to_path_buf();
     let Prepared { domains, names } = prepare(&intent, &model, &project_dir, sch_text.as_deref());
     let placeholder = placeholder_for(&names);
     let started = std::time::Instant::now();
-    let s = match suggest(&mut model, &rules, domains, &SuggestOptions { tried: &tried, allow_rip_up, budget, only: only.as_deref(), placeholder: &placeholder }) {
+    let s = match suggest(&mut model, &rules, domains, &SuggestOptions { tried: &tried, allow_rip_up, budget, only: only.as_deref(), placeholder: &placeholder, history: &history }) {
         Ok(s) => s,
         Err(e) => return Ok(failed(format!("suggest_pin_swaps: {e}"))),
     };
@@ -587,6 +655,7 @@ async fn handle_suggest(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
         "alternatives": r.others,
         "marginal": r.marginal,
         "baseline": s.baseline.json(),
+        "stage": stage(&model, &s.baseline, &sha),
         "plan_revision": sha,
         "board_source": source,
         "groups": s.domains.iter().map(Domain::json_summary).collect::<Vec<_>>(),
@@ -993,6 +1062,16 @@ async fn handle_apply(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToo
         before_sha256: Some(sha.clone()),
         swaps: vec![key.clone()],
         nets: moved.into_iter().collect(),
+        left: {
+            // Pass 32 (#8): the pads each net was moved off.
+            let mut left: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (k, new) in &changes {
+                if let Some(old) = before.get(k).cloned().flatten().filter(|old| Some(old) != new.as_ref()) {
+                    left.entry(old).or_default().push(pad_name(k));
+                }
+            }
+            left
+        },
         undo_entries: Some(if live { 1 } else { 0 }),
         undo_last_entry: live.then(|| "Swap pins".to_string()),
         checkpoint: outcome.checkpoint.clone(),

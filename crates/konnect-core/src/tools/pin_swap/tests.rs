@@ -1116,3 +1116,83 @@ async fn r_dispatch_restore_takes_pads_only_with_only_schematic() {
         assert!(ok["note"].as_str().unwrap().contains("already matched"), "{ok}");
     }
 }
+
+// ─── Pass 32 (#8): advice that converges ────────────────────────────────────
+
+#[test]
+fn pass32_small_cuts_are_marginal_and_reversals_of_applied_swaps_are_tabu() {
+    use crate::tools::route_log::SwapHistory;
+    let m = |crossings: usize, vias: usize| optimise::Metrics {
+        verdict: "tight".into(), doomed: 0, blocked: 0, blocked_nets: BTreeSet::new(), escape_reasons: 0, crossings, vias, length_mm: 100.0, open_nets: ["/A".to_string()].into(), airwires: 1,
+    };
+    // The board run's pre-route advice: crossings 26 -> 24, vias 44 -> 43.
+    let base = m(26, 44);
+    let why = not_recommended(&m(24, 43), &base).unwrap();
+    assert!(why.contains("under the margin") && why.contains("at least 3 crossings"), "{why}");
+    assert!(not_recommended(&m(23, 44), &base).is_none(), "3 crossings (10 % of 26, rounded up) clears it");
+    assert!(not_recommended(&m(26, 42), &base).is_none(), "2 vias clear it");
+    assert!(not_recommended(&m(26, 43), &base).unwrap().contains("under the margin"));
+    // Tabu: /NRF_IRQ was moved off U4.29; moving it back is not advice
+    // until an import with the current pin left it open.
+    let mut h = SwapHistory::default();
+    h.left.insert("/NRF_IRQ".into(), ["U4.29".to_string()].into());
+    let back: Changes = [(key("U4", "29"), Some("/NRF_IRQ".to_string())), (key("U4", "37"), None)].into();
+    let other: Changes = [(key("U4", "30"), Some("/NRF_IRQ".to_string()))].into();
+    assert!(reversal(&back, &h).unwrap().contains("/NRF_IRQ back to U4.29"));
+    assert!(reversal(&other, &h).is_none(), "a pad it never held is a new move");
+    h.failed.insert("/NRF_IRQ".into());
+    assert!(reversal(&back, &h).is_none(), "aspiration: the current assignment was routed and failed");
+}
+
+#[test]
+fn pass32_applied_swaps_stay_in_the_route_log_beyond_its_window() {
+    use crate::tools::route_log::{append, read, swap_history, Event, MAX_EVENTS};
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("b.kicad_pcb");
+    std::fs::write(&board, "(kicad_pcb)").unwrap();
+    let left: BTreeMap<String, Vec<String>> = [("/X".to_string(), vec!["J1.1".to_string()])].into();
+    append(&board, Event { kind: "pin_swap".into(), board_sha256: Some("s1".into()), before_sha256: Some("s0".into()), swaps: vec!["J1.2=/X".into()], left, ..Default::default() }).unwrap();
+    for i in 0..MAX_EVENTS + 5 {
+        append(&board, Event { kind: "tool".into(), tool: Some("route_path".into()), board_sha256: Some(format!("t{i}")), ..Default::default() }).unwrap();
+    }
+    let events = read(&board);
+    assert_eq!(events.len(), MAX_EVENTS + 1, "the window plus the swap's history");
+    assert_eq!((events[0].kind.as_str(), events[0].board_sha256.as_deref()), ("pin_swap_history", None), "no hash: never a place in the log");
+    let h = swap_history(&events);
+    assert_eq!(h.left["/X"], ["J1.1".to_string()].into());
+    assert!(h.failed.is_empty());
+    append(&board, Event { kind: "import".into(), nets: vec!["/Y".into()], open_nets: vec!["/X".into()], board_sha256: Some("u".into()), ..Default::default() }).unwrap();
+    assert!(swap_history(&read(&board)).failed.contains("/X"), "an import after the swap left /X open");
+}
+
+/// Through the served tools: the best swap of the fixture, logged as the
+/// reversal of an applied one, is no longer advice (listed as marginal with
+/// the tabu reason); after an import that left its nets open, it is again.
+/// Every suggestion states its stage.
+#[tokio::test]
+async fn pass32_a_suggestion_that_reverses_an_applied_swap_waits_for_a_failed_route() {
+    use crate::tools::route_log::{append, Event};
+    let (_dir, board) = project(vec![connector_group()]);
+    let h = handler().await;
+    let s = call(&h, 1, "suggest_pin_swaps", json!({"board": board})).await;
+    assert!(s["stage"]["stage"].is_string() && s["stage"]["valid_for"].as_str().unwrap().contains(&s["plan_revision"].as_str().unwrap()[..12]), "{}", s["stage"]);
+    let best = s["best"].clone();
+    assert!(!best.is_null(), "{s}");
+    // Pretend each of best's nets was moved off the pad best puts it on.
+    let mut left: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for a in best["apply_args"]["assignments"].as_array().unwrap() {
+        if let Some(net) = a["net"].as_str() {
+            left.entry(net.to_string()).or_default().push(a["pad"].as_str().unwrap().to_string());
+        }
+    }
+    let nets: Vec<String> = left.keys().cloned().collect();
+    append(&board, Event { kind: "pin_swap".into(), swaps: vec!["earlier".into()], left, ..Default::default() }).unwrap();
+    let tabu = call(&h, 2, "suggest_pin_swaps", json!({"board": board, "verbosity": "full"})).await;
+    assert!(tabu["best"].is_null() || tabu["best"]["apply_args"] != best["apply_args"], "the reversal is not advice: {}", tabu["best"]);
+    let listed = tabu["marginal"].as_array().unwrap().iter().find(|m| m["moves"] == best["moves"]).unwrap_or_else(|| panic!("{}", tabu["marginal"]));
+    assert!(listed["not_recommended"].as_str().unwrap().contains("Tabu"), "{listed}");
+    // A route attempt with the current assignment left those nets open.
+    append(&board, Event { kind: "import".into(), open_nets: nets, ..Default::default() }).unwrap();
+    let again = call(&h, 3, "suggest_pin_swaps", json!({"board": board})).await;
+    assert_eq!(again["best"]["apply_args"], best["apply_args"], "aspiration: {}", again["decision"]);
+}

@@ -97,6 +97,45 @@ pub(crate) struct Event {
     /// `pin_swap`: the applied swap, as `optimise::swap_key` writes it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub swaps: Vec<String>,
+    /// `pin_swap` (Pass 32 #8): per moved net, the pads (`REF.PAD`) it left.
+    /// Kept as `pin_swap_history` (hashes dropped) once the event falls out
+    /// of the window, so the pin-swap advice remembers every applied swap.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub left: BTreeMap<String, Vec<String>>,
+}
+
+/// Applied pin swaps kept beyond the window, at most.
+const MAX_SWAP_HISTORY: usize = 100;
+
+/// Pass 32 (#8): what the applied swaps say, for the pin-swap advice's tabu
+/// memory (`wikipedia-tabu-search`: the attributes a move changed are tabu,
+/// an aspiration criterion overrides).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct SwapHistory {
+    /// Per net, every pad an applied swap moved it off.
+    pub left: BTreeMap<String, BTreeSet<String>>,
+    /// Nets that an import after their last swap still left open: the
+    /// aspiration criterion (the current assignment was routed and failed).
+    pub failed: BTreeSet<String>,
+}
+
+pub(crate) fn swap_history(events: &[Event]) -> SwapHistory {
+    let mut h = SwapHistory::default();
+    let mut last_swap: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, e) in events.iter().enumerate() {
+        if matches!(e.kind.as_str(), "pin_swap" | "pin_swap_history") {
+            for (net, pads) in &e.left {
+                h.left.entry(net.clone()).or_default().extend(pads.iter().cloned());
+                last_swap.insert(net.clone(), i);
+            }
+        }
+    }
+    for (net, &i) in &last_swap {
+        if events[i + 1..].iter().any(|e| e.kind == "import" && e.open_nets.iter().any(|n| n == net)) {
+            h.failed.insert(net.clone());
+        }
+    }
+    h
 }
 
 /// `<board dir>/.konnect/route-log/<stem>.json` (the board path resolved
@@ -260,7 +299,17 @@ pub(crate) fn append(board: &Path, mut event: Event) -> anyhow::Result<()> {
     let mut events = read(board);
     events.push(event);
     let start = events.len().saturating_sub(MAX_EVENTS);
-    let text = serde_json::to_string_pretty(&events[start..])?;
+    // Pass 32 (#8): applied swaps outside the window stay as history (no
+    // board hashes, so no state logic reads them as a place in the log).
+    let mut kept: Vec<Event> = events[..start]
+        .iter()
+        .filter(|e| matches!(e.kind.as_str(), "pin_swap" | "pin_swap_history") && !e.left.is_empty())
+        .map(|e| Event { kind: "pin_swap_history".into(), at_unix: e.at_unix, swaps: e.swaps.clone(), nets: e.nets.clone(), left: e.left.clone(), ..Event::default() })
+        .collect();
+    let drop = kept.len().saturating_sub(MAX_SWAP_HISTORY);
+    kept.drain(..drop);
+    kept.extend(events[start..].iter().cloned());
+    let text = serde_json::to_string_pretty(&kept)?;
     konnect_sexp::writer::write_atomic(&path, &text).map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
     Ok(())
 }

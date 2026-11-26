@@ -403,15 +403,18 @@ fn pin_swap_alternative(report: &mut Value, model: &mut BoardModel, rules: &NetR
         json!({"available": false, "why": "the design intent declares no swap_groups; declare the interchangeable pins (set_design_intent swap_groups, each with its source) and suggest_pin_swaps can rank swaps"})
     } else {
         let project_dir = board.parent().unwrap_or(std::path::Path::new(".")).to_path_buf();
-        let tried = crate::tools::route_log::tried_swaps(&crate::tools::route_log::read(board), sha);
+        let log = crate::tools::route_log::read(board);
+        let tried = crate::tools::route_log::tried_swaps(&log, sha);
+        let history = crate::tools::route_log::swap_history(&log);
         let sch = board.with_extension("kicad_sch");
         let sch_text = std::fs::read_to_string(&sch).ok();
         let crate::tools::pin_swap::Prepared { domains, names } = crate::tools::pin_swap::prepare(intent, model, &project_dir, sch_text.as_deref());
         let placeholder = |k: &crate::tools::pin_swap::PadKey| crate::tools::pin_swap::schematic::unconnected_name(k, names.get(k).map(String::as_str));
-        let options = crate::tools::pin_swap::SuggestOptions { tried: &tried, allow_rip_up: true, budget: crate::tools::pin_swap::PRECHECK_VERIFIED, only: None, placeholder: &placeholder };
+        let options = crate::tools::pin_swap::SuggestOptions { tried: &tried, allow_rip_up: true, budget: crate::tools::pin_swap::PRECHECK_VERIFIED, only: None, placeholder: &placeholder, history: &history };
         match crate::tools::pin_swap::suggest(model, rules, domains, &options) {
             Ok(s) => {
                 let r = crate::tools::pin_swap::render(&s, model, board, sch_text.as_ref().map(|_| sch.as_path()), sha, &names, 1);
+                let stage = crate::tools::pin_swap::stage(model, &s.baseline, sha);
                 match r.best {
                     // Only a recommended swap is named (review M3), with
                     // deltas only: this response's own counts are KiCad's
@@ -438,6 +441,7 @@ fn pin_swap_alternative(report: &mut Value, model: &mut BoardModel, rules: &NetR
                         "rips_up": best["rips_up"],
                         "firmware": best["firmware"],
                         "apply_args": best["apply_args"],
+                        "stage": stage,
                         "tried_swaps": tried,
                         "swap_group_warnings": crate::tools::pin_swap::group_warnings(&s.domains),
                     }),
@@ -446,8 +450,9 @@ fn pin_swap_alternative(report: &mut Value, model: &mut BoardModel, rules: &NetR
                         "why": if r.marginal.is_empty() {
                             "no swap from the swap groups is better on this pre-check's metrics: move a part, or route the blocked airwires by hand (suggest_pin_swaps gives the detail)"
                         } else {
-                            "no swap is worth applying: the ones that measure better free no blocked airwire and do not cut crossings without adding vias (suggest_pin_swaps lists them as marginal)"
+                            "no swap is worth applying: the ones that measure better free no blocked airwire, cut crossings or vias by less than the margin, or reverse an applied swap (suggest_pin_swaps lists them as marginal, each with why)"
                         },
+                        "stage": stage,
                         "tried_swaps": tried,
                         "swap_group_warnings": crate::tools::pin_swap::group_warnings(&s.domains),
                     }),
