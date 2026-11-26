@@ -4707,6 +4707,12 @@ fn impedance_profile(
     p
 }
 
+/// Every check's kind, subject and status (tidy_routes compares them before
+/// and after an edit, Pass 31 #18).
+pub(crate) fn check_statuses(tree: &SexpNode, intent: &DesignIntent) -> Vec<(String, String, String)> {
+    check_board(tree, intent).into_iter().map(|c| (c.kind.to_string(), c.subject, c.status.to_string())).collect()
+}
+
 fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
     let mut checks = Vec::new();
     let pads = copper_pads(tree);
@@ -5941,8 +5947,22 @@ async fn handle_check_design_intent(args: &Value, ctx: &ToolContext) -> anyhow::
         "source": from,
         "summary": { "pass": count("pass"), "fail": count("fail"), "unverified": count("unverified"), "excepted_pass": count("excepted_pass"), "excepted_fail": count("excepted_fail"), "excepted_unverified": count("excepted_unverified") },
         "plane_connection": plane_connection_summary(&checks),
+        "routing_quality": routing_quality_advice(&tree, &board),
         "checks": checks,
     })))
+}
+
+/// Pass 31 (board run #18): untidy copper as an action item. Advisory: it
+/// does not change pass/fail.
+fn routing_quality_advice(tree: &SexpNode, board: &Path) -> Value {
+    let mut q = crate::tools::route_quality::route_quality(tree, 10);
+    let unlocked: Vec<String> = q["nets"].as_array().into_iter().flatten().filter(|n| n["locked"] == false).filter_map(|n| n["net"].as_str().map(str::to_string)).collect();
+    q["needs_action"] = if unlocked.is_empty() {
+        json!([])
+    } else {
+        json!([{"action": "tidy_routes", "tool": "tidy_routes", "args": {"board": board, "nets": unlocked}, "why": "unlocked copper with short jogs, acute joints or back-tracks; tidy_routes straightens it under the DRC gate (dry run first)"}])
+    };
+    q
 }
 
 #[cfg(test)]

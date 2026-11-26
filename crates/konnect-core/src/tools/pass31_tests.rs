@@ -450,3 +450,48 @@ async fn export_specctra_dsn_works_offline_and_replaces_its_own_job() {
     let (err, third) = call(&handler, "export_specctra_dsn", args).await;
     assert!(err, "an edited job is not Konnect's to replace: {third}");
 }
+
+/// #18 through dispatch, KiCad closed: a jogged autoroute is tidied (dry run,
+/// then written), locked copper is left alone, DRC stays clean.
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn tidy_routes_straightens_unlocked_jogs_and_leaves_locked_copper() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    let seg = |a: (f64, f64), b: (f64, f64), net: &str, locked: bool, n: usize| {
+        format!("\t(segment (start {} {}) (end {} {}) (width 0.2) (layer \"F.Cu\"){} (net \"{net}\") (uuid \"5555{n:04}-0000-4000-8000-000000000000\"))\n", a.0, a.1, b.0, b.1, if locked { " (locked yes)" } else { "" })
+    };
+    // A: R1.1 (9.2, 10) down to y 12, a staircase, on to R2.1 (19.2, 10).
+    let pts = [(9.2, 10.0), (9.2, 12.0), (13.0, 12.0), (13.0, 12.3), (13.3, 12.3), (13.3, 12.6), (18.0, 12.6), (19.2, 11.4), (19.2, 10.0)];
+    let mut copper = String::new();
+    for (k, w) in pts.windows(2).enumerate() {
+        copper += &seg(w[0], w[1], "A", false, k);
+    }
+    // C, locked, with a jog of its own: R2.2 (20.8, 10) to (26, 10) via a step.
+    let locked = [(20.8, 10.0), (23.0, 10.0), (23.0, 10.3), (23.3, 10.3), (23.3, 10.0), (26.0, 10.0)];
+    for (k, w) in locked.windows(2).enumerate() {
+        copper += &seg(w[0], w[1], "C", true, 100 + k);
+    }
+    let text = two_part_board().replace("\t(gr_rect", &format!("{copper}\t(gr_rect"));
+    std::fs::write(&board, &text).unwrap();
+    let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass31.sock").await;
+    let (err, dry) = call(&handler, "tidy_routes", json!({"board": board})).await;
+    assert!(!err, "{dry}");
+    assert_eq!(dry["basis"], "saved_file");
+    assert!(dry["edits"].as_array().unwrap().iter().all(|e| e["net"] == "A"), "locked C untouched: {dry}");
+    assert!(!dry["edits"].as_array().unwrap().is_empty(), "{dry}");
+    assert!(dry["skipped"].as_array().unwrap().iter().any(|s| s["net"] == "C" && s["why"].as_str().unwrap().contains("locked")), "{dry}");
+    assert!(dry["quality_after"]["short_jogs"].as_u64() < dry["quality_before"]["short_jogs"].as_u64(), "{dry}");
+    assert!(dry["length_change_mm"].as_f64().unwrap() <= 0.0);
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), text, "a dry run writes nothing");
+    let (err, done) = call(&handler, "tidy_routes", json!({"board": board, "dry_run": false})).await;
+    assert!(!err, "{done}");
+    assert!(done["checkpoint_before"].is_string());
+    let report = crate::tools::cli::run_drc(&kicad_cli(), &board, false).await.unwrap();
+    assert!(report.violations.iter().all(|v| v.severity != "error"), "{:?}", report.violations);
+    let unconnected = report.unconnected_items.map(|u| u.len()).unwrap_or(99);
+    let before = { let d = tempfile::tempdir().unwrap(); let p = d.path().join("b.kicad_pcb"); std::fs::write(&p, &text).unwrap(); crate::tools::cli::run_drc(&kicad_cli(), &p, false).await.unwrap().unconnected_items.map(|u| u.len()).unwrap_or(0) };
+    assert_eq!(unconnected, before, "connectivity unchanged");
+    let written = std::fs::read_to_string(&board).unwrap();
+    assert!(written.contains("5555010"), "the locked C copper is still there");
+}

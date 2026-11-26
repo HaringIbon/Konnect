@@ -523,6 +523,31 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_route_diff_pair(args, ctx).await }
         )
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
+        tool!(
+            "tidy_routes",
+            "Clean up autorouted copper (Pass 31): on unlocked tracks only (hand routes and \
+             fan-out stay), never on pair or skew-matched nets, replace jog staircases (segments \
+             under 0.5 mm between two turns), acute joints (interior under 90°) and back-tracks \
+             by the straight or one-45° run between the same two points (never longer), and \
+             remove a segment lying back over another. Each edit is accepted only when KiCad's \
+             DRC of the board with it (project rules, zones refilled) adds no error and no \
+             unconnected item and no design-intent check gets worse; failing edits are dropped \
+             by blame or bisection and listed in rejected. Returns the quality before and after \
+             (segments, short jogs, acute joints, back-tracks). Dry run by default. Live: one \
+             KiCad undo step after a checkpoint; KiCad closed: the saved file, after a \
+             checkpoint.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string" },
+                    "nets": { "type": "array", "items": { "type": "string" }, "description": "Only these nets; omit for every eligible net" },
+                    "dry_run": { "type": "boolean", "default": true }
+                },
+                "required": ["board"]
+            }),
+            |args, ctx| async move { crate::tools::route_quality::handle_tidy_routes(args, ctx).await }
+        )
+        .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
     ]
 }
 
@@ -3078,20 +3103,20 @@ fn located_violation(v: &cli::DrcViolation, index: &BTreeMap<String, serde_json:
 
 /// The offline trial: KiCad DRC (project rules, zones refilled when the board
 /// has zones) of the board before and with the routes. Nothing is written.
-struct RouteTrial {
-    baseline: cli::DrcReport,
-    violations: Vec<serde_json::Value>,
-    new_unconnected: Vec<serde_json::Value>,
-    unconnected_before: Option<usize>,
-    unconnected_after: Option<usize>,
+pub(crate) struct RouteTrial {
+    pub(crate) baseline: cli::DrcReport,
+    pub(crate) violations: Vec<serde_json::Value>,
+    pub(crate) new_unconnected: Vec<serde_json::Value>,
+    pub(crate) unconnected_before: Option<usize>,
+    pub(crate) unconnected_after: Option<usize>,
 }
 
 impl RouteTrial {
-    fn passes(&self) -> bool {
+    pub(crate) fn passes(&self) -> bool {
         self.violations.is_empty() && !matches!((self.unconnected_before, self.unconnected_after), (Some(b), Some(a)) if a > b)
     }
 
-    fn json(&self) -> serde_json::Value {
+    pub(crate) fn json(&self) -> serde_json::Value {
         json!({
             "passes": self.passes(),
             "new_drc_errors": self.violations.len(),
@@ -3104,7 +3129,7 @@ impl RouteTrial {
     }
 }
 
-async fn route_trial(cli_path: &str, board: &Path, before: &str, candidate: &str, created: &[String]) -> anyhow::Result<RouteTrial> {
+pub(crate) async fn route_trial(cli_path: &str, board: &Path, before: &str, candidate: &str, created: &[String]) -> anyhow::Result<RouteTrial> {
     let refill = before.contains("(zone");
     let (baseline, _) = drc_with_project_rules(cli_path, board, before, refill).await?;
     let (report, _) = drc_with_project_rules(cli_path, board, candidate, refill).await?;
@@ -3729,6 +3754,8 @@ struct ApplyEvidence {
     groups: Vec<serde_json::Value>,
     /// The board's hash after the import, for the route log (re-review R2).
     board_after_sha256: Option<String>,
+    /// Pass 31 (#18): jogs, acute joints and back-tracks of the imported nets.
+    routing_quality: serde_json::Value,
     /// The checkpoint of the board before the import, when it changed it.
     checkpoint: Option<String>,
     /// Session wires dropped as pad snaps (shorter than 10 µm, or no width).
@@ -4986,6 +5013,7 @@ async fn handle_apply_specctra_ses(
                 json!({ "nets": unit, "from": sources })
             })
             .collect();
+        let after_text = client.save_document_to_string_in(document.clone()).ok();
         Ok(ApplyEvidence {
             source_sha256: plan.source_sha256.clone(),
             session_id: plan.session_id.clone(),
@@ -5008,7 +5036,15 @@ async fn handle_apply_specctra_ses(
             trials: decision.trials,
             undo: verdict::undo_plan(decision.accepted.len(), with_routes.len()),
             groups: groups_used,
-            board_after_sha256: client.save_document_to_string_in(document.clone()).ok().map(|t| crate::tools::route_log::sha256_hex(&t)),
+            board_after_sha256: after_text.as_ref().map(|t| crate::tools::route_log::sha256_hex(t)),
+            routing_quality: after_text.as_deref().and_then(|t| konnect_sexp::parse_sexp(t).ok()).map(|tree| {
+                let mut q = crate::tools::route_quality::route_quality(&tree, 1000);
+                let imported: BTreeSet<&String> = decision.accepted.iter().collect();
+                let nets: Vec<serde_json::Value> = q["nets"].as_array().into_iter().flatten().filter(|n| n["net"].as_str().is_some_and(|name| imported.iter().any(|i| i.as_str() == name))).take(12).cloned().collect();
+                q["nets"] = json!(nets);
+                q["note"] = json!("whole-board counts; nets lists the imported nets with jogs, acute joints or back-tracks: tidy_routes (dry run first) straightens unlocked copper under the DRC gate");
+                q
+            }).unwrap_or(serde_json::Value::Null),
             degenerate_wires_dropped: plan.degenerate_wires_dropped,
             // The board before the import, as a checkpoint (Pass 28, F2).
             checkpoint: if kept_ids.is_empty() { None } else { crate::tools::board_history::write_checkpoint(&board_for_ipc, &before, "before-import", "live").ok() },
@@ -5109,6 +5145,7 @@ async fn handle_apply_specctra_ses(
             "nets": rows,
             "already_connected_without_routes": {"count": already_names.len(), "nets": already_names},
             "unconnected_by_net": evidence.unconnected_by_net,
+            "routing_quality": evidence.routing_quality,
             "drc": {
                 // Errors and unconnected items only: warnings (silkscreen,
                 // library drift) and schematic parity never made this true.

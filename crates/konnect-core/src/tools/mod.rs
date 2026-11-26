@@ -41,6 +41,7 @@ pub mod pcb_routing;
 pub(crate) mod pcb_sync;
 pub(crate) mod plane_status;
 pub(crate) mod route_log;
+pub(crate) mod route_quality;
 #[cfg(test)]
 mod tier2_chain_tests;
 #[cfg(test)]
