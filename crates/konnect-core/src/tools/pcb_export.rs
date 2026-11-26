@@ -1063,9 +1063,21 @@ async fn handle_export_specctra_dsn(
     args: &serde_json::Value,
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
-    let mut replaced = false;
-    let result = export_specctra_dsn_impl(args, ctx, &mut replaced).await?;
-    if !replaced || result.is_error {
+    let mut replaced: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let result = export_specctra_dsn_impl(args, ctx, &mut replaced).await;
+    // Review L2: the earlier job was set aside, not deleted: a failed
+    // re-export puts it back; a successful one drops it.
+    let failed = result.as_ref().map(|r| r.is_error).unwrap_or(true);
+    for (original, backup) in &replaced {
+        if failed {
+            let _ = std::fs::remove_file(original);
+            let _ = std::fs::rename(backup, original);
+        } else {
+            let _ = std::fs::remove_file(backup);
+        }
+    }
+    let result = result?;
+    if replaced.is_empty() || result.is_error {
         return Ok(result);
     }
     // Pass 31 (board run #12): say that an earlier job of this tool's was replaced.
@@ -1106,7 +1118,7 @@ pub(crate) fn manifest_with_dsn_hash(manifest: &str, dsn: &str) -> String {
 async fn export_specctra_dsn_impl(
     args: &serde_json::Value,
     ctx: &ToolContext,
-    replaced: &mut bool,
+    replaced: &mut Vec<(PathBuf, PathBuf)>,
 ) -> anyhow::Result<CallToolResult> {
     let board_path = get_path(args, "board")?;
     let output_path = get_path(args, "output")?;
@@ -1159,9 +1171,11 @@ async fn export_specctra_dsn_impl(
     }
     let mut conflicts = existing_export_targets(&[&output_path, &manifest_output_path]);
     if conflicts.len() == 2 && own_previous_job(&output_path, &manifest_output_path, &board_path) {
-        std::fs::remove_file(&output_path).with_context(|| format!("remove the earlier job {}", output_path.display()))?;
-        std::fs::remove_file(&manifest_output_path).with_context(|| format!("remove the earlier manifest {}", manifest_output_path.display()))?;
-        *replaced = true;
+        for path in [&output_path, &manifest_output_path] {
+            let backup = path.with_file_name(format!("{}.konnect-previous", path.file_name().and_then(|n| n.to_str()).unwrap_or("job")));
+            std::fs::rename(path, &backup).with_context(|| format!("set the earlier job {} aside", path.display()))?;
+            replaced.push((path.clone(), backup));
+        }
         conflicts.clear();
     }
     if !conflicts.is_empty() {
@@ -1240,6 +1254,10 @@ async fn export_specctra_dsn_impl(
                 true,
             )
             .await?;
+            // Review L1: only a successful export carries the saved-file note.
+            if result.is_error {
+                return Ok(result);
+            }
             if let Some(crate::mcp::protocol::ToolContent::Text { text }) = result.content.first_mut() {
                 if let Ok(mut body) = serde_json::from_str::<serde_json::Value>(text) {
                     body["basis"] = serde_json::json!("saved_file");

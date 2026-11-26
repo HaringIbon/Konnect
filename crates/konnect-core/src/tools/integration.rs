@@ -161,7 +161,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "optimizer_improvement_threshold": { "type": "number", "minimum": 0, "maximum": 0.1, "default": 0.001, "description": "The optimizer stops when a pass improves the score by less than this fraction. Freerouting's own 0.01 stops it before its first pass on a nearly complete board and after one pass while nets stay unrouted, which leaves jogs and detours (Pass 31)" },
                     "optimizer_max_passes": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Optimizer passes at most (Freerouting's default 100); job_timeout_seconds bounds the time" },
                     "freerouting_fanout": { "type": "boolean", "default": false, "description": "Run Freerouting's own SMD fanout pre-pass. Off by default: its escapes neck traces to 3/4, 3/5 or 1/2 of the class width (rejected by the import's DRC) and depend on wall-clock time per pin. Freerouting's pin neck-down (automatic_neckdown) is always off, so no trace is laid under its class width" },
-                    "job_timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+                    "job_timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "Freerouting's own time limit, after which it returns what it has. Omitted: overall_timeout_seconds less a tenth (at least 60 s), so a long run ends with a result instead of being killed" },
                     "overall_timeout_seconds": { "type": "integer", "minimum": 10, "maximum": 86400, "default": 900 }
                 },
                 "required": ["dsn_path", "ses_output_path"]
@@ -2348,6 +2348,12 @@ async fn handle_check_freerouting(
     }
 }
 
+/// The Freerouting job timeout used when the caller gives none: inside
+/// Konnect's overall timeout with a margin to download the result.
+pub(crate) fn default_job_timeout(overall_seconds: u64) -> u64 {
+    overall_seconds.saturating_sub((overall_seconds / 10).max(60)).max(1)
+}
+
 async fn handle_route_specctra_dsn(
     args: &serde_json::Value,
     _ctx: &ToolContext,
@@ -2377,8 +2383,11 @@ async fn handle_route_specctra_dsn(
         .map(u32::try_from)
         .transpose()
         .map_err(|_| anyhow::anyhow!("max_passes is too large"))?;
-    let job_timeout_seconds = args["job_timeout_seconds"].as_u64();
     let overall_timeout_seconds = args["overall_timeout_seconds"].as_u64().unwrap_or(900);
+    // Review L7: Freerouting's own timeout ends a long run with its result;
+    // Konnect's overall timeout kills it and loses everything. By default the
+    // job stops a minute (or a tenth) before Konnect would give up.
+    let job_timeout_seconds = args["job_timeout_seconds"].as_u64().or(Some(default_job_timeout(overall_timeout_seconds)));
     let optimizer_enabled = args["optimizer_enabled"].as_bool();
     let settings = crate::freerouting_mcp::RouteSettings {
         max_passes,

@@ -545,3 +545,36 @@ async fn board_minimums_never_switch_off_intent_or_fab_width_rules() {
     assert_eq!(body["broad_custom_rules"][0]["rule"], "custom: catch-all width", "{body}");
     assert!(body["warning"].as_str().unwrap().contains("board_minimums"), "{body}");
 }
+
+/// Review L7: the default Freerouting job timeout ends inside Konnect's.
+#[test]
+fn the_default_job_timeout_leaves_room_for_the_result() {
+    use crate::tools::integration::default_job_timeout;
+    assert_eq!(default_job_timeout(900), 810);
+    assert_eq!(default_job_timeout(300), 240);
+    assert_eq!(default_job_timeout(1500), 1350);
+    assert!(default_job_timeout(10) >= 1);
+}
+
+/// Review L2 (KiCad's exporter needed): a re-export that fails puts the
+/// earlier own job back; L1: the failure carries no saved-file note.
+#[tokio::test]
+#[ignore = "needs kicad-cli and KiCad's Python"]
+async fn a_failed_re_export_keeps_the_earlier_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    std::fs::write(&board, two_part_board()).unwrap();
+    let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass31.sock").await;
+    let dsn = dir.path().join("job.dsn");
+    let (err, _) = call(&handler, "export_specctra_dsn", json!({"board": board, "output": dsn})).await;
+    assert!(!err);
+    let before = std::fs::read_to_string(&dsn).unwrap();
+    // Unlocked copper makes the whole-board export refuse.
+    std::fs::write(&board, two_part_board().replace("\t(gr_rect", "\t(segment (start 9.2 10) (end 9.2 12) (width 0.2) (layer \"F.Cu\") (net \"A\") (uuid \"77770000-0000-4000-8000-000000000000\"))\n\t(gr_rect")).unwrap();
+    let (err, body) = call(&handler, "export_specctra_dsn", json!({"board": board, "output": dsn})).await;
+    assert!(err, "{body}");
+    assert!(body.get("basis_note").is_none(), "L1: {body}");
+    assert_eq!(std::fs::read_to_string(&dsn).unwrap(), before, "L2: the earlier job is back");
+    assert!(dir.path().join("job.dsn.konnect.json").is_file());
+    assert!(!dir.path().join("job.dsn.konnect-previous").exists());
+}
