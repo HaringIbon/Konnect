@@ -1225,3 +1225,32 @@ fn n1_rip_up_advice_followed_converges_or_says_stop() {
     let third = analyse(&m, &rules(), &[], None, &Options { previous: Some(first["rip_up_state"].clone()), ..options() }).unwrap();
     assert!(third["needs_action"].as_array().unwrap().iter().all(|a| a["action"] != "stop_rip_up" && a["action"] != "rip_up_and_reroute"), "{}", third["needs_action"]);
 }
+
+/// Pass 31 (board run #11): the tight tiebreak's group is data, the same
+/// nets the sentence names; other verdicts carry null.
+#[test]
+fn the_tiebreak_group_is_a_structured_field() {
+    let mut extra = String::new();
+    for i in 0..4 {
+        extra.push_str(&part(&format!("L{i}"), 5.0, 4.0 + 4.0 * i as f64, &format!("N{i}"), "X"));
+        extra.push_str(&part(&format!("R{i}"), 15.0, 16.0 - 4.0 * i as f64, &format!("N{i}"), "Y"));
+    }
+    let m = model(20.0, 20.0, &extra);
+    let airwires: Vec<Airwire> = mst_airwires(&m).into_iter().filter(|w| w.net.starts_with('N')).collect();
+    let out = analyse(&m, &rules(), &airwires, None, &options()).unwrap();
+    assert_eq!(out["verdict"], "tight");
+    let recommendation = out["recommendation"].as_str().unwrap();
+    assert!(recommendation.contains("tiebreaker"), "{recommendation}");
+    let nets: Vec<&str> = out["tiebreak"]["nets"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
+    assert!(!nets.is_empty());
+    assert!(recommendation.contains(&serde_json::to_string(&out["tiebreak"]["nets"]).unwrap()), "the sentence names the same group: {recommendation}");
+    assert_eq!(out["tiebreak"]["export_args"]["nets"], out["tiebreak"]["nets"]);
+    assert_eq!(out["tiebreak"]["import_args"]["accept"], "per_net");
+    // The key order keeps tiebreak beside the recommendation.
+    let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
+    assert_eq!(keys[..3], ["verdict", "recommendation", "tiebreak"]);
+    // Fine: no tiebreak.
+    let empty = model(20.0, 20.0, "");
+    let fine = analyse(&empty, &rules(), &[], None, &options()).unwrap();
+    assert!(fine["tiebreak"].is_null(), "{}", fine["verdict"]);
+}

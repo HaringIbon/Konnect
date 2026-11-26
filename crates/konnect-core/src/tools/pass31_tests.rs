@@ -179,3 +179,39 @@ mod freerouting_job {
         assert!(err && body.to_string().contains("optimizer_improvement_threshold"), "{body}");
     }
 }
+
+mod routability_tiebreak {
+    use super::*;
+
+    fn part(reference: &str, x: f64, y: f64, n1: &str, n2: &str) -> String {
+        format!(
+            "(footprint \"R\" (layer \"F.Cu\") (at {x} {y}) (property \"Reference\" \"{reference}\") \
+             (pad \"1\" smd rect (at -0.8 0) (size 0.6 0.6) (layers \"F.Cu\") (net \"{n1}\")) \
+             (pad \"2\" smd rect (at 0.8 0) (size 0.6 0.6) (layers \"F.Cu\") (net \"{n2}\")))"
+        )
+    }
+
+    /// #11 through dispatch on a saved board: tiebreak is set exactly when
+    /// the recommendation is the tiebreak, with the same nets.
+    #[tokio::test]
+    async fn check_routability_serves_the_tiebreak_group() {
+        let mut parts = String::new();
+        for i in 0..4 {
+            parts += &part(&format!("L{i}"), 5.0, 4.0 + 4.0 * i as f64, &format!("N{i}"), "X");
+            parts += &part(&format!("R{i}"), 15.0, 16.0 - 4.0 * i as f64, &format!("N{i}"), "Y");
+        }
+        let text = format!("(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user)) (gr_rect (start 0 0) (end 20 20) (layer \"Edge.Cuts\")) {parts})");
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("t.kicad_pcb");
+        std::fs::write(&board, text).unwrap();
+        let handler = handler_with("", "").await;
+        let (err, out) = call(&handler, "check_routability", json!({"board": board, "airwires": "mst"})).await;
+        assert!(!err, "{out}");
+        let recommendation = out["recommendation"].as_str().unwrap();
+        assert_eq!(out["tiebreak"].is_null(), !recommendation.contains("tiebreaker"), "{out}");
+        if !out["tiebreak"].is_null() {
+            assert!(recommendation.contains(&serde_json::to_string(&out["tiebreak"]["nets"]).unwrap()));
+        }
+        assert_eq!(out["verdict"], "tight", "{recommendation}");
+    }
+}
