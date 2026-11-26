@@ -3024,7 +3024,6 @@ fn clip_convex(a: Pt, b: Pt, poly: &[Pt]) -> Option<(f64, f64)> {
     (t1 > t0).then_some((t0, t1))
 }
 
-/// Length of segment a→b inside a circle.
 /// Pass 32 (#16): each via's site, the smallest index of the group of
 /// same-net vias whose copper overlaps it (transitively, union–find).
 fn merged_via_sites(vias: &[&konnect_sexp::board::Via]) -> Vec<usize> {
@@ -3051,6 +3050,7 @@ fn merged_via_sites(vias: &[&konnect_sexp::board::Via]) -> Vec<usize> {
     (0..vias.len()).map(|i| root(&mut parent, i)).collect()
 }
 
+/// Length of segment a→b inside a circle.
 fn length_inside_circle(a: Pt, b: Pt, centre: Pt, r: f64) -> f64 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let (fx, fy) = (a.0 - centre.0, a.1 - centre.1);
@@ -3709,6 +3709,9 @@ fn plane_connection_checks(
                 if let PlaneTarget::Via(k) = p.target {
                     if let Some(note) = merged_note(k) {
                         m.insert("via_merged".into(), json!(note));
+                        // Review L2: overlapping vias are a drill on a drill
+                        // (DRC only warns hole_to_hole): name the fix.
+                        warnings.push(format!("{note}: a drill on a drill; delete all but one of these vias (delete_vias), they are one way down"));
                     }
                 }
             }
@@ -4917,7 +4920,6 @@ const ROOM_CHECKS: usize = 12;
 /// false`, the pads it starves).
 pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: f64, room: Option<&crate::tools::fanout::ViaRoom>) -> (Vec<TiePlacement>, Vec<Value>) {
     let mut board_now = tree.clone();
-    let pads = copper_pads(tree);
     let outline = BoardOutline::read(tree);
     let mut courtyards: Vec<Courtyard> = konnect_sexp::board::footprint_courtyards(tree)
         .items
@@ -4927,7 +4929,6 @@ pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: 
     let mut plans = Vec::new();
     let mut notes = Vec::new();
     let (layers, planes, _) = stack_and_planes(intent, Some(tree));
-    let _ = &pads;
     for tie in &intent.ties {
         let pads = copper_pads(&board_now);
         let label = format!("{} → {}{}", tie.part, tie.to, tie.pin.as_deref().map(|p| format!(".{p}")).unwrap_or_default());
@@ -8274,6 +8275,13 @@ mod third_review_tests {
         assert_eq!(shared.len(), 2, "both pads see the one site as shared: {checks:?}");
         assert!(checks.iter().all(|c| c.measured["via_merged"].as_str().is_some_and(|n| n.contains("one way down") && n.contains("0.02 mm apart"))), "{checks:?}");
         assert!(checks.iter().any(|c| c.status != "pass"), "two capacitors never share a via: {checks:?}");
+        assert!(checks.iter().all(|c| c.measured["warnings"].to_string().contains("drill on a drill")), "{checks:?}");
+        // Review L2: one pad on two coincident vias passes, with the warning.
+        let dup = format!("{c1} {} {} {}", via("GND", va), via("GND", vb), seg("GND", "F.Cu", 0.3, (10.0, 10.0), va));
+        let tree = board(LAYERS4, &format!("{} {dup}", gnd_planes()));
+        let one = check_board(&tree, &intent()).into_iter().find(|c| c.kind == "plane_connection").unwrap();
+        assert_eq!(one.status, "pass", "{one:?}");
+        assert!(one.measured["warnings"].to_string().contains("delete all but one"), "{one:?}");
         // Vias 0.6 mm apart (copper clear) stay two ways down: each passes.
         let apart = format!("{c1} {c2} {} {} {} {}", via("GND", va), via("GND", (11.7, 11.0)), seg("GND", "F.Cu", 0.3, (10.0, 10.0), va), seg("GND", "F.Cu", 0.3, (12.0, 10.0), (11.7, 11.0)));
         let tree = board(LAYERS4, &format!("{} {apart}", gnd_planes()));

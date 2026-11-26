@@ -2113,12 +2113,12 @@ pub(crate) fn plan_low_inductance(
             }
             planned_via.insert(i, site.at);
             fill_own_via(&mut decision, &mut planned, &site, li, &options, limit, pads_of(&pad.reference) == 2, share_note.as_deref());
-            step3.insert(i, Step3 { part: part.clone(), options, limit, template, decision: result.pads.len(), items: (first..obstacles.len()).collect(), site: Some(site), yards: yards_near.iter().map(|y| y.reference.clone()).collect() });
+            step3.insert(i, Step3 { part: part.clone(), options, limit, template, decision: result.pads.len(), items: (first..obstacles.len()).collect(), site: Some(site), yards: yards_near.iter().map(|y| y.reference.clone()).collect(), share_note: share_note.clone() });
             result.fanouts.push(planned);
             result.pads.push(decision);
             continue;
         }
-        step3.insert(i, Step3 { part: part.clone(), options, limit, template, decision: result.pads.len(), items: Vec::new(), site: None, yards: yards_near.iter().map(|y| y.reference.clone()).collect() });
+        step3.insert(i, Step3 { part: part.clone(), options, limit, template, decision: result.pads.len(), items: Vec::new(), site: None, yards: yards_near.iter().map(|y| y.reference.clone()).collect(), share_note: share_note.clone() });
 
         // 4. A stub into the part's own exposed pad (a QFN ground pin).
         if let Some(end) = tie_to_large_pad(pad, net, &large_with_vias, &obstacles, &geometry, &options) {
@@ -2149,6 +2149,22 @@ pub(crate) fn plan_low_inductance(
     // were taken by the own vias of nearby pads planned before it (module
     // U1.8 took U1.9's only site) gets its cluster re-assigned together.
     let dead = joint_repair(&pads, &mut obstacles, &mut step3, &mut result, &geometry, li, &yards, &cap_used, &name);
+    // Review L3: the repair moved vias, so the advice of the pads still
+    // without a site is recomputed against the board as now planned.
+    if !dead.is_empty() {
+        let live: Vec<Obstacle> = obstacles.iter().enumerate().filter(|(k, _)| !dead.contains(k)).map(|(_, o)| o.clone()).collect();
+        for (&i, c) in step3.iter().filter(|(_, c)| c.site.is_none()) {
+            if result.pads[c.decision].action != "no_site" {
+                continue;
+            }
+            let pad = &pads[i];
+            let Some(net) = pad.net.as_deref() else { continue };
+            let reach = c.options.max_stub_mm.max(c.limit + c.options.via_size_mm) + c.options.via_size_mm + c.options.clearance_mm + 0.5;
+            let near = nearby(&live, pad, reach);
+            let ys: Vec<&Courtyard> = yards.iter().copied().filter(|y| c.yards.contains(&y.reference)).collect();
+            result.pads[c.decision].site_advice = Some(site_advice(pad, net, &c.part, &near, &geometry, &c.options, li, c.limit, &ys));
+        }
+    }
 
     // Rip-up advice must leave the ripped net routable (review P3), and
     // never name a plane or supply net (F5).
@@ -2237,6 +2253,8 @@ struct Step3 {
     site: Option<Site>,
     /// References of the courtyards near it.
     yards: Vec<String>,
+    /// Why it did not share an IC via (kept in a jointly rebuilt reason).
+    share_note: Option<String>,
 }
 
 /// The own via's obstacles: its circle and its stub (through the elbow).
@@ -2426,7 +2444,7 @@ fn joint_repair(
             let at = (round4(pads[m].center.0), round4(pads[m].center.1));
             let mut planned = c.template.clone();
             let decision = &mut result.pads[c.decision];
-            fill_own_via(decision, &mut planned, &site, li, &c.options, c.limit, pads.iter().filter(|q| q.reference == pads[m].reference).count() == 2, None);
+            fill_own_via(decision, &mut planned, &site, li, &c.options, c.limit, pads.iter().filter(|q| q.reference == pads[m].reference).count() == 2, c.share_note.as_deref());
             if !unchanged || k == 0 {
                 let others: Vec<&String> = names.iter().filter(|x| **x != names[k]).collect();
                 decision.reason.push_str(&format!(
