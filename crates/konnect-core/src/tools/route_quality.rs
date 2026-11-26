@@ -238,16 +238,33 @@ pub(crate) fn defects(c: &Chain) -> ChainDefects {
             d.acute.push((p[i].0, p[i].1, r3(180.0 - t)));
         }
     }
-    // A short segment with a turn at both ends (a pad escape at a chain end is not one).
+    // A short segment with turns of opposite hand at its two ends: a zig-zag
+    // or a staircase step (review M2). Two turns of the same hand are a
+    // chamfered corner (two 45° bends, TI SCAA082A §2.5), not a jog; a pad
+    // escape at a chain end is not one either.
     for i in 0..p.len().saturating_sub(1) {
-        let l = len(p[i], p[i + 1]);
-        let turn_before = i >= 1 && turns[i - 1] > 1.0;
-        let turn_after = i + 1 < p.len() - 1 && turns[i] > 1.0;
-        if l < JOG_MM && turn_before && turn_after {
+        if is_jog(p, i) {
             d.short_jogs.push(((p[i].0 + p[i + 1].0) / 2.0, (p[i].1 + p[i + 1].1) / 2.0));
         }
     }
     d
+}
+
+/// The signed turn at `b` (positive left, negative right), degrees.
+fn signed_turn(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    let (u, v) = (dir(a, b), dir(b, c));
+    let t = turn(a, b, c);
+    if u.0 * v.1 - u.1 * v.0 < 0.0 { -t } else { t }
+}
+
+/// Segment `i` (points i → i+1) is a jog: shorter than JOG_MM, between two
+/// interior turns of opposite hand.
+pub(crate) fn is_jog(p: &[(f64, f64)], i: usize) -> bool {
+    if i == 0 || i + 2 >= p.len() || len(p[i], p[i + 1]) >= JOG_MM {
+        return false;
+    }
+    let (before, after) = (signed_turn(p[i - 1], p[i], p[i + 1]), signed_turn(p[i], p[i + 1], p[i + 2]));
+    before.abs() > 1.0 && after.abs() > 1.0 && before.signum() != after.signum()
 }
 
 /// The quality report: per net segments, length, jogs, acute joints,
@@ -338,7 +355,7 @@ pub(crate) fn route_quality(tree: &SexpNode, limit: usize) -> Value {
         "back_tracks": backs,
         "nets_flagged": rows.iter().filter(|r| r.0 > 0).count(),
         "nets": flagged,
-        "definitions": format!("short jog: a segment under {JOG_MM} mm with a turn at both ends (not a pin escape); acute joint: interior angle under 90°; back-track: a turn over 150°; detour ratio: chain length over its end-to-end distance"),
+        "definitions": format!("short jog: a segment under {JOG_MM} mm between two turns of opposite hand (a zig-zag or staircase step; a chamfered corner, two turns the same way, is not one; a pin escape at a chain end is not one); acute joint: interior angle under 90°; back-track: a turn over 150°; detour ratio: chain length over its end-to-end distance"),
     })
 }
 
@@ -379,14 +396,14 @@ pub(crate) fn chain_windows(c: &Chain) -> Vec<(usize, usize, Vec<Vec<(f64, f64)>
     let mut i = 1;
     while i + 1 < n {
         let bad_turn = t_at(i) > 90.0 + 1e-6;
-        let jog = len(p[i], p[i + 1]) < JOG_MM && t_at(i) > 1.0 && t_at(i + 1) > 1.0;
+        let jog = is_jog(p, i);
         if !(bad_turn || jog) {
             i += 1;
             continue;
         }
         let s = i - 1;
         let mut e = if jog { i + 2 } else { i + 1 };
-        while e + 1 < n && len(p[e - 1], p[e]) < JOG_MM && t_at(e) > 1.0 {
+        while e + 1 < n && is_jog(p, e - 1) {
             e += 1;
         }
         let e = e.min(n - 1);
@@ -476,7 +493,7 @@ pub(crate) fn tidy_chain(c: &Chain) -> Option<Vec<(f64, f64)>> {
         let mut i = 1;
         while i + 1 < n {
             let bad_turn = t_at(i) > 90.0 + 1e-6;
-            let jog = len(p[i], p[i + 1]) < JOG_MM && t_at(i) > 1.0 && t_at(i + 1) > 1.0;
+            let jog = is_jog(&p, i);
             if !(bad_turn || jog) {
                 i += 1;
                 continue;
@@ -484,7 +501,7 @@ pub(crate) fn tidy_chain(c: &Chain) -> Option<Vec<(f64, f64)>> {
             let s = i - 1;
             let mut e = if jog { i + 2 } else { i + 1 };
             // Extend over a staircase of further short jogs.
-            while e + 1 < n && len(p[e - 1], p[e]) < JOG_MM && t_at(e) > 1.0 {
+            while e + 1 < n && is_jog(&p, e - 1) {
                 e += 1;
             }
             let e = e.min(n - 1);
@@ -1078,6 +1095,17 @@ mod tests {
         assert_eq!(defects(&acute).acute.len(), 1);
         let t = tidy_chain(&acute).expect("tidied");
         assert!(defects(&chain(&t)).acute.is_empty(), "{t:?}");
+    }
+
+    /// Review M2: a chamfered corner (two 45° turns the same way round a
+    /// short segment) is not a jog; a zig-zag is.
+    #[test]
+    fn a_chamfer_is_not_a_jog_but_a_zig_zag_is() {
+        let chamfer = chain(&[(0.0, 0.0), (5.0, 0.0), (5.3, 0.3), (5.3, 5.0)]);
+        assert!(defects(&chamfer).short_jogs.is_empty());
+        assert!(chain_windows(&chamfer).is_empty());
+        let zig = chain(&[(0.0, 0.0), (5.0, 0.0), (5.3, 0.3), (10.0, 0.3)]);
+        assert_eq!(defects(&zig).short_jogs.len(), 1);
     }
 
     #[test]
