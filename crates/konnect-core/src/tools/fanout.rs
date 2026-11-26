@@ -4288,6 +4288,24 @@ mod low_inductance_tests {
         }
     }
 
+    /// Review L6: the other-side branch. C1 is hatched in on F.Cu; the
+    /// advice takes it to B.Cu at the same place (rotation 0, the
+    /// orientation to set after flip_component), where both pads reach a
+    /// via window; KiCad's Flip puts the pads at `pads_after`.
+    #[test]
+    fn a_part_hatched_in_on_its_side_is_moved_to_the_other_side() {
+        let text = include_str!("../../tests/fixtures/move_flip_trial.kicad_pcb");
+        let r = run(text, &intent(Some(WIDE)));
+        for pad in ["C1.1", "C1.2"] {
+            let d = r.decision(pad);
+            assert_eq!(d.action, "no_site", "{d:?}");
+            let a = d.site_advice.as_ref().unwrap();
+            assert_eq!((a["kind"].as_str(), a["side"].as_str(), a["from"]["side"].as_str()), (Some("move_part_to"), Some("B.Cu"), Some("F.Cu")), "{a}");
+            assert!(a["text"].as_str().unwrap().contains("flip_component first"), "{a}");
+            assert_eq!(a["pads_after"][0]["at"], serde_json::json!([14.52, 15.0]), "{a}");
+        }
+    }
+
     /// Pass 28 F5 (its chained case, J1.B12, now has a dog-leg site): a pad
     /// whose only single blocker is a supply net never gets a rip-up of it;
     /// the advice lists it as protected. C1.2 is boxed in by VBUS on both
