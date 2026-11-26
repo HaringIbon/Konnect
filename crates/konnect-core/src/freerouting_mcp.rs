@@ -89,6 +89,9 @@ pub(crate) struct RouteSettings {
     /// read as 0 % and the optimizer stopped after one pass (Pass 31 #18).
     pub optimizer_improvement_threshold: Option<f64>,
     pub optimizer_max_passes: Option<u32>,
+    /// Freerouting's `trace_pull_tight_accuracy` (its default 500; smaller
+    /// pulls traces tighter, slower). Pass 31 review M3.
+    pub pull_tight_accuracy: Option<u32>,
     pub job_timeout_seconds: Option<u64>,
     pub poll_interval: Duration,
     pub overall_timeout: Duration,
@@ -153,6 +156,9 @@ pub(crate) fn job_settings_body(settings: &RouteSettings) -> Map<String, Value> 
     }
     if let Some(seconds) = settings.job_timeout_seconds {
         body.insert("job_timeout".to_string(), Value::String(duration_string(seconds)));
+    }
+    if let Some(accuracy) = settings.pull_tight_accuracy {
+        body.insert("trace_pull_tight_accuracy".to_string(), json!(accuracy));
     }
     body
 }
@@ -1137,6 +1143,7 @@ mod tests {
                 freerouting_fanout: false,
                 optimizer_improvement_threshold: None,
                 optimizer_max_passes: None,
+                pull_tight_accuracy: None,
                 job_timeout_seconds: Some(300),
                 poll_interval: Duration::from_secs(2),
                 overall_timeout: Duration::from_secs(300),
@@ -1179,6 +1186,7 @@ mod tests {
                     freerouting_fanout: false,
                     optimizer_improvement_threshold: None,
                     optimizer_max_passes: None,
+                    pull_tight_accuracy: None,
                     job_timeout_seconds: Some(300),
                     poll_interval: Duration::from_secs(5),
                     overall_timeout: Duration::from_millis(100),
@@ -1229,6 +1237,7 @@ mod tests {
                     freerouting_fanout: false,
                     optimizer_improvement_threshold: None,
                     optimizer_max_passes: None,
+                    pull_tight_accuracy: None,
                     job_timeout_seconds: Some(300),
                     poll_interval: Duration::from_secs(5),
                     overall_timeout: Duration::from_secs(300),
@@ -1415,6 +1424,7 @@ mod pass31_settings_tests {
             freerouting_fanout: false,
             optimizer_improvement_threshold: Some(0.001),
             optimizer_max_passes: None,
+            pull_tight_accuracy: None,
             job_timeout_seconds: Some(120),
             poll_interval: Duration::from_secs(2),
             overall_timeout: Duration::from_secs(180),
@@ -1434,6 +1444,8 @@ mod pass31_settings_tests {
             "job_timeout": "00:02:00",
         }));
         assert!(body.get("maxPasses").is_none() && body.get("jobTimeoutString").is_none());
+        let tight = Value::Object(job_settings_body(&RouteSettings { pull_tight_accuracy: Some(100), ..settings() }));
+        assert_eq!(tight["trace_pull_tight_accuracy"], 100, "review M3: Freerouting's own key");
         let opted = Value::Object(job_settings_body(&RouteSettings { freerouting_fanout: true, ..settings() }));
         assert_eq!(opted["fanout"]["enabled"], true);
         assert_eq!(opted["automatic_neckdown"], false, "the pin neck-down stays off");

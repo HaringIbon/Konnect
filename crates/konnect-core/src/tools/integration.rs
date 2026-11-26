@@ -160,6 +160,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "optimizer_enabled": { "type": "boolean" },
                     "optimizer_improvement_threshold": { "type": "number", "minimum": 0, "maximum": 0.1, "default": 0.001, "description": "The optimizer stops when a pass improves the score by less than this fraction. Freerouting's own 0.01 stops it before its first pass on a nearly complete board and after one pass while nets stay unrouted, which leaves jogs and detours (Pass 31)" },
                     "optimizer_max_passes": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Optimizer passes at most (Freerouting's default 100); job_timeout_seconds bounds the time" },
+                    "pull_tight_accuracy": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Freerouting's trace_pull_tight_accuracy (its default 500; smaller pulls traces tighter and runs slower)" },
                     "freerouting_fanout": { "type": "boolean", "default": false, "description": "Run Freerouting's own SMD fanout pre-pass. Off by default: its escapes neck traces to 3/4, 3/5 or 1/2 of the class width (rejected by the import's DRC) and depend on wall-clock time per pin. Freerouting's pin neck-down (automatic_neckdown) is always off, so no trace is laid under its class width" },
                     "job_timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "Freerouting's own time limit, after which it returns what it has. Omitted: overall_timeout_seconds less a tenth (at least 60 s), so a long run ends with a result instead of being killed" },
                     "overall_timeout_seconds": { "type": "integer", "minimum": 10, "maximum": 86400, "default": 900 }
@@ -2402,6 +2403,7 @@ async fn handle_route_specctra_dsn(
         // gain); 0.1 % lets it tidy. Not sent when the optimizer is off.
         optimizer_improvement_threshold: if optimizer_enabled == Some(false) { None } else { Some(args["optimizer_improvement_threshold"].as_f64().unwrap_or(0.001)) },
         optimizer_max_passes: args["optimizer_max_passes"].as_u64().map(|v| v.min(1000) as u32),
+        pull_tight_accuracy: args["pull_tight_accuracy"].as_u64().map(|v| v.min(10_000) as u32),
         job_timeout_seconds,
         poll_interval: std::time::Duration::from_secs(3),
         overall_timeout: std::time::Duration::from_secs(overall_timeout_seconds),
