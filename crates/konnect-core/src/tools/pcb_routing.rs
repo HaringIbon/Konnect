@@ -3303,6 +3303,9 @@ struct ApplyEvidence {
     nets: Vec<NetOutcome>,
     /// Every net still open on the board after the import, from KiCad's DRC.
     unconnected_by_net: BTreeMap<String, usize>,
+    /// Pass 32 review M2: the job's nets (the DSN manifest's), for the route
+    /// log's "job nets still open" (also those the router gave no route).
+    job_nets: BTreeSet<String>,
     rounds: usize,
     trials: usize,
     undo: crate::tools::route_verdict::UndoPlan,
@@ -4581,6 +4584,7 @@ async fn handle_apply_specctra_ses(
             refill_zones: plan.refill_zones,
             nets: outcomes.into_values().collect(),
             unconnected_by_net: final_unconnected,
+            job_nets: plan.job_nets.iter().cloned().collect(),
             rounds: decision.rounds,
             trials: decision.trials,
             undo: verdict::undo_plan(decision.accepted.len(), with_routes.len()),
@@ -4631,7 +4635,18 @@ async fn handle_apply_specctra_ses(
             // The route log records what was actually routed and what is
             // still open (Pass 27 review P2): check_routability reads it.
             let imported: Vec<String> = evidence.nets.iter().filter(|o| o.status == "imported").map(|o| o.net.clone()).collect();
-            let still_open: Vec<String> = evidence.nets.iter().filter(|o| o.unconnected_after.unwrap_or(0) > 0).map(|o| o.net.clone()).collect();
+            // Pass 32 review M2: every job net still open on the board, also a
+            // rejected one or one the router gave no route (/CC2 and a USB
+            // half on the module), not only the imported-but-incomplete.
+            let still_open: Vec<String> = evidence
+                .nets
+                .iter()
+                .filter(|o| o.unconnected_after.unwrap_or(0) > 0)
+                .map(|o| o.net.clone())
+                .chain(evidence.unconnected_by_net.iter().filter(|(n, c)| **c > 0 && evidence.job_nets.contains(*n)).map(|(n, _)| n.clone()))
+                .collect::<BTreeSet<String>>()
+                .into_iter()
+                .collect();
             let log_note = crate::tools::route_log::append(
                 &board,
                 crate::tools::route_log::Event {
