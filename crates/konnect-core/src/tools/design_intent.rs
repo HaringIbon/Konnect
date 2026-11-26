@@ -4556,7 +4556,7 @@ struct ImpedanceProfile {
     reasons: Vec<String>,
 }
 
-const ESCAPE_BASIS: &str = "within one pin pitch of a pad of its own net (pitch: centre distance to the nearest other pad of the footprint) is the package escape, where the pins set the spacing: reported, not counted against tolerance. TI SPRAAR7J §3.3 (docdb ti-spraar7j): deviations from pair symmetry occur naturally in package escape and must be as short as possible, with break-out within 0.25 in of the package; one pitch is far inside that";
+const ESCAPE_BASIS: &str = "within min(one pin pitch, 1.0 mm) of an IC pad of its own net (a part with 3 or more pads, not a connector; pitch: centre distance to the nearest other pad of the footprint) is the package escape, where the pins set the spacing: reported, not counted against tolerance. TI SPRAAR7J §3.3 (docdb ti-spraar7j): deviations from pair symmetry occur naturally in package escape and must be as short as possible, with break-out within 0.25 in of the package; the 1 mm cap and the IC-only scope are the user's decision of 2026-11-26";
 
 /// Where a pair net's copper is the package escape: each pad of the net
 /// (outline, layer, through-hole) with its footprint's pin pitch.
@@ -4568,9 +4568,21 @@ struct EscapeZone {
     pitch: f64,
 }
 
+/// The escape allowance's ceiling (user decision 2026-11-26).
+const ESCAPE_CAP_MM: f64 = 1.0;
+
+/// A connector by its reference designator (J, P, CN, then a digit).
+fn is_connector(reference: &str) -> bool {
+    let letters: String = reference.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    matches!(letters.as_str(), "J" | "P" | "CN") && reference[letters.len()..].starts_with(|c: char| c.is_ascii_digit())
+}
+
 fn escape_zones(pads: &[CopperPad], net: &str) -> Vec<EscapeZone> {
     pads.iter()
         .filter(|p| p.net.as_deref() == Some(net))
+        // IC pins only (user decision 2026-11-26): a part with at least three
+        // pads, not a connector; 2-pad parts and connectors get no allowance.
+        .filter(|p| !is_connector(&p.reference) && pads.iter().filter(|o| o.reference == p.reference).map(|o| &o.number).collect::<BTreeSet<_>>().len() >= 3)
         .filter_map(|p| {
             let pitch = pads
                 .iter()
@@ -4578,7 +4590,7 @@ fn escape_zones(pads: &[CopperPad], net: &str) -> Vec<EscapeZone> {
                 .map(|o| (o.center.0 - p.center.0).hypot(o.center.1 - p.center.1))
                 .filter(|d| *d > 1e-6)
                 .fold(f64::INFINITY, f64::min);
-            pitch.is_finite().then(|| EscapeZone { outline: p.outline.clone(), layer: p.layer, smd: p.smd, pitch })
+            pitch.is_finite().then(|| EscapeZone { outline: p.outline.clone(), layer: p.layer, smd: p.smd, pitch: pitch.min(ESCAPE_CAP_MM) })
         })
         .collect()
 }
@@ -6397,6 +6409,18 @@ mod per_layer_tests {
         assert!(escape > 1.2 && escape < 1.6, "the 1.26 mm escape is reported: {:?}", n.measured);
         assert_eq!(n.measured["out_of_tolerance_mm"].as_f64().unwrap(), 0.0, "{:?}", n.measured);
         assert!(n.measured["escape_basis"].as_str().unwrap().contains("SPRAAR7J"));
+        // A connector's pins (J3) or a 2-pad part get no allowance.
+        let as_connector = board(&[
+            pads.replace("\"U3\"", "\"J3\""),
+            seg("USB_D_P", "F.Cu", w, (5.0, 10.0), (14.0, 10.0)),
+            seg("USB_D_N", "F.Cu", w, (5.0, 10.0 + pitch), (6.26, 10.0 + pitch)),
+            seg("USB_D_N", "F.Cu", w, (6.26, 10.0 + pitch), (6.5, 10.0 + w + gap)),
+            seg("USB_D_N", "F.Cu", w, (6.5, 10.0 + w + gap), (14.0, 10.0 + w + gap)),
+        ]
+        .join("\n"));
+        let n = check_board(&as_connector, &intent()).into_iter().find(|c| c.kind == "impedance" && c.subject == "USB_D_N").unwrap();
+        assert!(n.measured.get("escape_mm").is_none(), "{:?}", n.measured);
+        assert!(is_connector("J12") && is_connector("CN1") && !is_connector("JP1") && !is_connector("U3"));
         // The same run 2 mm long is beyond one pitch: its far part counts.
         let long = board(&[
             pads.to_string(),
