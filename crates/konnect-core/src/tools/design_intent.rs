@@ -5057,14 +5057,19 @@ fn jlcpcb_rules() -> Vec<(&'static str, &'static str)> {
         // A pad's hole is involved (KiCad tries A and B both ways round);
         // two vias are the via rule's below. `A.isPlated()` matched vias too
         // (Pass 31, board run #6).
-        ("hole to hole, different nets", "(layer outer)\n  (condition \"A.Type == 'pad' && A.Net != B.Net\")\n  (constraint hole_to_hole (min 0.5mm))"),
-        ("hole to hole, same net", "(layer outer)\n  (condition \"A.Type == 'pad' && A.Net == B.Net\")\n  (constraint hole_to_hole (min 0.254mm))"),
+        // JLCPCB "Pad Hole-to-Hole Spacing 0.45mm", any net
+        // (jlcpcb-pcb-capabilities-2026-11; user decision 2026-11-26, was the
+        // community 0.5 / 0.254 mm).
+        ("hole to hole, different nets", "(layer outer)\n  (condition \"A.Type == 'pad' && A.Net != B.Net\")\n  (constraint hole_to_hole (min 0.45mm))"),
+        ("hole to hole, same net", "(layer outer)\n  (condition \"A.Type == 'pad' && A.Net == B.Net\")\n  (constraint hole_to_hole (min 0.45mm))"),
         // JLCPCB "Via Hole-to-Hole Spacing 0.2mm" (jlcpcb-pcb-capabilities-2026-11).
         ("via hole to via hole", "(layer outer)\n  (condition \"A.Type == 'via' && B.Type == 'via'\")\n  (constraint hole_to_hole (min 0.2mm))"),
         ("track to NPTH", "(condition \"A.Pad_Type == 'NPTH, mechanical' && B.Type == 'track'\")\n  (constraint hole_clearance (min 0.254mm))"),
         // Bites where the hole has no copper on the track's layer (an inner
         // layer with unused via pads removed); elsewhere copper clearance governs.
-        ("track to PTH hole", "(condition \"A.Type == 'pad' && A.isPlated() && B.Type == 'track' && A.Net != B.Net\")\n  (constraint hole_clearance (min 0.33mm))"),
+        // JLCPCB "PTH to Track 0.28mm" (0.35 recommended;
+        // jlcpcb-pcb-capabilities-2026-11; user decision 2026-11-26, was 0.33).
+        ("track to PTH hole", "(condition \"A.Type == 'pad' && A.isPlated() && B.Type == 'track' && A.Net != B.Net\")\n  (constraint hole_clearance (min 0.28mm))"),
         // JLCPCB "Via hole to Track 0.2mm" (jlcpcb-pcb-capabilities-2026-11).
         ("via hole to track", "(condition \"A.Type == 'via' && B.Type == 'track' && A.Net != B.Net\")\n  (constraint hole_clearance (min 0.2mm))"),
         ("track to pad", "(condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\")\n  (constraint clearance (min 0.2mm))"),
@@ -5125,7 +5130,7 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
         "board_minimums": managed_rule_names(&merged, BOARD_MIN_PREFIX),
         "broad_custom_rules": broad,
         "kicad_accepts_rules": accepted,
-        "source": "jlcpcb-pcb-capabilities-2026-11 (via hole to track 0.2 mm, via hole to via hole 0.2 mm) and labtroll-jlcpcb-kicad-dru (community rules annotated against jlcpcb.com/capabilities; PTH and pad values); standard process, 1 oz outer",
+        "source": "jlcpcb-pcb-capabilities-2026-11 (via hole to track 0.2 mm, via hole to via hole 0.2 mm, PTH to track 0.28 mm, pad hole-to-hole 0.45 mm) and labtroll-jlcpcb-kicad-dru (community rules annotated against jlcpcb.com/capabilities; the other values); standard process, 1 oz outer",
         "path": dru_path,
         "kicad_open": "allowed: KiCad writes the .kicad_dru only on Save As to a new project (docdb kicad-10-0-8-files) or when a person saves rules in Board Setup > Custom Rules, so do not edit rules there at the same time; every Konnect DRC gate reads the file at each run, KiCad's own editor at its next board load (restore_checkpoint, or reopening)",
         "dru_text": if dry_run { Value::String(merged.clone()) } else { Value::Null },
@@ -6592,21 +6597,21 @@ mod drc_oracle {
         // Hole diameter (0.2 min) and annular ring (0.075).
         b += &via(10.0, 40.0, 0.2 + e + 0.3, 0.2 + e, 1);
         b += &via(15.0, 40.0, 0.3 + 2.0 * (0.075 + e), 0.3, 1);
-        // Hole to hole between plated pads: different nets 0.5, same net
-        // 0.254 (0.3 drills, 0.5 mm pads: 0.1 mm rings).
+        // Hole to hole between plated pads: 0.45 any net (0.3 drills, 0.5 mm
+        // pads: 0.1 mm rings).
         let pth = |n: u32| format!("(pad \"1\" thru_hole circle (at 0 0) (size 0.5 0.5) (drill 0.3) (layers \"*.Cu\" \"*.Mask\") (remove_unused_layers yes) (keep_end_layers yes) (net {n} \"{}\"))", ["", "A", "B"][n as usize]);
         b += &footprint("Q1", 30.0, 40.0, &pth(1));
-        b += &footprint("Q2", 30.0 + 0.3 + 0.5 + e, 40.0, &pth(2));
+        b += &footprint("Q2", 30.0 + 0.3 + 0.45 + e, 40.0, &pth(2));
         b += &footprint("Q3", 40.0, 40.0, &pth(1));
-        b += &footprint("Q4", 40.0 + 0.3 + 0.254 + e, 40.0, &pth(1));
+        b += &footprint("Q4", 40.0 + 0.3 + 0.45 + e, 40.0, &pth(1));
         // Via hole to via hole (0.2), any nets: one net here so the 0.45 mm
         // copper (0.075 rings) may touch.
         b += &via(70.0, 40.0, 0.45, 0.3, 1);
         b += &via(70.0 + 0.3 + 0.2 + e, 40.0, 0.45, 0.3, 1);
-        // Track to PTH hole (0.33): hole edge to track edge, on an inner layer
+        // Track to PTH hole (0.28): hole edge to track edge, on an inner layer
         // where the pad's unused copper is removed so the hole is bare.
         b += &footprint("Q5", 50.0, 40.0, &pth(2));
-        b += &seg(45.0, 40.0 + 0.15 + 0.33 + e + 0.1, 55.0, 40.0 + 0.15 + 0.33 + e + 0.1, 0.2, "In1.Cu", 1);
+        b += &seg(45.0, 40.0 + 0.15 + 0.28 + e + 0.1, 55.0, 40.0 + 0.15 + 0.28 + e + 0.1, 0.2, "In1.Cu", 1);
         // Via hole to track (0.2), the same way round a via.
         b += "  (via (at 80 50) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (remove_unused_layers yes) (keep_end_layers yes) (net 2))\n";
         b += &seg(75.0, 50.0 + 0.15 + 0.2 + e + 0.1, 85.0, 50.0 + 0.15 + 0.2 + e + 0.1, 0.2, "In1.Cu", 1);
