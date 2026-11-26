@@ -2395,6 +2395,9 @@ The originals in `boards/` are untouched (md5 before and after).
 | **L4** Code cleanup | The doc comment is back on `length_inside_circle`; the leftover binding is removed |
 | **L5** WORKFLOW drift | WORKFLOW §4.6 states the margin, the tabu and the stage |
 | **L6** Flip branch | New fixture `move_flip_trial`: a part hatched in on F.Cu is advised to B.Cu at the same place. KiCad's own Flip puts the pads at `pads_after`; the live flip is in the report |
-| **M3** | Waits for the user's decision on D4 (see the report) |
+| **M3 / D4** (user decision 2026-11-26) | A reversal of an applied swap that frees a blocked airwire (`frees_blocked`) is advice at once. The crossings margin is max(2, min(⌈10 %⌉, 5)), so a large board's real gains are not hidden |
+| **D3** (user decision) | The via room wins over the tie distance. When no place that meets the tie keeps every nearby plane pad a via site, the planner checks the places past the limit, nearest first. It takes the first that keeps the room and reports the tie stretched: `meets: false`, `stretched: {distance_mm, max_mm, by_mm, why}`, `via_room.ok` true, and `ties_stretched` in the summary |
+| **D5** (user decision) | `move_part_to` never proposes a move to a side with no parts today, since that adds an assembly side. When such a move is the only one that works, the advice reports it (`move_search.only_working_move_adds_a_side`) and names the next best |
+| **Merge with Pass 31** | `routability::lone::tiebreak_group` gives the lone actions' group in Pass 31's `tiebreak` shape (`{nets, export_args, route_args, import_args, note}`). The pre-check computes it next to the actions (a MERGE HOOK comment), so the merge puts it in place of `tiebreak` when it fires. No competing field is added |
 
-**Tests:** new unit and served tests for H1, M1, M2, M4, L1, L2 and L6, through `tools/call` where a tool is involved. `konnect-core --lib`: 2168 passed, 0 failed, 26 ignored.
+**Tests:** new unit and served tests for H1, M1, M2, M3/D4, M4, D3, D5, L1, L2, L6 and the merge hook, through `tools/call` where a tool is involved. `konnect-core --lib`: 2170 passed, 0 failed, 26 ignored.

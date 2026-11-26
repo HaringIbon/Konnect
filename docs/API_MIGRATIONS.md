@@ -2950,3 +2950,12 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
   - with verdict `fine`, the recommendation no longer ends with "autoroute".
 - **`suggest_pin_swaps` / `check_routability` `stage`:** `partly_routed` also after an import whose copper `lock_routing` locked.
 - **Plane judge:** `measured.warnings` gains "a drill on a drill" for overlapping vias.
+- **`suggest_pin_swaps` (user decision D4):**
+  - a reversal of an applied swap that frees a blocked airwire is recommended at once;
+  - the crossings margin is max(2, min(⌈10 %⌉, 5)).
+- **`plan_tie_placement` (user decision D3):**
+  - new `detail[].stretched` (`{distance_mm, max_mm, by_mm, why}`) when the via room won over the tie (`meets: false`, `via_room.ok: true`);
+  - new `via_room.ties_stretched` in the summary.
+- **`fanout_to_plane` `move_part_to` (user decision D5):**
+  - never proposes a side with no parts;
+  - when that is the only working move, `move_search.only_working_move_adds_a_side` holds it and `text` says so.
