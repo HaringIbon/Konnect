@@ -2407,3 +2407,29 @@ The originals in `boards/` are untouched (md5 before and after in `reviews/pass3
   Moving neighbours is not attempted.
 - **`.kicad_pro` writes with KiCad open:** `set_design_rules` and `create_netclass` still need KiCad closed. `SetNetClasses` could set class definitions live, but not the assignments, and KiCad's netclass caches are not rebuilt. That claim rests on the source; it was not tried live.
 - **`apply_specctra_ses`:** stays live-only. An offline export is imported once KiCad holds the board.
+
+### Pass 31 review fixes (Opus review `reviews/pass31-opus-review.md`, conditional go)
+
+**User decisions (2026-11-26):**
+- Defaults 1, 2, 4, 7 and 8 kept.
+- **3:** JLCPCB's published PTH values.
+- **5:** escape capped at 1 mm, on IC pins only.
+- **6:** saved-file writes only with the DRC gate on.
+- **#18 follow-ups** in this pass.
+
+| # | Fix | Evidence |
+|---|---|---|
+| H1 | **Ordering:** board minimums go first in the `.kicad_dru` (`board_minimums` → `board-min: <name>`), under every fab, intent and custom rule; `set_design_rules` offers them there. **Warning:** a custom rule with no net, class, part or area condition that shares a constraint with a managed rule is listed in `broad_custom_rules`, with a warning | `board_minimums_never_switch_off_intent_or_fab_width_rules` (kicad-cli, the reviewer's case): with the offered 0.1 mm minimum in place, a 0.13 mm +5V track still fails `intent: width +5V`, and a 0.11 mm track still fails the fab floor. The catch-all custom variant is flagged |
+| H2 | **Comparison:** a saved-file job is matched to KiCad's board with the items keyed by KIID, not in order | **Live, fresh copies with unlocked copper stripped:** both exported and routed offline while another pcbnew ran, then imported with pcbnew holding them. Module: 17/17 nets, DRC 0 errors, 0 unconnected. eth: 35 nets, 0 rejected, DRC 0 errors. **Test:** `item_order_does_not_matter_but_items_do` |
+| M1 | **Rollback:** `tidy_routes` restores its checkpoint (`restore_for_recovery`) when KiCad's board fails the post-commit gate, and returns an error with `rolled_back` | `the_live_gate_fails_on_a_new_error_or_more_unconnected` (decision); the rollback path itself was not forced live |
+| M2 | **Jog definition:** a jog is a zig-zag (turns of opposite hand); a chamfered corner is not. Finished boards: module 12 → 8 jogs, eth 28 → 16 | `a_chamfer_is_not_a_jog_but_a_zig_zag_is` |
+| M3 | **Measured, no effect.** The stripped module job (offline, deterministic with the fanout off), with optimizer threshold 0.01, 0.001 or the optimizer off, gives identical results: 3 jogs, 168 segments, 306.8 mm, 6 unrouted; the optimizer stops after one pass at 0.0000 % improvement. Pull-tight accuracy 100 or 20 is worse: 5 jogs, 318.0 mm. **Stripped eth job:** threshold 0.01 and 0.001 are identical (10 jogs, 338 segments, 521.9 mm, 23 unrouted). The optimizer itself helps a little (off: 12 jogs, 351 segments, 524.5 mm). Pull-tight 100 gives 8 jogs and 20 unrouted, but 567.5 mm (+9 %). **Kept:** the threshold. **Added:** `pull_tight_accuracy` as an option, not a default. **Docs:** the claim is dropped | `review-fixes/m3/` |
+| M4 | **Gate always on for saved-file writes:** `route_path` refuses `drc_gate: false` when writing the saved file; `tidy_routes` always gates | `route_path_works_on_the_saved_file_and_names_what_it_hits` (extended) |
+| L1, L2 | **L1:** a failed saved-file export carries no success note. **L2:** a failed re-export puts the earlier own job back | `a_failed_re_export_keeps_the_earlier_job` |
+| L3 | **Message:** a saved-file write refused for a held board names the live path or the lock | offline route test |
+| L4 | **Connectivity:** tidy accepts an edit only when no unconnected item changes (`new_unconnected` empty) | — |
+| L5 | **Escape cap** (user decision 5): pair escape = min(pin pitch, 1.0 mm), on parts with 3 or more pads that are not connectors. eth USB2_D± still pass (escape 0.81 / 1.16 mm) | escape test (connector case added) |
+| L6 | **Wording:** `kicad_open` now names Board Setup › Custom Rules as the other writer | — |
+| L7 | **Timeout:** Freerouting's job timeout defaults to the overall timeout less a tenth (at least 60 s) | `the_default_job_timeout_leaves_room_for_the_result` |
+| Default 3 | **PTH values:** track to PTH hole 0.28 mm; pad hole-to-hole 0.45 mm (`jlcpcb-pcb-capabilities-2026-11`). Both finished boards stay DRC-clean | DRC oracle (seeds moved) |
+| #18 | **Candidates:** two-bend octilinear runs. **`propose_locked`** (dry run): hand-route replacements are checked and listed, never written. **`needs_action[reroute_with_neighbour]`:** for windows boxed in by another net's unlocked copper, checkpointed first. **`pull_tight_accuracy`** (see M3) | **Live fresh builds** (stripped copy → offline job → live import → `tidy_routes`): module jogs 6 → 4 (finished board 8), acute 2 (locked GND). eth 17 → 17, with 1 edit. The reroute actions on eth gave jogs 17 → 16, but one rip-and-reroute left /DBG_UART_RX open (unconnected 3 → 4), hence the checkpoint guard. **Hand-route jogs:** listed with offline-checked replacements in `reviews/pass31-report.md` |

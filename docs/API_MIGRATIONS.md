@@ -2951,3 +2951,28 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **New `routing_quality`:** `{segments, short_jogs, acute_joints, back_tracks, nets_flagged, nets[], definitions, needs_action[tidy_routes]}`. It is advisory: pass/fail is unchanged.
 
 **New tool `tidy_routes`** (toolset `integration`): `{board, nets?, dry_run = true}`.
+
+## Unreleased (fork): Pass 31 review fixes
+
+- **`apply_fab_rules`:**
+  - **New request field `board_minimums`** (`[{name, rule, source}]`): written as `board-min: <name>` directly after `(version)`, so every fab, intent and custom rule overrides them.
+  - **New response keys:** `board_minimums` (names) and `broad_custom_rules` (`[{rule, overrides, why}]`); `warning` when that list is non-empty.
+  - **Rule values:** `track to PTH hole` is now 0.28 mm (was 0.33), and both pad `hole to hole` rules are 0.45 mm (were 0.5 and 0.254).
+- **`set_design_rules`:** the live alternative's args use `board_minimums` (were `custom_rules`).
+- **`apply_specctra_ses`:** a saved-file job is now matched to KiCad's board with the items compared as a set keyed by KIID (it was in order). The offline hand-off works.
+- **`route_path`:**
+  - writing the saved file with `drc_gate: false` is refused (`invalid_argument`, field `drc_gate`);
+  - a write refused because KiCad holds the board, or its lock is present, is a `conflict` naming the live path.
+- **`tidy_routes`:**
+  - **New request field `propose_locked`** (dry run only): adds `locked_proposals[{…, path, replaces_kiids}]` to the response.
+  - **New response key `needs_action[reroute_with_neighbour]`:** `{nets, at, why, on_failure, steps}`.
+  - **Rollback:** a live commit that fails the post-commit gate is rolled back through its checkpoint, and the result is an error with `rolled_back: true`.
+  - **Connectivity:** an edit that changes connectivity in any way is rejected.
+- **`route_quality` / `routing_quality`:** `short_jogs` counts only zig-zags (turns of opposite hand). A chamfered corner is no longer counted.
+- **`route_specctra_dsn`:**
+  - **New request field `pull_tight_accuracy`.**
+  - **`job_timeout_seconds` now has a default:** `overall_timeout_seconds` less a tenth, at least 60 s.
+- **`export_specctra_dsn`:**
+  - an earlier own job is put back when the re-export fails;
+  - a failed saved-file export no longer carries `basis`/`basis_note`.
+- **`check_design_intent`:** the pair escape is now at most 1.0 mm, and applies only to parts with 3 or more pads that are not connectors (references J, P, CN).
