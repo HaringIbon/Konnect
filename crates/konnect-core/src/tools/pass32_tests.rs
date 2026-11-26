@@ -93,6 +93,28 @@ fn via_room_intent() -> crate::tools::design_intent::DesignIntent {
     DesignIntent { schema: 1, ties: vec![Tie { part: "C1".into(), to: "U1".into(), pin: Some("2".into()), max_mm: Some(1.5), ..Default::default() }], ..Default::default() }
 }
 
+/// User decision D3: with a tie limit only the places over window E meet,
+/// the via room wins: C1 goes to the nearest place that keeps U1.2's site,
+/// and the tie is reported stretched (meets false), not the via room.
+#[test]
+fn when_no_place_keeps_both_the_via_room_wins_and_the_tie_is_stretched() {
+    use crate::tools::design_intent::plan_ties_with;
+    use crate::tools::fanout::{tree_with_footprint_at, FanoutOptions, ViaRoom};
+    let tree = konnect_sexp::parse_sexp(&via_room_board()).unwrap();
+    let mut intent = via_room_intent();
+    intent.ties[0].max_mm = Some(0.38);
+    let options = |_: &str| FanoutOptions::default();
+    let room = ViaRoom::new(&tree, &intent, &options).unwrap();
+    let (with, _) = plan_ties_with(&tree, &intent, 0.2, Some(&room));
+    let q = &with[0];
+    assert!(!q.meets, "{q:?}");
+    assert_eq!(q.via_room.as_ref().unwrap()["ok"], true, "{q:?}");
+    let st = q.stretched.as_ref().unwrap_or_else(|| panic!("{q:?}"));
+    assert!(st["by_mm"].as_f64().unwrap() > 0.0 && st["max_mm"] == 0.38, "{st}");
+    let placed = tree_with_footprint_at(&tree, "C1", q.x, q.y, q.rotation);
+    assert!(!room.no_site(&placed, (0.0, 0.0, 30.0, 30.0)).contains("U1.2"), "{q:?}");
+}
+
 /// #3 unit: without the via-room check the planner puts C1 over U1.2's
 /// only via site; with it, the first candidate that keeps every nearby
 /// plane pad a site is taken, the tie still met.

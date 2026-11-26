@@ -4868,6 +4868,10 @@ pub(crate) struct TiePlacement {
     /// pad near it (the fan-out planner's own check), when checked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub via_room: Option<Value>,
+    /// User decision D3: the tie stretched past its limit because the via
+    /// room won (`{distance_mm, max_mm, by_mm, why}`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stretched: Option<Value>,
 }
 
 type Rect = (f64, f64, f64, f64);
@@ -5020,34 +5024,55 @@ pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: 
             // neighbourhood (courtyard + 3.5 mm, the fan-out's reach), so the
             // same pads compete in the same order; small scopes keep it fast.
             let away = crate::tools::fanout::tree_without_footprint(&board_now, &tie.part);
+            let tie_d = |origin: (f64, f64), rotation: f64| -> f64 {
+                let work: Vec<(f64, f64)> = work_shape.iter().map(|p| to_board(*p, origin, rotation)).collect();
+                target.iter().map(|b| polygon_distance(&work, &b.outline)).fold(f64::INFINITY, f64::min)
+            };
             let mut checked = 0usize;
             let mut seen: Vec<((f64, f64), f64)> = Vec::new();
             let mut first_fail: Option<Vec<String>> = None;
             let mut accepted: Option<(f64, (f64, f64), f64)> = None;
-            for &(score, origin, rotation) in &found {
-                if checked >= ROOM_CHECKS {
-                    break;
+            // User decision D3 (2026-11-26): the via room wins. First the
+            // places that meet the tie; if none keeps the room, the places
+            // past the tie limit, nearest first: the part goes where the room
+            // is kept, as close as it can, and the tie is reported stretched.
+            'passes: for meets_tie in [true, false] {
+                let mut in_pass = 0usize;
+                for &(score, origin, rotation) in &found {
+                    if in_pass >= ROOM_CHECKS {
+                        break;
+                    }
+                    if (tie_d(origin, rotation) <= max_mm + 1e-9) != meets_tie {
+                        continue;
+                    }
+                    // Distinct places only (the scan repeats near-equal spots).
+                    if seen.iter().any(|(o, r)| *r == rotation && (o.0 - origin.0).hypot(o.1 - origin.1) < 0.2) {
+                        continue;
+                    }
+                    seen.push((origin, rotation));
+                    checked += 1;
+                    in_pass += 1;
+                    let placed = crate::tools::fanout::tree_with_footprint_at(&board_now, &tie.part, origin.0, origin.1, rotation);
+                    let court: Vec<(f64, f64)> = local_courtyard.iter().map(|p| to_board(*p, origin, rotation)).collect();
+                    let r = hull(&court);
+                    let near = (r.0 - 3.5, r.1 - 3.5, r.2 + 3.5, r.3 + 3.5);
+                    // The baseline is needed only when the candidate leaves a
+                    // pad without a site.
+                    let with = room.no_site(&placed, near);
+                    let starved: Vec<String> = if with.is_empty() { Vec::new() } else { with.difference(&room.no_site(&away, near)).cloned().collect() };
+                    if starved.is_empty() {
+                        accepted = Some((score, origin, rotation));
+                        room_note = Some(json!({"ok": true, "checked": checked, "note": if !meets_tie {
+                            "no place that meets the tie keeps a via site for every plane pad near it: the via room wins (user decision D3), this is the nearest place that keeps it, and the tie is stretched (meets false)".to_string()
+                        } else if checked > 1 {
+                            format!("{} better-scored place(s) refused: they leave a plane pad near them without a via site", checked - 1)
+                        } else {
+                            "the fan-out keeps a via site for every plane pad near it".to_string()
+                        }}));
+                        break 'passes;
+                    }
+                    first_fail.get_or_insert(starved);
                 }
-                // Distinct places only (the scan repeats near-equal spots).
-                if seen.iter().any(|(o, r)| *r == rotation && (o.0 - origin.0).hypot(o.1 - origin.1) < 0.2) {
-                    continue;
-                }
-                seen.push((origin, rotation));
-                checked += 1;
-                let placed = crate::tools::fanout::tree_with_footprint_at(&board_now, &tie.part, origin.0, origin.1, rotation);
-                let court: Vec<(f64, f64)> = local_courtyard.iter().map(|p| to_board(*p, origin, rotation)).collect();
-                let r = hull(&court);
-                let near = (r.0 - 3.5, r.1 - 3.5, r.2 + 3.5, r.3 + 3.5);
-                // The baseline is needed only when the candidate leaves a pad
-                // without a site.
-                let with = room.no_site(&placed, near);
-                let starved: Vec<String> = if with.is_empty() { Vec::new() } else { with.difference(&room.no_site(&away, near)).cloned().collect() };
-                if starved.is_empty() {
-                    accepted = Some((score, origin, rotation));
-                    room_note = Some(json!({"ok": true, "checked": checked, "note": if checked > 1 { format!("{} better-scored place(s) refused: they leave a plane pad near them without a via site", checked - 1) } else { "the fan-out keeps a via site for every plane pad near it".to_string() }}));
-                    break;
-                }
-                first_fail.get_or_insert(starved);
             }
             match accepted {
                 Some(a) => best = Some(a),
@@ -5056,7 +5081,7 @@ pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: 
                         "ok": false,
                         "checked": checked,
                         "starves": first_fail.unwrap_or_default(),
-                        "note": "no place the tie allows (of the best candidates checked) keeps a via site for every plane pad near it: this one is the best for the tie; move another part, or use fanout_to_plane's site_advice after placing",
+                        "note": "no place checked (meeting the tie or past it) keeps a via site for every plane pad near it: this one is the best for the tie; move another part, or use fanout_to_plane's site_advice after placing",
                     }));
                 }
             }
@@ -5081,6 +5106,7 @@ pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: 
                     distance_mm: r3(d),
                     max_mm,
                     meets: d <= max_mm,
+                    stretched: (d > max_mm + 1e-9 && room_note.as_ref().is_some_and(|v| v["ok"] == true)).then(|| json!({"distance_mm": r3(d), "max_mm": max_mm, "by_mm": r3(d - max_mm), "why": "the via room wins (user decision D3): no place that meets the tie keeps every nearby plane pad a via site"})),
                     via_room: room_note,
                 });
             }
@@ -5342,8 +5368,9 @@ pub fn tools() -> Vec<ToolDef> {
              clear of other nets. A plan only: apply with set_component_placements, then re-run \
              check_design_intent. Later ties see earlier planned positions (pads and courtyards). \
              via_room (default true): a place is taken only if fanout_to_plane's own planner still \
-             finds a via site for every plane pad near it (best candidates first); each placement \
-             reports via_room.",
+             finds a via site for every plane pad near it (best candidates first). When no place \
+             meets the tie and keeps the room, the room wins: the nearest place that keeps it, with \
+             the tie reported stretched (meets false, stretched). Each placement reports via_room.",
             json!({
                 "type": "object",
                 "properties": {
@@ -5792,8 +5819,8 @@ async fn handle_plan_tie_placement(args: &Value, ctx: &ToolContext) -> anyhow::R
         "notes": notes,
         "via_room": match (&room, starving.is_empty()) {
             (None, _) => json!({"checked": false, "why": if args["via_room"].as_bool() == Some(false) { "via_room: false" } else { "no plane nets on the board" }}),
-            (Some(_), true) => json!({"checked": true, "ok": true}),
-            (Some(_), false) => json!({"checked": true, "ok": false, "starving": starving}),
+            (Some(_), true) => json!({"checked": true, "ok": true, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
+            (Some(_), false) => json!({"checked": true, "ok": false, "starving": starving, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
         },
         "next_step": "set_component_placements with `placements`, then check_design_intent, then fanout_to_plane",
     })))
