@@ -464,6 +464,51 @@ fn layer_rule(name: &str, constraint: &str, value: f64, layer: &str) -> String {
     format!("(rule \"{name}\"\n  (constraint {constraint} (min {value}mm))\n  (layer \"{layer}\"))")
 }
 
+/// Pass 31 (board run #10): why the project-file minimum cannot be written
+/// with KiCad open, and the live alternative. KiCad 10's API has no
+/// design-rule write (`BoardDesignRules` is empty, docdb
+/// `kicad-10-0-8-board-proto`); `RevertDocument` reloads the board and the
+/// `.kicad_dru` but not the `.kicad_pro` (`OpenProjectFiles` loads a project
+/// only when its path changes, `kicad-10-0-8-files`), and a board save writes
+/// the in-memory project back (`kicad-10-0-8-settings-manager`). A
+/// `.kicad_dru` rule does override a Board Setup minimum (kicad-cli trial,
+/// `reviews/pass31-artefacts/minrule`), so the minimums a rule can express
+/// are offered as `apply_fab_rules` custom rules, which work with KiCad open.
+fn live_rules_alternative(refusal: CallToolResult, args: &serde_json::Value, board: &Path) -> CallToolResult {
+    let text = match refusal.content.first() {
+        Some(crate::mcp::protocol::ToolContent::Text { text }) => text.clone(),
+        _ => return refusal,
+    };
+    let Ok(mut body) = serde_json::from_str::<serde_json::Value>(&text) else { return refusal };
+    let mut rules = Vec::new();
+    let mut not_offered = Vec::new();
+    let source = "set_design_rules request while KiCad held the board; the .kicad_pro minimum can be written once KiCad is closed";
+    for (arg, name, rule) in [
+        ("min_trace_width", "board minimum track width", "(condition \"A.Type == 'track'\") (constraint track_width (min {v}mm))"),
+        ("min_via_size", "board minimum via diameter", "(condition \"A.Type == 'via'\") (constraint via_diameter (min {v}mm))"),
+        ("min_via_drill", "board minimum via drill", "(condition \"A.Type == 'via'\") (constraint hole_size (min {v}mm))"),
+    ] {
+        if let Some(v) = args[arg].as_f64() {
+            rules.push(json!({"name": name, "rule": rule.replace("{v}", &format!("{v}")), "source": source}));
+        }
+    }
+    if args["min_clearance"].as_f64().is_some() {
+        not_offered.push(json!({"argument": "min_clearance", "why": "a .kicad_dru clearance rule overrides the net-class clearances, so it cannot act as a board-wide floor; close KiCad and call set_design_rules again"}));
+    }
+    if args["min_hole_to_hole"].as_f64().is_some() {
+        not_offered.push(json!({"argument": "min_hole_to_hole", "why": "a board-wide hole_to_hole rule placed last would override the fab's pad and via hole-to-hole rules; close KiCad and call set_design_rules again, or write a conditioned custom rule"}));
+    }
+    let project = board.with_extension("kicad_pro");
+    body["why_not_live"] = json!("KiCad 10's API cannot write design rules, and RevertDocument does not reload the .kicad_pro (KiCad keeps its own copy and writes it back on save), so a project-file minimum needs KiCad closed. A .kicad_dru rule overrides a Board Setup minimum and works with KiCad open.");
+    body["needs_action"] = if rules.is_empty() {
+        json!([])
+    } else {
+        json!([{"action": "apply_fab_rules", "tool": "apply_fab_rules", "args": {"project": project, "custom_rules": rules, "dry_run": false}, "why": "the same minimums as cited custom rules in the .kicad_dru, live"}])
+    };
+    body["not_offered"] = json!(not_offered);
+    CallToolResult::error(body.to_string())
+}
+
 async fn handle_set_design_rules(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -475,7 +520,7 @@ async fn handle_set_design_rules(
     if let Some(refusal) =
         crate::tools::pcb_board::refuse_if_board_open_in_kicad(ctx, &board, "design rule").await?
     {
-        return Ok(refusal);
+        return Ok(live_rules_alternative(refusal, args, &board));
     }
     let project_path = sibling_project_path(&board);
     // Eeschema rewrites the project file on save too, and holds no board (#804).

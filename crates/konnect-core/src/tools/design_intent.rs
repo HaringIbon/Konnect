@@ -1363,6 +1363,155 @@ fn managed_rule_names(content: &str, prefix: &str) -> Vec<String> {
     names
 }
 
+const CUSTOM_PREFIX: &str = "custom: ";
+const SOURCE_COMMENT: &str = "# source: ";
+
+/// One cited custom rule (Pass 31, board run #6): `apply_fab_rules`
+/// `custom_rules`, written as `(rule "custom: <name>" <body>)` under a
+/// `# source: …` line.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CustomRule {
+    pub name: String,
+    pub body: String,
+    pub source: String,
+}
+
+impl CustomRule {
+    fn text(&self) -> String {
+        format!("{SOURCE_COMMENT}{}\n(rule \"{CUSTOM_PREFIX}{}\"\n  {})", self.source, self.name, self.body.trim())
+    }
+}
+
+/// The custom rules a caller passed, checked: a one-line name and source,
+/// and a body of `(constraint …)`, `(condition …)`, `(layer …)` and
+/// `(severity …)` forms with at least one constraint.
+pub(crate) fn parse_custom_rules(value: &Value) -> Result<Vec<CustomRule>, CallToolResult> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let items = value.as_array().ok_or_else(|| invalid("custom_rules", "must be an array of {name, rule, source}"))?;
+    let mut out: Vec<CustomRule> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let field = |key: &str| item[key].as_str().map(str::trim).filter(|v| !v.is_empty());
+        let (Some(name), Some(body), Some(source)) = (field("name"), field("rule"), field("source")) else {
+            return Err(invalid("custom_rules", &format!("entry {i} needs a non-empty name, rule and source")));
+        };
+        if name.contains(['"', '\n', '\\']) || source.contains('\n') {
+            return Err(invalid("custom_rules", &format!("entry {i}: name and source are one line, and the name has no quotes")));
+        }
+        let wrapped = format!("(rule \"x\" {body})");
+        let tree = konnect_sexp::parse_sexp(&wrapped).map_err(|e| invalid("custom_rules", &format!("'{name}': the rule body does not parse ({e})")))?;
+        let forms = tree.children().map(|c| &c[2..]).unwrap_or(&[]);
+        if forms.is_empty() || wrapped.matches('(').count() != wrapped.matches(')').count() {
+            return Err(invalid("custom_rules", &format!("'{name}': the rule body is empty or unbalanced")));
+        }
+        for form in forms {
+            match form.head() {
+                Some("constraint" | "condition" | "layer" | "severity") => {}
+                other => return Err(invalid("custom_rules", &format!("'{name}': '{}' is not a rule form (constraint, condition, layer, severity)", other.unwrap_or("an atom")))),
+            }
+        }
+        if !forms.iter().any(|f| f.head() == Some("constraint")) {
+            return Err(invalid("custom_rules", &format!("'{name}': a rule needs at least one (constraint …)")));
+        }
+        if out.iter().any(|r| r.name == name) {
+            return Err(invalid("custom_rules", &format!("'{name}' is named twice")));
+        }
+        out.push(CustomRule { name: name.to_string(), body: body.to_string(), source: source.to_string() });
+    }
+    Ok(out)
+}
+
+/// The byte range of a custom rule with the `# source:` lines just above it
+/// and the newline after it.
+fn custom_rule_span(content: &str, name: &str) -> Option<(usize, usize)> {
+    let (mut start, end) = crate::tools::verification::named_rule_range(content, name)?;
+    let end = if content[end..].starts_with('\n') { end + 1 } else { end };
+    loop {
+        let before = &content[..start];
+        let line_start = before.trim_end_matches('\n').rfind('\n').map_or(0, |i| i + 1);
+        let line = &before[line_start..];
+        if line.starts_with(SOURCE_COMMENT) && before.ends_with('\n') {
+            start = line_start;
+        } else {
+            break;
+        }
+    }
+    Some((start, end))
+}
+
+/// Every custom rule, with its source lines, moved to the end of the file in
+/// its order: KiCad gives the later rule priority, so a cited exception
+/// overrides the fab floors and the intent rules (both writers call this).
+fn keep_custom_last(content: &str) -> String {
+    let mut text = content.to_string();
+    let mut blocks = Vec::new();
+    for name in managed_rule_names(content, CUSTOM_PREFIX) {
+        if let Some((start, end)) = custom_rule_span(&text, &name) {
+            blocks.push(text[start..end].trim_end().to_string());
+            text.replace_range(start..end, "");
+        }
+    }
+    if blocks.is_empty() {
+        return content.to_string();
+    }
+    let mut out = text.trim_end().to_string();
+    for block in blocks {
+        out.push_str("\n\n");
+        out.push_str(&block);
+    }
+    out.push('\n');
+    out
+}
+
+/// Custom rules written in place (or appended), then all custom rules kept
+/// last. `replace`: custom rules not passed are removed; otherwise kept.
+fn merge_custom_rules(existing: &str, rules: &[CustomRule], replace: bool) -> String {
+    let mut text = existing.to_string();
+    if replace {
+        let wanted: BTreeSet<String> = rules.iter().map(|r| format!("{CUSTOM_PREFIX}{}", r.name)).collect();
+        for name in managed_rule_names(existing, CUSTOM_PREFIX) {
+            if !wanted.contains(&name) {
+                if let Some((start, end)) = custom_rule_span(&text, &name) {
+                    text.replace_range(start..end, "");
+                }
+            }
+        }
+    }
+    for rule in rules {
+        let full = format!("{CUSTOM_PREFIX}{}", rule.name);
+        match custom_rule_span(&text, &full) {
+            Some((start, end)) => text.replace_range(start..end, &format!("{}\n", rule.text())),
+            None => {
+                text = text.trim_end().to_string();
+                text.push_str("\n\n");
+                text.push_str(&rule.text());
+                text.push('\n');
+            }
+        }
+    }
+    keep_custom_last(&text)
+}
+
+/// Whether KiCad accepts the whole rules file. kicad-cli silently drops
+/// every rule of a `.kicad_dru` with one bad rule (an unknown constraint, a
+/// condition that does not parse: found while writing Pass 31), and every
+/// DRC gate would then run on Board Setup defaults. A sentinel rule after
+/// the file must fire on a one-track board. `None`: kicad-cli unavailable.
+pub(crate) async fn kicad_accepts_rules(cli: &str, dru: &str) -> Option<bool> {
+    if cli.is_empty() {
+        return None;
+    }
+    const BOARD: &str = "(kicad_pcb (version 20241229) (generator \"konnect\") (generator_version \"10.0\")\n  (general (thickness 1.6) (legacy_teardrops no))\n  (paper \"A4\")\n  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (44 \"Edge.Cuts\" user))\n  (setup (pad_to_mask_clearance 0))\n  (net 0 \"\") (net 1 \"S\")\n  (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type default)) (fill no) (layer \"Edge.Cuts\"))\n  (segment (start 5 10) (end 15 10) (width 0.2) (layer \"F.Cu\") (net 1))\n)\n";
+    let dir = tempfile::tempdir().ok()?;
+    let pcb = dir.path().join("sentinel.kicad_pcb");
+    std::fs::write(&pcb, BOARD).ok()?;
+    let text = format!("{}\n(rule \"konnect: rules-file sentinel\"\n  (condition \"A.Type == 'track'\")\n  (constraint track_width (min 1000mm)))\n", dru.trim_end());
+    std::fs::write(pcb.with_extension("kicad_dru"), text).ok()?;
+    let report = crate::tools::cli::run_drc(cli, &pcb, false).await.ok()?;
+    Some(report.violations.iter().any(|v| v.description.contains("konnect: rules-file sentinel")))
+}
+
 /// Net classes in the `.kicad_pro`: one `intent_<net>` class per net with a
 /// width or pair geometry, cloned from `Default` so every field KiCad expects
 /// is present, plus an exact-name `netclass_patterns` entry. Stale
@@ -4729,12 +4878,19 @@ fn jlcpcb_rules() -> Vec<(&'static str, &'static str)> {
         // DRC oracle test); the pad type does.
         ("NPTH diameter", "(condition \"A.Pad_Type == 'NPTH, mechanical'\")\n  (constraint hole_size (min 0.5mm))"),
         ("annular ring, via and PTH", "(layer outer)\n  (condition \"A.isPlated()\")\n  (constraint annular_width (min 0.075mm))"),
-        ("hole to hole, different nets", "(layer outer)\n  (condition \"A.Net != B.Net\")\n  (constraint hole_to_hole (min 0.5mm))"),
-        ("hole to hole, same net", "(layer outer)\n  (condition \"A.Net == B.Net\")\n  (constraint hole_to_hole (min 0.254mm))"),
+        // A pad's hole is involved (KiCad tries A and B both ways round);
+        // two vias are the via rule's below. `A.isPlated()` matched vias too
+        // (Pass 31, board run #6).
+        ("hole to hole, different nets", "(layer outer)\n  (condition \"A.Type == 'pad' && A.Net != B.Net\")\n  (constraint hole_to_hole (min 0.5mm))"),
+        ("hole to hole, same net", "(layer outer)\n  (condition \"A.Type == 'pad' && A.Net == B.Net\")\n  (constraint hole_to_hole (min 0.254mm))"),
+        // JLCPCB "Via Hole-to-Hole Spacing 0.2mm" (jlcpcb-pcb-capabilities-2026-11).
+        ("via hole to via hole", "(layer outer)\n  (condition \"A.Type == 'via' && B.Type == 'via'\")\n  (constraint hole_to_hole (min 0.2mm))"),
         ("track to NPTH", "(condition \"A.Pad_Type == 'NPTH, mechanical' && B.Type == 'track'\")\n  (constraint hole_clearance (min 0.254mm))"),
         // Bites where the hole has no copper on the track's layer (an inner
         // layer with unused via pads removed); elsewhere copper clearance governs.
-        ("track to PTH hole", "(condition \"A.isPlated() && B.Type == 'track' && A.Net != B.Net\")\n  (constraint hole_clearance (min 0.33mm))"),
+        ("track to PTH hole", "(condition \"A.Type == 'pad' && A.isPlated() && B.Type == 'track' && A.Net != B.Net\")\n  (constraint hole_clearance (min 0.33mm))"),
+        // JLCPCB "Via hole to Track 0.2mm" (jlcpcb-pcb-capabilities-2026-11).
+        ("via hole to track", "(condition \"A.Type == 'via' && B.Type == 'track' && A.Net != B.Net\")\n  (constraint hole_clearance (min 0.2mm))"),
         ("track to pad", "(condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\")\n  (constraint clearance (min 0.2mm))"),
         ("pad/via to pad/via", "(layer outer)\n  (condition \"A.isPlated() && B.isPlated() && A.Net != B.Net\")\n  (constraint clearance (min 0.127mm))"),
     ]
@@ -4757,7 +4913,7 @@ fn fab_rules(fab: &str) -> Option<Vec<(String, String)>> {
     )
 }
 
-fn handle_apply_fab_rules(args: &Value) -> anyhow::Result<CallToolResult> {
+async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
     let stem = match project_arg(args) {
         Ok(s) => s,
         Err(e) => return Ok(e),
@@ -4766,30 +4922,49 @@ fn handle_apply_fab_rules(args: &Value) -> anyhow::Result<CallToolResult> {
     let Some(rules) = fab_rules(fab) else {
         return Ok(invalid("fab", "supported: jlcpcb"));
     };
+    let custom = match parse_custom_rules(&args["custom_rules"]) {
+        Ok(custom) => custom,
+        Err(refusal) => return Ok(refusal),
+    };
+    let replace_custom = args["replace_custom"].as_bool().unwrap_or(false);
     let dry_run = args["dry_run"].as_bool().unwrap_or(true);
     let dru_path = stem.with_extension("kicad_dru");
     let existing = std::fs::read_to_string(&dru_path).ok();
-    let merged = merge_fab_rules(existing.as_deref(), &rules);
-    let plan = json!({
+    let merged = merge_custom_rules(&merge_fab_rules(existing.as_deref(), &rules), &custom, replace_custom);
+    let accepted = kicad_accepts_rules(&ctx.config.kicad_cli, &merged).await;
+    let in_file = managed_rule_names(&merged, CUSTOM_PREFIX);
+    let removed: Vec<String> = existing.as_deref().map(|e| managed_rule_names(e, CUSTOM_PREFIX)).unwrap_or_default().into_iter().filter(|n| !in_file.contains(n)).collect();
+    let mut plan = json!({
         "fab": fab,
         "dry_run": dry_run,
         "rules": rules.iter().map(|(name, _)| name).collect::<Vec<_>>(),
-        "source": "document database: labtroll-jlcpcb-kicad-dru (community rules annotated against jlcpcb.com/capabilities); standard process, 1 oz outer",
+        "custom_rules": in_file,
+        "custom_rules_removed": removed,
+        "kicad_accepts_rules": accepted,
+        "source": "jlcpcb-pcb-capabilities-2026-11 (via hole to track 0.2 mm, via hole to via hole 0.2 mm) and labtroll-jlcpcb-kicad-dru (community rules annotated against jlcpcb.com/capabilities; PTH and pad values); standard process, 1 oz outer",
         "path": dru_path,
+        "kicad_open": "allowed: KiCad never writes the .kicad_dru (only Save As copies it to a new project, docdb kicad-10-0-8-files); every Konnect DRC gate reads it at each run, KiCad's own editor at its next board load (restore_checkpoint, or reopening)",
         "dru_text": if dry_run { Value::String(merged.clone()) } else { Value::Null },
     });
+    if accepted == Some(false) {
+        let message = "KiCad does not accept the resulting .kicad_dru (a sentinel rule after it did not fire, so kicad-cli dropped the whole file): check the custom rule bodies (constraint names, condition syntax). Nothing was written.";
+        if dry_run {
+            plan["warning"] = json!(message);
+            return Ok(CallToolResult::json(&plan));
+        }
+        return Ok(invalid("custom_rules", message));
+    }
+    if accepted.is_none() {
+        plan["warning"] = json!("kicad-cli is not configured, so the rules file was not proved to load in KiCad; run run_drc after writing");
+    }
     if dry_run {
         return Ok(CallToolResult::json(&plan));
-    }
-    if let Some(refusal) = crate::tools::pcb_board::refuse_if_project_locked_by_kicad(&stem.with_extension("kicad_pro"), "fab rules") {
-        return Ok(refusal);
     }
     if let Some(refusal) = write_checked(&dru_path, existing.as_deref(), &merged, "apply_fab_rules")? {
         return Ok(refusal);
     }
-    let mut done = plan;
-    done["written"] = json!(dru_path);
-    Ok(CallToolResult::json(&done))
+    plan["written"] = json!(dru_path);
+    Ok(CallToolResult::json(&plan))
 }
 
 // ─── Placement for ties ─────────────────────────────────────────────────────
@@ -5179,19 +5354,34 @@ pub fn tools() -> Vec<ToolDef> {
             "apply_fab_rules",
             "Write a fab house's manufacturing limits into the project's .kicad_dru as named \
              'fab: <fab> …' rules (track width/space outer and inner, edge clearance, hole sizes, \
-             annular ring, hole-to-hole, hole and pad clearances, silkscreen) so KiCad's DRC \
-             checks them. Other rules are kept. Dry run by default; refused while KiCad holds \
-             the project.",
+             annular ring, plated-pad hole-to-hole and hole clearance, via hole-to-hole and via \
+             hole to track, pad clearances, silkscreen) so KiCad's DRC checks them, plus optional \
+             cited custom rules ('custom: <name>', each under a '# source:' line, kept last in the \
+             file so they override the fab and intent rules; rewritten in place, never \
+             duplicated). Other rules are kept. The result is proved to load in KiCad (a sentinel \
+             rule must fire: kicad-cli drops a whole rules file with one bad rule). Works with \
+             KiCad open (KiCad never writes the .kicad_dru). Dry run by default.",
             json!({
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
                     "fab": { "type": "string", "enum": ["jlcpcb"], "default": "jlcpcb" },
+                    "custom_rules": { "type": "array", "description": "Cited custom rules, kept across calls: each {name, rule, source}; rule is the body of a KiCad rule, e.g. \"(condition \\\"A.NetName == '/RP_1V1'\\\") (constraint track_width (min 0.15mm))\"", "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "rule": { "type": "string", "description": "(constraint …), (condition …), (layer …), (severity …) forms" },
+                            "source": { "type": "string", "description": "Why the rule is right: a document id, datasheet section or decision" }
+                        },
+                        "required": ["name", "rule", "source"],
+                        "additionalProperties": false
+                    } },
+                    "replace_custom": { "type": "boolean", "default": false, "description": "true: custom rules not in custom_rules are removed; false keeps them" },
                     "dry_run": { "type": "boolean", "default": true }
                 },
                 "required": ["project"]
             }),
-            |args, _ctx| async move { handle_apply_fab_rules(args) }
+            |args, ctx| async move { handle_apply_fab_rules(args, ctx).await }
         ),
         tool!(
             "plan_tie_placement",
@@ -5556,7 +5746,7 @@ fn handle_apply_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
     let mut project: Value = serde_json::from_str(&pro_text).with_context(|| format!("parse {}", pro_path.display()))?;
     let classes = merge_netclasses(&mut project, &intent, &reqs)?;
     let dru_text = std::fs::read_to_string(&dru_path).ok();
-    let new_dru = merge_dru(dru_text.as_deref(), &rules);
+    let new_dru = keep_custom_last(&merge_dru(dru_text.as_deref(), &rules));
     let warnings: Vec<String> = reqs.iter().flat_map(|r| r.warnings.iter().map(move |w| format!("{}: {w}", r.net))).collect();
     let plan = json!({
         "dry_run": dry_run,
@@ -6141,15 +6331,24 @@ mod drc_oracle {
         // Hole diameter (0.2 min) and annular ring (0.075).
         b += &via(10.0, 40.0, 0.2 + e + 0.3, 0.2 + e, 1);
         b += &via(15.0, 40.0, 0.3 + 2.0 * (0.075 + e), 0.3, 1);
-        // Hole to hole: different nets 0.5, same net 0.254 (0.3 drills).
-        b += &via(30.0, 40.0, 0.6, 0.3, 1);
-        b += &via(30.0 + 0.3 + 0.5 + e, 40.0, 0.6, 0.3, 2);
-        b += &via(40.0, 40.0, 0.6, 0.3, 1);
-        b += &via(40.0 + 0.3 + 0.254 + e, 40.0, 0.6, 0.3, 1);
+        // Hole to hole between plated pads: different nets 0.5, same net
+        // 0.254 (0.3 drills, 0.5 mm pads: 0.1 mm rings).
+        let pth = |n: u32| format!("(pad \"1\" thru_hole circle (at 0 0) (size 0.5 0.5) (drill 0.3) (layers \"*.Cu\" \"*.Mask\") (remove_unused_layers yes) (keep_end_layers yes) (net {n} \"{}\"))", ["", "A", "B"][n as usize]);
+        b += &footprint("Q1", 30.0, 40.0, &pth(1));
+        b += &footprint("Q2", 30.0 + 0.3 + 0.5 + e, 40.0, &pth(2));
+        b += &footprint("Q3", 40.0, 40.0, &pth(1));
+        b += &footprint("Q4", 40.0 + 0.3 + 0.254 + e, 40.0, &pth(1));
+        // Via hole to via hole (0.2), any nets: one net here so the 0.45 mm
+        // copper (0.075 rings) may touch.
+        b += &via(70.0, 40.0, 0.45, 0.3, 1);
+        b += &via(70.0 + 0.3 + 0.2 + e, 40.0, 0.45, 0.3, 1);
         // Track to PTH hole (0.33): hole edge to track edge, on an inner layer
-        // where the via's unused pad is removed so the hole is bare.
-        b += "  (via (at 50 40) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (remove_unused_layers yes) (keep_end_layers yes) (net 2))\n";
+        // where the pad's unused copper is removed so the hole is bare.
+        b += &footprint("Q5", 50.0, 40.0, &pth(2));
         b += &seg(45.0, 40.0 + 0.15 + 0.33 + e + 0.1, 55.0, 40.0 + 0.15 + 0.33 + e + 0.1, 0.2, "In1.Cu", 1);
+        // Via hole to track (0.2), the same way round a via.
+        b += "  (via (at 80 50) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (remove_unused_layers yes) (keep_end_layers yes) (net 2))\n";
+        b += &seg(75.0, 50.0 + 0.15 + 0.2 + e + 0.1, 85.0, 50.0 + 0.15 + 0.2 + e + 0.1, 0.2, "In1.Cu", 1);
         // NPTH diameter (0.5) and track to NPTH (0.254).
         b += &footprint("H1", 10.0, 60.0, &format!("(pad \"\" np_thru_hole circle (at 0 0) (size {d} {d}) (drill {d}) (layers \"*.Cu\" \"*.Mask\"))", d = 0.5 + e));
         b += &footprint("H2", 20.0, 60.0, "(pad \"\" np_thru_hole circle (at 0 0) (size 1 1) (drill 1) (layers \"*.Cu\" \"*.Mask\"))");
@@ -6209,13 +6408,60 @@ mod drc_oracle {
         // integer nm after its own rounding.
         let mut missing = Vec::new();
         for (name, _) in &rules {
-            if fired(&bad, name).is_empty() {
+            // At 0.2 mm a bare via hole is first a copper clearance error
+            // (default class clearance 0.2); the via test below checks it
+            // with the clearance lowered.
+            if fired(&bad, name).is_empty() && name != "fab: jlcpcb via hole to track" {
                 missing.push(name.clone());
             }
             let false_alarms = fired(&near, name);
             assert!(false_alarms.is_empty(), "'{name}' fired on a near-miss: {false_alarms:?}");
         }
         assert!(missing.is_empty(), "rules that did not fire on their seeded violation: {missing:?}\nall: {bad:#?}");
+    }
+
+    /// Pass 31 (board run #6): vias are held to JLCPCB's via limits (via
+    /// hole to track 0.2 mm, via hole to hole 0.2 mm,
+    /// `jlcpcb-pcb-capabilities-2026-11`), not to the PTH values. A via
+    /// 0.21 mm from a track and 0.21 mm from another via passes; a plated
+    /// pad at the same distances still fails the PTH rules.
+    #[test]
+    #[ignore = "needs kicad-cli"]
+    fn vias_get_the_via_limits_and_plated_pads_keep_the_pth_ones() {
+        let dru = merge_fab_rules(None, &fab_rules("jlcpcb").unwrap());
+        let gap = 0.21;
+        let mut b = HEADER.to_string();
+        // A bare via hole on In1 (unused pad removed) and a track gap from it.
+        b += "  (via (at 50 40) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (remove_unused_layers yes) (keep_end_layers yes) (net 2))\n";
+        b += &seg(45.0, 40.0 + 0.15 + gap + 0.1, 55.0, 40.0 + 0.15 + gap + 0.1, 0.2, "In1.Cu", 1);
+        // Two vias of different nets, holes gap apart.
+        b += &via(30.0, 40.0, 0.45, 0.3, 1);
+        b += &via(30.0 + 0.3 + gap, 40.0, 0.45, 0.3, 2);
+        let via_board = format!("{b})\n");
+        let found = drc(&via_board, &dru);
+        for rule in ["fab: jlcpcb track to PTH hole", "fab: jlcpcb hole to hole, different nets", "fab: jlcpcb via hole to track", "fab: jlcpcb via hole to via hole"] {
+            assert!(fired(&found, rule).is_empty(), "'{rule}' fired on a via within JLCPCB's via limits: {found:#?}");
+        }
+        // Under 0.2 mm the via rules fire. Copper clearance (0.2 by default)
+        // would report the bare hole first, so a later rule lowers it here.
+        let low = format!("{dru}(rule \"low copper clearance\"\n  (constraint clearance (min 0.1mm)))\n");
+        let close = via_board.replace(&format!("{}", 40.0 + 0.15 + gap + 0.1), &format!("{}", 40.0 + 0.15 + 0.18 + 0.1)).replace(&format!("{}", 30.0 + 0.3 + gap), &format!("{}", 30.0 + 0.3 + 0.18));
+        let found = drc(&close, &low);
+        for rule in ["fab: jlcpcb via hole to track", "fab: jlcpcb via hole to via hole"] {
+            assert!(!fired(&found, rule).is_empty(), "'{rule}' must fire at 0.18 mm: {found:#?}");
+        }
+        // The same distances from a plated pad's hole break the PTH rules.
+        let mut p = HEADER.to_string();
+        let th = |n: u32, name: &str| format!("(pad \"1\" thru_hole circle (at 0 0) (size 0.6 0.6) (drill 0.3) (layers \"*.Cu\" \"*.Mask\") (remove_unused_layers yes) (keep_end_layers yes) (net {n} \"{name}\"))");
+        p += &footprint("P5", 50.0, 40.0, &th(2, "B"));
+        p += &seg(45.0, 40.0 + 0.15 + gap + 0.1, 55.0, 40.0 + 0.15 + gap + 0.1, 0.2, "In1.Cu", 1);
+        p += &footprint("P6", 30.0, 40.0, &th(1, "A"));
+        p += &footprint("P7", 30.0 + 0.3 + gap, 40.0, &th(2, "B"));
+        let pad_board = format!("{p})\n");
+        let found = drc(&pad_board, &dru);
+        for rule in ["fab: jlcpcb track to PTH hole", "fab: jlcpcb hole to hole, different nets"] {
+            assert!(!fired(&found, rule).is_empty(), "'{rule}' must still hold plated pads: {found:#?}");
+        }
     }
 
     #[test]

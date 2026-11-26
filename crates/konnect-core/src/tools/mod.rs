@@ -43,6 +43,8 @@ pub(crate) mod plane_status;
 pub(crate) mod route_log;
 #[cfg(test)]
 mod tier2_chain_tests;
+#[cfg(test)]
+mod pass31_tests;
 pub(crate) mod route_verdict;
 pub(crate) mod routability;
 pub(crate) mod pin_swap;
