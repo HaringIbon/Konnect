@@ -2133,8 +2133,11 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
         Ok(footprints) => footprints,
         Err(refusal) => return Ok(refusal),
     };
-    if nets.is_empty() && footprints.is_empty() {
-        return Ok(invalid_specctra_argument("nets", "name nets, footprints, or both"));
+    // Pass 31 (board run #12): a region alone takes every net's copper
+    // touching it (locked copper kept unless include_locked).
+    let region_only = nets.is_empty() && footprints.is_empty() && !args["region"].is_null();
+    if nets.is_empty() && footprints.is_empty() && !region_only {
+        return Ok(invalid_specctra_argument("nets", "name nets, footprints, a region, or a combination"));
     }
     let region = if args["region"].is_null() {
         None
@@ -2154,7 +2157,6 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
         let tree = konnect_sexp::parse_sexp(&source).context("parse the live board")?;
         let (pads, fills, plane_nets, power_nets) = walk_context(&tree, &board_for_walk);
         let widths = copper_widths(&tree);
-        let named_nets: BTreeSet<String> = nets.iter().cloned().collect();
         let board_nets: BTreeSet<&str> = pads.iter().filter_map(|pad| pad.net.as_deref()).collect();
         let mut records = copper_records(&client.get_items_of_types_in(document.clone(), &types)?)?;
         for record in &mut records {
@@ -2162,6 +2164,11 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
                 record.width_mm = *width;
             }
         }
+        let named_nets: BTreeSet<String> = if region_only {
+            records.iter().filter(|r| !r.net.is_empty() && region.is_some_and(|region| region.touches(r))).map(|r| r.net.clone()).collect()
+        } else {
+            nets.iter().cloned().collect()
+        };
         let unknown: Vec<&String> = nets
             .iter()
             .filter(|net| !board_nets.contains(net.as_str()) && !records.iter().any(|r| &&r.net == net))

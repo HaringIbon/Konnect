@@ -159,6 +159,10 @@ struct Manifest {
     padstacks: Vec<ManifestPadstack>,
     #[serde(default)]
     routing_group: Option<Vec<String>>,
+    /// The DSN's sha256 (Pass 31): lets export_specctra_dsn replace its own job.
+    #[serde(default)]
+    #[allow(dead_code)]
+    dsn_sha256: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

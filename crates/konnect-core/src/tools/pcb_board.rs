@@ -1550,7 +1550,8 @@ pub fn tools() -> Vec<ToolDef> {
              taps stay. A segment is taken whole, so a part's own stretch of a trunk up to the \
              first branch goes with it. Name the net to take all of it. footprint_walk reports \
              each net's walk and where it stopped. Optionally only items touching a region (a via by \
-             its centre, a track or arc by any part of it; the item goes whole). Locked copper \
+             its centre, a track or arc by any part of it; the item goes whole); a region alone \
+             takes every net's copper touching it. Locked copper \
              (hand routes, fan-out) is kept unless include_locked is true and is listed in \
              locked_kept. Dry run by default; per-net counts and length; items are verified \
              absent afterwards.",

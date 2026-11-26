@@ -215,3 +215,33 @@ mod routability_tiebreak {
         assert_eq!(out["verdict"], "tight", "{recommendation}");
     }
 }
+
+mod export_own_job {
+    use crate::tools::pcb_export::{manifest_with_dsn_hash, own_previous_job};
+
+    /// #12: only a pair this tool wrote for this board, unchanged since, is
+    /// its own job.
+    #[test]
+    fn only_an_unchanged_own_pair_counts_as_the_previous_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let canonical = board.canonicalize().unwrap();
+        let (dsn, manifest) = (dir.path().join("job.dsn"), dir.path().join("job.dsn.konnect.json"));
+        let m = manifest_with_dsn_hash(&format!("{{\"schema_version\": 2, \"board_path\": \"{}\"}}", canonical.display()), "(pcb job)");
+        std::fs::write(&dsn, "(pcb job)").unwrap();
+        std::fs::write(&manifest, &m).unwrap();
+        assert!(own_previous_job(&dsn, &manifest, &board));
+        // Another board's job.
+        let other = dir.path().join("c.kicad_pcb");
+        std::fs::write(&other, "(kicad_pcb)").unwrap();
+        assert!(!own_previous_job(&dsn, &manifest, &other));
+        // The DSN edited since.
+        std::fs::write(&dsn, "(pcb job edited)").unwrap();
+        assert!(!own_previous_job(&dsn, &manifest, &board));
+        // A manifest from before Pass 31 (no hash).
+        std::fs::write(&dsn, "(pcb job)").unwrap();
+        std::fs::write(&manifest, format!("{{\"board_path\": \"{}\"}}", canonical.display())).unwrap();
+        assert!(!own_previous_job(&dsn, &manifest, &board));
+    }
+}
