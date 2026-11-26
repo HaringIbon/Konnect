@@ -119,6 +119,14 @@ pub(crate) struct SwapHistory {
     pub failed: BTreeSet<String>,
 }
 
+/// Pass 32 review L1: whether the board is the result of an import (or a
+/// later state of it): the last `import` event or an event after it carries
+/// this board's hash. `lock_routing` locks autorouted copper, so the lock
+/// state alone cannot tell an autorouted board from a hand-routed one.
+pub(crate) fn after_import(events: &[Event], board_sha256: &str) -> bool {
+    events.iter().rposition(|e| e.kind == "import").is_some_and(|k| events[k..].iter().any(|e| e.board_sha256.as_deref() == Some(board_sha256)))
+}
+
 pub(crate) fn swap_history(events: &[Event]) -> SwapHistory {
     let mut h = SwapHistory::default();
     let mut last_swap: BTreeMap<String, usize> = BTreeMap::new();

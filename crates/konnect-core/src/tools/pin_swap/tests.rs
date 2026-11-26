@@ -1196,3 +1196,20 @@ async fn pass32_a_suggestion_that_reverses_an_applied_swap_waits_for_a_failed_ro
     let again = call(&h, 3, "suggest_pin_swaps", json!({"board": board})).await;
     assert_eq!(again["best"]["apply_args"], best["apply_args"], "aspiration: {}", again["decision"]);
 }
+
+/// Review L1: after an import whose copper `lock_routing` then locked, the
+/// stage is `partly_routed`, not `pre_autoroute` (the lock state cannot tell
+/// autorouted from hand-routed copper; the route log can).
+#[tokio::test]
+async fn pass32_review_l1_the_stage_after_an_import_is_partly_routed_even_when_locked() {
+    use crate::tools::route_log::{append, sha256_hex, Event};
+    let (_dir, board) = project(vec![connector_group()]);
+    let text = std::fs::read_to_string(&board).unwrap().replace("(uuid \"d1\")", "(locked yes) (uuid \"d1\")").replace("(uuid \"d2\")", "(locked yes) (uuid \"d2\")");
+    std::fs::write(&board, &text).unwrap();
+    let h = handler().await;
+    let before = call(&h, 1, "suggest_pin_swaps", json!({"board": board})).await;
+    assert_ne!(before["stage"]["stage"], "partly_routed", "{}", before["stage"]);
+    append(&board, Event { kind: "import".into(), nets: vec!["D".into()], board_sha256: Some(sha256_hex(&text)), ..Default::default() }).unwrap();
+    let after = call(&h, 2, "suggest_pin_swaps", json!({"board": board})).await;
+    assert_eq!(after["stage"]["stage"], "partly_routed", "{}", after["stage"]);
+}

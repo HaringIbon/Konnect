@@ -333,17 +333,20 @@ pub(crate) const MIN_VIAS_CUT: usize = 2;
 /// there to fence lanes, before routing no copper is, so earlier advice is
 /// superseded by a later stage's (the board run's NRF_IRQ advice changed
 /// between the pre-route check, the import and the rebuild for this reason).
-pub(crate) fn stage(model: &BoardModel, baseline: &Metrics, sha: &str) -> Value {
+pub(crate) fn stage(model: &BoardModel, baseline: &Metrics, sha: &str, imported: bool) -> Value {
     let open_plane = model.plane.unconnected_left_to_planes().len();
-    // Hand routes are locked (route_path locks by default); autorouted
-    // copper is not.
-    let unlocked_signal = model.tracks.iter().filter(|t| !t.locked && t.seg.net.as_deref().is_some_and(|n| !model.plane.nets.is_plane(n))).count();
+    // Review L1: autorouted copper, by the route log (the board is an
+    // import's result or a later state of it), or an open net that already
+    // has copper; not by the lock state (lock_routing locks autorouted
+    // copper too). Hand routes close their nets.
+    let open_with_copper = model.tracks.iter().any(|t| t.seg.net.as_ref().is_some_and(|n| baseline.open_nets.contains(n)));
+    let autorouted = imported || open_with_copper;
     let (name, provisional, note) = if open_plane > 0 {
         ("pre_fanout", true, format!("{open_plane} plane pad(s) have no via yet: the fan-out's vias will change the lanes, so this advice is provisional; apply swaps after fanout_to_plane and the hand routes, just before the autoroute"))
     } else if baseline.open_nets.is_empty() {
         ("routed", false, "every net is routed: a swap only reopens routed nets".to_string())
-    } else if unlocked_signal == 0 {
-        ("pre_autoroute", false, "fanned out, only locked (hand-routed) signal copper: the stage just before the autoroute, where a swap is cheapest and its advice holds until the board changes".to_string())
+    } else if !autorouted {
+        ("pre_autoroute", false, "fanned out, no autorouted copper yet (only closed, hand-routed nets): the stage just before the autoroute, where a swap is cheapest and its advice holds until the board changes".to_string())
     } else {
         ("partly_routed", false, format!("{} net(s) open with routed copper on the board: a swap here may rip routed copper (rips_up)", baseline.open_nets.len()))
     };
@@ -655,7 +658,7 @@ async fn handle_suggest(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
         "alternatives": r.others,
         "marginal": r.marginal,
         "baseline": s.baseline.json(),
-        "stage": stage(&model, &s.baseline, &sha),
+        "stage": stage(&model, &s.baseline, &sha, crate::tools::route_log::after_import(&log, &sha)),
         "plan_revision": sha,
         "board_source": source,
         "groups": s.domains.iter().map(Domain::json_summary).collect::<Vec<_>>(),

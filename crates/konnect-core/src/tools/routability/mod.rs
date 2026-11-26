@@ -414,7 +414,7 @@ fn pin_swap_alternative(report: &mut Value, model: &mut BoardModel, rules: &NetR
         match crate::tools::pin_swap::suggest(model, rules, domains, &options) {
             Ok(s) => {
                 let r = crate::tools::pin_swap::render(&s, model, board, sch_text.as_ref().map(|_| sch.as_path()), sha, &names, 1);
-                let stage = crate::tools::pin_swap::stage(model, &s.baseline, sha);
+                let stage = crate::tools::pin_swap::stage(model, &s.baseline, sha, crate::tools::route_log::after_import(&log, sha));
                 match r.best {
                     // Only a recommended swap is named (review M3), with
                     // deltas only: this response's own counts are KiCad's
