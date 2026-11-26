@@ -1364,6 +1364,10 @@ fn managed_rule_names(content: &str, prefix: &str) -> Vec<String> {
 }
 
 const CUSTOM_PREFIX: &str = "custom: ";
+/// Board-wide minimums written as rules (Pass 31 review H1): kept **first**
+/// in the file, so every fab, intent and custom rule overrides them, the way
+/// Board Setup minimums sit under every rule.
+const BOARD_MIN_PREFIX: &str = "board-min: ";
 const SOURCE_COMMENT: &str = "# source: ";
 
 /// One cited custom rule (Pass 31, board run #6): `apply_fab_rules`
@@ -1374,11 +1378,12 @@ pub(crate) struct CustomRule {
     pub name: String,
     pub body: String,
     pub source: String,
+    pub prefix: &'static str,
 }
 
 impl CustomRule {
     fn text(&self) -> String {
-        format!("{SOURCE_COMMENT}{}\n(rule \"{CUSTOM_PREFIX}{}\"\n  {})", self.source, self.name, self.body.trim())
+        format!("{SOURCE_COMMENT}{}\n(rule \"{}{}\"\n  {})", self.source, self.prefix, self.name, self.body.trim())
     }
 }
 
@@ -1386,10 +1391,15 @@ impl CustomRule {
 /// and a body of `(constraint …)`, `(condition …)`, `(layer …)` and
 /// `(severity …)` forms with at least one constraint.
 pub(crate) fn parse_custom_rules(value: &Value) -> Result<Vec<CustomRule>, CallToolResult> {
+    parse_rule_list(value, "custom_rules", CUSTOM_PREFIX)
+}
+
+fn parse_rule_list(value: &Value, field_name: &'static str, prefix: &'static str) -> Result<Vec<CustomRule>, CallToolResult> {
+    let invalid = |_f: &str, reason: &str| invalid(field_name, reason);
     if value.is_null() {
         return Ok(Vec::new());
     }
-    let items = value.as_array().ok_or_else(|| invalid("custom_rules", "must be an array of {name, rule, source}"))?;
+    let items = value.as_array().ok_or_else(|| invalid(field_name, "must be an array of {name, rule, source}"))?;
     let mut out: Vec<CustomRule> = Vec::new();
     for (i, item) in items.iter().enumerate() {
         let field = |key: &str| item[key].as_str().map(str::trim).filter(|v| !v.is_empty());
@@ -1417,7 +1427,7 @@ pub(crate) fn parse_custom_rules(value: &Value) -> Result<Vec<CustomRule>, CallT
         if out.iter().any(|r| r.name == name) {
             return Err(invalid("custom_rules", &format!("'{name}' is named twice")));
         }
-        out.push(CustomRule { name: name.to_string(), body: body.to_string(), source: source.to_string() });
+        out.push(CustomRule { name: name.to_string(), body: body.to_string(), source: source.to_string(), prefix });
     }
     Ok(out)
 }
@@ -1464,13 +1474,85 @@ fn keep_custom_last(content: &str) -> String {
     out
 }
 
+/// Every board-minimum rule, with its source lines, moved to just after the
+/// `(version …)` line, before the fab, intent and custom rules (review H1).
+fn keep_board_minimums_first(content: &str) -> String {
+    let mut text = content.to_string();
+    let mut blocks = Vec::new();
+    for name in managed_rule_names(content, BOARD_MIN_PREFIX) {
+        if let Some((start, end)) = custom_rule_span(&text, &name) {
+            blocks.push(text[start..end].trim_end().to_string());
+            text.replace_range(start..end, "");
+        }
+    }
+    if blocks.is_empty() {
+        return content.to_string();
+    }
+    let insert_at = match text.find("(version") {
+        Some(at) => text[at..].find('\n').map_or(text.len(), |end| at + end + 1),
+        None => 0,
+    };
+    let block: String = blocks.iter().map(|b| format!("{b}\n")).collect();
+    text.insert_str(insert_at, &block);
+    text
+}
+
+/// Board minimums first, custom rules last: the order both writers keep.
+pub(crate) fn arrange_managed(content: &str) -> String {
+    keep_board_minimums_first(&keep_custom_last(content))
+}
+
+/// Custom rules that override the fab or intent rules for a whole constraint
+/// (no net, class, part or area condition), named with the constraints they
+/// mask (review H1): a broad rule kept last switches the managed rules off.
+fn broad_custom_rules(content: &str, rules: &[CustomRule]) -> Vec<Value> {
+    let managed_constraints = |prefix: &str| -> BTreeSet<String> {
+        managed_rule_names(content, prefix)
+            .into_iter()
+            .filter_map(|n| crate::tools::verification::named_rule_range(content, &n).map(|(a, b)| content[a..b].to_string()))
+            .flat_map(|t| constraint_names(&t))
+            .collect()
+    };
+    let managed: BTreeSet<String> = managed_constraints(FAB_PREFIX).into_iter().chain(managed_constraints(RULE_PREFIX)).collect();
+    let scoped = ["NetName", "A.Net", "B.Net", "NetClass", "memberOf", "intersects", "inside", "Reference", "hasNetclass", "hasComponentClass", "existsOnLayer", "Pad_Type", "Via_Type", "isPlated"];
+    rules
+        .iter()
+        .filter(|r| !scoped.iter().any(|k| r.body.contains(k)))
+        .filter_map(|r| {
+            let masked: Vec<String> = constraint_names(&r.body).into_iter().filter(|c| managed.contains(c)).collect();
+            (!masked.is_empty()).then(|| json!({
+                "rule": format!("{}{}", r.prefix, r.name),
+                "overrides": masked,
+                "why": "it has no net, class, part or area condition and is kept last, so it overrides every fab and intent rule for these constraints in every DRC gate; for a board-wide minimum pass it in board_minimums (kept first) instead",
+            }))
+        })
+        .collect()
+}
+
+fn constraint_names(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("(constraint ") {
+        let after = &rest[at + "(constraint ".len()..];
+        if let Some(name) = after.split(|c: char| c.is_whitespace() || c == ')').next() {
+            out.push(name.to_string());
+        }
+        rest = after;
+    }
+    out
+}
+
 /// Custom rules written in place (or appended), then all custom rules kept
 /// last. `replace`: custom rules not passed are removed; otherwise kept.
 fn merge_custom_rules(existing: &str, rules: &[CustomRule], replace: bool) -> String {
+    merge_prefixed(existing, rules, replace, CUSTOM_PREFIX)
+}
+
+fn merge_prefixed(existing: &str, rules: &[CustomRule], replace: bool, prefix: &str) -> String {
     let mut text = existing.to_string();
     if replace {
-        let wanted: BTreeSet<String> = rules.iter().map(|r| format!("{CUSTOM_PREFIX}{}", r.name)).collect();
-        for name in managed_rule_names(existing, CUSTOM_PREFIX) {
+        let wanted: BTreeSet<String> = rules.iter().map(|r| format!("{prefix}{}", r.name)).collect();
+        for name in managed_rule_names(existing, prefix) {
             if !wanted.contains(&name) {
                 if let Some((start, end)) = custom_rule_span(&text, &name) {
                     text.replace_range(start..end, "");
@@ -1479,7 +1561,7 @@ fn merge_custom_rules(existing: &str, rules: &[CustomRule], replace: bool) -> St
         }
     }
     for rule in rules {
-        let full = format!("{CUSTOM_PREFIX}{}", rule.name);
+        let full = format!("{prefix}{}", rule.name);
         match custom_rule_span(&text, &full) {
             Some((start, end)) => text.replace_range(start..end, &format!("{}\n", rule.text())),
             None => {
@@ -1490,7 +1572,7 @@ fn merge_custom_rules(existing: &str, rules: &[CustomRule], replace: bool) -> St
             }
         }
     }
-    keep_custom_last(&text)
+    arrange_managed(&text)
 }
 
 /// Whether KiCad accepts the whole rules file. kicad-cli silently drops
@@ -5020,11 +5102,17 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
         Ok(custom) => custom,
         Err(refusal) => return Ok(refusal),
     };
+    let minimums = match parse_rule_list(&args["board_minimums"], "board_minimums", BOARD_MIN_PREFIX) {
+        Ok(m) => m,
+        Err(refusal) => return Ok(refusal),
+    };
     let replace_custom = args["replace_custom"].as_bool().unwrap_or(false);
     let dry_run = args["dry_run"].as_bool().unwrap_or(true);
     let dru_path = stem.with_extension("kicad_dru");
     let existing = std::fs::read_to_string(&dru_path).ok();
-    let merged = merge_custom_rules(&merge_fab_rules(existing.as_deref(), &rules), &custom, replace_custom);
+    let with_custom = merge_custom_rules(&merge_fab_rules(existing.as_deref(), &rules), &custom, replace_custom);
+    let merged = merge_prefixed(&with_custom, &minimums, false, BOARD_MIN_PREFIX);
+    let broad = broad_custom_rules(&merged, &custom);
     let accepted = kicad_accepts_rules(&ctx.config.kicad_cli, &merged).await;
     let in_file = managed_rule_names(&merged, CUSTOM_PREFIX);
     let removed: Vec<String> = existing.as_deref().map(|e| managed_rule_names(e, CUSTOM_PREFIX)).unwrap_or_default().into_iter().filter(|n| !in_file.contains(n)).collect();
@@ -5034,10 +5122,12 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
         "rules": rules.iter().map(|(name, _)| name).collect::<Vec<_>>(),
         "custom_rules": in_file,
         "custom_rules_removed": removed,
+        "board_minimums": managed_rule_names(&merged, BOARD_MIN_PREFIX),
+        "broad_custom_rules": broad,
         "kicad_accepts_rules": accepted,
         "source": "jlcpcb-pcb-capabilities-2026-11 (via hole to track 0.2 mm, via hole to via hole 0.2 mm) and labtroll-jlcpcb-kicad-dru (community rules annotated against jlcpcb.com/capabilities; PTH and pad values); standard process, 1 oz outer",
         "path": dru_path,
-        "kicad_open": "allowed: KiCad never writes the .kicad_dru (only Save As copies it to a new project, docdb kicad-10-0-8-files); every Konnect DRC gate reads it at each run, KiCad's own editor at its next board load (restore_checkpoint, or reopening)",
+        "kicad_open": "allowed: KiCad writes the .kicad_dru only on Save As to a new project (docdb kicad-10-0-8-files) or when a person saves rules in Board Setup > Custom Rules, so do not edit rules there at the same time; every Konnect DRC gate reads the file at each run, KiCad's own editor at its next board load (restore_checkpoint, or reopening)",
         "dru_text": if dry_run { Value::String(merged.clone()) } else { Value::Null },
     });
     if accepted == Some(false) {
@@ -5048,8 +5138,15 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
         }
         return Ok(invalid("custom_rules", message));
     }
+    let mut warnings: Vec<String> = Vec::new();
+    if !broad.is_empty() {
+        warnings.push(format!("{} custom rule(s) have no net, class, part or area condition and override the fab and intent rules they share a constraint with in every DRC gate (broad_custom_rules); for a board-wide minimum use board_minimums", broad.len()));
+    }
     if accepted.is_none() {
-        plan["warning"] = json!("kicad-cli is not configured, so the rules file was not proved to load in KiCad; run run_drc after writing");
+        warnings.push("kicad-cli is not configured, so the rules file was not proved to load in KiCad; run run_drc after writing".to_string());
+    }
+    if !warnings.is_empty() {
+        plan["warning"] = json!(warnings.join(" "));
     }
     if dry_run {
         return Ok(CallToolResult::json(&plan));
@@ -5451,8 +5548,10 @@ pub fn tools() -> Vec<ToolDef> {
              annular ring, plated-pad hole-to-hole and hole clearance, via hole-to-hole and via \
              hole to track, pad clearances, silkscreen) so KiCad's DRC checks them, plus optional \
              cited custom rules ('custom: <name>', each under a '# source:' line, kept last in the \
-             file so they override the fab and intent rules; rewritten in place, never \
-             duplicated). Other rules are kept. The result is proved to load in KiCad (a sentinel \
+             file so they override the fab and intent rules; a custom rule with no net, \
+             class, part or area condition is flagged in broad_custom_rules, since it switches \
+             the managed rules off), and board_minimums ('board-min: <name>', kept first, \
+             under every other rule). Rewritten in place, never duplicated. Other rules are kept. The result is proved to load in KiCad (a sentinel \
              rule must fire: kicad-cli drops a whole rules file with one bad rule). Works with \
              KiCad open (KiCad never writes the .kicad_dru). Dry run by default.",
             json!({
@@ -5471,6 +5570,16 @@ pub fn tools() -> Vec<ToolDef> {
                         "additionalProperties": false
                     } },
                     "replace_custom": { "type": "boolean", "default": false, "description": "true: custom rules not in custom_rules are removed; false keeps them" },
+                    "board_minimums": { "type": "array", "description": "Board-wide minimums as rules, kept FIRST in the file ('board-min: <name>'), so every fab, intent and custom rule still binds over them, as Board Setup minimums do; each {name, rule, source}; rewritten in place, never removed by this call", "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "rule": { "type": "string" },
+                            "source": { "type": "string" }
+                        },
+                        "required": ["name", "rule", "source"],
+                        "additionalProperties": false
+                    } },
                     "dry_run": { "type": "boolean", "default": true }
                 },
                 "required": ["project"]
@@ -5840,7 +5949,7 @@ fn handle_apply_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
     let mut project: Value = serde_json::from_str(&pro_text).with_context(|| format!("parse {}", pro_path.display()))?;
     let classes = merge_netclasses(&mut project, &intent, &reqs)?;
     let dru_text = std::fs::read_to_string(&dru_path).ok();
-    let new_dru = keep_custom_last(&merge_dru(dru_text.as_deref(), &rules));
+    let new_dru = arrange_managed(&merge_dru(dru_text.as_deref(), &rules));
     let warnings: Vec<String> = reqs.iter().flat_map(|r| r.warnings.iter().map(move |w| format!("{}: {w}", r.net))).collect();
     let plan = json!({
         "dry_run": dry_run,

@@ -157,7 +157,9 @@ mod design_rules_live {
         let (err, done) = call(&handler, "apply_fab_rules", action["args"].clone()).await;
         assert!(!err, "{done}");
         let dru = std::fs::read_to_string(dir.path().join("p.kicad_dru")).unwrap();
-        assert!(dru.contains("(rule \"custom: board minimum via diameter\"\n  (condition \"A.Type == 'via'\") (constraint via_diameter (min 0.45mm)))"), "{dru}");
+        assert!(dru.contains("(rule \"board-min: board minimum via diameter\"\n  (condition \"A.Type == 'via'\") (constraint via_diameter (min 0.45mm)))"), "{dru}");
+        // Kept first: before every fab rule (review H1).
+        assert!(dru.find("board-min: board minimum via diameter").unwrap() < dru.find("(rule \"fab: ").unwrap(), "{dru}");
     }
 }
 
@@ -505,5 +507,35 @@ fn a_plain_text_refusal_gets_the_live_alternative_too() {
     let text = match &out.content[0] { crate::mcp::protocol::ToolContent::Text { text } => text.clone(), _ => unreachable!() };
     let body: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(body["message"], "KiCAD currently holds this board open");
-    assert!(body["needs_action"][0]["args"]["custom_rules"][0]["rule"].as_str().unwrap().contains("track_width (min 0.1mm)"));
+    assert!(body["needs_action"][0]["args"]["board_minimums"][0]["rule"].as_str().unwrap().contains("track_width (min 0.1mm)"));
+}
+
+/// Review H1 (the reviewer's case): the minimums set_design_rules offers go
+/// in as board minimums, kept first, so an intent width rule and the fab
+/// floor still bind; the same rule as a catch-all custom rule is flagged.
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn board_minimums_never_switch_off_intent_or_fab_width_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let pro = project(dir.path());
+    let board = dir.path().join("p.kicad_pcb");
+    let text = two_part_board().replace("\t(gr_rect", "\t(segment (start 5 15) (end 25 15) (width 0.13) (layer \"F.Cu\") (net \"+5V\") (uuid \"66660000-0000-4000-8000-000000000000\"))\n\t(segment (start 5 17) (end 25 17) (width 0.11) (layer \"F.Cu\") (net \"C\") (uuid \"66660000-0000-4000-8000-000000000001\"))\n\t(gr_rect");
+    std::fs::write(&board, text).unwrap();
+    std::fs::write(dir.path().join("p.intent.json"), r#"{"schema": 1, "nets": {"+5V": {"role": "power", "current_a": 1.0}}}"#).unwrap();
+    let handler = handler_with(&kicad_cli(), "").await;
+    let (err, body) = call(&handler, "apply_design_intent", json!({"project": pro, "dry_run": false})).await;
+    assert!(!err, "{body}");
+    // set_design_rules' offer, as board minimums.
+    let min = json!([{"name": "board minimum track width", "rule": "(condition \"A.Type == 'track'\") (constraint track_width (min 0.1mm))", "source": "test"}]);
+    let (err, body) = call(&handler, "apply_fab_rules", json!({"project": pro, "dry_run": false, "board_minimums": min})).await;
+    assert!(!err && body["kicad_accepts_rules"] == true, "{body}");
+    assert!(body["broad_custom_rules"].as_array().unwrap().is_empty());
+    let found: Vec<String> = crate::tools::cli::run_drc(&kicad_cli(), &board, false).await.unwrap().violations.iter().map(|v| v.description.clone()).collect();
+    assert!(found.iter().any(|d| d.contains("rule 'intent: width +5V'")), "the intent width still binds: {found:#?}");
+    assert!(found.iter().any(|d| d.contains("rule 'fab: jlcpcb track width, outer'")), "the fab floor still binds for the 0.11 mm track: {found:#?}");
+    // The same rule as a custom rule masks both, and is flagged.
+    let (err, body) = call(&handler, "apply_fab_rules", json!({"project": pro, "dry_run": true, "custom_rules": [{"name": "catch-all width", "rule": "(condition \"A.Type == 'track'\") (constraint track_width (min 0.1mm))", "source": "test"}]})).await;
+    assert!(!err, "{body}");
+    assert_eq!(body["broad_custom_rules"][0]["rule"], "custom: catch-all width", "{body}");
+    assert!(body["warning"].as_str().unwrap().contains("board_minimums"), "{body}");
 }

@@ -507,7 +507,7 @@ pub(crate) fn live_rules_alternative(refusal: CallToolResult, args: &serde_json:
     body["needs_action"] = if rules.is_empty() {
         json!([])
     } else {
-        json!([{"action": "apply_fab_rules", "tool": "apply_fab_rules", "args": {"project": project, "custom_rules": rules, "dry_run": false}, "why": "the same minimums as cited custom rules in the .kicad_dru, live"}])
+        json!([{"action": "apply_fab_rules", "tool": "apply_fab_rules", "args": {"project": project, "board_minimums": rules, "dry_run": false}, "why": "the same minimums as board-minimum rules in the .kicad_dru, live: kept first in the file, so the fab and intent rules still bind over them, as over a Board Setup minimum"}])
     };
     body["not_offered"] = json!(not_offered);
     CallToolResult::error(body.to_string())
