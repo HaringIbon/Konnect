@@ -2317,3 +2317,66 @@ The originals in `boards/` are untouched (md5 before and after).
 | L8 | New fields use the project's Fab text defaults (`board.design_settings.defaults.fab_text_*`: size, thickness, italic, upright), else 1 mm and 0.15 mm, as KiCad's `StyleFromSettings` does | `new_fields_use_the_projects_fab_text_style` |
 
 **Counts:** `konnect-core --lib` 2147 passed, 0 failed, 26 ignored; `konnect-ipc --lib` 84 passed, 1 ignored.
+
+
+## Pass 32: board-run fixes (placement, fan-out, advice)
+
+**Problems:** the board run (`reviews/board-run-2026-11-25.md` §3) items #3, #4, #5, #8, #9, #15, #16 and the last bullet of #12.
+- **Baseline:** every item was reproduced on the unmodified f443ecc first. The baseline unit tests and the copies of the module and eth boards are listed in `reviews/pass32-report.md`.
+- **Design note:** `reviews/pass32-design.md`.
+- **Report:** `reviews/pass32-report.md`, with the live results.
+
+**Research (doc DB):**
+- `wikipedia-assignment-problem`, `wikipedia-min-cost-flow`, `wikipedia-maximum-independent-set`, `wikipedia-hungarian-algorithm`. Pads to via sites is an assignment, but sites also conflict with each other. That makes it a one-per-pad independent set, solved exactly per small cluster.
+- `wikipedia-tabu-search`: tabu attributes, and the aspiration criterion.
+- `arxiv-2611-02304-global-routing-rrr-history`: negotiated-congestion rip-up and reroute (PathFinder) needs history to converge.
+- `arxiv-2407-00009-parallel-fpga-routing-pathfinder`: net-order dependence.
+- Not reachable through the proxy, so not in the DB: the pin-access placement papers (Kahng et al., Chu et al.) and the matching-based escape-routing paper (Liu et al. 2023).
+
+### What changed
+
+| Item | Change |
+|---|---|
+| #16 plane judge | Same-net vias whose copper overlaps are merged into one site (union–find) before the pad-to-way-down matching, so two pads on them share it and the sharing rules judge them. `measured.via_merged` names the merge. Eth copy: U6.9 and C39.1 on vias 0.02 mm apart. Before, both passed "on a plane via of its own". Now C39.1 is `fail` `shared_via`: opposite-side sharing [docdb learnemc-decoupling-widely-spaced-planes] |
+| #5 dog-leg stubs | **Cause (measured):** the site search knew only a straight stub from the pad centre. U1.9's site (109.05, 118.72), which `route_path` accepted through (109.25, 119.15) with 0 new DRC errors, needs the stub to leave through the pad's tip: the straight line passes 0.14 mm from pad 10. **Fix:** when the via circle is clear but the straight stub is not, elbows on the pad's centre line past the facing edge are tried, nearest first. The stub counted is the copper outside the pad. `PlannedFanout.elbow` and `PadDecision.elbow` carry the elbow. The IPC items, the DRC-gate units, `board_with_plan` and the rip-up check draw two segments |
+| #4 joint assignment | After the greedy pass (unchanged), each `no_site` pad's cluster is re-assigned jointly. The cluster is the nearby own vias of this plan that no capacitor shares, at most 8 pads.<ul><li>**Candidates:** up to 12 per pad, ≥ 0.15 mm apart, from the same site search against every obstacle except the cluster's own planned items.</li><li>**Conflicts:** by the planner's own clearance test (`site_is_clear_path`).</li><li>**Search:** branch and bound, at most 200 000 nodes. It maximises the pads placed, then minimises the summed Pass 24 cost, so the low-inductance preference stays the cost.</li><li>**Applied:** only when every member gets a site. Changed reasons end "jointly assigned with …"</li></ul> |
+| #15 concrete moves | `no_single_change` and positionless `move_part` advice now try concrete moves:<ul><li>**Movers:** the pad's own part (≤ 4 SMD pads), the named parts, and small parts within 1.5 mm.</li><li>**Trials:** offsets ≤ 2 mm on a 0.25 mm grid, nearest first; this side, then the other (KiCad's flipped-footprint file model: local y mirrored); the current rotation, then ±90°.</li><li>**A trial must pass:** courtyards, outline and other copper; the part's tie (`design_intent::tie_radii`); a site for the pad by the fan-out's own search; and a site for the part's other plane pads. The search is capped at 150 site searches.</li><li>**Result:** `move_part_to` (`reference, x, y, side, rotation, from, frees_site, pads_after, tie, verified`), or `move_search` saying what was tried</li></ul> |
+| #3 tie planner | `fanout::ViaRoom` is the fan-out planner (`plan_low_inductance`, scoped to the pads near the place by `LowInductance.scope`, with its joint repair) used as the placer's constraint.<ul><li>**Per tie:** the candidates are taken best first (at most 12 distinct places). One is accepted when it leaves no plane pad near it without a site that had one with the part away.</li><li>**Later ties:** see earlier picks' pads (the working board is updated), not only their courtyards.</li><li>**When none keeps the room:** the best is proposed, with `via_room.ok: false` and the pads it starves.</li><li>**New arguments:** `via_room` (default true), `via_size`, `via_drill`.</li></ul> |
+| #9 lone open net | It applies when, after a logged reroute, a net is open before and after with no airwire blocked on every layer. `check_routability` then names `route_with_neighbours`: rip the signal nets that share the airwire's two parts and route them together with it. It also names `lane_fenced_by_plane_vias`, when every escape ray (48 rays, 2 mm) from an end pad is blocked with plane vias among the blockers and removing them frees one. The recommendation says it first. New module `routability/lone.rs` |
+| #9 flip | `route_log::state_since_last_precheck`: with only pre-checks logged since the last one of its scope, on the same board, a pre-check sees the state that one saw. Consecutive pre-checks therefore give the same advice. **Baseline:** the first said `blocked_by_protected_or_recent_nets` and the second `rip_up_and_reroute` |
+| #8 pin-swap convergence | <ul><li>**Hysteresis:** cut crossings by at least max(2, ⌈10 %⌉), or vias by 2, unless the swap frees a blocked airwire.</li><li>**Tabu:** `pin_swap` events record each net's `left` pads and are kept as `pin_swap_history` past the 50-event window. A reversal is marginal unless an import after the swap left the net open (aspiration).</li><li>**Ties:** the ranking ends on the swap key.</li><li>**`stage`:** `pre_fanout` (provisional), `pre_autoroute`, `partly_routed` or `routed`, in `suggest_pin_swaps` and in the pre-check's `pin_swap`</li></ul> |
+| #12 last bullet | `fanout_to_plane` `verbosity: "full"`: `pads` lists every pad, the pads that need action first (`needs_action`) |
+
+### Tests
+
+- **New test files:**
+  - `tools/pass32_tests.rs`, through `tools/call`, so schema validation and dispatch run:
+    - full verbosity;
+    - the tie planner's via room, as a unit test and through the served tool;
+    - the chained test (tie planner → fan-out → pre-check on the module fixture);
+    - the flip;
+    - the lone open net.
+  - Fixture `tests/fixtures/stm32_nrf_module_before_routing.*`: the module's `before-routing` checkpoint.
+- **Fan-out tests:**
+  - U1.9's site is clear by the dog-leg and blocked by the straight stub, and the planner gives U1.8 and U1.9 vias that the judge passes;
+  - the joint two-window case;
+  - C5.1 and C14.1 get `move_part_to`, and following it frees both;
+  - the supply-net-only blocker (Pass 28 F5) is protected, and the move search reports what it tried.
+- **Other tests:**
+  - judge: overlapping vias;
+  - route log: unchanged pre-checks, and swap history retention;
+  - pin swaps: margin and tabu (unit), and a served reversal that waits for a failed import.
+- **Changed:**
+  - the chained Tier 2 test: J1.B12 now gets a dog-leg via, which kicad-cli DRC confirmed adds no error on the demo;
+  - a dispatch test: the second unchanged pre-check is `route_log_rewound`.
+- **Baseline:** the new tests ported to f443ecc fail there, 9 of 9 (`reviews/pass32-artefacts/baseline/unit-tests-at-f443ecc.txt`).
+- **Counts:** `konnect-core --lib` 2162 passed, 0 failed, 26 ignored (f443ecc: 2147 passed, 26 ignored).
+
+### Known limits
+
+- **Dog-leg elbows:** on the pad's centre line only, with no lateral offset and no 45° rule.
+- **Joint repair:** only for `no_site` pads, within one cluster. It does not move shared IC vias.
+- **Move search:** small SMD parts only. It does not re-check routes to the moved part's other pads; re-route them, and the fan-out's DRC gate runs. It cost about 1–3 s on these boards.
+- **Via room:** uses the judge's verdicts from the board before placement, which is fine pre-route. On the module, with every tie re-planned, the best place already kept the room. The gain there came from later ties seeing earlier picks' pads, and from #4 and #5.
+- **Lane fence:** a 2 mm ray test, not a router. The `route_with_neighbours` advice is a grouped pass to try, not a proof.
+- **Pin swaps:** the tabu needs the route log, so a rebuild that deletes `.konnect/` loses it.

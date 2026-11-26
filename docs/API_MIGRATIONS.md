@@ -2894,3 +2894,45 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`stale_fills[].net`:** now the net after the plan, which differs for a re-netted pour.
 
 **`delete_zones`:** description text only.
+
+## Unreleased (fork): board-run fixes (Pass 32)
+
+**`fanout_to_plane`:**
+- **New fields:** `fanouts[].elbow` and `all_pads[].elbow` (`[x, y]`) on a dog-leg stub. The stub then runs pad centre → elbow → via, as two tracks (two IPC items, two DRC-gate units). Callers that draw the stub from `pad_x/pad_y` to `via_x/via_y` must use the elbow when it is present.
+- **`verbosity: "full"`:** `pads` now lists every pad, the pads that need action first. Each row has `needs_action` (true/false); rows that need no action carry their decision, via, elbow and self-check status. `all_pads` is unchanged.
+- **`site_advice`:**
+  - New kind `move_part_to`: `{reference, x, y, side, rotation, from, frees_site, elbow, pads_after, tie, verified, text, instead_of}`.
+  - `no_single_change` and `move_part` advice may carry `move_search` (`{movers, positions_tried, site_searches, refused, text}`) when no move works.
+- **Joint repair:** a pad reported `no_site` by the greedy pass may now come back as `via`. Its reason then ends "jointly assigned with …", and its neighbours' vias may move.
+
+**`plan_tie_placement`:**
+- **New arguments:** `via_room` (bool, default `true`), `via_size`, `via_drill` (mm; default each net's class).
+- **New fields:**
+  - `detail[].via_room`: `{ok, checked, note}`, and `starves` when not ok;
+  - top-level `via_room`: `{checked, ok, starving}`.
+- **Behaviour:**
+  - With `via_room` (the default), a tie's place may differ from Pass 31: the best place that keeps every nearby plane pad a via site is taken.
+  - Later ties see earlier picks' pads.
+  - Pass `via_room: false` for the old choice of place.
+
+**`check_routability`:**
+- **New `needs_action` entries:**
+  - `route_with_neighbours`: `{net, airwire, parts, rip_up_nets, then_route_group, why}`;
+  - `lane_fenced_by_plane_vias`: `{net, pad, vias: [{at, net, uuid, serves, locked}], then, why}`.
+
+  Both appear only after a logged reroute that left the net open.
+- **`recommendation`:** with those entries it begins "<nets> stayed open after the last reroute …".
+- **Unchanged pre-checks:** a pre-check with nothing logged since the last one of its scope (same board) now reports the state that pre-check saw. `rip_up_state.source` can then be `route_log_rewound` twice in a row, where the second used to be `route_log`.
+- **`needs_action[].pin_swap.stage`:** new, as in `suggest_pin_swaps` below.
+
+**`suggest_pin_swaps`:**
+- **New `stage`:** `{stage: pre_fanout | pre_autoroute | partly_routed | routed, provisional, valid_for, note}`.
+- **Recommended swaps:** fewer than before. A swap that frees no blocked airwire must cut crossings by at least max(2, ⌈10 %⌉) without adding vias, or vias by at least 2 without adding crossings. A swap that puts a net back on a pad an applied swap moved it off is `marginal`, with a "Tabu …" `not_recommended` reason, until an import after that swap left the net open.
+
+**Route log:**
+- **`pin_swap` events:** new `left` (`{net: [REF.PAD]}`).
+- **Retention:** events that fall out of the 50-event window are kept as `pin_swap_history` (no board hashes), at most 100.
+
+**Plane judge (`check_design_intent` `plane_connection`, and every tool that uses it):**
+- **Overlapping vias:** same-net vias whose copper overlaps are one way down. The second pad on them now shares, which the sharing rules may fail.
+- **New `measured.via_merged`:** names the merged vias.
