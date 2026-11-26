@@ -160,3 +160,22 @@ mod design_rules_live {
         assert!(dru.contains("(rule \"custom: board minimum via diameter\"\n  (condition \"A.Type == 'via'\") (constraint via_diameter (min 0.45mm)))"), "{dru}");
     }
 }
+
+mod freerouting_job {
+    use super::*;
+
+    /// #1/#18 through dispatch: the new route_specctra_dsn arguments are
+    /// served and validated.
+    #[tokio::test]
+    async fn route_specctra_dsn_serves_the_neckdown_and_optimizer_arguments() {
+        let handler = handler_with("", "").await;
+        let listed = handler.handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})).await.unwrap().result.unwrap();
+        let tool = listed["tools"].as_array().unwrap().iter().find(|t| t["name"] == "route_specctra_dsn").expect("served");
+        let props = &tool["inputSchema"]["properties"];
+        assert_eq!(props["freerouting_fanout"]["default"], false);
+        assert_eq!(props["optimizer_improvement_threshold"]["default"], 0.001);
+        let dir = tempfile::tempdir().unwrap();
+        let (err, body) = call(&handler, "route_specctra_dsn", json!({"dsn_path": dir.path().join("a.dsn"), "ses_output_path": dir.path().join("a.ses"), "optimizer_improvement_threshold": 0.5})).await;
+        assert!(err && body.to_string().contains("optimizer_improvement_threshold"), "{body}");
+    }
+}

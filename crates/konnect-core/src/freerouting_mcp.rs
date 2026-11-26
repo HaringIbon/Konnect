@@ -79,6 +79,16 @@ const REQUIRED_TOOLS: &[&str] = &[
 pub(crate) struct RouteSettings {
     pub max_passes: Option<u32>,
     pub optimizer_enabled: Option<bool>,
+    /// Freerouting's own SMD fanout pre-pass (Pass 31, board run #1): off
+    /// unless asked for, because its escapes neck traces to 3/4, 3/5 or 1/2
+    /// of the class width and run on a wall-clock budget.
+    pub freerouting_fanout: bool,
+    /// The optimizer stops when a pass improves the board score by less than
+    /// this fraction (Freerouting's default 0.01). With connections left
+    /// unrouted the score is dominated by their penalty, so tidying gains
+    /// read as 0 % and the optimizer stopped after one pass (Pass 31 #18).
+    pub optimizer_improvement_threshold: Option<f64>,
+    pub optimizer_max_passes: Option<u32>,
     pub job_timeout_seconds: Option<u64>,
     pub poll_interval: Duration,
     pub overall_timeout: Duration,
@@ -97,6 +107,93 @@ pub(crate) struct RouteEvidence {
     /// The router's own account of the result, parsed from its log. `None`
     /// when the log holds no score line (an older or changed Freerouting).
     pub routing: Option<RoutingSummary>,
+    /// What Freerouting says it ran with, for every key Konnect set (its
+    /// merged `router_settings` in the last job details), and the keys whose
+    /// echoed value differs from what was sent.
+    pub router_settings_applied: Value,
+    pub router_settings_mismatch: Vec<String>,
+}
+
+/// The job settings Konnect sends, under the names Freerouting's
+/// `POST /v1/jobs/{id}/settings` reads: it parses the body with Gson into
+/// `RouterSettings`, so only the `@SerializedName`s count (docdb
+/// `freerouting-2-3-0-jobcontrollerv1-java`, `-routersettings-java`). The
+/// Swagger schema the MCP tool lists shows Java field names (`maxPasses`,
+/// `jobTimeoutString`), which Gson ignores: until Pass 31 Konnect's
+/// `max_passes` and `job_timeout_seconds` never reached the router (eth run:
+/// sent `{"maxPasses":40}`, ran with `"max_passes": 9999`).
+///
+/// Neck-down (board run #1): `automatic_neckdown` narrows a trace to a pin
+/// narrower than it (`MazeSearchAlgo`, `Pin.get_trace_neckdown_halfwidth`)
+/// and the SMD fanout pre-pass retries failed escapes at 3/4, 3/5 and 1/2
+/// of the class half-width (`InsertFoundConnectionAlgo
+/// .insert_fanout_micro_neckdown`); both default on
+/// (`freerouting-2-3-0-defaultsettings-java`). Both are always sent off,
+/// the fanout unless the caller opts in. No other path in 2.3.0 lays a
+/// trace under its class width (`neck_width_um` stays 0).
+pub(crate) fn job_settings_body(settings: &RouteSettings) -> Map<String, Value> {
+    let mut body = Map::new();
+    body.insert("automatic_neckdown".to_string(), json!(false));
+    body.insert("fanout".to_string(), json!({ "enabled": settings.freerouting_fanout }));
+    if let Some(max_passes) = settings.max_passes {
+        body.insert("max_passes".to_string(), json!(max_passes));
+    }
+    let mut optimizer = Map::new();
+    if let Some(enabled) = settings.optimizer_enabled {
+        optimizer.insert("enabled".to_string(), json!(enabled));
+    }
+    if let Some(threshold) = settings.optimizer_improvement_threshold {
+        optimizer.insert("improvement_threshold".to_string(), json!(threshold));
+    }
+    if let Some(passes) = settings.optimizer_max_passes {
+        optimizer.insert("max_passes".to_string(), json!(passes));
+    }
+    if !optimizer.is_empty() {
+        body.insert("optimizer".to_string(), Value::Object(optimizer));
+    }
+    if let Some(seconds) = settings.job_timeout_seconds {
+        body.insert("job_timeout".to_string(), Value::String(duration_string(seconds)));
+    }
+    body
+}
+
+/// The first value under `key` anywhere in a tool result (its parsed
+/// content nests the job under `parsedTextContent[].body`).
+fn find_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    match value {
+        Value::Object(map) => map.get(key).or_else(|| map.values().find_map(|v| find_key(v, key))),
+        Value::Array(items) => items.iter().find_map(|v| find_key(v, key)),
+        _ => None,
+    }
+}
+
+/// The echoed value of every key Konnect sent (nested objects key by key),
+/// and the keys that differ. Numbers compare as f64 (Gson echoes 0.001 as a
+/// float).
+pub(crate) fn applied_settings(sent: &Map<String, Value>, echoed: &Value) -> (Value, Vec<String>) {
+    fn walk(prefix: &str, sent: &Map<String, Value>, echoed: &Value, applied: &mut Map<String, Value>, mismatch: &mut Vec<String>) {
+        for (key, value) in sent {
+            let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+            let got = echoed.get(key).cloned().unwrap_or(Value::Null);
+            match value {
+                Value::Object(inner) => walk(&path, inner, &got, applied, mismatch),
+                _ => {
+                    let same = match (value.as_f64(), got.as_f64()) {
+                        (Some(a), Some(b)) => (a - b).abs() <= 1e-6 * a.abs().max(1.0),
+                        _ => *value == got,
+                    };
+                    if !same {
+                        mismatch.push(path.clone());
+                    }
+                    applied.insert(path, got);
+                }
+            }
+        }
+    }
+    let mut applied = Map::new();
+    let mut mismatch = Vec::new();
+    walk("", sent, echoed, &mut applied, &mut mismatch);
+    (Value::Object(applied), mismatch)
 }
 
 /// One score as Freerouting 2.x logs it: "660.59 (12 unrouted and 52 violations)".
@@ -435,20 +532,8 @@ async fn run_state_machine(
         )
         .await?;
 
-    let mut job_settings = Map::new();
-    if let Some(max_passes) = settings.max_passes {
-        job_settings.insert("maxPasses".to_string(), json!(max_passes));
-    }
-    if let Some(enabled) = settings.optimizer_enabled {
-        job_settings.insert("optimizer".to_string(), json!({ "enabled": enabled }));
-    }
-    if let Some(seconds) = settings.job_timeout_seconds {
-        job_settings.insert(
-            "jobTimeoutString".to_string(),
-            Value::String(duration_string(seconds)),
-        );
-    }
-    if !job_settings.is_empty() {
+    let job_settings = job_settings_body(settings);
+    {
         if !tools.contains_key("update_job_settings") {
             bail!("Freerouting MCP does not expose update_job_settings");
         }
@@ -464,11 +549,15 @@ async fn run_state_machine(
         .await?;
 
     let mut poll_count = 0u32;
+    let mut echoed = Value::Null;
     let final_state = loop {
         let details = client
             .call_tool("get_job_details", json!({ "path": { "jobId": job_id } }))
             .await?;
         poll_count = poll_count.saturating_add(1);
+        if let Some(router) = find_key(&details, "router_settings").filter(|r| r.get("automatic_neckdown").is_some()) {
+            echoed = router.clone();
+        }
         let state = required_string(&details, &["state", "status"], "job state")?;
         match state.to_ascii_uppercase().as_str() {
             "COMPLETED" => break "COMPLETED".to_string(),
@@ -479,6 +568,11 @@ async fn run_state_machine(
         }
     };
 
+    let applied = if echoed.is_null() {
+        (Value::Null, vec!["(Freerouting echoed no router_settings)".to_string()])
+    } else {
+        applied_settings(&job_settings, &echoed)
+    };
     client
         .call_tool(
             "download_job_output_to_local_file",
@@ -495,6 +589,8 @@ async fn run_state_machine(
         server_protocol_version: client.server_protocol_version.clone(),
         diagnostics_path: None,
         routing: None,
+        router_settings_applied: applied.0,
+        router_settings_mismatch: applied.1,
     })
 }
 
@@ -1038,6 +1134,9 @@ mod tests {
             &RouteSettings {
                 max_passes: Some(2),
                 optimizer_enabled: Some(false),
+                freerouting_fanout: false,
+                optimizer_improvement_threshold: None,
+                optimizer_max_passes: None,
                 job_timeout_seconds: Some(300),
                 poll_interval: Duration::from_secs(2),
                 overall_timeout: Duration::from_secs(300),
@@ -1048,6 +1147,11 @@ mod tests {
         assert_eq!(evidence.final_state, "COMPLETED");
         assert!(evidence.ses_bytes > 0);
         assert!(ses.is_file());
+        // Pass 31 #1: Freerouting echoes the settings Konnect sent.
+        assert!(evidence.router_settings_mismatch.is_empty(), "{:?} {}", evidence.router_settings_mismatch, evidence.router_settings_applied);
+        assert_eq!(evidence.router_settings_applied["automatic_neckdown"], false);
+        assert_eq!(evidence.router_settings_applied["fanout.enabled"], false);
+        assert_eq!(evidence.router_settings_applied["max_passes"], 2);
     }
 
     #[tokio::test]
@@ -1072,6 +1176,9 @@ mod tests {
                 &RouteSettings {
                     max_passes: Some(100),
                     optimizer_enabled: Some(true),
+                    freerouting_fanout: false,
+                    optimizer_improvement_threshold: None,
+                    optimizer_max_passes: None,
                     job_timeout_seconds: Some(300),
                     poll_interval: Duration::from_secs(5),
                     overall_timeout: Duration::from_millis(100),
@@ -1119,6 +1226,9 @@ mod tests {
                 &RouteSettings {
                     max_passes: Some(100),
                     optimizer_enabled: Some(true),
+                    freerouting_fanout: false,
+                    optimizer_improvement_threshold: None,
+                    optimizer_max_passes: None,
                     job_timeout_seconds: Some(300),
                     poll_interval: Duration::from_secs(5),
                     overall_timeout: Duration::from_secs(300),
@@ -1194,5 +1304,171 @@ mod routing_log_tests {
         assert_eq!(parse_score("660.59 (12 unrouted and 52 violations), using"), Some(RouterScore { score: 660.59, unrouted: 12, violations: 52 }));
         assert_eq!(parse_score("660.59"), None);
         assert_eq!(parse_score("abc (1 unrouted and 2 violations)"), None);
+    }
+}
+
+/// One session wire narrower than its net's class in the routing job.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct NeckedWire {
+    pub net: String,
+    pub layer: String,
+    pub width_mm: f64,
+    pub class_width_mm: f64,
+    /// The wire's first point, board mm (KiCad's y axis).
+    pub at: (f64, f64),
+}
+
+fn dsn_atom(node: &konnect_sexp::SexpNode) -> Option<&str> {
+    node.as_str()
+}
+
+/// Wires Freerouting laid narrower than the class width the DSN gave their
+/// net (Pass 31, board run #1): with the neck-downs off there should be none;
+/// any that remain are reported before the import, which would reject the net
+/// by DRC. DSN values are in its `(unit um)`; SES values in 1/resolution µm.
+pub(crate) fn necked_wires(dsn: &str, ses: &str) -> Result<Vec<NeckedWire>> {
+    use konnect_sexp::SexpNode;
+    let dsn_tree = crate::specctra::parse_dsn_sexp(dsn)?;
+    let ses_tree = crate::specctra::parse_dsn_sexp(ses)?;
+    fn find<'a>(node: &'a SexpNode, head: &str, out: &mut Vec<&'a SexpNode>) {
+        if node.head() == Some(head) {
+            out.push(node);
+        }
+        for child in node.children().unwrap_or(&[]) {
+            find(child, head, out);
+        }
+    }
+    let mut units = Vec::new();
+    find(&dsn_tree, "unit", &mut units);
+    if units.iter().any(|u| u.children().and_then(|c| c.get(1)).and_then(dsn_atom) != Some("um")) {
+        bail!("the DSN is not in um");
+    }
+    // Net → class width (µm).
+    let mut class_width: BTreeMap<String, f64> = BTreeMap::new();
+    let mut classes = Vec::new();
+    find(&dsn_tree, "class", &mut classes);
+    for class in classes {
+        let children = class.children().unwrap_or(&[]);
+        let mut rules = Vec::new();
+        for child in children {
+            find(child, "width", &mut rules);
+        }
+        let Some(width) = rules.first().and_then(|w| w.children()?.get(1)?.as_str()?.parse::<f64>().ok()) else { continue };
+        for net in children.iter().skip(2).filter_map(|c| match c {
+            SexpNode::Atom(a) | SexpNode::Str(a) => Some(a.clone()),
+            SexpNode::List(_) => None,
+        }) {
+            class_width.insert(net, width);
+        }
+    }
+    let mut resolutions = Vec::new();
+    find(&ses_tree, "resolution", &mut resolutions);
+    let resolution = resolutions
+        .iter()
+        .filter(|r| r.children().and_then(|c| c.get(1)).and_then(dsn_atom) == Some("um"))
+        .find_map(|r| r.children()?.get(2)?.as_str()?.parse::<f64>().ok())
+        .context("the session has no um resolution")?;
+    let mut nets = Vec::new();
+    find(&ses_tree, "net", &mut nets);
+    let mut out = Vec::new();
+    for net in nets {
+        let children = net.children().unwrap_or(&[]);
+        let Some(name) = children.get(1).and_then(dsn_atom) else { continue };
+        let Some(&class_um) = class_width.get(name) else { continue };
+        let mut paths = Vec::new();
+        for child in children {
+            if child.head() == Some("wire") {
+                for part in child.children().unwrap_or(&[]) {
+                    if matches!(part.head(), Some("path" | "qarc")) {
+                        paths.push(part);
+                    }
+                }
+            }
+        }
+        for path in paths {
+            let values = path.children().unwrap_or(&[]);
+            let (Some(layer), Some(width)) = (values.get(1).and_then(dsn_atom), values.get(2).and_then(|v| v.as_str()?.parse::<f64>().ok())) else { continue };
+            let width_um = width / resolution;
+            if width_um + 0.5 < class_um {
+                let coord = |i: usize| values.get(i).and_then(|v| v.as_str()?.parse::<f64>().ok()).unwrap_or(0.0) / resolution / 1000.0;
+                out.push(NeckedWire {
+                    net: name.to_string(),
+                    layer: layer.to_string(),
+                    width_mm: (width_um / 1000.0 * 1e4).round() / 1e4,
+                    class_width_mm: (class_um / 1000.0 * 1e4).round() / 1e4,
+                    at: ((coord(3) * 1e4).round() / 1e4, (-coord(4) * 1e4).round() / 1e4),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod pass31_settings_tests {
+    use super::*;
+
+    fn settings() -> RouteSettings {
+        RouteSettings {
+            max_passes: Some(40),
+            optimizer_enabled: Some(true),
+            freerouting_fanout: false,
+            optimizer_improvement_threshold: Some(0.001),
+            optimizer_max_passes: None,
+            job_timeout_seconds: Some(120),
+            poll_interval: Duration::from_secs(2),
+            overall_timeout: Duration::from_secs(180),
+        }
+    }
+
+    /// Board run #1: the body uses Freerouting's Gson names (`maxPasses`
+    /// was ignored by f443ecc's Freerouting) and turns both neck-downs off.
+    #[test]
+    fn the_job_body_uses_gson_names_and_turns_the_neckdowns_off() {
+        let body = Value::Object(job_settings_body(&settings()));
+        assert_eq!(body, json!({
+            "automatic_neckdown": false,
+            "fanout": {"enabled": false},
+            "max_passes": 40,
+            "optimizer": {"enabled": true, "improvement_threshold": 0.001},
+            "job_timeout": "00:02:00",
+        }));
+        assert!(body.get("maxPasses").is_none() && body.get("jobTimeoutString").is_none());
+        let opted = Value::Object(job_settings_body(&RouteSettings { freerouting_fanout: true, ..settings() }));
+        assert_eq!(opted["fanout"]["enabled"], true);
+        assert_eq!(opted["automatic_neckdown"], false, "the pin neck-down stays off");
+    }
+
+    #[test]
+    fn the_echo_is_compared_key_by_key() {
+        let sent = job_settings_body(&settings());
+        // Freerouting 2.3.0's merged echo, as in the eth log, with the keys honoured.
+        let echoed = json!({"automatic_neckdown": false, "fanout": {"enabled": false, "max_passes": 20}, "max_passes": 40, "job_timeout": "00:02:00", "optimizer": {"enabled": true, "improvement_threshold": 0.0010000000474974513, "max_passes": 100}});
+        let (applied, mismatch) = applied_settings(&sent, &echoed);
+        assert!(mismatch.is_empty(), "{mismatch:?}");
+        assert_eq!(applied["fanout.enabled"], false);
+        // The f443ecc echo: defaults kept.
+        let old = json!({"automatic_neckdown": true, "fanout": {"enabled": true}, "max_passes": 9999, "job_timeout": "12:00:00", "optimizer": {"enabled": true, "improvement_threshold": 0.01}});
+        let (_, mut mismatch) = applied_settings(&sent, &old);
+        mismatch.sort();
+        assert_eq!(mismatch, vec!["automatic_neckdown", "fanout.enabled", "job_timeout", "max_passes", "optimizer.improvement_threshold"]);
+    }
+
+    #[test]
+    fn necked_wires_are_found_against_the_dsn_class() {
+        let dsn = "(pcb x (parser (string_quote \")) (resolution um 10) (unit um) (network (class kicad_default A B (rule (width 200))) (class intent_VBUS VBUS (circuit (use_via V)) (rule (width 150) (clearance 200)))))";
+        let ses = "(session x (routes (resolution um 10) (network_out (net VBUS (wire (path F.Cu 1124 1105000 -1406000 1106000 -1406000)) (wire (path F.Cu 1500 0 0 10 0))) (net A (wire (path B.Cu 2000 0 0 1 1))))))";
+        let necked = necked_wires(dsn, ses).unwrap();
+        assert_eq!(necked, vec![NeckedWire { net: "VBUS".into(), layer: "F.Cu".into(), width_mm: 0.1124, class_width_mm: 0.15, at: (110.5, 140.6) }]);
+    }
+
+    /// The module's real job (board run): VBUS/+5V necked to 0.1124 mm.
+    #[test]
+    fn the_module_board_runs_session_shows_its_necks() {
+        let dir = std::path::Path::new("/home/ubuntu/Projects/kicad/boards/stm32_nrf_module/route/all");
+        let (Ok(dsn), Ok(ses)) = (std::fs::read_to_string(dir.join("job.dsn")), std::fs::read_to_string(dir.join("job.ses"))) else { return };
+        let necked = necked_wires(&dsn, &ses).unwrap();
+        // The f443ecc run: six wires at 0.15 mm in 0.2 mm classes (3/4).
+        assert!(necked.iter().any(|w| w.net == "/NRF_SWDCLK" && (w.width_mm / w.class_width_mm - 0.75).abs() < 1e-3), "{necked:?}");
     }
 }
