@@ -89,6 +89,23 @@ pub(crate) struct PlannedFanout {
     /// `REF.PAD` of the IC pin whose via this pad shares (`via` is false).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shares_via_of: Option<String>,
+    /// Pass 32 (#5): a dog-leg stub's elbow. The stub runs pad centre →
+    /// elbow (on the pad's centre line, just past the edge facing the via)
+    /// → via, instead of straight from the centre.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elbow: Option<[f64; 2]>,
+}
+
+impl PlannedFanout {
+    /// The stub as drawn: pad centre, the elbow if any, the via (or tie end).
+    pub(crate) fn stub_points(&self) -> Vec<(f64, f64)> {
+        let mut pts = vec![(self.pad_x, self.pad_y)];
+        if let Some(e) = self.elbow {
+            pts.push((e[0], e[1]));
+        }
+        pts.push((self.via_x, self.via_y));
+        pts
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -163,6 +180,9 @@ pub(crate) struct PadDecision {
     /// (`parts`: only part bodies block), or `no_single_change`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site_advice: Option<serde_json::Value>,
+    /// Pass 32 (#5): the dog-leg stub's elbow (see [`PlannedFanout::elbow`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elbow: Option<[f64; 2]>,
 }
 
 #[cfg(test)]
@@ -623,6 +643,7 @@ fn collect_pads(tree: &SexpNode) -> Vec<PadInfo> {
 }
 
 /// An obstacle of some net (`None`: no net, an obstacle for every net).
+#[derive(Clone)]
 enum Obstacle {
     /// A pad as its true (rotated) rectangle, with its part's reference:
     /// another part's pad is an obstacle even on the same net (Pass 24: a
@@ -809,6 +830,7 @@ pub(crate) fn plan(
             via_gap_mm: None,
             hole_gap_mm: None,
             shares_via_of: None,
+            elbow: None,
         };
         if pad.size.0.min(pad.size.1) >= options.large_pad_mm {
             let sites = in_pad_sites(pad, net, &obstacles, &geometry, &options);
@@ -1134,9 +1156,12 @@ struct Site {
     hole_gap: f64,
     placement: &'static str,
     cost: f64,
+    /// Pass 32 (#5): the dog-leg elbow, when the straight stub is blocked.
+    elbow: Option<Point>,
 }
 
 /// What the site search needs to know about the pad's part.
+#[derive(Clone)]
 struct PartContext {
     /// Unit vector from this pad towards the part's other pad (two-pad parts).
     axis: Option<Point>,
@@ -1256,7 +1281,50 @@ fn name_blocker(obstacle: &Obstacle, net: &str) -> String {
 /// The first obstacle a site (and its stub from the pad centre) hits.
 #[allow(clippy::too_many_arguments)]
 fn blocker<'a>(site: Point, pad: &PadInfo, net: &str, obstacles: &[&'a Obstacle], via_r: f64, half_w: f64, clear: f64, via_site: bool) -> Option<&'a Obstacle> {
-    obstacles.iter().copied().find(|o| !site_is_clear(site, pad, net, std::slice::from_ref(*o), via_r, half_w, clear, via_site))
+    blocker_path(site, &[pad.center, site], pad, net, obstacles, via_r, half_w, clear, via_site)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blocker_path<'a>(site: Point, stub: &[Point], pad: &PadInfo, net: &str, obstacles: &[&'a Obstacle], via_r: f64, half_w: f64, clear: f64, via_site: bool) -> Option<&'a Obstacle> {
+    obstacles.iter().copied().find(|o| !site_is_clear_path(site, stub, pad, net, std::iter::once(*o), via_r, half_w, clear, via_site))
+}
+
+/// Pass 32 (#5): the pad's own axes in board space (unit vectors of its
+/// local x and y), as `transform_pad` rotates them.
+fn pad_axes(pad: &PadInfo) -> (Point, Point) {
+    let ex = konnect_sexp::geometry::transform_pad(1.0, 0.0, 0.0, 0.0, pad.angle);
+    let ey = konnect_sexp::geometry::transform_pad(0.0, 1.0, 0.0, 0.0, pad.angle);
+    (ex, ey)
+}
+
+/// Pass 32 (#5): dog-leg elbows for a site past one of the pad's edges:
+/// points on the pad's centre line through the edge facing the site, from
+/// the edge out to the site's own depth, every `step` mm, nearest first,
+/// each with the copper it adds outside the pad (`d`). The board run's
+/// U1.9 site (module, `route_path` pad → (109.25, 119.15) → via at
+/// (109.05, 118.72), 0 new DRC errors) is one of these: the straight stub
+/// from the pad centre passed 0.14 mm from pad 10.
+fn dogleg_elbows(pad: &PadInfo, site: Point, step: f64) -> Vec<(Point, f64)> {
+    let (ex, ey) = pad_axes(pad);
+    let (dx, dy) = (site.0 - pad.center.0, site.1 - pad.center.1);
+    let (lx, ly) = (dx * ex.0 + dy * ex.1, dx * ey.0 + dy * ey.1);
+    let (w, h) = (pad.size.0 / 2.0, pad.size.1 / 2.0);
+    let mut out = Vec::new();
+    for (l, half, axis) in [(lx, w, ex), (ly, h, ey)] {
+        let depth = l.abs() - half;
+        if depth <= 1e-6 {
+            continue;
+        }
+        let sign = l.signum();
+        let n = (depth / step).floor() as usize;
+        for k in 0..=n {
+            let d = (k as f64 * step).min(depth);
+            let reach = sign * (half + d);
+            out.push(((pad.center.0 + axis.0 * reach, pad.center.1 + axis.1 * reach), d));
+        }
+    }
+    out.sort_by(|a, b| a.1.total_cmp(&b.1));
+    out
 }
 
 
@@ -1273,6 +1341,27 @@ fn li_site(
     yards: &[&Courtyard],
     refusals: &mut Refusals,
 ) -> Option<Site> {
+    li_search(pad, net, part, obstacles, geometry, options, li, limit, yards, refusals, None).into_iter().next()
+}
+
+/// The site search. `all: None` returns the best site only (with the
+/// Pass 24 early stop); `all: Some(n)` returns up to `n` legal sites, best
+/// first, at least 0.15 mm apart (Pass 32 #4: the joint assignment's
+/// candidates).
+#[allow(clippy::too_many_arguments)]
+fn li_search(
+    pad: &PadInfo,
+    net: &str,
+    part: &PartContext,
+    obstacles: &[&Obstacle],
+    geometry: &BoardGeometry,
+    options: &FanoutOptions,
+    li: &LowInductance,
+    limit: f64,
+    yards: &[&Courtyard],
+    refusals: &mut Refusals,
+    all: Option<usize>,
+) -> Vec<Site> {
     let via_r = options.via_size_mm / 2.0;
     let drill_r = options.via_drill_mm / 2.0;
     let half_w = part.half_w;
@@ -1285,6 +1374,7 @@ fn li_site(
         if length > 1e-6 { (dx / length, dy / length) } else { (0.0, 0.0) }
     };
     let mut best: Option<Site> = None;
+    let mut found: Vec<Site> = Vec::new();
     let mut first_legal: Option<f64> = None;
     let mut k = 0;
     loop {
@@ -1294,7 +1384,7 @@ fn li_site(
         if via_gap > limit + 1e-9 {
             break;
         }
-        if let Some(g) = first_legal {
+        if let (Some(g), None) = (first_legal, all) {
             // 2 × stub dominates the cost: rings past this cannot win.
             if via_gap > g + 0.3 {
                 break;
@@ -1317,7 +1407,7 @@ fn li_site(
                 refusals.add("off the plane fill".into());
                 continue;
             }
-            if !geometry.via_allowed(site, via_r) || !geometry.track_allowed(pad.center, site, half_w, pad.layer) {
+            if !geometry.via_allowed(site, via_r) {
                 refusals.add("keep-out".into());
                 continue;
             }
@@ -1325,11 +1415,38 @@ fn li_site(
                 refusals.add(format!("under {}'s body (courtyard less {} mm)", y.reference, y.margin));
                 continue;
             }
-            if let Some(hit) = blocker(site, pad, net, obstacles, via_r, half_w, options.clearance_mm, true) {
-                refusals.add(name_blocker(hit, net));
-                continue;
-            }
-            let stub = (centre - exit_distance(pad, site) - via_r).max(0.0);
+            // The straight stub from the pad centre, else (Pass 32 #5) a
+            // dog-leg out through the edge facing the site, when the via
+            // circle itself is clear.
+            let straight_ok = geometry.track_allowed(pad.center, site, half_w, pad.layer);
+            let straight_hit = if straight_ok { blocker(site, pad, net, obstacles, via_r, half_w, options.clearance_mm, true) } else { None };
+            let (elbow, stub) = if straight_ok && straight_hit.is_none() {
+                (None, (centre - exit_distance(pad, site) - via_r).max(0.0))
+            } else {
+                let circle_hit = blocker_path(site, &[site, site], pad, net, obstacles, via_r, half_w, options.clearance_mm, true);
+                let dogleg = if circle_hit.is_none() {
+                    dogleg_elbows(pad, site, step).into_iter().find_map(|(e, d)| {
+                        let path = [pad.center, e, site];
+                        (geometry.track_allowed(pad.center, e, half_w, pad.layer)
+                            && geometry.track_allowed(e, site, half_w, pad.layer)
+                            && blocker_path(site, &path, pad, net, obstacles, via_r, half_w, options.clearance_mm, true).is_none())
+                        .then(|| (e, (d + (site.0 - e.0).hypot(site.1 - e.1) - via_r).max(0.0)))
+                    })
+                } else {
+                    None
+                };
+                match dogleg {
+                    Some((e, stub)) => (Some(e), stub),
+                    None => {
+                        match (straight_ok, circle_hit.or(straight_hit)) {
+                            (false, None) => refusals.add("keep-out".into()),
+                            (_, Some(hit)) => refusals.add(name_blocker(hit, net)),
+                            _ => {}
+                        }
+                        continue;
+                    }
+                }
+            };
             if stub > limit + 1e-9 {
                 continue;
             }
@@ -1347,13 +1464,31 @@ fn li_site(
             };
             let hole_gap = point_rect_distance_rot(site, pad) - drill_r;
             let real_gap = point_rect_distance_rot(site, pad) - via_r;
-            if best.is_none_or(|b| cost < b.cost - 1e-9) {
-                best = Some(Site { at: site, stub, via_gap: real_gap.max(0.0), hole_gap, placement, cost });
+            let candidate = Site { at: site, stub, via_gap: real_gap.max(0.0), hole_gap, placement, cost, elbow };
+            if all.is_some() {
+                found.push(candidate);
+            } else if best.is_none_or(|b| cost < b.cost - 1e-9) {
+                best = Some(candidate);
             }
             first_legal.get_or_insert(via_gap);
         }
     }
-    best
+    match all {
+        None => best.into_iter().collect(),
+        Some(n) => {
+            found.sort_by(|a, b| a.cost.total_cmp(&b.cost).then(a.at.0.total_cmp(&b.at.0)).then(a.at.1.total_cmp(&b.at.1)));
+            let mut out: Vec<Site> = Vec::new();
+            for c in found {
+                if out.len() >= n {
+                    break;
+                }
+                if out.iter().all(|o| (o.at.0 - c.at.0).hypot(o.at.1 - c.at.1) >= 0.15) {
+                    out.push(c);
+                }
+            }
+            out
+        }
+    }
 }
 
 /// The smallest change that makes one via site of a `no_site` pad legal.
@@ -1504,7 +1639,9 @@ fn check_rip_advice(tree: &SexpNode, pads: &[PadInfo], plane_net: &str, advice: 
     let mut all_tracks: Vec<TrackSeg> = konnect_sexp::board::tracks(tree).items.into_iter().map(|t| TrackSeg { a: (t.x1, t.y1), b: (t.x2, t.y2), layer: t.layer, net: t.net }).collect();
     for f in planned {
         if !f.in_pad {
-            all_tracks.push(TrackSeg { a: (f.pad_x, f.pad_y), b: (f.via_x, f.via_y), layer: f.layer.clone(), net: Some(f.net.clone()) });
+            for w in f.stub_points().windows(2) {
+                all_tracks.push(TrackSeg { a: w[0], b: w[1], layer: f.layer.clone(), net: Some(f.net.clone()) });
+            }
         }
         if f.via {
             let r = f.via_size_mm / 2.0;
@@ -1690,6 +1827,8 @@ pub(crate) fn plan_low_inductance(
         .collect();
     // Planned own vias per pad index (for the partner of a two-pad part).
     let mut planned_via: BTreeMap<usize, Point> = BTreeMap::new();
+    // Pass 32 (#4): each pad's step-3 context, for the joint repair.
+    let mut step3: BTreeMap<usize, Step3> = BTreeMap::new();
 
     for &i in &order {
         let pad = &pads[i];
@@ -1713,6 +1852,7 @@ pub(crate) fn plan_low_inductance(
             shares_via_of: None,
             symmetry: None,
             site_advice: None,
+            elbow: None,
         };
         let skip = |reason: &str| SkippedPad { reference: pad.reference.clone(), pad: pad.number.clone(), net: net.to_string(), reason: reason.to_string() };
         if !pad.smd {
@@ -1783,6 +1923,7 @@ pub(crate) fn plan_low_inductance(
             via_gap_mm: None,
             hole_gap_mm: None,
             shares_via_of: None,
+            elbow: None,
         };
         let via_r = options.via_size_mm / 2.0;
         if pad.size.0.min(pad.size.1) >= options.large_pad_mm {
@@ -1949,64 +2090,21 @@ pub(crate) fn plan_low_inductance(
         // 3. Own via against the pad.
         let mut refusals = Refusals::default();
         let yards_near: Vec<&Courtyard> = yards.iter().copied().filter(|y| point_rect_distance(pad.center, y.bbox) <= reach).collect();
+        let template = planned.clone();
         if let Some(site) = li_site(pad, net, &part, &near, &geometry, &options, li, limit, &yards_near, &mut refusals) {
-            obstacles.push(Obstacle::Circle { center: site.at, radius: via_r, net: Some(net.to_string()) });
-            obstacles.push(Obstacle::Segment { a: pad.center, b: site.at, half_width: width / 2.0, net: Some(net.to_string()), layer: pad.layer.to_string() });
-            (planned.via_x, planned.via_y) = (round4(site.at.0), round4(site.at.1));
-            planned.stub_mm = round4((site.at.0 - pad.center.0).hypot(site.at.1 - pad.center.1));
-            planned.placement = Some(site.placement);
-            planned.via_gap_mm = Some(round4(site.via_gap));
-            planned.hole_gap_mm = Some(round4(site.hole_gap));
+            let first = obstacles.len();
+            push_own_via_items(&mut obstacles, pad, net, &site, via_r, width);
             if ref_kind(&pad.reference) == "device" {
                 device_vias.push((site.at, options.via_size_mm, options.via_drill_mm, i, net.to_string()));
             }
             planned_via.insert(i, site.at);
+            fill_own_via(&mut decision, &mut planned, &site, li, &options, limit, pads_of(&pad.reference) == 2, share_note.as_deref());
+            step3.insert(i, Step3 { part: part.clone(), options, limit, template, decision: result.pads.len(), items: (first..obstacles.len()).collect(), site: Some(site), yards: yards_near.iter().map(|y| y.reference.clone()).collect() });
             result.fanouts.push(planned);
-            decision.action = "via";
-            let why = match site.placement {
-                "side" => "beside the pad: side vias couple more strongly than end vias and lower the mounting inductance (UG483 p.24) [docdb xilinx-ug483-7series-pcb]",
-                "end" => "at the pad's end: no legal side site was as good (UG483 p.24 prefers the sides) [docdb xilinx-ug483-7series-pcb]",
-                "corner" => "at the pad's corner, towards the part's other pad: closest legal site to it [docdb learnemc-decoupling-widely-spaced-planes]",
-                "inner" => "towards the part's other pad [docdb learnemc-decoupling-widely-spaced-planes]",
-                _ => "outward from the part",
-            };
-            // Review (Low): "against the pad" only when it is (UG483 p.24
-            // "butted directly against the pads"): the drill edge at the hole
-            // gap, plus one search step.
-            let butted = li.hole_gap_mm + options.via_drill_mm / 2.0 - options.via_size_mm / 2.0 + 0.05 + 1e-6;
-            let distance = if site.via_gap <= butted {
-                "butted against the pad, as UG483 p.24 asks [docdb xilinx-ug483-7series-pcb]".to_string()
-            } else {
-                format!(
-                    "not butted against the pad: the nearest legal site is {:.2} mm out (UG483 p.24 asks vias \"butted directly against the pads\" [docdb xilinx-ug483-7series-pcb]; closer sites are blocked)",
-                    site.via_gap
-                )
-            };
-            // The 0.25 mm hole gap: Eurocircuits gives it for tombstoning
-            // (two-terminal parts) and for the soldermask dam that keeps
-            // solder from wicking into the hole (any pad).
-            let hole_why = if pads_of(&pad.reference) == 2 {
-                "per Eurocircuits, against tombstoning [docdb eurocircuits-tombstoning]"
-            } else {
-                "a soldermask dam so solder does not wick into the hole (Eurocircuits states the 0.25 mm on its tombstoning page, where tombstoning itself concerns two-terminal parts) [docdb eurocircuits-tombstoning]"
-            };
-            decision.reason = format!(
-                "own via {:.2} mm from the pad edge (drill edge {:.2} mm; ≥ {} mm: {hole_why}), {:.2} mm connecting trace (≤ {limit} mm); {why}; {distance}{}",
-                site.via_gap,
-                site.hole_gap,
-                li.hole_gap_mm,
-                site.stub,
-                share_note.as_ref().map(|n| format!("; {n}")).unwrap_or_default()
-            );
-            decision.source = Some("xilinx-ug483-7series-pcb; eurocircuits-tombstoning".into());
-            decision.via = Some([round4(site.at.0), round4(site.at.1)]);
-            decision.stub_mm = Some(round4(site.stub));
-            decision.via_gap_mm = Some(round4(site.via_gap));
-            decision.hole_gap_mm = Some(round4(site.hole_gap));
-            decision.placement = Some(site.placement);
             result.pads.push(decision);
             continue;
         }
+        step3.insert(i, Step3 { part: part.clone(), options, limit, template, decision: result.pads.len(), items: Vec::new(), site: None, yards: yards_near.iter().map(|y| y.reference.clone()).collect() });
 
         // 4. A stub into the part's own exposed pad (a QFN ground pin).
         if let Some(end) = tie_to_large_pad(pad, net, &large_with_vias, &obstacles, &geometry, &options) {
@@ -2032,6 +2130,11 @@ pub(crate) fn plan_low_inductance(
         result.skipped.push(skip(&decision.reason));
         result.pads.push(decision);
     }
+
+    // Pass 32 (#4): joint repair. A `no_site` pad whose candidate sites
+    // were taken by the own vias of nearby pads planned before it (module
+    // U1.8 took U1.9's only site) gets its cluster re-assigned together.
+    joint_repair(&pads, &mut obstacles, &mut step3, &mut result, &geometry, li, &yards, &cap_used, &name);
 
     // Rip-up advice must leave the ripped net routable (review P3), and
     // never name a plane or supply net (F5).
@@ -2080,6 +2183,272 @@ pub(crate) fn plan_low_inductance(
     result
 }
 
+/// Pass 32 (#4): the step-3 context of a pad, kept for the joint repair.
+struct Step3 {
+    part: PartContext,
+    options: FanoutOptions,
+    limit: f64,
+    /// The pad's planned item before step 3 filled it.
+    template: PlannedFanout,
+    /// Its index in `FanoutPlan::pads`.
+    decision: usize,
+    /// The obstacles its own via and stub added.
+    items: Vec<usize>,
+    /// The site step 3 chose (`None`: `no_site`, or a later tie).
+    site: Option<Site>,
+    /// References of the courtyards near it.
+    yards: Vec<String>,
+}
+
+/// The own via's obstacles: its circle and its stub (through the elbow).
+fn push_own_via_items(obstacles: &mut Vec<Obstacle>, pad: &PadInfo, net: &str, site: &Site, via_r: f64, width: f64) {
+    obstacles.push(Obstacle::Circle { center: site.at, radius: via_r, net: Some(net.to_string()) });
+    let path: Vec<Point> = [Some(pad.center), site.elbow, Some(site.at)].into_iter().flatten().collect();
+    for w in path.windows(2) {
+        obstacles.push(Obstacle::Segment { a: w[0], b: w[1], half_width: width / 2.0, net: Some(net.to_string()), layer: pad.layer.to_string() });
+    }
+}
+
+/// The own-via decision and planned item for `site` (Pass 24 wording).
+#[allow(clippy::too_many_arguments)]
+fn fill_own_via(decision: &mut PadDecision, planned: &mut PlannedFanout, site: &Site, li: &LowInductance, options: &FanoutOptions, limit: f64, two_pad: bool, share_note: Option<&str>) {
+    let pad_c = (planned.pad_x, planned.pad_y);
+    let path: Vec<Point> = [Some(pad_c), site.elbow, Some(site.at)].into_iter().flatten().collect();
+    (planned.via_x, planned.via_y) = (round4(site.at.0), round4(site.at.1));
+    planned.elbow = site.elbow.map(|e| [round4(e.0), round4(e.1)]);
+    planned.stub_mm = round4(path.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum());
+    planned.placement = Some(site.placement);
+    planned.via_gap_mm = Some(round4(site.via_gap));
+    planned.hole_gap_mm = Some(round4(site.hole_gap));
+    decision.action = "via";
+    let why = match site.placement {
+        "side" => "beside the pad: side vias couple more strongly than end vias and lower the mounting inductance (UG483 p.24) [docdb xilinx-ug483-7series-pcb]",
+        "end" => "at the pad's end: no legal side site was as good (UG483 p.24 prefers the sides) [docdb xilinx-ug483-7series-pcb]",
+        "corner" => "at the pad's corner, towards the part's other pad: closest legal site to it [docdb learnemc-decoupling-widely-spaced-planes]",
+        "inner" => "towards the part's other pad [docdb learnemc-decoupling-widely-spaced-planes]",
+        _ => "outward from the part",
+    };
+    // Review (Low): "against the pad" only when it is (UG483 p.24
+    // "butted directly against the pads"): the drill edge at the hole
+    // gap, plus one search step.
+    let butted = li.hole_gap_mm + options.via_drill_mm / 2.0 - options.via_size_mm / 2.0 + 0.05 + 1e-6;
+    let distance = if site.via_gap <= butted {
+        "butted against the pad, as UG483 p.24 asks [docdb xilinx-ug483-7series-pcb]".to_string()
+    } else {
+        format!(
+            "not butted against the pad: the nearest legal site is {:.2} mm out (UG483 p.24 asks vias \"butted directly against the pads\" [docdb xilinx-ug483-7series-pcb]; closer sites are blocked)",
+            site.via_gap
+        )
+    };
+    // The 0.25 mm hole gap: Eurocircuits gives it for tombstoning
+    // (two-terminal parts) and for the soldermask dam that keeps
+    // solder from wicking into the hole (any pad).
+    let hole_why = if two_pad {
+        "per Eurocircuits, against tombstoning [docdb eurocircuits-tombstoning]"
+    } else {
+        "a soldermask dam so solder does not wick into the hole (Eurocircuits states the 0.25 mm on its tombstoning page, where tombstoning itself concerns two-terminal parts) [docdb eurocircuits-tombstoning]"
+    };
+    let dogleg = match site.elbow {
+        Some(e) => format!("; a dog-leg stub (out through the pad's edge to ({:.3}, {:.3}), then to the via): the straight stub from the pad centre is blocked", e.0, e.1),
+        None => String::new(),
+    };
+    decision.reason = format!(
+        "own via {:.2} mm from the pad edge (drill edge {:.2} mm; ≥ {} mm: {hole_why}), {:.2} mm connecting trace (≤ {limit} mm); {why}; {distance}{dogleg}{}",
+        site.via_gap,
+        site.hole_gap,
+        li.hole_gap_mm,
+        site.stub,
+        share_note.map(|n| format!("; {n}")).unwrap_or_default()
+    );
+    decision.source = Some("xilinx-ug483-7series-pcb; eurocircuits-tombstoning".into());
+    decision.via = Some([round4(site.at.0), round4(site.at.1)]);
+    decision.stub_mm = Some(round4(site.stub));
+    decision.via_gap_mm = Some(round4(site.via_gap));
+    decision.hole_gap_mm = Some(round4(site.hole_gap));
+    decision.placement = Some(site.placement);
+    decision.elbow = site.elbow.map(|e| [round4(e.0), round4(e.1)]);
+    decision.site_advice = None;
+}
+
+/// Candidate sites per cluster pad (Pass 32 #4).
+const JOINT_CANDIDATES: usize = 12;
+/// Branch-and-bound node budget; past it the greedy plan stays.
+const JOINT_NODES: usize = 200_000;
+/// Pads in one cluster at most (the no_site pad and its nearest planned neighbours).
+const JOINT_CLUSTER: usize = 8;
+
+/// Pass 32 (#4): re-assign the own vias of each `no_site` pad's cluster
+/// jointly. Candidates come from the same site search (every obstacle but
+/// the cluster's own planned items); two candidates of different pads
+/// conflict when one's via or stub would refuse the other
+/// ([`site_is_clear_path`], the planner's own clearance model). The search
+/// maximises the pads placed, then minimises the summed Pass 24 cost (the
+/// low-inductance preference), exactly by branch and bound
+/// (`wikipedia-maximum-independent-set`: one-per-pad sites with pairwise
+/// conflicts; `wikipedia-assignment-problem` when nothing conflicts). Only
+/// a strictly better cover replaces the greedy plan.
+#[allow(clippy::too_many_arguments)]
+fn joint_repair(
+    pads: &[PadInfo],
+    obstacles: &mut Vec<Obstacle>,
+    step3: &mut BTreeMap<usize, Step3>,
+    result: &mut FanoutPlan,
+    geometry: &BoardGeometry,
+    li: &LowInductance,
+    yards: &[&Courtyard],
+    cap_used: &[Point],
+    name: &dyn Fn(&PadInfo) -> String,
+) {
+    let mut dead: BTreeSet<usize> = BTreeSet::new();
+    let failed: Vec<usize> = step3.iter().filter(|(_, c)| c.site.is_none() && result.pads[c.decision].action == "no_site").map(|(i, _)| *i).collect();
+    for p in failed {
+        if result.pads[step3[&p].decision].action != "no_site" {
+            continue;
+        }
+        let pad = &pads[p];
+        let o = step3[&p].options;
+        let reach = 2.0 * (step3[&p].limit + o.via_size_mm) + 1.0 + pad.size.0.max(pad.size.1);
+        // Own vias planned in this plan nearby, not shared by a capacitor.
+        let mut cluster: Vec<(usize, f64)> = step3
+            .iter()
+            .filter(|(q, c)| **q != p && c.site.is_some() && result.pads[c.decision].action == "via")
+            .filter(|(_, c)| c.site.is_some_and(|s| !cap_used.iter().any(|u| (u.0 - s.at.0).hypot(u.1 - s.at.1) < 0.01)))
+            .map(|(q, _)| (*q, (pads[*q].center.0 - pad.center.0).hypot(pads[*q].center.1 - pad.center.1)))
+            .filter(|(_, d)| *d <= reach)
+            .collect();
+        cluster.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        cluster.truncate(JOINT_CLUSTER - 1);
+        if cluster.is_empty() {
+            continue;
+        }
+        let members: Vec<usize> = std::iter::once(p).chain(cluster.iter().map(|(q, _)| *q)).collect();
+        let excluded: BTreeSet<usize> = members.iter().flat_map(|m| step3[m].items.iter().copied()).chain(dead.iter().copied()).collect();
+        let live: Vec<Obstacle> = obstacles.iter().enumerate().filter(|(k, _)| !excluded.contains(k)).map(|(_, o)| o.clone()).collect();
+        // Candidates per member.
+        let mut cands: Vec<Vec<Site>> = Vec::new();
+        for &m in &members {
+            let c = &step3[&m];
+            let mp = &pads[m];
+            let net = mp.net.as_deref().unwrap_or("");
+            let r = c.options.max_stub_mm.max(c.limit + c.options.via_size_mm) + c.options.via_size_mm + c.options.clearance_mm + 0.5;
+            let near = nearby(&live, mp, r);
+            let ys: Vec<&Courtyard> = yards.iter().copied().filter(|y| c.yards.contains(&y.reference)).collect();
+            let mut sink = Refusals::default();
+            cands.push(li_search(mp, net, &c.part, &near, geometry, &c.options, li, c.limit, &ys, &mut sink, Some(JOINT_CANDIDATES)));
+        }
+        if cands[0].is_empty() {
+            continue;
+        }
+        // Conflicts between candidates of different members.
+        let items_of = |m: usize, s: &Site| -> Vec<Obstacle> {
+            let mut v = Vec::new();
+            push_own_via_items(&mut v, &pads[m], pads[m].net.as_deref().unwrap_or(""), s, step3[&m].options.via_size_mm / 2.0, 2.0 * step3[&m].part.half_w);
+            v
+        };
+        let clash = |(a, sa): (usize, &Site), (b, sb): (usize, &Site)| -> bool {
+            let pb = &pads[b];
+            let cb = &step3[&b];
+            let path: Vec<Point> = [Some(pb.center), sb.elbow, Some(sb.at)].into_iter().flatten().collect();
+            let theirs = items_of(a, sa);
+            !site_is_clear_path(sb.at, &path, pb, pb.net.as_deref().unwrap_or(""), theirs.iter(), cb.options.via_size_mm / 2.0, cb.part.half_w, cb.options.clearance_mm, true)
+        };
+        let n = members.len();
+        let mut conflict: BTreeSet<(usize, usize, usize, usize)> = BTreeSet::new();
+        for i in 0..n {
+            for j in i + 1..n {
+                for (x, sx) in cands[i].iter().enumerate() {
+                    for (y, sy) in cands[j].iter().enumerate() {
+                        if clash((members[i], sx), (members[j], sy)) || clash((members[j], sy), (members[i], sx)) {
+                            conflict.insert((i, x, j, y));
+                        }
+                    }
+                }
+            }
+        }
+        // Branch and bound: most constrained first.
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| (cands[i].len(), i));
+        struct Search<'a> {
+            order: &'a [usize],
+            cands: &'a [Vec<Site>],
+            conflict: &'a BTreeSet<(usize, usize, usize, usize)>,
+            pick: Vec<Option<usize>>,
+            best: (usize, f64, Vec<Option<usize>>),
+            nodes: usize,
+        }
+        fn go(s: &mut Search, depth: usize, count: usize, cost: f64) {
+            s.nodes += 1;
+            if s.nodes > JOINT_NODES {
+                return;
+            }
+            let left = s.order.len() - depth;
+            if count + left < s.best.0 {
+                return;
+            }
+            if depth == s.order.len() {
+                if count > s.best.0 || (count == s.best.0 && cost < s.best.1 - 1e-9) {
+                    s.best = (count, cost, s.pick.clone());
+                }
+                return;
+            }
+            let i = s.order[depth];
+            for x in 0..s.cands[i].len() {
+                let ok = s.order[..depth].iter().all(|&j| match s.pick[j] {
+                    Some(y) => {
+                        let key = if i < j { (i, x, j, y) } else { (j, y, i, x) };
+                        !s.conflict.contains(&key)
+                    }
+                    None => true,
+                });
+                if ok {
+                    s.pick[i] = Some(x);
+                    go(s, depth + 1, count + 1, cost + s.cands[i][x].cost);
+                    s.pick[i] = None;
+                }
+            }
+            go(s, depth + 1, count, cost);
+        }
+        let mut search = Search { order: &order, cands: &cands, conflict: &conflict, pick: vec![None; n], best: (0, f64::INFINITY, vec![None; n]), nodes: 0 };
+        go(&mut search, 0, 0, 0.0);
+        let (count, _, pick) = search.best.clone();
+        // Strictly better: every member placed (the greedy plan placed all
+        // but the no_site pad).
+        if count < n || search.nodes > JOINT_NODES {
+            continue;
+        }
+        let names: Vec<String> = members.iter().map(|&m| name(&pads[m])).collect();
+        for (k, &m) in members.iter().enumerate() {
+            let site = cands[k][pick[k].unwrap_or(0)];
+            let unchanged = step3[&m].site.is_some_and(|old| (old.at.0 - site.at.0).hypot(old.at.1 - site.at.1) < 1e-6 && old.elbow.is_some() == site.elbow.is_some());
+            let c = step3.get_mut(&m).expect("member");
+            dead.extend(c.items.iter().copied());
+            let first = obstacles.len();
+            push_own_via_items(obstacles, &pads[m], pads[m].net.as_deref().unwrap_or(""), &site, c.options.via_size_mm / 2.0, 2.0 * c.part.half_w);
+            c.items = (first..obstacles.len()).collect();
+            c.site = Some(site);
+            let at = (round4(pads[m].center.0), round4(pads[m].center.1));
+            let mut planned = c.template.clone();
+            let decision = &mut result.pads[c.decision];
+            fill_own_via(decision, &mut planned, &site, li, &c.options, c.limit, pads.iter().filter(|q| q.reference == pads[m].reference).count() == 2, None);
+            if !unchanged || k == 0 {
+                let others: Vec<&String> = names.iter().filter(|x| **x != names[k]).collect();
+                decision.reason.push_str(&format!(
+                    "; jointly assigned with {} (Pass 32: one pad's via must not take another's only site; {} pads placed together, the least summed cost)",
+                    others.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
+                    n
+                ));
+            }
+            match result.fanouts.iter_mut().find(|f| f.reference == pads[m].reference && f.pad == pads[m].number && (f.pad_x, f.pad_y) == at && f.via && !f.in_pad) {
+                Some(f) => *f = planned,
+                None => result.fanouts.push(planned),
+            }
+            let label = name(&pads[m]);
+            result.skipped.retain(|sk| format!("{}.{}", sk.reference, sk.pad) != label || !sk.reason.starts_with("no via site"));
+        }
+    }
+    let _ = dead;
+}
+
 /// Does a stub from `a` to `b` (half width `w`) come within `clear` of `pad`?
 fn segment_touches_pad(a: Point, b: Point, w: f64, pad: &PadInfo, clear: f64) -> bool {
     segment_polygon_distance(a, b, &pad.corners()) < w + clear - EPS
@@ -2099,10 +2468,12 @@ pub(crate) fn board_with_plan(snapshot: &str, plan: &FanoutPlan) -> String {
             ));
         }
         if !f.in_pad {
-            items.push_str(&format!(
-                "\t(segment (start {} {}) (end {} {}) (width {}) (layer \"{}\") (net \"{}\"))\n",
-                f.pad_x, f.pad_y, f.via_x, f.via_y, f.track_width_mm, q(&f.layer), q(&f.net)
-            ));
+            for w in f.stub_points().windows(2) {
+                items.push_str(&format!(
+                    "\t(segment (start {} {}) (end {} {}) (width {}) (layer \"{}\") (net \"{}\"))\n",
+                    w[0].0, w[0].1, w[1].0, w[1].1, f.track_width_mm, q(&f.layer), q(&f.net)
+                ));
+            }
         }
     }
     match snapshot.rfind(')') {
@@ -2352,6 +2723,24 @@ fn site_is_clear(
     clear: f64,
     via_site: bool,
 ) -> bool {
+    site_is_clear_path(site, &[pad.center, site], pad, net, obstacles.iter(), via_r, half_w, clear, via_site)
+}
+
+/// [`site_is_clear`] with the stub as a polyline from the pad centre to the
+/// site (Pass 32 #5: a dog-leg through an elbow).
+#[allow(clippy::too_many_arguments)]
+fn site_is_clear_path<'a>(
+    site: Point,
+    stub: &[Point],
+    pad: &PadInfo,
+    net: &str,
+    obstacles: impl Iterator<Item = &'a Obstacle>,
+    via_r: f64,
+    half_w: f64,
+    clear: f64,
+    via_site: bool,
+) -> bool {
+    let segs: Vec<(Point, Point)> = stub.windows(2).map(|w| (w[0], w[1])).collect();
     let other = |owner: &Option<String>| owner.as_deref() != Some(net);
     for obstacle in obstacles {
         match obstacle {
@@ -2370,7 +2759,7 @@ fn site_is_clear(
                     if (via_site || same_layer) && point_polygon_distance(site, corners) < via_r + clear - EPS {
                         return false;
                     }
-                    if same_layer && segment_polygon_distance(pad.center, site, corners) < half_w + clear - EPS {
+                    if same_layer && segs.iter().any(|&(a, b)| segment_polygon_distance(a, b, corners) < half_w + clear - EPS) {
                         return false;
                     }
                 }
@@ -2380,7 +2769,7 @@ fn site_is_clear(
                     if (via_site || layer == pad.layer) && point_segment_distance(site, *a, *b) < via_r + half_width + clear - EPS {
                         return false;
                     }
-                    if layer == pad.layer && segment_segment_distance(pad.center, site, *a, *b) < half_w + half_width + clear - EPS {
+                    if layer == pad.layer && segs.iter().any(|&(p, q)| segment_segment_distance(p, q, *a, *b) < half_w + half_width + clear - EPS) {
                         return false;
                     }
                 }
@@ -2389,7 +2778,7 @@ fn site_is_clear(
                 let gap = (site.0 - center.0).hypot(site.1 - center.1);
                 if other(owner) {
                     if gap < via_r + radius + clear - EPS
-                        || point_segment_distance(*center, pad.center, site) < radius + half_w + clear - EPS
+                        || segs.iter().any(|&(p, q)| point_segment_distance(*center, p, q) < radius + half_w + clear - EPS)
                     {
                         return false;
                     }
@@ -3021,6 +3410,109 @@ mod low_inductance_tests {
         let pad = pad_of(&text, "C1.2");
         let f = r.fanout("C1.2");
         assert!(point_polygon_distance((f.via_x, f.via_y), &pad.corners()) >= 0.3 + 0.25 - 0.15 - 1e-6);
+    }
+
+    /// Pass 32 (#4): via keep-outs everywhere but two windows. U1.1's best
+    /// site is window S, the only site U1.2 has; its second is window W.
+    /// Pad by pad, U1.1 takes S and U1.2 is `no_site` (the module's U1.8 /
+    /// U1.9); jointly, U1.1 goes to W and U1.2 to S.
+    fn two_windows() -> String {
+        let rects = [
+            (10.0, 10.0, 20.0, 13.77),
+            (10.0, 15.38, 20.0, 20.0),
+            (10.0, 13.77, 13.02, 15.38),
+            (15.38, 13.77, 20.0, 15.38),
+            (13.02, 13.77, 14.62, 14.62),
+            (13.78, 14.62, 14.62, 15.38),
+            (14.62, 14.53, 15.38, 15.38),
+        ];
+        let ko: String = rects
+            .iter()
+            .map(|(x0, y0, x1, y1)| format!("(zone (layers \"F.Cu\" \"In1.Cu\" \"In2.Cu\" \"B.Cu\") (keepout (tracks allowed) (vias not_allowed)) (polygon (pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))))"))
+            .collect();
+        format!("{} {ko}", device("U1", "F.Cu", 15.0, 16.0, &[("1", -0.5, -1.0, "GND"), ("2", 0.5, -1.0, "+3V3")]))
+    }
+
+    #[test]
+    fn plane_pads_are_assigned_jointly_so_one_via_does_not_take_anothers_only_site() {
+        let text = board(&two_windows());
+        let r = run(&text, &intent(Some(WIDE)));
+        let (a, b) = (r.decision("U1.1"), r.decision("U1.2"));
+        assert_eq!((a.action, b.action), ("via", "via"), "{a:?}\n{b:?}");
+        let (va, vb) = (a.via.unwrap(), b.via.unwrap());
+        assert!((va[0] - 13.4).abs() < 0.1 && (va[1] - 15.0).abs() < 0.1, "U1.1 moves to window W: {a:?}");
+        assert!((vb[0] - 15.0).abs() < 0.1 && (vb[1] - 14.15).abs() < 0.1, "U1.2 gets window S: {b:?}");
+        assert!(b.reason.contains("jointly assigned with U1.1"), "{}", b.reason);
+        for pad in ["U1.1", "U1.2"] {
+            assert_eq!(r.verdict(pad).status, "pass", "{:?}", r.verdict(pad));
+        }
+        assert!(r.plan.skipped.iter().all(|s| !s.reason.starts_with("no via site")), "{:?}", r.plan.skipped);
+        assert_eq!(r.plan.fanouts.iter().filter(|f| f.via).count(), 2, "{:?}", r.plan.fanouts);
+        // The planner's own greedy pass alone leaves U1.2 without a site:
+        // with W closed, the joint pass has nothing better and keeps it.
+        let closed = board(&format!("{} (zone (layers \"F.Cu\" \"In1.Cu\" \"In2.Cu\" \"B.Cu\") (keepout (tracks allowed) (vias not_allowed)) (polygon (pts (xy 13.0 14.6) (xy 13.8 14.6) (xy 13.8 15.4) (xy 13.0 15.4))))", two_windows()));
+        let r = run(&closed, &intent(Some(WIDE)));
+        assert_eq!(r.decision("U1.2").action, "no_site", "{:?}", r.decision("U1.2"));
+        assert_eq!(r.decision("U1.1").action, "via");
+    }
+
+    const MODULE: &str = include_str!("../../tests/fixtures/stm32_nrf_module_before_routing.kicad_pcb");
+
+    /// The module fixture in a temp project (board, project, rules, intent).
+    pub(crate) fn module_project() -> (tempfile::TempDir, std::path::PathBuf, DesignIntent) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stm32_nrf_module.kicad_pcb");
+        std::fs::write(&path, MODULE).unwrap();
+        for (ext, text) in [
+            ("kicad_pro", include_str!("../../tests/fixtures/stm32_nrf_module_before_routing.kicad_pro")),
+            ("kicad_dru", include_str!("../../tests/fixtures/stm32_nrf_module_before_routing.kicad_dru")),
+        ] {
+            std::fs::write(path.with_extension(ext), text).unwrap();
+        }
+        std::fs::write(dir.path().join("stm32_nrf_module.intent.json"), include_str!("../../tests/fixtures/stm32_nrf_module_before_routing.intent.json")).unwrap();
+        let (intent, _) = crate::tools::design_intent::intent_for_board(&path).unwrap();
+        (dir, path, intent)
+    }
+
+    /// Pass 32 (#5), board-run evidence: on the module, `route_path`
+    /// accepted U1.9's via at (109.05, 118.72) through (109.25, 119.15) with
+    /// 0 new DRC errors, while the fan-out said `no_site`. The straight
+    /// stub from the pad centre to that site passes 0.14 mm from pad 10
+    /// (0.2 mm needed); the dog-leg out through the pad's tip is clear.
+    #[test]
+    fn u1_9_gets_the_site_route_path_proved_legal_through_a_dog_leg() {
+        let tree = konnect_sexp::parse_sexp(MODULE).unwrap();
+        let pads = collect_pads(&tree);
+        let (mut obstacles, _) = routed_copper(&tree);
+        for p in &pads {
+            obstacles.push(pad_obstacle(p));
+        }
+        let u19 = pads.iter().find(|p| p.reference == "U1" && p.number == "9").unwrap();
+        let refs: Vec<&Obstacle> = obstacles.iter().collect();
+        let site = (109.05, 118.72);
+        let straight = blocker(site, u19, "+3V3", &refs, 0.3, 0.1, 0.2, true);
+        assert!(matches!(straight, Some(Obstacle::Poly { reference, .. }) if reference == "U1"), "the straight stub hits a neighbouring pin");
+        let dogleg = [u19.center, (109.25, 119.15), site];
+        assert!(blocker_path(site, &dogleg, u19, "+3V3", &refs, 0.3, 0.1, 0.2, true).is_none(), "route_path's dog-leg is clear");
+        let elbows = dogleg_elbows(u19, site, 0.05);
+        assert!(elbows.iter().any(|(e, _)| (e.0 - 109.25).abs() < 1e-6 && e.1 < 119.3 && e.1 > 118.9), "{elbows:?}");
+        // The planner (0.6/0.3 vias, where the board run had none for U1.9)
+        // now gives U1.9 a legal via, and U1.8 keeps its own.
+        let (_dir, path, intent) = module_project();
+        let classes = crate::tools::pcb_routing::netclass_fanout_options_for_tests(&path);
+        let options = move |net: &str| FanoutOptions { via_size_mm: 0.6, via_drill_mm: 0.3, ..classes(net) };
+        let nets = vec!["+3V3".to_string(), "GND".to_string()];
+        let (plan, _) = plan_with_judge(&tree, &nets, &options, false, &LowInductance::default(), &intent);
+        for pad in ["U1.8", "U1.9"] {
+            let d = plan.pads.iter().find(|d| d.pad == pad).unwrap();
+            assert_eq!(d.action, "via", "{d:?}");
+        }
+        let after = konnect_sexp::parse_sexp(&board_with_plan(MODULE, &plan)).unwrap();
+        let verdicts = plane_verdicts(&after, &intent);
+        for pad in ["U1.8", "U1.9"] {
+            let v = verdicts.iter().find(|v| v.pad == pad).unwrap();
+            assert_eq!(v.status, "pass", "{v:?}");
+        }
     }
 
     #[test]

@@ -677,9 +677,13 @@ fn fanout_site_advice_followed_frees_the_pad() {
         let named: Vec<&str> = a["nets"].as_array().map(|n| n.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
         assert!(named.iter().all(|n| !crate::tools::pcb_routing::supply_like(n) && *n != "GND" && *n != "+3V3"), "{}: {a}", d.pad);
     }
-    let j1 = no_site.iter().find(|d| d.pad == "J1.B12").expect("J1.B12 is no_site");
-    let a = j1.site_advice.as_ref().unwrap();
-    assert!(a["kind"] != "rip_up_one_net" && a["protected_blockers"] == serde_json::json!(["VBUS"]) && a["text"].as_str().unwrap().contains("never ripped up"), "{a}");
+    // Pass 32 (#5): J1.B12, whose straight stubs VBUS alone blocked (the
+    // Pass 28 F5 case), now gets a dog-leg via out through its pad's edge;
+    // that plan adds no KiCad DRC error on this board (kicad-cli DRC with
+    // zones refilled, reviews/pass32-report.md).
+    let j1 = plan.pads.iter().find(|d| d.pad == "J1.B12").unwrap();
+    assert!(j1.action == "via" && j1.elbow.is_some() && j1.reason.contains("dog-leg"), "{j1:?}");
+
     // Review P3: every rip-up advice is followed; the pad is freed, and the
     // advice told the truth about the ripped net: it carries a `cost` exactly
     // when the pre-check then finds that net blocked on every layer.
