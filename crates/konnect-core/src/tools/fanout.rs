@@ -2404,60 +2404,18 @@ fn joint_repair(
                 }
             }
         }
-        // Branch and bound: most constrained first.
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by_key(|&i| (cands[i].len(), i));
-        struct Search<'a> {
-            order: &'a [usize],
-            cands: &'a [Vec<Site>],
-            conflict: &'a BTreeSet<(usize, usize, usize, usize)>,
-            pick: Vec<Option<usize>>,
-            best: (usize, f64, Vec<Option<usize>>),
-            nodes: usize,
-        }
-        fn go(s: &mut Search, depth: usize, count: usize, cost: f64) {
-            s.nodes += 1;
-            if s.nodes > JOINT_NODES {
-                return;
-            }
-            let left = s.order.len() - depth;
-            if count + left < s.best.0 {
-                return;
-            }
-            if depth == s.order.len() {
-                if count > s.best.0 || (count == s.best.0 && cost < s.best.1 - 1e-9) {
-                    s.best = (count, cost, s.pick.clone());
-                }
-                return;
-            }
-            let i = s.order[depth];
-            for x in 0..s.cands[i].len() {
-                let ok = s.order[..depth].iter().all(|&j| match s.pick[j] {
-                    Some(y) => {
-                        let key = if i < j { (i, x, j, y) } else { (j, y, i, x) };
-                        !s.conflict.contains(&key)
-                    }
-                    None => true,
-                });
-                if ok {
-                    s.pick[i] = Some(x);
-                    go(s, depth + 1, count + 1, cost + s.cands[i][x].cost);
-                    s.pick[i] = None;
-                }
-            }
-            go(s, depth + 1, count, cost);
-        }
-        let mut search = Search { order: &order, cands: &cands, conflict: &conflict, pick: vec![None; n], best: (0, f64::INFINITY, vec![None; n]), nodes: 0 };
-        go(&mut search, 0, 0, 0.0);
-        let (count, _, pick) = search.best.clone();
-        // Strictly better: every member placed (the greedy plan placed all
-        // but the no_site pad).
-        if count < n || search.nodes > JOINT_NODES {
-            continue;
-        }
+        // Review H1: only a full cover replaces the greedy plan, so the
+        // search assigns every member (no "skip" branch), splits the cluster
+        // into conflict-connected components (members that never conflict
+        // are independent), orders each by fewest candidates, and bounds by
+        // cost: the summed cost so far plus each remaining member's cheapest
+        // candidate must beat the best full cover found. A capped search
+        // keeps the best full cover it found (any full cover beats the
+        // greedy plan, which placed all but one).
+        let Some(pick) = joint_full_cover(&cands, &conflict) else { continue };
         let names: Vec<String> = members.iter().map(|&m| name(&pads[m])).collect();
         for (k, &m) in members.iter().enumerate() {
-            let site = cands[k][pick[k].unwrap_or(0)];
+            let site = cands[k][pick[k]];
             let unchanged = step3[&m].site.is_some_and(|old| (old.at.0 - site.at.0).hypot(old.at.1 - site.at.1) < 1e-6 && old.elbow.is_some() == site.elbow.is_some());
             let c = step3.get_mut(&m).expect("member");
             dead.extend(c.items.iter().copied());
@@ -2915,6 +2873,87 @@ pub(crate) fn tree_without_footprint(tree: &SexpNode, reference: &str) -> SexpNo
         items.retain(|item| item.head() != Some("footprint") || footprint_reference(item) != Some(reference));
     }
     out
+}
+
+/// Pass 32 review H1: the cheapest conflict-free full assignment of one
+/// candidate per member (`cands[i]`, cost-sorted), or `None` when there is
+/// none (or none was found within [`JOINT_NODES`] per component).
+/// `conflict` holds `(i, x, j, y)` with `i < j`.
+fn joint_full_cover(cands: &[Vec<Site>], conflict: &BTreeSet<(usize, usize, usize, usize)>) -> Option<Vec<usize>> {
+    let n = cands.len();
+    if cands.iter().any(|c| c.is_empty()) {
+        return None;
+    }
+    // Conflict-connected components.
+    let mut comp: Vec<usize> = (0..n).collect();
+    fn root(c: &mut [usize], mut i: usize) -> usize {
+        while c[i] != i {
+            c[i] = c[c[i]];
+            i = c[i];
+        }
+        i
+    }
+    for &(i, _, j, _) in conflict {
+        let (a, b) = (root(&mut comp, i), root(&mut comp, j));
+        if a != b {
+            comp[a.max(b)] = a.min(b);
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..n {
+        let r = root(&mut comp, i);
+        groups.entry(r).or_default().push(i);
+    }
+    let mut pick = vec![0usize; n];
+    for (_, mut order) in groups {
+        order.sort_by_key(|&i| (cands[i].len(), i));
+        // Suffix sums of each member's cheapest candidate: the lower bound.
+        let mut rest = vec![0.0; order.len() + 1];
+        for d in (0..order.len()).rev() {
+            rest[d] = rest[d + 1] + cands[order[d]][0].cost;
+        }
+        struct S<'a> {
+            order: &'a [usize],
+            cands: &'a [Vec<Site>],
+            conflict: &'a BTreeSet<(usize, usize, usize, usize)>,
+            rest: &'a [f64],
+            cur: Vec<usize>,
+            best: Option<(f64, Vec<usize>)>,
+            nodes: usize,
+        }
+        fn go(s: &mut S, depth: usize, cost: f64) {
+            s.nodes += 1;
+            if s.nodes > JOINT_NODES {
+                return;
+            }
+            if s.best.as_ref().is_some_and(|(b, _)| cost + s.rest[depth] >= *b - 1e-9) {
+                return;
+            }
+            if depth == s.order.len() {
+                s.best = Some((cost, s.cur.clone()));
+                return;
+            }
+            let i = s.order[depth];
+            for x in 0..s.cands[i].len() {
+                let ok = s.order[..depth].iter().zip(&s.cur).all(|(&j, &y)| {
+                    let key = if i < j { (i, x, j, y) } else { (j, y, i, x) };
+                    !s.conflict.contains(&key)
+                });
+                if ok {
+                    s.cur.push(x);
+                    go(s, depth + 1, cost + s.cands[i][x].cost);
+                    s.cur.pop();
+                }
+            }
+        }
+        let mut st = S { order: &order, cands, conflict, rest: &rest, cur: Vec::new(), best: None, nodes: 0 };
+        go(&mut st, 0, 0.0);
+        let (_, chosen) = st.best?;
+        for (d, &i) in order.iter().enumerate() {
+            pick[i] = chosen[d];
+        }
+    }
+    Some(pick)
 }
 
 /// Does a stub from `a` to `b` (half width `w`) come within `clear` of `pad`?
@@ -3996,8 +4035,33 @@ mod low_inductance_tests {
         format!("{}(at {x} {y}{}{}", &text[..at], rot.iter().map(|r| format!(" {r}")).collect::<String>(), &text[end..])
     }
 
+    /// Pass 32 review H1: on the module at 0.6 mm vias, C5.1's cluster (8
+    /// pads, ~12 candidates each) has a full cover; the first search hit its
+    /// node cap and threw it away. Now C5.1 gets its own via, its neighbours
+    /// re-assigned jointly, every via passing the judge.
+    #[test]
+    fn the_joint_repair_keeps_the_full_cover_on_the_module_at_0_6_mm() {
+        let (_dir, path, intent) = module_project();
+        let classes = crate::tools::pcb_routing::netclass_fanout_options_for_tests(&path);
+        let options = move |net: &str| FanoutOptions { via_size_mm: 0.6, via_drill_mm: 0.3, ..classes(net) };
+        let nets = vec!["+3V3".to_string(), "GND".to_string()];
+        let tree = konnect_sexp::parse_sexp(MODULE).unwrap();
+        let t = std::time::Instant::now();
+        let (plan, _) = plan_with_judge(&tree, &nets, &options, false, &LowInductance::default(), &intent);
+        let d = plan.pads.iter().find(|d| d.pad == "C5.1").unwrap();
+        assert_eq!(d.action, "via", "{d:?}");
+        assert!(d.reason.contains("jointly assigned with"), "{}", d.reason);
+        let after = konnect_sexp::parse_sexp(&board_with_plan(MODULE, &plan)).unwrap();
+        let verdicts = plane_verdicts(&after, &intent);
+        for d in plan.pads.iter().filter(|d| d.action == "via") {
+            let v = verdicts.iter().find(|v| v.pad == d.pad && v.net == d.net).unwrap();
+            assert_eq!(v.status, "pass", "{v:?}");
+        }
+        eprintln!("PLAN {:?} in {:?}", plan.pads.iter().filter(|d| d.action == "no_site").map(|d| &d.pad).collect::<Vec<_>>(), t.elapsed());
+    }
+
     /// Pass 32 (#15): `no_single_change` named no target. On the module with
-    /// 0.6 mm vias, C5.1 and C14.1 have no site; the advice is now a
+    /// 0.6 mm vias, C14.1 has no site (C5.1 is solved jointly since review H1); the advice is now a
     /// concrete move (position, side, rotation) that keeps the part's tie,
     /// and following it gives the pad its via.
     #[test]
@@ -4009,7 +4073,10 @@ mod low_inductance_tests {
         let tree = konnect_sexp::parse_sexp(MODULE).unwrap();
         let (plan, _) = plan_with_judge(&tree, &nets, &options, false, &LowInductance::default(), &intent);
         let mut text = MODULE.to_string();
-        for pad in ["C5.1", "C14.1"] {
+        // C5.1 is solved by the joint repair (review H1); C14.1 has no full
+        // cover and gets the move.
+        assert_eq!(plan.pads.iter().find(|d| d.pad == "C5.1").unwrap().action, "via");
+        for pad in ["C14.1"] {
             let d = plan.pads.iter().find(|d| d.pad == pad).unwrap();
             assert_eq!(d.action, "no_site", "{d:?}");
             let a = d.site_advice.as_ref().unwrap();
@@ -4025,7 +4092,7 @@ mod low_inductance_tests {
         let (again, _) = plan_with_judge(&moved, &nets, &options, false, &LowInductance::default(), &intent);
         assert!(again.pads.iter().all(|d| d.action != "no_site"), "{:?}", again.pads.iter().filter(|d| d.action == "no_site").collect::<Vec<_>>());
         let after = konnect_sexp::parse_sexp(&board_with_plan(&text, &again)).unwrap();
-        for v in plane_verdicts(&after, &intent).iter().filter(|v| v.pad == "C5.1" || v.pad == "C14.1") {
+        for v in plane_verdicts(&after, &intent).iter().filter(|v| v.pad == "C14.1") {
             assert_eq!(v.status, "pass", "{v:?}");
         }
     }
