@@ -578,3 +578,29 @@ async fn a_failed_re_export_keeps_the_earlier_job() {
     assert!(dir.path().join("job.dsn.konnect.json").is_file());
     assert!(!dir.path().join("job.dsn.konnect-previous").exists());
 }
+
+/// #18 follow-ups through dispatch: a jog in locked copper is proposed
+/// (checked, never written) with propose_locked; a write with it is refused.
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn locked_jogs_are_proposed_never_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    let pts = [(20.8, 10.0), (23.0, 10.0), (23.0, 10.3), (23.3, 10.3), (23.3, 10.0), (26.0, 10.0)];
+    let mut copper = String::new();
+    for (k, w) in pts.windows(2).enumerate() {
+        copper += &format!("\t(segment (start {} {}) (end {} {}) (width 0.2) (layer \"F.Cu\") (locked yes) (net \"C\") (uuid \"8888{k:04}-0000-4000-8000-000000000000\"))\n", w[0].0, w[0].1, w[1].0, w[1].1);
+    }
+    let text = two_part_board().replace("\t(gr_rect", &format!("{copper}\t(gr_rect"));
+    std::fs::write(&board, &text).unwrap();
+    let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass31.sock").await;
+    let (err, dry) = call(&handler, "tidy_routes", json!({"board": board, "propose_locked": true})).await;
+    assert!(!err, "{dry}");
+    assert!(dry["edits"].as_array().unwrap().is_empty(), "{dry}");
+    let p = &dry["locked_proposals"][0];
+    assert_eq!(p["net"], "C", "{dry}");
+    assert!(p["path"].as_array().unwrap().len() >= 1 && p["replaces_kiids"].as_array().unwrap().len() >= 2, "{p}");
+    let (err, refused) = call(&handler, "tidy_routes", json!({"board": board, "propose_locked": true, "dry_run": false})).await;
+    assert!(err && refused["error"]["field"] == "propose_locked", "{refused}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), text);
+}

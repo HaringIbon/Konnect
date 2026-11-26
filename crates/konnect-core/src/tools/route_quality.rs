@@ -364,7 +364,8 @@ fn octilinear(a: (f64, f64), b: (f64, f64)) -> bool {
     dx < 1e-4 || dy < 1e-4 || (dx - dy).abs() < 1e-4
 }
 
-/// Paths from `a` to `b`: straight when octilinear, else the two one-45° runs.
+/// Paths from `a` to `b`: straight when octilinear, else the two one-bend
+/// runs and four two-bend runs of the same length.
 fn candidates(a: (f64, f64), b: (f64, f64)) -> Vec<Vec<(f64, f64)>> {
     if octilinear(a, b) {
         return vec![vec![a, b]];
@@ -372,7 +373,21 @@ fn candidates(a: (f64, f64), b: (f64, f64)) -> Vec<Vec<(f64, f64)>> {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let m = dx.abs().min(dy.abs());
     let diag = (m * dx.signum(), m * dy.signum());
-    vec![vec![a, (a.0 + diag.0, a.1 + diag.1), b], vec![a, (b.0 - diag.0, b.1 - diag.1), b]]
+    let mut out = vec![vec![a, (a.0 + diag.0, a.1 + diag.1), b], vec![a, (b.0 - diag.0, b.1 - diag.1), b]];
+    // Two-bend runs of the same octilinear length (review #18 follow-up): the
+    // straight leg split round a middle diagonal, or the diagonal split round
+    // a middle straight leg, so a route can pass between obstacles the
+    // one-bend runs hit.
+    let straight = (dx - diag.0, dy - diag.1);
+    for t in [0.25, 0.5, 0.75] {
+        let p1 = (a.0 + straight.0 * t, a.1 + straight.1 * t);
+        let p2 = (p1.0 + diag.0, p1.1 + diag.1);
+        out.push(vec![a, p1, p2, b]);
+    }
+    let half = (diag.0 / 2.0, diag.1 / 2.0);
+    let q1 = (a.0 + half.0, a.1 + half.1);
+    out.push(vec![a, q1, (q1.0 + straight.0, q1.1 + straight.1), b]);
+    out
 }
 
 fn path_len(p: &[(f64, f64)]) -> f64 {
@@ -609,6 +624,8 @@ pub(crate) struct TidyEdit {
     pub length_after: f64,
     /// Further replacement paths to try when DRC refuses this one.
     pub alternatives: Vec<Vec<(String, f64, (f64, f64), (f64, f64))>>,
+    /// On locked copper: a proposal only, checked but never written.
+    pub locked: bool,
 }
 
 /// Nets tidy_routes leaves alone: pairs and skew-matched nets (an edit to
@@ -639,7 +656,46 @@ fn protected_nets(intent: Option<&crate::tools::design_intent::DesignIntent>, ne
 
 /// The cleanups for a board: chain replacements and redundant overlaps on
 /// unlocked copper of eligible nets.
+/// The other net whose copper comes nearest a path (and whether that copper
+/// is locked): what boxes a window in.
+fn nearest_other_net(path: &[(f64, f64)], layer: &str, net: &str, pads: &[crate::tools::fanout::CopperPad], tracks: &[Seg], vias: &[(String, (f64, f64), f64)]) -> Option<(String, bool)> {
+    let mut best: Option<(f64, String, bool)> = None;
+    let mut consider = |d: f64, n: &str, locked: bool| {
+        if !n.is_empty() && n != net && best.as_ref().is_none_or(|b| d < b.0) {
+            best = Some((d, n.to_string(), locked));
+        }
+    };
+    for w in path.windows(2) {
+        let n = ((len(w[0], w[1]) / 0.05).ceil() as usize).clamp(1, 2000);
+        for k in 0..=n {
+            let t = k as f64 / n as f64;
+            let q = (w[0].0 + t * (w[1].0 - w[0].0), w[0].1 + t * (w[1].1 - w[0].1));
+            for t in tracks.iter().filter(|t| t.layer == layer) {
+                consider(seg_point_distance(q, t.a, t.b) - t.width / 2.0, &t.net, t.locked);
+            }
+            for (vnet, at, size) in vias {
+                consider(len(*at, q) - size / 2.0, vnet, true);
+            }
+            for pad in pads.iter().filter(|p| !p.smd || p.layer == layer) {
+                if (pad.center.0 - q.0).abs() < 3.0 && (pad.center.1 - q.1).abs() < 3.0 {
+                    consider(len(pad.center, q), pad.net.as_deref().unwrap_or(""), true);
+                }
+            }
+        }
+    }
+    best.map(|b| (b.1, b.2))
+}
+
+#[cfg(test)]
 pub(crate) fn tidy_plan(tree: &SexpNode, intent: Option<&crate::tools::design_intent::DesignIntent>, only: &BTreeSet<String>) -> (Vec<TidyEdit>, Vec<Value>) {
+    let (edits, skipped, _) = tidy_plan_with(tree, intent, only, false);
+    (edits, skipped)
+}
+
+/// The plan, optionally with proposals on locked copper, and the boxed-in
+/// windows' local reroutes (net, neighbour, place).
+pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::design_intent::DesignIntent>, only: &BTreeSet<String>, propose_locked: bool) -> (Vec<TidyEdit>, Vec<Value>, Vec<(String, String, (f64, f64))>) {
+    let mut reroutes: Vec<(String, String, (f64, f64))> = Vec::new();
     let all = chains(tree);
     let nets: BTreeSet<String> = all.iter().map(|c| c.net.clone()).collect();
     let protected = protected_nets(intent, &nets);
@@ -663,8 +719,8 @@ pub(crate) fn tidy_plan(tree: &SexpNode, intent: Option<&crate::tools::design_in
         if windows.is_empty() {
             continue;
         }
-        if c.locked {
-            skipped.push(json!({"net": c.net, "at": [r3(c.points[1].0), r3(c.points[1].1)], "why": "locked copper (hand route or fan-out) is never changed"}));
+        if c.locked && !propose_locked {
+            skipped.push(json!({"net": c.net, "at": [r3(c.points[1].0), r3(c.points[1].1)], "why": "locked copper (hand route or fan-out) is never changed; propose_locked: true checks replacements for it without writing them"}));
             continue;
         }
         if protected.contains(&c.net) {
@@ -672,13 +728,20 @@ pub(crate) fn tidy_plan(tree: &SexpNode, intent: Option<&crate::tools::design_in
             continue;
         }
         for (s, e, cands) in windows {
+            let all_cands = cands.clone();
             let old = &c.points[s..=e];
             // Not closer to another net's pad or track than the router put
             // it (its copper passed DRC there), unless 0.25 mm clear anyway.
             let floor = pad_clearance(old, c.width, &c.layer, &c.net, &pads, &tracks, &vias).min(0.2) - 1e-6;
             let cands: Vec<Vec<(f64, f64)>> = cands.into_iter().filter(|cand| pad_clearance(cand, c.width, &c.layer, &c.net, &pads, &tracks, &vias) >= floor).collect();
             let Some((first, rest)) = cands.split_first() else {
-                skipped.push(json!({"net": c.net, "at": [r3(c.points[s + 1].0), r3(c.points[s + 1].1)], "why": "boxed in: no straight or one-45° replacement keeps the clearance the router left to neighbouring pads, tracks and vias"}));
+                let neighbour = all_cands.first().and_then(|cand| nearest_other_net(cand, &c.layer, &c.net, &pads, &tracks, &vias));
+                skipped.push(json!({"net": c.net, "at": [r3(c.points[s + 1].0), r3(c.points[s + 1].1)], "why": "boxed in: no straight, one-bend or two-bend octilinear replacement keeps the clearance the router left to neighbouring pads, tracks and vias", "neighbour": neighbour.as_ref().map(|n| &n.0)}));
+                if let Some((other, false)) = neighbour {
+                    if !c.locked && !protected.contains(&other) {
+                        reroutes.push((c.net.clone(), other, c.points[s + 1]));
+                    }
+                }
                 continue;
             };
             let seg_list = |pts: &Vec<(f64, f64)>| pts.windows(2).map(|w| (c.layer.clone(), c.width, w[0], w[1])).collect::<Vec<_>>();
@@ -695,6 +758,7 @@ pub(crate) fn tidy_plan(tree: &SexpNode, intent: Option<&crate::tools::design_in
                 length_before: r3(path_len(old)),
                 length_after: r3(path_len(first)),
                 alternatives: rest.iter().map(seg_list).collect(),
+                locked: c.locked,
             });
         }
     }
@@ -714,9 +778,9 @@ pub(crate) fn tidy_plan(tree: &SexpNode, intent: Option<&crate::tools::design_in
         }
         let l = segs.iter().find(|s| s.uuid == uuid).map(|s| len(s.a, s.b)).unwrap_or(0.0);
         removed.insert(uuid.clone());
-        edits.push(TidyEdit { net, kind: "overlap", at, remove: vec![uuid], add: vec![], length_before: r3(l), length_after: 0.0, alternatives: vec![] });
+        edits.push(TidyEdit { net, kind: "overlap", at, remove: vec![uuid], add: vec![], length_before: r3(l), length_after: 0.0, alternatives: vec![], locked: false });
     }
-    (edits, skipped)
+    (edits, skipped, reroutes)
 }
 
 /// The board text without the forms whose `(uuid "…")` is listed.
@@ -903,7 +967,7 @@ async fn accept(cli: &str, board: &std::path::Path, before: &str, edits: Vec<Tid
 }
 
 fn edit_json(e: &TidyEdit) -> Value {
-    json!({"net": e.net, "kind": e.kind, "at": [r3(e.at.0), r3(e.at.1)], "segments_removed": e.remove.len(), "segments_added": e.add.len(), "length_before_mm": e.length_before, "length_after_mm": e.length_after})
+    json!({"net": e.net, "kind": e.kind, "at": [r3(e.at.0), r3(e.at.1)], "segments_removed": e.remove.len(), "segments_added": e.add.len(), "length_before_mm": e.length_before, "length_after_mm": e.length_after, "locked": e.locked})
 }
 
 fn quality_summary(q: &Value) -> Value {
@@ -932,12 +996,41 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
     };
     let tree = konnect_sexp::parse_sexp(&before).context("parse the board")?;
     let quality_before = route_quality(&tree, 20);
-    let (edits, skipped) = tidy_plan(&tree, intent.as_ref(), &only);
+    let propose_locked = args["propose_locked"].as_bool().unwrap_or(false);
+    if propose_locked && !dry_run {
+        return Ok(CallToolResult::error_kind(
+            ToolErrorKind::InvalidArgument { field: "propose_locked".into(), reason: "locked copper is never changed: propose_locked is a dry run".into() },
+            "tidy_routes refused: propose_locked checks replacements for locked copper and never writes them; call it with dry_run true",
+        ));
+    }
+    let (edits, skipped, reroutes) = tidy_plan_with(&tree, intent.as_ref(), &only, propose_locked);
+    let board_arg = json!(board);
+    let reroute_actions: Vec<Value> = {
+        let mut seen = BTreeSet::new();
+        reroutes
+            .into_iter()
+            .filter(|(n, k, _)| seen.insert((n.clone().min(k.clone()), n.clone().max(k.clone()))))
+            .map(|(net, other, at)| json!({
+                "action": "reroute_with_neighbour",
+                "nets": [net, other],
+                "at": [r3(at.0), r3(at.1)],
+                "why": "boxed in by the neighbour's unlocked copper: rip both up and let Freerouting lay them together, every step DRC-gated (locked copper stays)",
+                "steps": [
+                    {"tool": "rip_up_nets", "args": {"board": board_arg, "nets": [net, other], "dry_run": false}},
+                    {"tool": "export_specctra_dsn", "args": {"board": board_arg, "nets": [net, other], "output": "<new .dsn path>"}},
+                    {"tool": "route_specctra_dsn", "args": {"max_passes": 20}},
+                    {"tool": "apply_specctra_ses", "args": {"accept": "per_net"}},
+                    {"tool": "tidy_routes", "args": {"board": board_arg, "nets": [net, other]}},
+                ],
+            }))
+            .collect()
+    };
     let planned: Vec<Value> = edits.iter().map(edit_json).collect();
     if edits.is_empty() {
-        return Ok(CallToolResult::json(&json!({"basis": basis, "dry_run": dry_run, "edits": [], "skipped": skipped, "quality_before": quality_summary(&quality_before), "next_step": "nothing to tidy on unlocked, non-pair copper"})));
+        return Ok(CallToolResult::json(&json!({"basis": basis, "dry_run": dry_run, "edits": [], "skipped": skipped, "needs_action": reroute_actions, "quality_before": quality_summary(&quality_before), "next_step": "nothing to tidy on unlocked, non-pair copper"})));
     }
     let (mut accepted, first_rejected, mut trials) = accept(&ctx.config.kicad_cli, &file, &before, edits, intent.as_ref()).await?;
+    let _ = &reroute_actions;
     // A refused edit gets its next replacement path, judged on the board
     // with the accepted edits (one more round).
     let mut retry = Vec::new();
@@ -958,6 +1051,8 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         accepted.extend(more);
         rejected.extend(still);
     }
+    // Locked proposals were checked with the rest; they are reported, never applied.
+    let (proposals, accepted): (Vec<TidyEdit>, Vec<TidyEdit>) = accepted.into_iter().partition(|e| e.locked);
     let refs: Vec<&TidyEdit> = accepted.iter().collect();
     let (after_text, _) = apply_edits(&before, &refs)?;
     let quality_after = konnect_sexp::parse_sexp(&after_text).map(|t| route_quality(&t, 20)).unwrap_or(Value::Null);
@@ -968,6 +1063,8 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         "edits": accepted.iter().map(edit_json).collect::<Vec<_>>(),
         "rejected": rejected.iter().map(|(e, why)| { let mut j = edit_json(e); j["why"] = json!(why); j }).collect::<Vec<_>>(),
         "skipped": skipped,
+        "locked_proposals": proposals.iter().map(|e| { let mut j = edit_json(e); j["path"] = json!(e.add.iter().map(|s| json!({"layer": s.0, "width": s.1, "from": [r3(s.2.0), r3(s.2.1)], "to": [r3(s.3.0), r3(s.3.1)]})).collect::<Vec<_>>()); j["replaces_kiids"] = json!(e.remove); j }).collect::<Vec<_>>(),
+        "needs_action": reroute_actions,
         "quality_before": quality_summary(&quality_before),
         "quality_after": quality_summary(&quality_after),
         "length_change_mm": r3(accepted.iter().map(|e| e.length_after - e.length_before).sum::<f64>()),
@@ -1106,6 +1203,21 @@ mod tests {
         assert!(chain_windows(&chamfer).is_empty());
         let zig = chain(&[(0.0, 0.0), (5.0, 0.0), (5.3, 0.3), (10.0, 0.3)]);
         assert_eq!(defects(&zig).short_jogs.len(), 1);
+    }
+
+    /// Review #18 follow-up: two-bend runs are offered when the window is
+    /// long enough to save a corner with them.
+    #[test]
+    fn two_bend_runs_are_candidates() {
+        let c = chain(&[(0.0, 0.0), (2.0, 0.0), (2.0, 0.2), (2.2, 0.2), (2.2, 0.4), (2.4, 0.4), (2.4, 0.6), (4.0, 0.6)]);
+        let w = chain_windows(&c);
+        assert!(!w.is_empty());
+        assert!(w.iter().any(|(_, _, cands)| cands.iter().any(|p| p.len() == 4)), "{w:?}");
+        for (s, e, cands) in &w {
+            for p in cands {
+                assert!(path_len(p) <= path_len(&c.points[*s..=*e]) + 1e-9);
+            }
+        }
     }
 
     #[test]
