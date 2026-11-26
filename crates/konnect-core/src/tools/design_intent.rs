@@ -4878,6 +4878,13 @@ fn to_board(p: (f64, f64), at: (f64, f64), rot: f64) -> (f64, f64) {
     konnect_sexp::geometry::transform_pad(p.0, p.1, at.0, at.1, rot)
 }
 
+/// Pass 32 (#15): every tie with a distance limit, as `(part, to, pin,
+/// max_mm)`, for the fan-out's part-move search.
+pub(crate) fn tie_radii(tree: &SexpNode, intent: &DesignIntent) -> Vec<(String, String, Option<String>, f64)> {
+    let (layers, planes, _) = stack_and_planes(intent, Some(tree));
+    intent.ties.iter().filter_map(|t| Some((t.part.clone(), t.to.clone(), t.pin.clone(), tie_limits(t, &layers, &planes).max_mm?))).collect()
+}
+
 /// For each tie that fails, the position and rotation (same side) that put
 /// the part's pad on the pin's net closest to the pin, with its courtyard
 /// clear of every other courtyard on that side and inside the outline.
