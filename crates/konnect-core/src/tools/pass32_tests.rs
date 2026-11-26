@@ -354,3 +354,37 @@ async fn many_nets_a_reroute_left_open_all_get_advice_and_pairs_go_by_hand() {
     let rec = p1["recommendation"].as_str().unwrap();
     assert!(!rec.contains("autoroute.") && rec.contains("not the next step"), "{rec}");
 }
+
+/// Review M4: at 0.6 mm vias the via-room check refused C12's best five
+/// places although the plain placement fanned out fully. With the baseline
+/// and the candidate planned on the same scope (and H1's kept covers), C12
+/// gets its best place, the same as without the check, and the fan-out
+/// still gives every plane pad a via.
+#[test]
+fn the_via_room_check_does_not_refuse_c12s_best_place_at_0_6_mm() {
+    use crate::tools::design_intent::{plan_ties, plan_ties_with};
+    use crate::tools::fanout::{plan_with_judge, tree_with_footprint_at, FanoutOptions, LowInductance, ViaRoom};
+    let dir = tempfile::tempdir().unwrap();
+    let path = module(dir.path());
+    let (intent, _) = crate::tools::design_intent::intent_for_board(&path).unwrap();
+    let mut tree = konnect_sexp::parse_sexp(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for n in 2..=12 {
+        tree = tree_with_footprint_at(&tree, &format!("C{n}"), 131.0 + 3.0 * (n % 5) as f64, 100.0 + 3.0 * (n / 5) as f64, 0.0);
+    }
+    let classes = crate::tools::pcb_routing::netclass_fanout_options_for_tests(&path);
+    let options = move |net: &str| FanoutOptions { via_size_mm: 0.6, via_drill_mm: 0.3, ..classes(net) };
+    let room = ViaRoom::new(&tree, &intent, &options).unwrap();
+    let (with, _) = plan_ties_with(&tree, &intent, 0.2, Some(&room));
+    let (plain, _) = plan_ties(&tree, &intent, 0.2);
+    let c12 = with.iter().find(|p| p.reference == "C12").unwrap();
+    let c12_plain = plain.iter().find(|p| p.reference == "C12").unwrap();
+    assert_eq!(c12.via_room.as_ref().unwrap()["checked"], 1, "{c12:?}");
+    assert_eq!((c12.x, c12.y, c12.rotation), (c12_plain.x, c12_plain.y, c12_plain.rotation));
+    let mut placed = tree.clone();
+    for p in &with {
+        placed = tree_with_footprint_at(&placed, &p.reference, p.x, p.y, p.rotation);
+    }
+    let nets = crate::tools::plane_status::PlaneNets::read(&placed, &intent).fanout_nets();
+    let (plan, _) = plan_with_judge(&placed, &nets, &options, false, &LowInductance::default(), &intent);
+    assert!(plan.pads.iter().all(|d| d.action != "no_site"), "{:?}", plan.pads.iter().filter(|d| d.action == "no_site").map(|d| &d.pad).collect::<Vec<_>>());
+}

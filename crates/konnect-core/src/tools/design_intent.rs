@@ -5015,10 +5015,11 @@ pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: 
         let mut room_note: Option<Value> = None;
         let mut best: Option<(f64, (f64, f64), f64)> = found.first().copied();
         if let (Some(room), Some(_)) = (room, found.first()) {
-            let reach = max_mm + 8.0;
-            let region = (pin_center.0 - reach, pin_center.1 - reach, pin_center.0 + reach, pin_center.1 + reach);
+            // Review M4: each candidate and its baseline (the board with the
+            // part away) are planned with the same scope, the candidate's
+            // neighbourhood (courtyard + 3.5 mm, the fan-out's reach), so the
+            // same pads compete in the same order; small scopes keep it fast.
             let away = crate::tools::fanout::tree_without_footprint(&board_now, &tie.part);
-            let baseline = room.no_site(&away, region);
             let mut checked = 0usize;
             let mut seen: Vec<((f64, f64), f64)> = Vec::new();
             let mut first_fail: Option<Vec<String>> = None;
@@ -5037,7 +5038,10 @@ pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: 
                 let court: Vec<(f64, f64)> = local_courtyard.iter().map(|p| to_board(*p, origin, rotation)).collect();
                 let r = hull(&court);
                 let near = (r.0 - 3.5, r.1 - 3.5, r.2 + 3.5, r.3 + 3.5);
-                let starved: Vec<String> = room.no_site(&placed, near).difference(&baseline).cloned().collect();
+                // The baseline is needed only when the candidate leaves a pad
+                // without a site.
+                let with = room.no_site(&placed, near);
+                let starved: Vec<String> = if with.is_empty() { Vec::new() } else { with.difference(&room.no_site(&away, near)).cloned().collect() };
                 if starved.is_empty() {
                     accepted = Some((score, origin, rotation));
                     room_note = Some(json!({"ok": true, "checked": checked, "note": if checked > 1 { format!("{} better-scored place(s) refused: they leave a plane pad near them without a via site", checked - 1) } else { "the fan-out keeps a via site for every plane pad near it".to_string() }}));

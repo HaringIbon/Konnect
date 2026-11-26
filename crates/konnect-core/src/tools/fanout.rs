@@ -2134,7 +2134,10 @@ pub(crate) fn plan_low_inductance(
             result.pads.push(decision);
             continue;
         }
-        decision.site_advice = Some(site_advice(pad, net, &part, &near, &geometry, &options, li, limit, &yards_near));
+        // The tie planner's scoped check reads only the decisions.
+        if li.scope.is_none() {
+            decision.site_advice = Some(site_advice(pad, net, &part, &near, &geometry, &options, li, limit, &yards_near));
+        }
         decision.reason = format!(
             "no via site against the pad within {limit} mm (pad edge to via edge) clears other copper, keep-outs{} and lands on the plane; refused sites: {}{}",
             if li.avoid_courtyards { ", other parts' bodies" } else { "" },
@@ -2151,7 +2154,7 @@ pub(crate) fn plan_low_inductance(
     let dead = joint_repair(&pads, &mut obstacles, &mut step3, &mut result, &geometry, li, &yards, &cap_used, &name);
     // Review L3: the repair moved vias, so the advice of the pads still
     // without a site is recomputed against the board as now planned.
-    if !dead.is_empty() {
+    if !dead.is_empty() && li.scope.is_none() {
         let live: Vec<Obstacle> = obstacles.iter().enumerate().filter(|(k, _)| !dead.contains(k)).map(|(_, o)| o.clone()).collect();
         for (&i, c) in step3.iter().filter(|(_, c)| c.site.is_none()) {
             if result.pads[c.decision].action != "no_site" {
@@ -2913,7 +2916,8 @@ impl<'a> ViaRoom<'a> {
     pub(crate) fn no_site(&self, tree: &SexpNode, region: Bbox) -> BTreeSet<String> {
         let mut li = self.li.clone();
         li.scope = Some(region);
-        plan_low_inductance(tree, &self.nets, self.options_for, &li).pads.iter().filter(|d| d.action == "no_site").map(|d| d.pad.clone()).collect()
+        let plan = plan_low_inductance(tree, &self.nets, self.options_for, &li);
+        plan.pads.iter().filter(|d| d.action == "no_site").map(|d| d.pad.clone()).collect()
     }
 }
 
