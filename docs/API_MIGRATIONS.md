@@ -2959,3 +2959,4 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`fanout_to_plane` `move_part_to` (user decision D5):**
   - never proposes a side with no parts;
   - when that is the only working move, `move_search.only_working_move_adds_a_side` holds it and `text` says so.
+- **Route log `import` events:** `open_nets` now holds every job net (from the DSN manifest) that is still unconnected after the import, including rejected nets and nets with no route. Before, it held only imported nets that were still incomplete.
