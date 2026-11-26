@@ -2936,3 +2936,17 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 **Plane judge (`check_design_intent` `plane_connection`, and every tool that uses it):**
 - **Overlapping vias:** same-net vias whose copper overlaps are one way down. The second pad on them now shares, which the sharing rules may fail.
 - **New `measured.via_merged`:** names the merged vias.
+
+### Pass 32 review fixes
+
+- **`fanout_to_plane` `site_advice` `move_part_to`:**
+  - new `rip_up` (`[{kind: track|via, net, from/to or at, uuid, layer}]`);
+  - new `rip_up_args` (`{tool: "rip_up_nets", args: {footprints, include_locked: true, dry_run: true}, then: {tool: "delete_vias", args: {at, dry_run}}}`, or null);
+  - `text` begins with the rip-up when there is attached copper.
+- **`fanout_to_plane` joint repair:** may place pads that Pass 32 left `no_site` (module C5.1 at 0.6 mm).
+- **`check_routability`:**
+  - `needs_action` may hold `route_by_hand` (`{tool: "route_path", airwires, why}`) for pair, USB and locked nets the last import left open;
+  - the lone-net actions apply only to nets the last import had in its job;
+  - with verdict `fine`, the recommendation no longer ends with "autoroute".
+- **`suggest_pin_swaps` / `check_routability` `stage`:** `partly_routed` also after an import whose copper `lock_routing` locked.
+- **Plane judge:** `measured.warnings` gains "a drill on a drill" for overlapping vias.
