@@ -362,10 +362,105 @@ fn path_len(p: &[(f64, f64)]) -> f64 {
     p.windows(2).map(|w| len(w[0], w[1])).sum()
 }
 
+/// The defect windows of a chain on its original points, left to right and
+/// not overlapping: (start index, end index, replacement paths in order of
+/// preference). Each replacement is no longer than the run it replaces and
+/// makes no turn over 90° with the neighbouring segments; it has fewer
+/// corners, or (for an acute or reversed turn) no more.
+pub(crate) fn chain_windows(c: &Chain) -> Vec<(usize, usize, Vec<Vec<(f64, f64)>>)> {
+    let p = &c.points;
+    let n = p.len();
+    let mut out = Vec::new();
+    if n < 3 {
+        return out;
+    }
+    let turns: Vec<f64> = (1..n - 1).map(|i| turn(p[i - 1], p[i], p[i + 1])).collect();
+    let t_at = |i: usize| if i >= 1 && i + 1 < n { turns[i - 1] } else { 0.0 };
+    let mut i = 1;
+    while i + 1 < n {
+        let bad_turn = t_at(i) > 90.0 + 1e-6;
+        let jog = len(p[i], p[i + 1]) < JOG_MM && t_at(i) > 1.0 && t_at(i + 1) > 1.0;
+        if !(bad_turn || jog) {
+            i += 1;
+            continue;
+        }
+        let s = i - 1;
+        let mut e = if jog { i + 2 } else { i + 1 };
+        while e + 1 < n && len(p[e - 1], p[e]) < JOG_MM && t_at(e) > 1.0 {
+            e += 1;
+        }
+        let e = e.min(n - 1);
+        let old = &p[s..=e];
+        let mut cands: Vec<Vec<(f64, f64)>> = candidates(p[s], p[e])
+            .into_iter()
+            .filter(|cand| path_len(cand) <= path_len(old) + 1e-6 && (cand.len() < old.len() || (bad_turn && cand.len() <= old.len())))
+            .filter(|cand| {
+                let before_ok = s == 0 || turn(p[s - 1], cand[0], cand[1]) <= 90.0 + 1e-6;
+                let after_ok = e + 1 >= n || turn(cand[cand.len() - 2], cand[cand.len() - 1], p[e + 1]) <= 90.0 + 1e-6;
+                before_ok && after_ok
+            })
+            .collect();
+        cands.sort_by(|a, b| a.len().cmp(&b.len()).then(path_len(a).partial_cmp(&path_len(b)).unwrap_or(std::cmp::Ordering::Equal)));
+        if !cands.is_empty() {
+            out.push((s, e, cands));
+            i = e + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The least copper clearance of a path of `width` to other nets' pads and
+/// tracks on its layer, sampled every 0.02 mm.
+fn pad_clearance(path: &[(f64, f64)], width: f64, layer: &str, net: &str, pads: &[crate::tools::fanout::CopperPad], tracks: &[Seg], vias: &[(String, (f64, f64), f64)]) -> f64 {
+    let near: Vec<&crate::tools::fanout::CopperPad> = pads.iter().filter(|p| p.net.as_deref() != Some(net) && (!p.smd || p.layer == layer)).collect();
+    let others: Vec<&Seg> = tracks.iter().filter(|t| t.net != net && t.layer == layer).collect();
+    let mut best = f64::INFINITY;
+    for w in path.windows(2) {
+        let l = len(w[0], w[1]);
+        let n = ((l / 0.02).ceil() as usize).clamp(1, 5000);
+        for k in 0..=n {
+            let t = k as f64 / n as f64;
+            let q = (w[0].0 + t * (w[1].0 - w[0].0), w[0].1 + t * (w[1].1 - w[0].1));
+            for pad in &near {
+                if (pad.center.0 - q.0).abs() > 3.0 || (pad.center.1 - q.1).abs() > 3.0 {
+                    continue;
+                }
+                let d = if crate::tools::fanout::point_in_polygon(q, &pad.outline) { 0.0 } else {
+                    let m = pad.outline.len();
+                    (0..m).map(|i| seg_point_distance(q, pad.outline[i], pad.outline[(i + 1) % m])).fold(f64::INFINITY, f64::min)
+                };
+                best = best.min(d - width / 2.0);
+            }
+            for (vnet, at, size) in vias {
+                if vnet != net && (at.0 - q.0).abs() < 3.0 && (at.1 - q.1).abs() < 3.0 {
+                    best = best.min(len(*at, q) - size / 2.0 - width / 2.0);
+                }
+            }
+            for t in &others {
+                if (t.a.0.min(t.b.0) - q.0) > 3.0 || (q.0 - t.a.0.max(t.b.0)) > 3.0 || (t.a.1.min(t.b.1) - q.1) > 3.0 || (q.1 - t.a.1.max(t.b.1)) > 3.0 {
+                    continue;
+                }
+                best = best.min(seg_point_distance(q, t.a, t.b) - t.width / 2.0 - width / 2.0);
+            }
+        }
+    }
+    best
+}
+
+fn seg_point_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let l2 = dx * dx + dy * dy;
+    let t = if l2 > 0.0 { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
+}
+
 /// One chain's tidied points, or `None` when nothing improves. A defect
 /// window (an acute or reversed turn, or a run of short jogs) is replaced by
 /// the straight or one-45° path between its ends when that path is no
 /// longer, has fewer corners, and makes no turn over 90° with its neighbours.
+#[cfg(test)]
 pub(crate) fn tidy_chain(c: &Chain) -> Option<Vec<(f64, f64)>> {
     let mut p = c.points.clone();
     let mut changed = false;
@@ -495,6 +590,8 @@ pub(crate) struct TidyEdit {
     pub add: Vec<(String, f64, (f64, f64), (f64, f64))>,
     pub length_before: f64,
     pub length_after: f64,
+    /// Further replacement paths to try when DRC refuses this one.
+    pub alternatives: Vec<Vec<(String, f64, (f64, f64), (f64, f64))>>,
 }
 
 /// Nets tidy_routes leaves alone: pairs and skew-matched nets (an edit to
@@ -532,11 +629,23 @@ pub(crate) fn tidy_plan(tree: &SexpNode, intent: Option<&crate::tools::design_in
     let mut skipped = Vec::new();
     let mut edits = Vec::new();
     let mut removed: BTreeSet<String> = BTreeSet::new();
+    let pads = crate::tools::fanout::copper_pads(tree);
+    let tracks = segments(tree);
+    let vias: Vec<(String, (f64, f64), f64)> = tree
+        .children()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|n| n.head() == Some("via"))
+        .filter_map(|v| Some((child(v, "net").and_then(|n| atom(n, 1)).unwrap_or("").to_string(), point(v, "at")?, child(v, "size").and_then(|n| atom(n, 1))?.parse().ok()?)))
+        .collect();
     for c in &all {
         if c.net.is_empty() || (!only.is_empty() && !only.contains(&c.net)) {
             continue;
         }
-        let Some(points) = tidy_chain(c) else { continue };
+        let windows = chain_windows(c);
+        if windows.is_empty() {
+            continue;
+        }
         if c.locked {
             skipped.push(json!({"net": c.net, "at": [r3(c.points[1].0), r3(c.points[1].1)], "why": "locked copper (hand route or fan-out) is never changed"}));
             continue;
@@ -545,12 +654,32 @@ pub(crate) fn tidy_plan(tree: &SexpNode, intent: Option<&crate::tools::design_in
             skipped.push(json!({"net": c.net, "at": [r3(c.points[1].0), r3(c.points[1].1)], "why": "pair or skew-matched net: both halves would have to change together"}));
             continue;
         }
-        let d = defects(c);
-        let at = d.short_jogs.first().copied().or(d.acute.first().map(|a| (a.0, a.1))).or(d.back_tracks.first().copied()).unwrap_or(c.points[1]);
-        let kind = if !d.back_tracks.is_empty() { "back_track" } else if !d.acute.is_empty() { "acute_joint" } else { "short_jogs" };
-        let add = points.windows(2).map(|w| (c.layer.clone(), c.width, w[0], w[1])).collect();
-        removed.extend(c.uuids.iter().cloned());
-        edits.push(TidyEdit { net: c.net.clone(), kind, at, remove: c.uuids.clone(), add, length_before: r3(path_len(&c.points)), length_after: r3(path_len(&points)) });
+        for (s, e, cands) in windows {
+            let old = &c.points[s..=e];
+            // Not closer to another net's pad or track than the router put
+            // it (its copper passed DRC there), unless 0.25 mm clear anyway.
+            let floor = pad_clearance(old, c.width, &c.layer, &c.net, &pads, &tracks, &vias).min(0.2) - 1e-6;
+            let cands: Vec<Vec<(f64, f64)>> = cands.into_iter().filter(|cand| pad_clearance(cand, c.width, &c.layer, &c.net, &pads, &tracks, &vias) >= floor).collect();
+            let Some((first, rest)) = cands.split_first() else {
+                skipped.push(json!({"net": c.net, "at": [r3(c.points[s + 1].0), r3(c.points[s + 1].1)], "why": "boxed in: no straight or one-45° replacement keeps the clearance the router left to neighbouring pads, tracks and vias"}));
+                continue;
+            };
+            let seg_list = |pts: &Vec<(f64, f64)>| pts.windows(2).map(|w| (c.layer.clone(), c.width, w[0], w[1])).collect::<Vec<_>>();
+            let kinds: Vec<f64> = (s + 1..e).map(|i| turn(c.points[i - 1], c.points[i], c.points[i + 1])).collect();
+            let kind = if kinds.iter().any(|t| *t > 150.0) { "back_track" } else if kinds.iter().any(|t| *t > 90.0 + 1e-6) { "acute_joint" } else { "short_jogs" };
+            let uuids: Vec<String> = c.uuids[s..e].to_vec();
+            removed.extend(uuids.iter().cloned());
+            edits.push(TidyEdit {
+                net: c.net.clone(),
+                kind,
+                at: c.points[s + 1],
+                remove: uuids,
+                add: seg_list(first),
+                length_before: r3(path_len(old)),
+                length_after: r3(path_len(first)),
+                alternatives: rest.iter().map(seg_list).collect(),
+            });
+        }
     }
     let segs = segments(tree);
     for (net, at, redundant, locked) in overlaps(tree) {
@@ -568,7 +697,7 @@ pub(crate) fn tidy_plan(tree: &SexpNode, intent: Option<&crate::tools::design_in
         }
         let l = segs.iter().find(|s| s.uuid == uuid).map(|s| len(s.a, s.b)).unwrap_or(0.0);
         removed.insert(uuid.clone());
-        edits.push(TidyEdit { net, kind: "overlap", at, remove: vec![uuid], add: vec![], length_before: r3(l), length_after: 0.0 });
+        edits.push(TidyEdit { net, kind: "overlap", at, remove: vec![uuid], add: vec![], length_before: r3(l), length_after: 0.0, alternatives: vec![] });
     }
     (edits, skipped)
 }
@@ -783,7 +912,27 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
     if edits.is_empty() {
         return Ok(CallToolResult::json(&json!({"basis": basis, "dry_run": dry_run, "edits": [], "skipped": skipped, "quality_before": quality_summary(&quality_before), "next_step": "nothing to tidy on unlocked, non-pair copper"})));
     }
-    let (accepted, rejected, trials) = accept(&ctx.config.kicad_cli, &file, &before, edits, intent.as_ref()).await?;
+    let (mut accepted, first_rejected, mut trials) = accept(&ctx.config.kicad_cli, &file, &before, edits, intent.as_ref()).await?;
+    // A refused edit gets its next replacement path, judged on the board
+    // with the accepted edits (one more round).
+    let mut retry = Vec::new();
+    let mut rejected = Vec::new();
+    for (mut e, why) in first_rejected {
+        if e.alternatives.is_empty() {
+            rejected.push((e, why));
+        } else {
+            e.add = e.alternatives.remove(0);
+            e.length_after = r3(e.add.iter().map(|s| len(s.2, s.3)).sum::<f64>());
+            retry.push(e);
+        }
+    }
+    if !retry.is_empty() {
+        let (base_text, _) = apply_edits(&before, &accepted.iter().collect::<Vec<_>>())?;
+        let (more, still, n) = accept(&ctx.config.kicad_cli, &file, &base_text, retry, intent.as_ref()).await?;
+        trials += n;
+        accepted.extend(more);
+        rejected.extend(still);
+    }
     let refs: Vec<&TidyEdit> = accepted.iter().collect();
     let (after_text, _) = apply_edits(&before, &refs)?;
     let quality_after = konnect_sexp::parse_sexp(&after_text).map(|t| route_quality(&t, 20)).unwrap_or(Value::Null);
@@ -937,13 +1086,30 @@ mod finished_boards {
             let tree = konnect_sexp::parse_sexp(&text).unwrap();
             let q = route_quality(&tree, 50);
             let all = chains(&tree);
-            let tidied = all.iter().filter(|c| !c.locked && tidy_chain(c).is_some()).count();
+            let tidied = all.iter().filter(|c| !c.locked && !chain_windows(c).is_empty()).count();
             eprintln!("{path}: segments {} jogs {} acute {} back {} nets {} tidyable chains {tidied}", q["segments"], q["short_jogs"], q["acute_joints"], q["back_tracks"], q["nets_flagged"]);
             for n in q["nets"].as_array().unwrap().iter().take(8) {
                 eprintln!("   {}", n);
             }
             assert!(q["short_jogs"].as_u64().unwrap() > 0, "{q}");
             let _ = net;
+        }
+    }
+}
+
+#[cfg(test)]
+mod debug_windows {
+    use super::*;
+    #[test]
+    #[ignore = "diagnostic"]
+    fn print_module_windows() {
+        let Ok(text) = std::fs::read_to_string("/home/ubuntu/Projects/kicad/boards/stm32_nrf_module/stm32_nrf_module.kicad_pcb") else { return };
+        let tree = konnect_sexp::parse_sexp(&text).unwrap();
+        for c in chains(&tree) {
+            let d = defects(&c);
+            if d.short_jogs.is_empty() && d.acute.is_empty() { continue; }
+            let w = chain_windows(&c);
+            eprintln!("{} locked={} pts={:?} jogs={:?} windows={:?}", c.net, c.locked, c.points.iter().map(|p| (r3(p.0), r3(p.1))).collect::<Vec<_>>(), d.short_jogs, w.iter().map(|(s, e, cs)| (s, e, cs.len())).collect::<Vec<_>>());
         }
     }
 }

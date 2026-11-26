@@ -479,7 +479,11 @@ fn live_rules_alternative(refusal: CallToolResult, args: &serde_json::Value, boa
         Some(crate::mcp::protocol::ToolContent::Text { text }) => text.clone(),
         _ => return refusal,
     };
-    let Ok(mut body) = serde_json::from_str::<serde_json::Value>(&text) else { return refusal };
+    // Some refusals are JSON ({message, error}), the live-board one is text.
+    let mut body = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(v) if v.is_object() => v,
+        _ => json!({ "message": text }),
+    };
     let mut rules = Vec::new();
     let mut not_offered = Vec::new();
     let source = "set_design_rules request while KiCad held the board; the .kicad_pro minimum can be written once KiCad is closed";
