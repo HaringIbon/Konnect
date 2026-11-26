@@ -398,6 +398,20 @@ pub(crate) fn state_since_last_precheck(events: &[Event], board_sha256: &str, sc
         }
     }
     let last = events.iter().rposition(same_scope(scope))?;
+    // Pass 32 (#9): nothing happened since the last pre-check of this
+    // scope (only other pre-checks) and the board is the one it saw: this
+    // call sees what that pre-check saw, so consecutive pre-checks with no
+    // board change give the same advice. Before, the second one lost the
+    // import the first had seen ("then_route_group", "rerouted") and its
+    // advice flipped between blocked_by_protected_or_recent_nets,
+    // rip_up_and_reroute and stop_rip_up (board run, module NRF_IRQ and
+    // eth VBUS/CC1). A first pre-check had no state; the old reading stays.
+    if events[last].board_sha256.as_deref() == Some(board_sha256) && events[last + 1..].iter().all(|e| e.kind == "precheck") {
+        if let Some(mut seen) = state_since_last_precheck(&events[..last], board_sha256, scope) {
+            seen["board_unchanged_since_last_precheck"] = json!(true);
+            return Some(seen);
+        }
+    }
     // The call that left the board as it is decides (Pass 28 review M4).
     // A rip-up or import after the pre-check is a forward step, even when
     // it reproduces a state logged earlier (a rip-up creates no new UUIDs,
@@ -646,6 +660,48 @@ mod tests {
         assert_eq!(s["source"], "route_log");
         assert_eq!(s["calls_since"].as_array().unwrap().iter().map(|c| c["undo_entries"].as_u64().unwrap()).sum::<u64>(), 3);
         assert_eq!(s["ripped_since"], json!(["X"]));
+    }
+
+    /// Pass 32 (#9): two pre-checks in a row with no board change see the
+    /// same state (the import before the first), so their advice cannot flip.
+    #[test]
+    fn consecutive_prechecks_with_no_change_see_the_same_state() {
+        let mut p0 = pre("a", None);
+        p0.open_nets = vec!["X".into(), "Y".into()];
+        p0.blocked_nets = vec!["X".into()];
+        p0.proposed = vec!["Z".into()];
+        let mut import = ev("import", &["Z", "Y"]);
+        import.board_sha256 = Some("c".into());
+        import.open_nets = vec!["X".into()];
+        let events = vec![p0, import];
+        let first = state_since_last_precheck(&events, "c", "board").unwrap();
+        assert_eq!((first["rerouted"].as_bool(), first["then_route_group"].clone()), (Some(true), json!(["Y", "Z"])));
+        // The first pre-check logs itself at the same board.
+        let mut p1 = pre("c", None);
+        p1.open_nets = vec!["X".into()];
+        p1.round = 1;
+        let mut events = events;
+        events.push(p1);
+        let second = state_since_last_precheck(&events, "c", "board").unwrap();
+        for key in ["rerouted", "then_route_group", "open_nets", "blocked_nets", "ripped", "ripped_since", "round", "tried"] {
+            assert_eq!(second[key], first[key], "{key}: {second} vs {first}");
+        }
+        assert_eq!(second["board_unchanged_since_last_precheck"], true);
+        // And a third, after a pre-check of another scope only.
+        let mut other = pre("c", None);
+        other.scope = Some("group:X".into());
+        events.push(other);
+        let mut p2 = pre("c", None);
+        p2.round = 1;
+        events.push(p2);
+        let third = state_since_last_precheck(&events, "c", "board").unwrap();
+        assert_eq!(third["then_route_group"], first["then_route_group"]);
+        // A real change after the pre-check still moves the state on.
+        let mut rip = ev("rip_up", &["Q"]);
+        rip.board_sha256 = Some("d".into());
+        events.push(rip);
+        let moved = state_since_last_precheck(&events, "d", "board").unwrap();
+        assert_eq!(moved["ripped_since"], json!(["Q"]));
     }
 
     #[test]

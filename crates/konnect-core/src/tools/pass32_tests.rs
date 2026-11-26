@@ -204,3 +204,116 @@ async fn plan_tie_placement_reports_via_room_through_the_served_tool() {
     assert_eq!(raw(&h, 3, "plan_tie_placement", json!({"project": project, "via_rooms": true})).await["isError"], true);
     assert_eq!(raw(&h, 4, "plan_tie_placement", json!({"project": project, "board_source": "saved", "via_size": 0.2, "via_drill": 0.3})).await["isError"], true);
 }
+
+/// A two-layer 30 × 30 mm board: /A's pads at (5, 15) and (25, 15); /B's
+/// tracks wall x = 15 from y = 5 to 25 on both layers (unlocked), so /A's
+/// airwire is blocked on every layer by /B, a rip-up candidate.
+fn walled(dir: &Path) -> PathBuf {
+    let pad = |r: &str, x: f64, y: f64, net: &str| format!("(footprint \"P\" (layer \"F.Cu\") (at {x} {y}) (property \"Reference\" \"{r}\") (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") (net \"{net}\")))");
+    let wall = |layer: &str| format!("(segment (start 15 5) (end 15 25) (width 0.25) (layer \"{layer}\") (net \"/B\"))");
+    let text = format!(
+        "(kicad_pcb (version 20260206) (general (thickness 1.6))
+          (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))
+          (gr_rect (start 0 0) (end 30 30) (layer \"Edge.Cuts\"))
+          {} {} {} {} {} {}
+          (via (at 15 5) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"/B\"))
+          (segment (start 15 5) (end 15 4) (width 0.25) (layer \"F.Cu\") (net \"/B\")) (segment (start 15 25) (end 15 26) (width 0.25) (layer \"F.Cu\") (net \"/B\")))",
+        pad("R1", 5.0, 15.0, "/A"), pad("R2", 25.0, 15.0, "/A"), pad("R3", 15.0, 4.0, "/B"), pad("R4", 15.0, 26.0, "/B"), wall("F.Cu"), wall("B.Cu")
+    );
+    let board = dir.join("w.kicad_pcb");
+    std::fs::write(&board, text).unwrap();
+    std::fs::write(dir.join("w.intent.json"), r#"{"schema": 1}"#).unwrap();
+    board
+}
+
+/// #9 (flip), through the served tool: after an import that routed the
+/// nets blocking an open airwire, two pre-checks with no board change in
+/// between give the same advice. Before, the first said
+/// blocked_by_protected_or_recent_nets (the blockers were just routed) and
+/// the second rip_up_and_reroute (it no longer saw the import).
+#[tokio::test]
+async fn two_prechecks_with_no_change_give_the_same_advice() {
+    use crate::tools::route_log::{append, sha256_hex, Event};
+    let dir = tempfile::tempdir().unwrap();
+    let board = walled(dir.path());
+    let h = handler().await;
+    let args = json!({"board": board, "airwires": "mst"});
+    let p0 = call(&h, 1, "check_routability", args.clone()).await;
+    let blockers: Vec<String> = p0["needs_action"].as_array().unwrap().iter().filter(|a| a["action"] == "rip_up_and_reroute").flat_map(|a| a["rip_up_nets"].as_array().unwrap().iter().map(|n| n["net"].as_str().unwrap().to_string())).collect();
+    assert!(!blockers.is_empty(), "the fixture has blocked airwires with rip-up candidates: {}", p0["needs_action"]);
+    // An import that (as logged) routed the blockers and left this board.
+    let sha = sha256_hex(&std::fs::read_to_string(&board).unwrap());
+    let open: Vec<String> = p0["rip_up_state"]["open_nets"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    append(&board, Event { kind: "import".into(), nets: blockers.clone(), open_nets: open, board_sha256: Some(sha), ..Event::default() }).unwrap();
+    let actions = |v: &Value| -> Vec<String> { v["needs_action"].as_array().unwrap().iter().map(|a| a["action"].as_str().unwrap().to_string()).collect() };
+    let p1 = call(&h, 2, "check_routability", args.clone()).await;
+    let p2 = call(&h, 3, "check_routability", args.clone()).await;
+    let p3 = call(&h, 4, "check_routability", args).await;
+    assert_eq!(actions(&p1), actions(&p2), "first {}\nsecond {}", p1["needs_action"], p2["needs_action"]);
+    assert_eq!(actions(&p2), actions(&p3));
+    assert_eq!(p1["recommendation"], p2["recommendation"]);
+    assert!(!actions(&p1).contains(&"rip_up_and_reroute".to_string()) || p1["needs_action"].as_array().unwrap().iter().all(|a| a["action"] != "rip_up_and_reroute" || a["rip_up_nets"].as_array().unwrap().iter().all(|n| !blockers.contains(&n["net"].as_str().unwrap().to_string()))), "just-routed blockers are not proposed again: {}", p1["needs_action"]);
+}
+
+/// #9: a four-layer board (GND filled on In1). /N runs R1.1 (10, 15) →
+/// R2.1 (20, 15), its straight line clear on F.Cu; /M (R1.2 → R2.2) is
+/// routed on F.Cu at y = 17. A ring of twelve GND vias fences R1.1.
+fn lone_board(dir: &Path) -> PathBuf {
+    let fill = "(zone (net \"GND\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 30 0) (xy 30 30) (xy 0 30))) (filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 30 0) (xy 30 30) (xy 0 30))))";
+    let part = |r: &str, x: f64| format!("(footprint \"R\" (layer \"F.Cu\") (at {x} 16) (property \"Reference\" \"{r}\") (pad \"1\" smd rect (at 0 -1) (size 1 1) (layers \"F.Cu\") (net \"/N\")) (pad \"2\" smd rect (at 0 1) (size 1 1) (layers \"F.Cu\") (net \"/M\")))");
+    let ring: String = (0..12)
+        .map(|k| {
+            let a = std::f64::consts::TAU * k as f64 / 12.0;
+            format!("(via (at {:.4} {:.4}) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"GND\"))", 10.0 + 1.25 * a.cos(), 15.0 + 1.25 * a.sin())
+        })
+        .collect();
+    let gnd = "(footprint \"G\" (layer \"F.Cu\") (at 25 25) (property \"Reference\" \"C9\") (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") (net \"GND\")))";
+    let text = format!(
+        "(kicad_pcb (version 20260206) (general (thickness 1.6))
+          (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \"B.Cu\" signal))
+          (gr_rect (start 0 0) (end 30 30) (layer \"Edge.Cuts\"))
+          {fill} {} {} {gnd} {ring}
+          (segment (start 10 17) (end 20 17) (width 0.25) (layer \"F.Cu\") (net \"/M\")))",
+        part("R1", 10.0),
+        part("R2", 20.0)
+    );
+    let board = dir.join("l.kicad_pcb");
+    std::fs::write(&board, text).unwrap();
+    std::fs::write(dir.join("l.intent.json"), r#"{"schema": 1}"#).unwrap();
+    board
+}
+
+/// #9 (lone open net), through the served tool: after a reroute that left
+/// /N open (logged), with no airwire blocked on every layer, the pre-check
+/// names route_with_neighbours (rip /M, the net sharing R1 and R2, and route
+/// both together) and lane_fenced_by_plane_vias (the GND vias round R1.1),
+/// and its recommendation says so first. Without a reroute it says nothing.
+#[tokio::test]
+async fn a_net_a_reroute_left_open_gets_a_way_forward() {
+    use crate::tools::route_log::{append, sha256_hex, Event};
+    let dir = tempfile::tempdir().unwrap();
+    let board = lone_board(dir.path());
+    let h = handler().await;
+    let args = json!({"board": board, "airwires": "mst"});
+    let p0 = call(&h, 1, "check_routability", args.clone()).await;
+    let none = |v: &Value| v["needs_action"].as_array().unwrap().iter().all(|a| a["action"] != "route_with_neighbours" && a["action"] != "lane_fenced_by_plane_vias");
+    assert!(none(&p0), "no reroute yet: {}", p0["needs_action"]);
+    assert_eq!(p0["rip_up_state"]["blocked_nets"], json!([]), "/N is not blocked on every layer: {}", p0["rip_up_state"]);
+    let sha = sha256_hex(&std::fs::read_to_string(&board).unwrap());
+    append(&board, Event { kind: "import".into(), nets: vec!["/M".into()], open_nets: vec!["/N".into()], board_sha256: Some(sha), ..Event::default() }).unwrap();
+    let p1 = call(&h, 2, "check_routability", args.clone()).await;
+    let acts = p1["needs_action"].as_array().unwrap();
+    let route = acts.iter().find(|a| a["action"] == "route_with_neighbours").unwrap_or_else(|| panic!("{}", p1["needs_action"]));
+    assert_eq!(route["rip_up_nets"], json!(["/M"]), "{route}");
+    assert_eq!(route["then_route_group"], json!(["/N", "/M"]), "{route}");
+    assert_eq!(route["parts"], json!(["R1", "R2"]));
+    let fenced = acts.iter().find(|a| a["action"] == "lane_fenced_by_plane_vias").unwrap_or_else(|| panic!("{}", p1["needs_action"]));
+    assert_eq!(fenced["pad"], "R1.1", "{fenced}");
+    assert!(fenced["vias"].as_array().unwrap().len() >= 6 && fenced["vias"].as_array().unwrap().iter().all(|v| v["net"] == "GND"), "{fenced}");
+    assert!(p1["recommendation"].as_str().unwrap().starts_with("/N stayed open after the last reroute"), "{}", p1["recommendation"]);
+    // R2.1 has free lanes: not fenced.
+    assert!(!acts.iter().any(|a| a["action"] == "lane_fenced_by_plane_vias" && a["pad"] == "R2.1"));
+    // Consecutive pre-check, no change: the same advice (the flip fix).
+    let p2 = call(&h, 3, "check_routability", args).await;
+    assert_eq!(p2["needs_action"], p1["needs_action"]);
+}
