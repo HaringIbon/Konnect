@@ -285,3 +285,142 @@ mod pair_escape {
         assert_eq!(n["status"], "pass", "{n}");
     }
 }
+
+/// A KiCad 10 board (nets by name) with R1 (A, B) at x 10 and R2 (A, C) at x 20.
+pub(crate) fn two_part_board() -> String {
+    let fp = |r: &str, x: f64, n1: &str, n2: &str| {
+        let u = if r == "R1" { "1111" } else { "2222" };
+        format!(
+            "\t(footprint \"T:R\"\n\t\t(layer \"F.Cu\")\n\t\t(uuid \"{u}0000-0000-4000-8000-000000000000\")\n\t\t(at {x} 10)\n\t\t(property \"Reference\" \"{r}\" (at 0 -2 0) (layer \"F.Fab\") (uuid \"{u}0000-0000-4000-8000-000000000001\") (effects (font (size 1 1) (thickness 0.15))))\n\
+             \t\t(pad \"1\" smd rect (at -0.8 0) (size 0.8 0.8) (layers \"F.Cu\" \"F.Mask\") (net \"{n1}\") (uuid \"{u}0000-0000-4000-8000-000000000002\"))\n\
+             \t\t(pad \"2\" smd rect (at 0.8 0) (size 0.8 0.8) (layers \"F.Cu\" \"F.Mask\") (net \"{n2}\") (uuid \"{u}0000-0000-4000-8000-000000000003\"))\n\t)\n"
+        )
+    };
+    format!(
+        "(kicad_pcb\n\t(version 20260206)\n\t(generator \"pcbnew\")\n\t(generator_version \"10.0\")\n\t(general (thickness 1.6) (legacy_teardrops no))\n\t(paper \"A4\")\n\
+         \t(layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user) (1 \"F.Mask\" user) (3 \"B.Mask\" user) (5 \"F.SilkS\" user \"F.Silkscreen\") (13 \"F.Fab\" user))\n\
+         \t(setup (pad_to_mask_clearance 0))\n\t(gr_rect (start 0 0) (end 30 20) (stroke (width 0.1) (type default)) (fill no) (layer \"Edge.Cuts\") (uuid \"33330000-0000-4000-8000-000000000000\"))\n{}{})\n",
+        fp("R1", 10.0, "A", "B"),
+        fp("R2", 20.0, "A", "C")
+    )
+}
+
+mod route_path_offline {
+    use super::*;
+
+    fn route(board: &Path, points: Value, extra: Value) -> Value {
+        let mut args = json!({"board": board, "paths": [{"layer": "F.Cu", "points": points}], "width": 0.2});
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        args
+    }
+
+    #[test]
+    fn routes_are_inserted_in_kicad_10_form_and_items_are_named() {
+        let board = two_part_board();
+        let routes = vec![crate::tools::pcb_routing::RoutedNet {
+            net: "A \"q\"".into(),
+            segments: vec![("F.Cu".into(), 0.2, (9.2, 10.0), (19.2, 10.0))],
+            vias: vec![crate::tools::pcb_routing::RouteVia { x: 15.0, y: 12.0, size: 0.45, drill: 0.3, start: "F.Cu".into(), end: "B.Cu".into(), kind: None }],
+            length: 10.0,
+        }];
+        let (text, ids) = crate::tools::pcb_routing::insert_routes(&board, &routes, true).unwrap();
+        assert_eq!(ids.len(), 2);
+        let tree = konnect_sexp::parse_sexp(&text).expect("parses");
+        assert_eq!(tree.children().unwrap().iter().filter(|n| n.head() == Some("segment")).count(), 1);
+        assert!(text.contains("\t(via\n\t\t(at 15 12)\n\t\t(size 0.45)\n\t\t(drill 0.3)\n\t\t(layers \"F.Cu\" \"B.Cu\")\n\t\t(locked yes)\n\t\t(net \"A \\\"q\\\"\")"), "{text}");
+        assert!(text.trim_end().ends_with(')'));
+    }
+
+    /// #7 and #14 through dispatch with KiCad closed: a clash is refused with
+    /// its position, layer and both items, nothing written; a clean route
+    /// dry-runs, then is written to the file after a checkpoint; KiCad's lock
+    /// refuses the write but not the dry run.
+    #[tokio::test]
+    #[ignore = "needs kicad-cli"]
+    async fn route_path_works_on_the_saved_file_and_names_what_it_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("t.kicad_pcb");
+        let text = two_part_board();
+        std::fs::write(&board, &text).unwrap();
+        // An unreachable IPC address: KiCad is closed.
+        let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass31.sock").await;
+        // Straight from R1.1 to R2.1 across R1.2 (net B).
+        let (err, body) = call(&handler, "route_path", route(&board, json!([{"ref": "R1", "pad": "1"}, {"ref": "R2", "pad": "1"}]), json!({}))).await;
+        assert!(err, "{body}");
+        let v = &body["violations"][0];
+        assert_eq!(body["basis"], "saved_file", "{body}");
+        assert!(v["at"]["x"].is_number() && v["layer"] == "F.Cu", "{v}");
+        let pads: Vec<&str> = body["violations"].as_array().unwrap().iter().flat_map(|v| v["items"].as_array().unwrap().iter().filter_map(|i| i["pad"].as_str())).collect();
+        assert!(pads.contains(&"R1.2"), "the B pad is named: {body}");
+        assert!(body["message"].as_str().unwrap().contains("no undo entry"), "{body}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), text, "nothing written");
+        // Around it: a dry run passes and writes nothing.
+        let around = json!([{"ref": "R1", "pad": "1"}, {"x": 9.2, "y": 12}, {"x": 19.2, "y": 12}, {"ref": "R2", "pad": "1"}]);
+        let (err, dry) = call(&handler, "route_path", route(&board, around.clone(), json!({"dry_run": true}))).await;
+        assert!(!err, "{dry}");
+        assert_eq!((dry["would_commit"].clone(), dry["basis"].clone()), (json!(true), json!("saved_file")), "{dry}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), text);
+        // KiCad's lock: the write is refused, the dry run still works.
+        let lock = dir.path().join("~t.kicad_pcb.lck");
+        std::fs::write(&lock, "{\"hostname\":\"h\",\"username\":\"kicad\"}").unwrap();
+        let (err, held) = call(&handler, "route_path", route(&board, around.clone(), json!({}))).await;
+        assert!(err, "{held}");
+        let (err, _) = call(&handler, "route_path", route(&board, around.clone(), json!({"dry_run": true}))).await;
+        assert!(!err);
+        std::fs::remove_file(&lock).unwrap();
+        // Written, checkpointed, and a second DRC of the file is clean.
+        let (err, done) = call(&handler, "route_path", route(&board, around, json!({}))).await;
+        assert!(!err, "{done}");
+        assert_eq!(done["basis"], "saved_file");
+        let written = std::fs::read_to_string(&board).unwrap();
+        assert_eq!(written.matches("(segment").count(), 3, "{written}");
+        assert!(done["checkpoint_before"].is_string());
+        let report = crate::tools::cli::run_drc(&kicad_cli(), &board, false).await.unwrap();
+        assert!(report.violations.iter().all(|v| v.severity != "error"), "{:?}", report.violations);
+    }
+}
+
+/// Chained (#6 then #7, through dispatch, KiCad closed): a fan-out via
+/// (0.45/0.3, unused inner pads removed) and a track of another net on In1
+/// laid by route_path with 0.275 mm from track edge to hole (what a 0.2 mm
+/// copper clearance gives a 0.45 mm via). With apply_fab_rules' via rules the
+/// DRC trial accepts it; with f443ecc's rules (the PTH rule matched vias,
+/// 0.33 mm) it is refused, and the refusal now says where and what.
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn fab_via_rules_then_route_path_accept_the_fanout_via() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    let y = 14.0 - (0.1 + 0.2 + 0.225);
+    let text = two_part_board()
+        .replace("(0 \"F.Cu\" signal) (2 \"B.Cu\" signal)", "(0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \"B.Cu\" signal)")
+        .replace("\t(gr_rect", &format!("\t(via (at 15 {y}) (size 0.45) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (remove_unused_layers yes) (keep_end_layers yes) (net \"A\") (uuid \"44440000-0000-4000-8000-000000000000\"))\n\t(gr_rect"));
+    std::fs::write(&board, &text).unwrap();
+    std::fs::write(dir.path().join("t.kicad_pro"), "{\"board\": {\"design_settings\": {\"rules\": {\"min_via_diameter\": 0.4, \"min_hole_clearance\": 0.2}}}}\n").unwrap();
+    let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass31.sock").await;
+    let (err, fab) = call(&handler, "apply_fab_rules", json!({"project": dir.path().join("t.kicad_pro"), "dry_run": false})).await;
+    assert!(!err && fab["kicad_accepts_rules"] == true, "{fab}");
+    // C from R2.2 down a via to In1, then along y 14 past the fan-out via.
+    let args = json!({"board": board, "dry_run": true, "width": 0.2, "net": "C",
+        "paths": [{"layer": "F.Cu", "points": [{"ref": "R2", "pad": "2"}, {"x": 20.8, "y": 14.0}]},
+                  {"layer": "In1.Cu", "points": [{"x": 20.8, "y": 14.0}, {"x": 5.0, "y": 14.0}]}],
+        "vias": [{"x": 20.8, "y": 14.0, "size": 0.45, "drill": 0.3}]});
+    let (err, dry) = call(&handler, "route_path", args.clone()).await;
+    assert!(!err, "the via rules accept a 0.275 mm hole gap: {dry}");
+    assert_eq!(dry["would_commit"], true);
+    // f443ecc's rule set: the PTH rule matched vias and refuses, with the place.
+    let dru = dir.path().join("t.kicad_dru");
+    let mut old = std::fs::read_to_string(&dru).unwrap().replace("A.Type == 'pad' && A.isPlated() && B.Type == 'track'", "A.isPlated() && B.Type == 'track'");
+    let (start, end) = crate::tools::verification::named_rule_range(&old, "fab: jlcpcb via hole to track").unwrap();
+    old.replace_range(start..end, "");
+    std::fs::write(&dru, old).unwrap();
+    let (err, refused) = call(&handler, "route_path", args).await;
+    assert!(err, "{refused}");
+    let v = refused["violations"].as_array().unwrap().iter().find(|v| v["rule"] == "hole_clearance").expect("hole_clearance");
+    assert!(v["description"].as_str().unwrap().contains("track to PTH hole"), "{v}");
+    assert!(v["items"].as_array().unwrap().iter().any(|i| i["kind"] == "via" && i["net"] == "A"), "{v}");
+    assert_eq!(v["layer"], "In1.Cu", "{v}");
+    assert!((v["at"]["x"].as_f64().unwrap() - 15.0).abs() < 1.0, "{v}");
+}

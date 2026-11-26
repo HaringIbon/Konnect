@@ -184,11 +184,20 @@ pub fn tools() -> Vec<ToolDef> {
              optional vias (through, or blind/buried with start_layer/end_layer). The net is \
              given or inferred from the named pads (all must share it); a surface-mount pad on \
              another layer is refused. Width and via size default to the net's net class. \
-             lock: true locks the copper (for routing critical nets before autorouting).",
+             lock: true locks the copper (for routing critical nets before autorouting). \
+             The route is first laid on the board text offline and checked by KiCad's DRC \
+             (project rules, zones refilled): a refusal commits nothing (no undo entry) and \
+             lists every new error in violations with its position, layer and both items \
+             (pads as REF.PAD with net, tracks and vias with net). dry_run: true returns the \
+             trial only. With KiCad closed (no editor holds the board) the route works on the \
+             saved file: dry_run as above, or, with no KiCad lock, written to the file after a \
+             checkpoint (basis 'saved_file').",
             json!({
                 "type": "object",
                 "properties": {
                     "board": { "type": "string" },
+                    "dry_run": { "type": "boolean", "default": false, "description": "Check the route by KiCad DRC on the board text, live or the saved file, and change nothing" },
+                    "board_source": board_source::board_source_schema(),
                     "net": { "type": "string" },
                     "width": { "type": "number", "description": "mm; default from the net class" },
                     "lock": { "type": "boolean", "default": false },
@@ -237,7 +246,7 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_route_path(args, ctx).await }
         )
-        .with_board_access(crate::tools::BoardAccess::LiveOnly),
+        .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
         tool!(
             "lock_routing",
             "Lock (or unlock) existing tracks, arcs and vias on the live board, optionally only \
@@ -2806,6 +2815,352 @@ fn route_spec(spec: &serde_json::Value, default_width: Option<f64>) -> Result<Ro
     Ok(RouteSpec { paths, vias: via_specs, net: spec["net"].as_str().map(str::to_string), width: spec["width"].as_f64().or(default_width) })
 }
 
+/// A pad as route_path needs it, from KiCad's live pads or the saved file.
+#[derive(Debug, Clone)]
+pub(crate) struct RoutePad {
+    pub number: String,
+    pub x: f64,
+    pub y: f64,
+    pub net: String,
+    pub smd: bool,
+    pub layers: Vec<String>,
+}
+
+/// A via as laid: position, size, drill and span.
+#[derive(Debug, Clone)]
+pub(crate) struct RouteVia {
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+    pub drill: f64,
+    pub start: String,
+    pub end: String,
+    pub kind: Option<String>,
+}
+
+/// One net's route, resolved to coordinates (Pass 31: shared by the live
+/// commit, the offline trial and the offline write).
+#[derive(Debug, Clone)]
+pub(crate) struct RoutedNet {
+    pub net: String,
+    pub segments: Vec<(String, f64, (f64, f64), (f64, f64))>,
+    pub vias: Vec<RouteVia>,
+    pub length: f64,
+}
+
+fn resolve_routes(
+    specs: &[RouteSpec],
+    pads_of: &mut dyn FnMut(&str) -> anyhow::Result<Vec<RoutePad>>,
+    classes: &dyn Fn(&str) -> crate::tools::fanout::FanoutOptions,
+) -> anyhow::Result<Vec<RoutedNet>> {
+    let mut pads_by_ref: BTreeMap<String, Vec<RoutePad>> = BTreeMap::new();
+    let mut out = Vec::new();
+    for spec in specs {
+        let mut resolved: Vec<(String, Option<f64>, Vec<PathPoint>)> = Vec::new();
+        for (layer, width, points) in &spec.paths {
+            let mut pts = Vec::new();
+            for p in points {
+                if let (Some(x), Some(y)) = (p["x"].as_f64(), p["y"].as_f64()) {
+                    pts.push(PathPoint { x, y, pad: None });
+                    continue;
+                }
+                let reference = p["ref"].as_str().unwrap().to_string();
+                let number = p["pad"].as_str().unwrap().to_string();
+                if !pads_by_ref.contains_key(&reference) {
+                    let pads = pads_of(&reference)?;
+                    pads_by_ref.insert(reference.clone(), pads);
+                }
+                let pad = pads_by_ref[&reference]
+                    .iter()
+                    .find(|pad| pad.number == number)
+                    .with_context(|| format!("{reference} has no pad '{number}'"))?;
+                if pad.smd && !pad.layers.iter().any(|l| l == layer) {
+                    anyhow::bail!("{reference}.{number} is a surface-mount pad on {:?}, not on {layer}", pad.layers);
+                }
+                pts.push(PathPoint { x: pad.x, y: pad.y, pad: Some((reference, number)) });
+            }
+            resolved.push((layer.clone(), *width, pts));
+        }
+        // The net: named, or the one net every named pad shares.
+        let pad_nets: BTreeSet<String> = resolved
+            .iter()
+            .flat_map(|(_, _, pts)| pts.iter().filter_map(|p| p.pad.clone()))
+            .map(|(r, n)| pads_by_ref[&r].iter().find(|pad| pad.number == n).map(|pad| pad.net.clone()).unwrap_or_default())
+            .collect();
+        let net = match (&spec.net, pad_nets.len()) {
+            (Some(net), _) => {
+                if let Some(other) = pad_nets.iter().find(|n| *n != net) {
+                    anyhow::bail!("a named pad is on net '{other}', not '{net}'");
+                }
+                net.clone()
+            }
+            (None, 1) => pad_nets.into_iter().next().unwrap(),
+            (None, 0) => anyhow::bail!("no pad is named; pass `net`"),
+            (None, _) => anyhow::bail!("the named pads are on different nets: {pad_nets:?}"),
+        };
+        if net.is_empty() {
+            anyhow::bail!("the named pads carry no net; pass `net`");
+        }
+        let sizes = classes(&net);
+        let mut routed = RoutedNet { net: net.clone(), segments: Vec::new(), vias: Vec::new(), length: 0.0 };
+        for (layer, width, points) in &resolved {
+            let w = width.or(spec.width).unwrap_or(sizes.track_width_mm);
+            for pair in points.windows(2) {
+                let (a, b) = (&pair[0], &pair[1]);
+                let l = (b.x - a.x).hypot(b.y - a.y);
+                if l < 1e-6 {
+                    continue;
+                }
+                routed.segments.push((layer.clone(), w, (a.x, a.y), (b.x, b.y)));
+                routed.length += l;
+            }
+        }
+        for (x, y, size, drill, (start, end, kind)) in &spec.vias {
+            routed.vias.push(RouteVia {
+                x: *x,
+                y: *y,
+                size: size.unwrap_or(sizes.via_size_mm),
+                drill: drill.unwrap_or(sizes.via_drill_mm),
+                start: start.clone(),
+                end: end.clone(),
+                kind: kind.clone(),
+            });
+        }
+        out.push(routed);
+    }
+    Ok(out)
+}
+
+fn route_summary(routes: &[RoutedNet]) -> Vec<serde_json::Value> {
+    routes
+        .iter()
+        .map(|r| json!({"net": r.net, "segments": r.segments.len(), "vias": r.vias.len(), "routed_length_mm": (r.length * 1000.0).round() / 1000.0}))
+        .collect()
+}
+
+fn sexp_quote(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn mm(v: f64) -> String {
+    let r = (v * 1e6).round() / 1e6;
+    if r == 0.0 { "0".to_string() } else { format!("{r}") }
+}
+
+/// The routes as KiCad 10 board text (the format `pcb_io_kicad_sexpr`
+/// writes: net by name, `locked yes`, via type keyword), with fresh KIIDs,
+/// inserted before the board's closing parenthesis. Returns the text and the
+/// KIIDs created.
+pub(crate) fn insert_routes(board: &str, routes: &[RoutedNet], lock: bool) -> anyhow::Result<(String, Vec<String>)> {
+    let close = board.rfind(')').context("the board text has no closing parenthesis")?;
+    let locked = if lock { "\t\t(locked yes)\n" } else { "" };
+    let mut items = String::new();
+    let mut ids = Vec::new();
+    for route in routes {
+        let net = sexp_quote(&route.net);
+        for (layer, w, a, b) in &route.segments {
+            let id = uuid::Uuid::new_v4().to_string();
+            items.push_str(&format!(
+                "\t(segment\n\t\t(start {} {})\n\t\t(end {} {})\n\t\t(width {})\n\t\t(layer {})\n{locked}\t\t(net {net})\n\t\t(uuid \"{id}\")\n\t)\n",
+                mm(a.0), mm(a.1), mm(b.0), mm(b.1), mm(*w), sexp_quote(layer)
+            ));
+            ids.push(id);
+        }
+        for via in &route.vias {
+            let (_, _, kind) = via_span(&via.start, &via.end, via.kind.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
+            let keyword = match format!("{kind:?}").to_lowercase() {
+                k if k.contains("blind") => " blind",
+                k if k.contains("buried") => " buried",
+                k if k.contains("micro") => " micro",
+                _ => "",
+            };
+            let id = uuid::Uuid::new_v4().to_string();
+            items.push_str(&format!(
+                "\t(via{keyword}\n\t\t(at {} {})\n\t\t(size {})\n\t\t(drill {})\n\t\t(layers {} {})\n{locked}\t\t(net {net})\n\t\t(uuid \"{id}\")\n\t)\n",
+                mm(via.x), mm(via.y), mm(via.size), mm(via.drill), sexp_quote(&via.start), sexp_quote(&via.end)
+            ));
+            ids.push(id);
+        }
+    }
+    let mut out = String::with_capacity(board.len() + items.len());
+    out.push_str(board[..close].trim_end_matches(['\t', ' ']));
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&items);
+    out.push_str(&board[close..]);
+    Ok((out, ids))
+}
+
+/// What each KIID on a board is, for naming the items of a DRC violation
+/// (Pass 31, board run #7): pads as `REF.PAD` with net and layers, tracks
+/// and vias with net and layer, zones with net.
+fn board_item_index(text: &str) -> BTreeMap<String, serde_json::Value> {
+    let mut index = BTreeMap::new();
+    let Ok(tree) = konnect_sexp::parse_sexp(text) else { return index };
+    let child = |node: &konnect_sexp::SexpNode, head: &str| node.children().and_then(|c| c.iter().find(|n| n.head() == Some(head)).cloned());
+    let value = |node: &konnect_sexp::SexpNode, head: &str| child(node, head).and_then(|n| n.children().and_then(|c| c.get(1)).and_then(|v| v.as_str().map(str::to_string)));
+    let layers = |node: &konnect_sexp::SexpNode| -> Vec<String> {
+        child(node, "layers").or_else(|| child(node, "layer")).and_then(|n| n.children().map(|c| c[1..].iter().filter_map(|v| v.as_str().map(str::to_string)).collect())).unwrap_or_default()
+    };
+    for item in tree.children().unwrap_or(&[]) {
+        match item.head() {
+            Some("footprint") => {
+                let reference = item
+                    .children()
+                    .unwrap_or(&[])
+                    .iter()
+                    .find(|n| n.head() == Some("property") && n.children().and_then(|c| c.get(1)).and_then(|v| v.as_str()) == Some("Reference"))
+                    .and_then(|n| n.children().and_then(|c| c.get(2)).and_then(|v| v.as_str().map(str::to_string)))
+                    .unwrap_or_default();
+                for pad in item.children().unwrap_or(&[]).iter().filter(|n| n.head() == Some("pad")) {
+                    let number = pad.children().and_then(|c| c.get(1)).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if let Some(id) = value(pad, "uuid") {
+                        index.insert(id, json!({"kind": "pad", "pad": format!("{reference}.{number}"), "net": value(pad, "net"), "layers": layers(pad)}));
+                    }
+                }
+                if let Some(id) = value(item, "uuid") {
+                    index.insert(id, json!({"kind": "footprint", "ref": reference}));
+                }
+            }
+            Some(kind @ ("segment" | "arc" | "via" | "zone")) => {
+                if let Some(id) = value(item, "uuid") {
+                    let kind = if kind == "segment" { "track" } else { kind };
+                    index.insert(id, json!({"kind": kind, "net": value(item, "net"), "layers": layers(item)}));
+                }
+            }
+            _ => {}
+        }
+    }
+    index
+}
+
+/// A DRC finding with its location and both items named.
+fn located_violation(v: &cli::DrcViolation, index: &BTreeMap<String, serde_json::Value>, created: &BTreeSet<String>) -> serde_json::Value {
+    let items: Vec<serde_json::Value> = v
+        .items
+        .iter()
+        .map(|item| {
+            let mut out = json!({"description": item.description, "at": item.pos.map(|p| json!({"x": p.x, "y": p.y}))});
+            if let Some(id) = &item.uuid {
+                out["uuid"] = json!(id);
+                out["new"] = json!(created.contains(id));
+                if let Some(known) = index.get(id) {
+                    for (k, val) in known.as_object().into_iter().flatten() {
+                        out[k] = val.clone();
+                    }
+                }
+            }
+            // KiCad's own wording when the KIID is not on the board text
+            // (KiCad re-issues invalid ones): "Pad 2 [B] of R1 on F.Cu".
+            if out.get("kind").is_none() {
+                if let Some(rest) = item.description.strip_prefix("Pad ") {
+                    if let (Some(open), Some(close), Some(of)) = (rest.find(" ["), rest.find("] of "), rest.find(" of ")) {
+                        let number = &rest[..open];
+                        let net = &rest[open + 2..close];
+                        let reference = rest[of + 4..].split_whitespace().next().unwrap_or("");
+                        out["kind"] = json!("pad");
+                        out["pad"] = json!(format!("{reference}.{number}"));
+                        out["net"] = json!(net);
+                    }
+                }
+            }
+            out
+        })
+        .collect();
+    // KiCad gives each item's own position (a track's is its start): the
+    // obstacle's (an item the call did not create) marks the place better.
+    let obstacle = v.items.iter().find(|i| i.pos.is_some() && i.uuid.as_ref().is_none_or(|id| !created.contains(id))).and_then(|i| i.pos);
+    let at = obstacle.or(v.pos).or_else(|| v.items.iter().find_map(|i| i.pos));
+    let layer = items.iter().find(|i| i["new"] == true).and_then(|i| i["layers"].as_array().and_then(|l| l.first().cloned()));
+    json!({"rule": v.rule, "severity": v.severity, "description": v.description, "at": at.map(|p| json!({"x": p.x, "y": p.y})), "layer": layer, "items": items})
+}
+
+/// The offline trial: KiCad DRC (project rules, zones refilled when the board
+/// has zones) of the board before and with the routes. Nothing is written.
+struct RouteTrial {
+    baseline: cli::DrcReport,
+    violations: Vec<serde_json::Value>,
+    new_unconnected: Vec<serde_json::Value>,
+    unconnected_before: Option<usize>,
+    unconnected_after: Option<usize>,
+}
+
+impl RouteTrial {
+    fn passes(&self) -> bool {
+        self.violations.is_empty() && !matches!((self.unconnected_before, self.unconnected_after), (Some(b), Some(a)) if a > b)
+    }
+
+    fn json(&self) -> serde_json::Value {
+        json!({
+            "passes": self.passes(),
+            "new_drc_errors": self.violations.len(),
+            "violations": self.violations,
+            "unconnected_before": self.unconnected_before,
+            "unconnected_after": self.unconnected_after,
+            "new_unconnected": self.new_unconnected,
+            "method": "offline kicad-cli DRC of the board text with and without the routes (project .kicad_pro and .kicad_dru; zones refilled when the board has zones)",
+        })
+    }
+}
+
+async fn route_trial(cli_path: &str, board: &Path, before: &str, candidate: &str, created: &[String]) -> anyhow::Result<RouteTrial> {
+    let refill = before.contains("(zone");
+    let (baseline, _) = drc_with_project_rules(cli_path, board, before, refill).await?;
+    let (report, _) = drc_with_project_rules(cli_path, board, candidate, refill).await?;
+    let index = board_item_index(candidate);
+    let created: BTreeSet<String> = created.iter().cloned().collect();
+    let violations = new_drc_errors(&baseline, &report).into_iter().map(|v| located_violation(v, &index, &created)).collect();
+    let keys: BTreeSet<String> = baseline.unconnected_items.iter().flatten().map(violation_key).collect();
+    let new_unconnected = report.unconnected_items.iter().flatten().filter(|v| !keys.contains(&violation_key(v))).map(|v| located_violation(v, &index, &created)).collect();
+    let count = |r: &cli::DrcReport| r.unconnected_items.as_ref().map(Vec::len);
+    Ok(RouteTrial { unconnected_before: count(&baseline), unconnected_after: count(&report), baseline, violations, new_unconnected })
+}
+
+fn trial_refusal(trial: &RouteTrial, basis: &str) -> CallToolResult {
+    let rules: BTreeMap<String, usize> = trial.violations.iter().fold(BTreeMap::new(), |mut m, v| {
+        *m.entry(v["rule"].as_str().unwrap_or("?").to_string()).or_insert(0) += 1;
+        m
+    });
+    let first = trial.violations.first().or(trial.new_unconnected.first());
+    let where_ = first
+        .map(|v| {
+            let names: Vec<String> = v["items"].as_array().into_iter().flatten().map(|i| i["pad"].as_str().map(str::to_string).unwrap_or_else(|| format!("{} {}", i["kind"].as_str().unwrap_or("item"), i["net"].as_str().unwrap_or("")))).collect();
+            format!(" First: {} at ({}, {}) on {} between {}.", v["rule"].as_str().unwrap_or("?"), v["at"]["x"], v["at"]["y"], v["layer"].as_str().unwrap_or("?"), names.join(" and "))
+        })
+        .unwrap_or_default();
+    let message = if trial.violations.is_empty() {
+        format!(
+            "route_path refused: the route leaves {} unconnected items where there were {} (zones refilled).{where_} Nothing was committed (no undo entry).",
+            trial.unconnected_after.unwrap_or(0),
+            trial.unconnected_before.unwrap_or(0)
+        )
+    } else {
+        format!(
+            "route_path refused: the route adds DRC errors ({}).{where_} Nothing was committed (no undo entry); every finding is in violations with its position, layer and both items.",
+            rules.iter().map(|(r, n)| format!("{n} {r}")).collect::<Vec<_>>().join(", ")
+        )
+    };
+    let mut body = json!({
+        "message": message,
+        "error": ToolErrorKind::HandlerError { reason: message.clone() },
+        "basis": basis,
+        "drc_trial": trial.json(),
+        "violations": trial.violations,
+        "undo": "nothing was committed: no undo entry",
+    });
+    if !trial.new_unconnected.is_empty() {
+        body["new_unconnected"] = json!(trial.new_unconnected);
+    }
+    CallToolResult::error(body.to_string())
+}
+
+enum RouteOutcome {
+    Refused(RouteTrial),
+    DryRun(Vec<serde_json::Value>, RouteTrial),
+    Committed(Vec<serde_json::Value>, Option<GateEvidence>, Option<serde_json::Value>),
+}
+
 async fn handle_route_path(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -2827,136 +3182,224 @@ async fn handle_route_path(
         }
     }
     let lock = args["lock"].as_bool().unwrap_or(false);
-    let classes = netclass_fanout_options(&board);
-    let drc_gate = args["drc_gate"].as_bool().unwrap_or(true);
+    let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+    let source = match crate::tools::board_source::BoardSource::from_args(args) {
+        Ok(source) => source,
+        Err(refusal) => return Ok(refusal),
+    };
+    let drc_gate = args["drc_gate"].as_bool().unwrap_or(true) || dry_run;
     let cli_path = ctx.config.kicad_cli.clone();
-    let runtime = tokio::runtime::Handle::current();
     let board_for_gate = board.canonicalize().unwrap_or_else(|_| board.clone());
-    let result = with_board_ipc_classified(ctx, &board, move |client, document| {
-        let before = if drc_gate { Some(client.save_document_to_string_in(document.clone())?) } else { None };
-        let mut pads_by_ref: BTreeMap<String, Vec<konnect_ipc::IpcPad>> = BTreeMap::new();
-        let mut items = Vec::new();
-        let mut summary = Vec::new();
-        let locked = if lock { LockedState::LsLocked } else { LockedState::LsUnlocked } as i32;
-        for spec in &specs {
-            let mut resolved: Vec<(String, Option<f64>, Vec<PathPoint>)> = Vec::new();
-            for (layer, width, points) in &spec.paths {
-                let mut out = Vec::new();
-                for p in points {
-                    if let (Some(x), Some(y)) = (p["x"].as_f64(), p["y"].as_f64()) {
-                        out.push(PathPoint { x, y, pad: None });
-                        continue;
-                    }
-                    let reference = p["ref"].as_str().unwrap().to_string();
-                    let number = p["pad"].as_str().unwrap().to_string();
-                    if !pads_by_ref.contains_key(&reference) {
-                        let pads = client
-                            .get_footprint_pads_in(document.clone(), &reference)?
-                            .with_context(|| format!("no footprint '{reference}' on the board"))?;
-                        pads_by_ref.insert(reference.clone(), pads);
-                    }
-                    let pad = pads_by_ref[&reference]
-                        .iter()
-                        .find(|pad| pad.number == number)
-                        .with_context(|| format!("{reference} has no pad '{number}'"))?;
-                    let smd = pad.pad_type.as_deref() == Some("smd");
-                    if smd && !pad.layers.iter().any(|l| l == layer) {
-                        anyhow::bail!("{reference}.{number} is a surface-mount pad on {:?}, not on {layer}", pad.layers);
-                    }
-                    out.push(PathPoint { x: pad.x, y: pad.y, pad: Some((reference, number)) });
-                }
-                resolved.push((layer.clone(), *width, out));
-            }
-            // The net: named, or the one net every named pad shares.
-            let pad_nets: BTreeSet<String> = resolved
-                .iter()
-                .flat_map(|(_, _, pts)| pts.iter().filter_map(|p| p.pad.clone()))
-                .map(|(r, n)| pads_by_ref[&r].iter().find(|pad| pad.number == n).map(|pad| pad.net.clone()).unwrap_or_default())
-                .collect();
-            let net = match (&spec.net, pad_nets.len()) {
-                (Some(net), _) => {
-                    if let Some(other) = pad_nets.iter().find(|n| *n != net) {
-                        anyhow::bail!("a named pad is on net '{other}', not '{net}'");
-                    }
-                    net.clone()
-                }
-                (None, 1) => pad_nets.into_iter().next().unwrap(),
-                (None, 0) => anyhow::bail!("no pad is named; pass `net`"),
-                (None, _) => anyhow::bail!("the named pads are on different nets: {pad_nets:?}"),
+    if source != crate::tools::board_source::BoardSource::Saved {
+        let classes = netclass_fanout_options(&board);
+        let runtime = tokio::runtime::Handle::current();
+        let specs_live = std::mem::take(&mut specs);
+        let (board_live, cli_live) = (board_for_gate.clone(), cli_path.clone());
+        let bound = with_bound_board_ipc_classified(ctx, &board, move |client, document| -> anyhow::Result<RouteOutcome> {
+            let before = client.save_document_to_string_in(document.clone())?;
+            let mut pads_of = |reference: &str| -> anyhow::Result<Vec<RoutePad>> {
+                let pads = client.get_footprint_pads_in(document.clone(), reference)?.with_context(|| format!("no footprint '{reference}' on the board"))?;
+                Ok(pads.into_iter().map(|p| RoutePad { number: p.number.clone(), x: p.x, y: p.y, net: p.net.clone(), smd: p.pad_type.as_deref() == Some("smd"), layers: p.layers.clone() }).collect())
             };
-            if net.is_empty() {
-                anyhow::bail!("the named pads carry no net; pass `net`");
+            let routes = resolve_routes(&specs_live, &mut pads_of, &classes)?;
+            let summary = route_summary(&routes);
+            let trial = if drc_gate {
+                let (candidate, created) = insert_routes(&before, &routes, lock)?;
+                let trial = runtime.block_on(route_trial(&cli_live, &board_live, &before, &candidate, &created))?;
+                if !trial.passes() {
+                    return Ok(RouteOutcome::Refused(trial));
+                }
+                Some(trial)
+            } else {
+                None
+            };
+            if dry_run {
+                return Ok(RouteOutcome::DryRun(summary, trial.expect("a dry run always runs the trial")));
             }
-            let code = client.resolve_net_code_in(document.clone(), &net)?;
-            let sizes = classes(&net);
-            let (mut segments, mut length) = (0usize, 0.0f64);
-            for (layer, width, points) in &resolved {
-                let w = width.or(spec.width).unwrap_or(sizes.track_width_mm);
-                for pair in points.windows(2) {
-                    let (a, b) = (&pair[0], &pair[1]);
-                    let l = (b.x - a.x).hypot(b.y - a.y);
-                    if l < 1e-6 {
-                        continue;
-                    }
-                    let mut track = konnect_ipc::builders::build_track(&net, code, layer, w, a.x, a.y, b.x, b.y);
+            let locked = if lock { LockedState::LsLocked } else { LockedState::LsUnlocked } as i32;
+            let mut items = Vec::new();
+            for route in &routes {
+                let code = client.resolve_net_code_in(document.clone(), &route.net)?;
+                for (layer, w, a, b) in &route.segments {
+                    let mut track = konnect_ipc::builders::build_track(&route.net, code, layer, *w, a.0, a.1, b.0, b.1);
                     track.locked = locked;
                     items.push(konnect_ipc::builders::pack_any(&track, "kiapi.board.types.Track"));
-                    segments += 1;
-                    length += l;
+                }
+                for via in &route.vias {
+                    let (start, end, kind) = via_span(&via.start, &via.end, via.kind.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
+                    let mut v = konnect_ipc::builders::build_via_span(&route.net, code, via.x, via.y, via.drill, via.size, start, end, kind);
+                    v.locked = locked;
+                    items.push(konnect_ipc::builders::pack_any(&v, "kiapi.board.types.Via"));
                 }
             }
-            for (x, y, size, drill, (start, end, kind)) in &spec.vias {
-                let (start, end, kind) = via_span(start, end, kind.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
-                let mut via = konnect_ipc::builders::build_via_span(
-                    &net, code, *x, *y,
-                    drill.unwrap_or(sizes.via_drill_mm),
-                    size.unwrap_or(sizes.via_size_mm),
-                    start, end, kind,
-                );
-                via.locked = locked;
-                items.push(konnect_ipc::builders::pack_any(&via, "kiapi.board.types.Via"));
+            let trial_json = trial.as_ref().map(RouteTrial::json);
+            if let Some(trial) = trial {
+                let evidence = gated_commit_with_baseline(client, document, &before, "Route path", items, &board_live, &cli_live, &runtime, Some(trial.baseline))?;
+                return Ok(RouteOutcome::Committed(summary, Some(evidence), trial_json));
             }
-            summary.push(json!({
-                "net": net,
-                "segments": segments,
-                "vias": spec.vias.len(),
-                "routed_length_mm": (length * 1000.0).round() / 1000.0,
-            }));
+            let expected = items.len();
+            let created = client.run_commit("Route path", |client| client.create_items_in_returning(document.clone(), items))?;
+            if created.len() != expected {
+                anyhow::bail!("KiCad created {} of {} route items", created.len(), expected);
+            }
+            Ok(RouteOutcome::Committed(summary, None, None))
+        })
+        .await?;
+        match bound {
+            Ok(BoardBinding::Bound(outcome)) => return Ok(route_outcome_result(outcome, lock, "live")),
+            // KiCad holds no editor for this board, or none is reachable:
+            // the saved file is the board (Pass 31, board run #14).
+            Ok(BoardBinding::Unserved { .. }) | Err(konnect_ipc::IpcFailure::Unreachable(_)) => {}
+            Err(konnect_ipc::IpcFailure::Target { error, .. }) if error.proves_not_open() => {}
+            Err(konnect_ipc::IpcFailure::Target { error, .. }) => return Ok(crate::tools::ipc_target_error_result(&error)),
+            Err(failure) => {
+                return Ok(CallToolResult::error_kind(
+                    ToolErrorKind::HandlerError { reason: failure.message().to_string() },
+                    format!("route_path refused: {}", failure.message()),
+                ))
+            }
         }
-        if let Some(before) = before {
-            let evidence = gated_commit(client, document, &before, "Route path", items, &board_for_gate, &cli_path, &runtime)?;
-            return Ok((summary, Some(evidence)));
+        if source == crate::tools::board_source::BoardSource::Live {
+            return Ok(CallToolResult::error_kind(
+                ToolErrorKind::HandlerError { reason: "the board is not open in a reachable KiCad".into() },
+                "route_path refused: board_source 'live' needs the board open in a reachable KiCad; it is not",
+            ));
         }
-        let expected = items.len();
-        let created = client.run_commit("Route path", |client| client.create_items_in_returning(document.clone(), items))?;
-        if created.len() != expected {
-            anyhow::bail!("KiCad created {} of {} route items", created.len(), expected);
+        // The live closure took the specs; parse them again for the file.
+        for spec in &raw {
+            match route_spec(spec, args["width"].as_f64()) {
+                Ok(s) => specs.push(s),
+                Err(e) => return Ok(e),
+            }
         }
-        Ok((summary, None))
-    })
-    .await?;
-    match result {
-        Ok((summary, gate)) => {
-            let mut body = json!({
+    }
+    route_path_offline(ctx, &board, &board_for_gate, &specs, lock, dry_run, drc_gate).await
+}
+
+/// route_path against the saved file (Pass 31, board run #14): a dry run
+/// whenever KiCad does not hold the board (or board_source 'saved'); a write
+/// only when no KiCad holds it (no editor lock), after a checkpoint and the
+/// same DRC trial, and only if the file is unchanged since it was read.
+async fn route_path_offline(
+    ctx: &ToolContext,
+    board: &Path,
+    file: &Path,
+    specs: &[RouteSpec],
+    lock: bool,
+    dry_run: bool,
+    drc_gate: bool,
+) -> anyhow::Result<CallToolResult> {
+    let text = match konnect_sexp::writer::read_consistent(file) {
+        Ok(text) => text,
+        Err(e) => {
+            return Ok(CallToolResult::error_kind(
+                ToolErrorKind::FileNotFound { path: file.display().to_string() },
+                format!("route_path: the board file {} cannot be read ({e})", file.display()),
+            ))
+        }
+    };
+    let held = if dry_run { None } else { crate::tools::pcb_board::refuse_if_board_open_in_kicad(ctx, file, "route").await? };
+    if let Some(refusal) = held {
+        return Ok(refusal);
+    }
+    let tree = konnect_sexp::parse_sexp(&text).context("parse the saved board")?;
+    let pads = crate::tools::fanout::copper_pads(&tree);
+    let mut pads_of = |reference: &str| -> anyhow::Result<Vec<RoutePad>> {
+        let mine: Vec<RoutePad> = pads
+            .iter()
+            .filter(|p| p.reference == reference)
+            .map(|p| RoutePad {
+                number: p.number.clone(),
+                x: p.center.0,
+                y: p.center.1,
+                net: p.net.clone().unwrap_or_default(),
+                smd: p.smd,
+                layers: if p.smd { vec![p.layer.to_string()] } else { vec!["*.Cu".to_string()] },
+            })
+            .collect();
+        if mine.is_empty() {
+            anyhow::bail!("no footprint '{reference}' with copper pads on the board");
+        }
+        Ok(mine)
+    };
+    let classes = netclass_fanout_options(board);
+    let routes = match resolve_routes(specs, &mut pads_of, &classes) {
+        Ok(routes) => routes,
+        Err(e) => {
+            return Ok(CallToolResult::error_kind(ToolErrorKind::HandlerError { reason: format!("{e:#}") }, format!("route_path refused: {e:#}")))
+        }
+    };
+    let summary = route_summary(&routes);
+    let (candidate, created) = insert_routes(&text, &routes, lock)?;
+    let trial = if drc_gate { Some(route_trial(&ctx.config.kicad_cli, file, &text, &candidate, &created).await?) } else { None };
+    if let Some(trial) = &trial {
+        if !trial.passes() {
+            return Ok(trial_refusal(trial, "saved_file"));
+        }
+    }
+    if dry_run {
+        return Ok(route_outcome_result(RouteOutcome::DryRun(summary, trial.expect("a dry run always runs the trial")), lock, "saved_file"));
+    }
+    let checkpoint = crate::tools::board_history::write_checkpoint(board, &text, "before-route-path", "saved file")?;
+    match konnect_sexp::writer::write_atomic_if_unchanged(file, &text, &candidate) {
+        Ok(()) => {}
+        Err(konnect_sexp::SexpError::Conflict { .. }) => {
+            return Ok(CallToolResult::error_kind(
+                ToolErrorKind::Conflict { paths: vec![file.display().to_string()] },
+                "route_path refused: the board file changed while the route was checked; nothing was written",
+            ))
+        }
+        Err(e) => return Err(e.into()),
+    }
+    let mut result = route_outcome_result(RouteOutcome::Committed(summary, None, trial.as_ref().map(RouteTrial::json)), lock, "saved_file");
+    if let Some(crate::mcp::protocol::ToolContent::Text { text }) = result.content.first_mut() {
+        if let Ok(mut body) = serde_json::from_str::<serde_json::Value>(text) {
+            body["written"] = json!(file);
+            body["checkpoint_before"] = json!(checkpoint);
+            body["undo"] = json!(format!("written to the saved file (KiCad does not hold it): restore_checkpoint '{checkpoint}' puts the file back"));
+            body["next_step"] = json!("the saved board file holds the route; open it in KiCad, or keep working offline");
+            *text = body.to_string();
+        }
+    }
+    Ok(result)
+}
+
+fn route_outcome_result(outcome: RouteOutcome, lock: bool, basis: &str) -> CallToolResult {
+    let (summary, mut body) = match outcome {
+        RouteOutcome::Refused(trial) => return trial_refusal(&trial, basis),
+        RouteOutcome::DryRun(summary, trial) => (
+            summary.clone(),
+            json!({
+                "dry_run": true,
+                "basis": basis,
+                "would_commit": trial.passes(),
+                "drc_trial": trial.json(),
+                "routes": summary,
+                "locked": lock,
+                "undo": "nothing changed",
+                "next_step": if basis == "saved_file" { "call again with dry_run false: with KiCad closed the route is written to the saved file (checkpointed); with KiCad open, committed live" } else { "call again with dry_run false to commit" },
+            }),
+        ),
+        RouteOutcome::Committed(summary, gate, trial) => (
+            summary.clone(),
+            json!({
+                "basis": basis,
                 "drc_gate": gate,
+                "drc_trial": trial,
                 "routes": summary,
                 "locked": lock,
                 "undo": "one KiCad undo step ('Route path')",
-                "next_step": if gate_used(&gate) { "KiCad DRC found no new errors" } else { "run_drc to check clearances" }
-            });
-            // One route keeps the flat fields callers already read.
-            if summary.len() == 1 {
-                for key in ["net", "segments", "vias", "routed_length_mm"] {
-                    body[key] = summary[0][key].clone();
-                }
-            }
-            Ok(CallToolResult::json(&body))
+                "next_step": if gate.is_some() || trial.is_some() { "KiCad DRC found no new errors" } else { "run_drc to check clearances" }
+            }),
+        ),
+    };
+    // One route keeps the flat fields callers already read.
+    if summary.len() == 1 {
+        for key in ["net", "segments", "vias", "routed_length_mm"] {
+            body[key] = summary[0][key].clone();
         }
-        Err(failure) => Ok(CallToolResult::error_kind(
-            ToolErrorKind::HandlerError { reason: failure.message().to_string() },
-            format!("route_path refused: {}", failure.message()),
-        )),
     }
+    CallToolResult::json(&body)
 }
 
 async fn handle_add_via(
@@ -3395,10 +3838,6 @@ fn describe_new_errors(added: &[&cli::DrcViolation]) -> String {
     format!("{counts}; e.g. {examples}")
 }
 
-fn gate_used(gate: &Option<GateEvidence>) -> bool {
-    gate.is_some()
-}
-
 /// Evidence from a DRC-gated commit.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct GateEvidence {
@@ -3663,7 +4102,12 @@ pub(crate) struct RejectedPad {
 /// commit and proves the board serialises as it did before; the error says
 /// what was added. Runs inside a blocking IPC closure.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gated_commit(
+/// Commit `items` in one KiCad commit and DRC the board after it against
+/// `baseline` (the DRC of `before`, run here when not given; route_path's
+/// offline trial passes its own, Pass 31). Any new error, or more
+/// unconnected items, deletes the created items again.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gated_commit_with_baseline(
     client: &konnect_ipc::client::KiCadIpcClient,
     document: konnect_ipc::gen::kiapi::common::types::DocumentSpecifier,
     before: &str,
@@ -3672,6 +4116,7 @@ pub(crate) fn gated_commit(
     board: &Path,
     cli_path: &str,
     runtime: &tokio::runtime::Handle,
+    baseline: Option<cli::DrcReport>,
 ) -> anyhow::Result<GateEvidence> {
     let expected = items.len();
     let created_ids = client.run_commit(label, |client| {
@@ -3684,7 +4129,10 @@ pub(crate) fn gated_commit(
     let refill = before.contains("(zone");
     let checked = (|| -> anyhow::Result<GateEvidence> {
         let after = client.save_document_to_string_in(document.clone())?;
-        let (baseline, _) = runtime.block_on(drc_with_project_rules(cli_path, board, before, refill))?;
+        let baseline = match baseline {
+            Some(baseline) => baseline,
+            None => runtime.block_on(drc_with_project_rules(cli_path, board, before, refill))?.0,
+        };
         let (report, _) = runtime.block_on(drc_with_project_rules(cli_path, board, &after, refill))?;
         let added = new_drc_errors(&baseline, &report);
         if !added.is_empty() {
