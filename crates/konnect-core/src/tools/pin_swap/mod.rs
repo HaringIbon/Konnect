@@ -279,7 +279,11 @@ pub(crate) fn suggest(model: &mut BoardModel, rules: &NetRules, mut domains: Vec
     for (candidate, rips) in cands.into_iter().zip(rips) {
         let metrics = optimise::verify(model, rules, &candidate.changes, &rips, placeholder)?;
         if metrics.better_than(&baseline) {
-            let why_not = not_recommended(&metrics, &baseline).or_else(|| reversal(&candidate.changes, o.history));
+            // User decision D4 (2026-11-26, review M3): a reversal that frees
+            // a blocked airwire is advice at once (aspiration: better than
+            // anything the tabu protects); otherwise it waits for a failed
+            // import.
+            let why_not = not_recommended(&metrics, &baseline).or_else(|| if frees_blocked(&metrics, &baseline) { None } else { reversal(&candidate.changes, o.history) });
             ranked.push(Verified { candidate, metrics, rips, why_not });
         }
     }
@@ -305,13 +309,19 @@ pub(crate) fn suggest(model: &mut BoardModel, rules: &NetRules, mut domains: Vec
 /// /NRF_IRQ back and forth on cuts of one or two crossings, which the
 /// estimate does not resolve (`arxiv-2611-02304-global-routing-rrr-history`:
 /// without memory or margin, rip-up-style advice need not converge).
+/// The swap frees a blocked airwire: a net no longer blocked, or fewer
+/// blocked (reopened nets counted as blocked).
+pub(crate) fn frees_blocked(m: &Metrics, base: &Metrics) -> bool {
+    !base.blocked_nets.difference(&m.blocked_nets).collect::<Vec<_>>().is_empty() || m.blocked + m.reopened(base).len() < base.blocked
+}
+
 pub(crate) fn not_recommended(m: &Metrics, base: &Metrics) -> Option<String> {
-    let frees = !base.blocked_nets.difference(&m.blocked_nets).collect::<Vec<_>>().is_empty();
-    let blocked_down = m.blocked + m.reopened(base).len() < base.blocked;
-    let margin = MIN_CROSSINGS_CUT.max((base.crossings as f64 * 0.1).ceil() as usize);
+    let frees = frees_blocked(m, base);
+    // User decision D4 (2026-11-26): max(2, min(⌈10 %⌉, 5)) crossings.
+    let margin = MIN_CROSSINGS_CUT.max(((base.crossings as f64 * 0.1).ceil() as usize).min(MAX_CROSSINGS_MARGIN));
     let crossings_down = m.crossings + margin <= base.crossings && m.vias <= base.vias;
     let vias_down = m.vias + MIN_VIAS_CUT <= base.vias && m.crossings <= base.crossings;
-    if frees || blocked_down || crossings_down || vias_down {
+    if frees || crossings_down || vias_down {
         return None;
     }
     Some(if (m.crossings < base.crossings && m.vias <= base.vias) || (m.vias < base.vias && m.crossings <= base.crossings) {
@@ -323,9 +333,12 @@ pub(crate) fn not_recommended(m: &Metrics, base: &Metrics) -> Option<String> {
     })
 }
 
-/// The hysteresis margins (D4): crossings cut by at least max(2, 10 %),
-/// or vias by at least 2.
+/// The hysteresis margins (D4): crossings cut by at least
+/// max(2, min(⌈10 %⌉, 5)), or vias by at least 2.
 pub(crate) const MIN_CROSSINGS_CUT: usize = 2;
+/// The 10 % term is capped (user decision D4), so a large board's real
+/// gains are not hidden.
+pub(crate) const MAX_CROSSINGS_MARGIN: usize = 5;
 pub(crate) const MIN_VIAS_CUT: usize = 2;
 
 /// Pass 32 (#8): the stage the advice is valid for. The advice is derived
@@ -369,7 +382,7 @@ pub(crate) fn reversal(changes: &Changes, history: &crate::tools::route_log::Swa
         .collect();
     (!back.is_empty()).then(|| {
         format!(
-            "not recommended: it moves {} — a pad an applied swap moved it off (route log). Tabu until an import with the current assignment leaves the net open (aspiration; wikipedia-tabu-search), so the advice does not oscillate",
+            "not recommended: it moves {} — a pad an applied swap moved it off (route log). Tabu unless it frees a blocked airwire, or until an import with the current assignment leaves the net open (aspiration; wikipedia-tabu-search), so the advice does not oscillate",
             back.join(", ")
         )
     })
@@ -562,7 +575,7 @@ pub(crate) fn render(s: &Suggestion, model: &BoardModel, board: &Path, schematic
             )
         }
         None if !marginal.is_empty() => format!(
-            "No swap is worth applying: {} candidate(s) measure better, but none frees a blocked airwire or clears the margin (at least max(2, 10 %) fewer crossings or 2 fewer vias, the other not worse), or each reverses an applied swap (listed in marginal with why). Route the blocked airwires by hand (route_path) or move a part.",
+            "No swap is worth applying: {} candidate(s) measure better, but none frees a blocked airwire or clears the margin (at least max(2, min(10 %, 5)) fewer crossings or 2 fewer vias, the other not worse), or each reverses an applied swap without freeing a blocked airwire (listed in marginal with why). Route the blocked airwires by hand (route_path) or move a part.",
             marginal.len()
         ),
         None if s.baseline.open_nets.is_empty() => "No swap needed: every net is routed, so a swap would only reopen routed nets.".to_string(),

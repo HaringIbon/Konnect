@@ -1142,6 +1142,11 @@ fn pass32_small_cuts_are_marginal_and_reversals_of_applied_swaps_are_tabu() {
     assert!(reversal(&other, &h).is_none(), "a pad it never held is a new move");
     h.failed.insert("/NRF_IRQ".into());
     assert!(reversal(&back, &h).is_none(), "aspiration: the current assignment was routed and failed");
+    // User decision D4: the margin's 10 % term is capped at 5 crossings.
+    let big = m(200, 50);
+    assert!(not_recommended(&m(195, 50), &big).is_none(), "5 of 200 clears the capped margin");
+    assert!(not_recommended(&m(196, 50), &big).unwrap().contains("at least 5 crossings"));
+    assert!(frees_blocked(&optimise::Metrics { blocked: 0, ..m(26, 44) }, &optimise::Metrics { blocked: 1, ..m(26, 44) }));
 }
 
 #[test]
@@ -1165,20 +1170,10 @@ fn pass32_applied_swaps_stay_in_the_route_log_beyond_its_window() {
     assert!(swap_history(&read(&board)).failed.contains("/X"), "an import after the swap left /X open");
 }
 
-/// Through the served tools: the best swap of the fixture, logged as the
-/// reversal of an applied one, is no longer advice (listed as marginal with
-/// the tabu reason); after an import that left its nets open, it is again.
-/// Every suggestion states its stage.
-#[tokio::test]
-async fn pass32_a_suggestion_that_reverses_an_applied_swap_waits_for_a_failed_route() {
+/// The best swap logged as the reversal of an applied one (each of its nets
+/// "left" the pad the swap gives it back).
+fn log_as_reversal(board: &std::path::Path, best: &Value) -> Vec<String> {
     use crate::tools::route_log::{append, Event};
-    let (_dir, board) = project(vec![connector_group()]);
-    let h = handler().await;
-    let s = call(&h, 1, "suggest_pin_swaps", json!({"board": board})).await;
-    assert!(s["stage"]["stage"].is_string() && s["stage"]["valid_for"].as_str().unwrap().contains(&s["plan_revision"].as_str().unwrap()[..12]), "{}", s["stage"]);
-    let best = s["best"].clone();
-    assert!(!best.is_null(), "{s}");
-    // Pretend each of best's nets was moved off the pad best puts it on.
     let mut left: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for a in best["apply_args"]["assignments"].as_array().unwrap() {
         if let Some(net) = a["net"].as_str() {
@@ -1186,14 +1181,44 @@ async fn pass32_a_suggestion_that_reverses_an_applied_swap_waits_for_a_failed_ro
         }
     }
     let nets: Vec<String> = left.keys().cloned().collect();
-    append(&board, Event { kind: "pin_swap".into(), swaps: vec!["earlier".into()], left, ..Default::default() }).unwrap();
-    let tabu = call(&h, 2, "suggest_pin_swaps", json!({"board": board, "verbosity": "full"})).await;
+    append(board, Event { kind: "pin_swap".into(), swaps: vec!["earlier".into()], left, ..Default::default() }).unwrap();
+    nets
+}
+
+/// Through the served tools (user decision D4 / review M3):
+/// - with the blocker copper, the best swap frees blocked airwires, so even
+///   logged as a reversal it is advice at once;
+/// - without it (crossings only), the logged reversal is marginal ("Tabu")
+///   until an import leaves its nets open (aspiration).
+/// Every suggestion states its stage.
+#[tokio::test]
+async fn pass32_a_suggestion_that_reverses_an_applied_swap_waits_for_a_failed_route() {
+    use crate::tools::route_log::{append, Event};
+    let h = handler().await;
+    let (_dir, board) = project(vec![connector_group()]);
+    let s = call(&h, 1, "suggest_pin_swaps", json!({"board": board})).await;
+    assert!(s["stage"]["stage"].is_string() && s["stage"]["valid_for"].as_str().unwrap().contains(&s["plan_revision"].as_str().unwrap()[..12]), "{}", s["stage"]);
+    let best = s["best"].clone();
+    assert!(!best.is_null() && !best["frees"].as_array().unwrap().is_empty(), "{s}");
+    log_as_reversal(&board, &best);
+    let freeing = call(&h, 2, "suggest_pin_swaps", json!({"board": board})).await;
+    assert_eq!(freeing["best"]["apply_args"], best["apply_args"], "a reversal that frees a blocked airwire is advice: {}", freeing["decision"]);
+    // No blocker: the swap only cuts crossings.
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    std::fs::write(&board, board_text(["/C", "/B", "/A", "unconnected-(J1-P4-Pad4)"], "")).unwrap();
+    std::fs::write(dir.path().join("t.kicad_sch"), schematic_text([Some("C"), Some("B"), Some("A"), None])).unwrap();
+    std::fs::write(dir.path().join("t.intent.json"), serde_json::to_string_pretty(&intent_with(vec![connector_group()])).unwrap()).unwrap();
+    let s = call(&h, 3, "suggest_pin_swaps", json!({"board": board})).await;
+    let best = s["best"].clone();
+    assert!(!best.is_null() && best["frees"].as_array().is_none_or(|f| f.is_empty()), "{s}");
+    let nets = log_as_reversal(&board, &best);
+    let tabu = call(&h, 4, "suggest_pin_swaps", json!({"board": board, "verbosity": "full"})).await;
     assert!(tabu["best"].is_null() || tabu["best"]["apply_args"] != best["apply_args"], "the reversal is not advice: {}", tabu["best"]);
     let listed = tabu["marginal"].as_array().unwrap().iter().find(|m| m["moves"] == best["moves"]).unwrap_or_else(|| panic!("{}", tabu["marginal"]));
     assert!(listed["not_recommended"].as_str().unwrap().contains("Tabu"), "{listed}");
-    // A route attempt with the current assignment left those nets open.
     append(&board, Event { kind: "import".into(), open_nets: nets, ..Default::default() }).unwrap();
-    let again = call(&h, 3, "suggest_pin_swaps", json!({"board": board})).await;
+    let again = call(&h, 5, "suggest_pin_swaps", json!({"board": board})).await;
     assert_eq!(again["best"]["apply_args"], best["apply_args"], "aspiration: {}", again["decision"]);
 }
 
