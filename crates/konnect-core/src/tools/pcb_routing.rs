@@ -523,31 +523,6 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_route_diff_pair(args, ctx).await }
         )
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
-        tool!(
-            "tidy_routes",
-            "Clean up autorouted copper (Pass 31): on unlocked tracks only (hand routes and \
-             fan-out stay), never on pair or skew-matched nets, replace jog staircases (segments \
-             under 0.5 mm between two turns), acute joints (interior under 90°) and back-tracks \
-             by the straight or one-45° run between the same two points (never longer), and \
-             remove a segment lying back over another. Each edit is accepted only when KiCad's \
-             DRC of the board with it (project rules, zones refilled) adds no error and no \
-             unconnected item and no design-intent check gets worse; failing edits are dropped \
-             by blame or bisection and listed in rejected. Returns the quality before and after \
-             (segments, short jogs, acute joints, back-tracks). Dry run by default. Live: one \
-             KiCad undo step after a checkpoint; KiCad closed: the saved file, after a \
-             checkpoint.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "board": { "type": "string" },
-                    "nets": { "type": "array", "items": { "type": "string" }, "description": "Only these nets; omit for every eligible net" },
-                    "dry_run": { "type": "boolean", "default": true }
-                },
-                "required": ["board"]
-            }),
-            |args, ctx| async move { crate::tools::route_quality::handle_tidy_routes(args, ctx).await }
-        )
-        .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
     ]
 }
 
