@@ -388,7 +388,7 @@ fn validate_manifest(board_path: &Path, board_source: &str, manifest: &Manifest)
     // file is still the one exported and KiCad holds that board.
     let from_saved_file = manifest.source_basis.as_deref() == Some("saved_file")
         && std::fs::read_to_string(board_path).is_ok_and(|file| {
-            sha256_hex(file.as_bytes()) == manifest.source_sha256 && crate::tools::board_history::board_text_difference(board_source, &file).is_none()
+            sha256_hex(file.as_bytes()) == manifest.source_sha256 && crate::tools::board_history::same_board_difference(board_source, &file).is_none()
         });
     if actual_hash != manifest.source_sha256 && !from_saved_file {
         bail!(

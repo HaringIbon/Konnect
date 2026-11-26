@@ -663,6 +663,57 @@ pub(crate) fn board_text_difference(a: &str, b: &str) -> Option<String> {
     tree_difference(&ta, &tb, None, &mut path)
 }
 
+/// As [`board_text_difference`], but the board's top-level items that carry
+/// a KIID are compared as a set keyed by it, not in order (Pass 31 review
+/// H2): KiCad's file save and its `SaveDocumentToString` list tracks in a
+/// different order, so the same board read from both differs in item order
+/// only. Items without a KIID (header, layers, setup) are compared in order.
+pub(crate) fn same_board_difference(a: &str, b: &str) -> Option<String> {
+    if a == b {
+        return None;
+    }
+    let (Ok(ta), Ok(tb)) = (konnect_sexp::parse_sexp(a), konnect_sexp::parse_sexp(b)) else {
+        return Some("a board text does not parse".to_string());
+    };
+    let split = |t: &SexpNode| -> (Vec<SexpNode>, BTreeMap<String, SexpNode>, usize) {
+        let mut plain = Vec::new();
+        let mut keyed = BTreeMap::new();
+        let mut duplicates = 0;
+        for item in t.children().unwrap_or(&[]).iter().skip(1) {
+            let id = item.children().and_then(|c| c.iter().find(|n| n.head() == Some("uuid"))).and_then(|u| u.children().and_then(|c| c.get(1)).and_then(|v| v.as_str().map(str::to_string)));
+            match id {
+                Some(id) => {
+                    if keyed.insert(id, item.clone()).is_some() {
+                        duplicates += 1;
+                    }
+                }
+                None => plain.push(item.clone()),
+            }
+        }
+        (plain, keyed, duplicates)
+    };
+    let (pa, ka, da) = split(&ta);
+    let (pb, kb, db) = split(&tb);
+    if da + db > 0 {
+        return Some("a board text repeats a KIID".to_string());
+    }
+    let mut path = vec!["kicad_pcb".to_string()];
+    let wrap = |items: Vec<SexpNode>| SexpNode::List(std::iter::once(SexpNode::Atom("items".into())).chain(items).collect());
+    if let Some(diff) = tree_difference(&wrap(pa), &wrap(pb), None, &mut path) {
+        return Some(diff);
+    }
+    if let Some(id) = ka.keys().find(|k| !kb.contains_key(*k)).or_else(|| kb.keys().find(|k| !ka.contains_key(*k))) {
+        return Some(format!("item {id} is on one board only"));
+    }
+    for (id, item) in &ka {
+        let mut path = vec![format!("kicad_pcb > {id}")];
+        if let Some(diff) = tree_difference(item, &kb[id], None, &mut path) {
+            return Some(diff);
+        }
+    }
+    None
+}
+
 fn angles_equal(a: &str, b: &str) -> bool {
     match (a.parse::<f64>(), b.parse::<f64>()) {
         (Ok(x), Ok(y)) => {
@@ -1427,6 +1478,19 @@ mod live_restore_tests {
         assert_eq!(body["restored"], id, "{body}");
         assert!(live.lock().unwrap().contains("(at 0 -5.85 270)"), "KiCad's reload normalised the angle");
         assert_eq!(std::fs::read_to_string(&board).unwrap(), ROTATED, "the file holds the checkpoint");
+    }
+
+    /// Review H2: the same board with its items in another order is the
+    /// same board; a moved or missing item is not.
+    #[test]
+    fn item_order_does_not_matter_but_items_do() {
+        let a = "(kicad_pcb (version 1) (layers (0 \"F.Cu\" signal)) (segment (start 0 0) (end 1 0) (uuid \"s1\")) (segment (start 2 0) (end 3 0) (uuid \"s2\")) (footprint \"R\" (at 1 2 -90) (uuid \"f1\")))";
+        let b = "(kicad_pcb (version 1) (layers (0 \"F.Cu\" signal)) (footprint \"R\" (at 1 2 270) (uuid \"f1\")) (segment (start 2 0) (end 3 0) (uuid \"s2\")) (segment (start 0 0) (end 1 0) (uuid \"s1\")))";
+        assert_eq!(same_board_difference(a, b), None);
+        assert!(board_text_difference(a, b).is_some(), "the ordered comparison sees the order");
+        assert!(same_board_difference(a, &b.replace("(start 2 0)", "(start 2.1 0)")).is_some());
+        assert!(same_board_difference(a, &b.replace(" (segment (start 0 0) (end 1 0) (uuid \"s1\"))", "")).unwrap().contains("s1"));
+        assert!(same_board_difference(a, &b.replace("(layers (0 \"F.Cu\" signal))", "(layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))")).is_some());
     }
 
     #[test]
