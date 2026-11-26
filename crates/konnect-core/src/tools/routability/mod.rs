@@ -2361,16 +2361,21 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // blocked on every layer and nothing to rip up for it: name the way
     // forward (route it with the nets sharing its parts; or the plane vias
     // that fence its only lane).
+    // Review M2: the candidates are the nets the last import had in its job
+    // and left open (the route log's `import_open`), not every open net, and
+    // there is no cap on how many are open; the first few are shown.
+    let import_open = prev_list("import_open");
     let lone_open: BTreeSet<String> = if rerouted && !stalled && !worse && verdict != "doomed" {
-        open_now.intersection(&prev_open).filter(|n| !blocked_nets.contains(*n)).cloned().collect()
+        open_now.intersection(&import_open).filter(|n| !blocked_nets.contains(*n)).cloned().collect()
     } else {
         BTreeSet::new()
     };
-    let lone_actions: Vec<Value> = if !lone_open.is_empty() && lone_open.len() <= 3 {
-        let open: Vec<&Airwire> = demand.iter().filter(|w| lone_open.contains(&w.net)).take(4).collect();
-        lone::actions(model, rules, &open, &layers, &protected)
-    } else {
+    let lone_actions: Vec<Value> = if lone_open.is_empty() {
         Vec::new()
+    } else {
+        let shown: BTreeSet<&String> = lone_open.iter().take(6).collect();
+        let open: Vec<&Airwire> = demand.iter().filter(|w| shown.contains(&w.net)).take(8).collect();
+        lone::actions(model, rules, &open, &layers, &protected)
     };
     needs_action.extend(lone_actions.iter().cloned());
     let actions_first = |rest: String| -> String {
@@ -2463,11 +2468,14 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let recommendation = if lone_actions.is_empty() {
         recommendation
     } else {
+        // A "fine … autoroute" tail would repeat the step that just failed.
+        let tail = if verdict == "fine" { "The metrics are fine, so another plain autoroute of these nets is not the next step.".to_string() } else { recommendation };
         format!(
-            "{} stayed open after the last reroute and no rip-up round names it: {} (needs_action). {recommendation}",
-            lone_open.iter().cloned().collect::<Vec<_>>().join(", "),
+            "{} stayed open after the last reroute and no rip-up round names it: {} (needs_action). {tail}",
+            lone_open.iter().take(6).cloned().collect::<Vec<_>>().join(", ") + if lone_open.len() > 6 { ", …" } else { "" },
             lone_actions.iter().filter_map(|a| a["action"].as_str()).collect::<BTreeSet<_>>().into_iter().map(|a| match a {
                 "route_with_neighbours" => "rip up the nets that share its parts and route them together with it (route_with_neighbours)",
+                "route_by_hand" => "route the pair or locked nets by hand with route_path (route_by_hand)",
                 _ => "delete the plane vias that fence its only lane, route it, then fan out again (lane_fenced_by_plane_vias)",
             }).collect::<Vec<_>>().join("; or ")
         )

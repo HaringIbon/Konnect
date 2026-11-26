@@ -314,6 +314,43 @@ async fn a_net_a_reroute_left_open_gets_a_way_forward() {
     // R2.1 has free lanes: not fenced.
     assert!(!acts.iter().any(|a| a["action"] == "lane_fenced_by_plane_vias" && a["pad"] == "R2.1"));
     // Consecutive pre-check, no change: the same advice (the flip fix).
-    let p2 = call(&h, 3, "check_routability", args).await;
+    let p2 = call(&h, 3, "check_routability", args.clone()).await;
     assert_eq!(p2["needs_action"], p1["needs_action"]);
+    // Review M2: a later grouped pass of other nets (/M only, nothing left
+    // open in its job) does not make /N "left open by the last reroute".
+    let sha = sha256_hex(&std::fs::read_to_string(&board).unwrap());
+    append(&board, Event { kind: "import".into(), nets: vec!["/M".into()], open_nets: vec![], board_sha256: Some(sha), ..Event::default() }).unwrap();
+    let p3 = call(&h, 4, "check_routability", args).await;
+    assert!(none(&p3), "/N was not in that pass's job: {}", p3["needs_action"]);
+}
+
+/// Review M2, the reviewer's live case in small: an autoroute left five nets
+/// open, among them a USB pair half; the pre-check names an action for each
+/// kind (no cap of three) and never says "autoroute" again for them.
+#[tokio::test]
+async fn many_nets_a_reroute_left_open_all_get_advice_and_pairs_go_by_hand() {
+    use crate::tools::route_log::{append, sha256_hex, Event};
+    let dir = tempfile::tempdir().unwrap();
+    let pad = |r: &str, x: f64, y: f64, net: &str| format!("(footprint \"P\" (layer \"F.Cu\") (at {x} {y}) (property \"Reference\" \"{r}\") (pad \"1\" smd rect (at 0 0) (size 0.8 0.8) (layers \"F.Cu\") (net \"{net}\")) (pad \"2\" smd rect (at 0 2) (size 0.8 0.8) (layers \"F.Cu\") (net \"{net}_2\")))");
+    let nets = ["/A", "/B", "/C", "/D", "/USB_D_P"];
+    let parts: String = nets.iter().enumerate().map(|(i, n)| format!("{} {}", pad(&format!("R{}", 2 * i + 1), 5.0, 3.0 + 5.0 * i as f64, n), pad(&format!("R{}", 2 * i + 2), 25.0, 3.0 + 5.0 * i as f64, n))).collect();
+    let text = format!("(kicad_pcb (version 20260206) (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (gr_rect (start 0 0) (end 30 30) (layer \"Edge.Cuts\")) {parts})");
+    let board = dir.path().join("m.kicad_pcb");
+    std::fs::write(&board, text).unwrap();
+    std::fs::write(dir.path().join("m.intent.json"), r#"{"schema": 1}"#).unwrap();
+    let h = handler().await;
+    let args = json!({"board": board, "airwires": "mst"});
+    let p0 = call(&h, 1, "check_routability", args.clone()).await;
+    assert_eq!(p0["verdict"], "fine", "{}", p0["recommendation"]);
+    let sha = sha256_hex(&std::fs::read_to_string(&board).unwrap());
+    let open: Vec<String> = nets.iter().map(|n| n.to_string()).collect();
+    append(&board, Event { kind: "import".into(), nets: vec!["/A_2".into()], open_nets: open, board_sha256: Some(sha), ..Event::default() }).unwrap();
+    let p1 = call(&h, 2, "check_routability", args).await;
+    let acts = p1["needs_action"].as_array().unwrap();
+    let route = acts.iter().filter(|a| a["action"] == "route_with_neighbours").count();
+    assert_eq!(route, 4, "/A../D each share their two parts with a _2 net: {}", p1["needs_action"]);
+    let hand = acts.iter().find(|a| a["action"] == "route_by_hand").unwrap_or_else(|| panic!("{}", p1["needs_action"]));
+    assert_eq!(hand["airwires"][0]["net"], "/USB_D_P", "{hand}");
+    let rec = p1["recommendation"].as_str().unwrap();
+    assert!(!rec.contains("autoroute.") && rec.contains("not the next step"), "{rec}");
 }

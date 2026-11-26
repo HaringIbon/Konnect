@@ -489,6 +489,8 @@ fn forward_state(events: &[Event], last: usize, board_sha256: &str) -> Value {
     let ripped: BTreeSet<String> = after.iter().filter(|e| e.kind == "rip_up").flat_map(|e| e.nets.iter().cloned()).collect();
     let routed: BTreeSet<String> = after.iter().filter(|e| e.kind == "import").flat_map(|e| e.nets.iter().cloned()).collect();
     let rerouted = after.iter().any(|e| e.kind == "import");
+    // Review M2: the nets an import had in its job and left open.
+    let import_open: BTreeSet<String> = after.iter().filter(|e| e.kind == "import").flat_map(|e| e.open_nets.iter().cloned()).collect();
     let mut earlier: BTreeSet<String> = p.earlier.iter().cloned().collect();
     earlier.extend(ripped.iter().cloned());
     let unchanged = p.board_sha256.as_deref() == Some(board_sha256);
@@ -501,6 +503,7 @@ fn forward_state(events: &[Event], last: usize, board_sha256: &str) -> Value {
         "ripped_since": ripped,
         "then_route_group": routed,
         "rerouted": rerouted,
+        "import_open": import_open,
         "calls_since": calls(after),
         "tried": [],
         "board_unchanged_since_last_precheck": unchanged,

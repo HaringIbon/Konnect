@@ -116,7 +116,14 @@ fn fence(model: &BoardModel, rules: &NetRules, net: &str, end: &AirwireEnd, rout
 pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], routing_layers: &[String], protected: &dyn Fn(&str) -> Option<&'static str>) -> Vec<Value> {
     let supply = crate::tools::pcb_routing::supply_like;
     let mut out = Vec::new();
+    let mut hand: Vec<&Airwire> = Vec::new();
     for w in open {
+        // A pair half, a USB or a locked net is routed by hand (WORKFLOW
+        // §4.2), never by another grouped pass (review M2).
+        if protected(&w.net).is_some() {
+            hand.push(w);
+            continue;
+        }
         let parts: Vec<String> = [&w.a, &w.b].iter().filter_map(|e| e.pad.as_ref().map(|(r, _)| r.clone())).collect::<BTreeSet<_>>().into_iter().collect();
         if parts.len() == 2 {
             let nets_of = |r: &str| -> BTreeSet<String> { model.pads.iter().filter(|p| p.reference == r).filter_map(|p| p.net.clone()).collect() };
@@ -177,6 +184,14 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
                 }));
             }
         }
+    }
+    if !hand.is_empty() {
+        out.push(json!({
+            "action": "route_by_hand",
+            "tool": "route_path",
+            "airwires": hand.iter().map(|w| super::airwire_json(w)).collect::<Vec<_>>(),
+            "why": "the last autoroute left these pair, USB or locked nets open; route them by hand with route_path (WORKFLOW §4.2: pairs and critical nets are hand-routed before the autoroute), not with another grouped pass",
+        }));
     }
     out
 }
