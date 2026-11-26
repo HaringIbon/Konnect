@@ -245,3 +245,43 @@ mod export_own_job {
         assert!(!own_previous_job(&dsn, &manifest, &board));
     }
 }
+
+mod pair_escape {
+    use super::*;
+
+    /// #17 through dispatch: check_design_intent on a saved board reports
+    /// the pin escape and passes the pair.
+    #[tokio::test]
+    async fn check_design_intent_reports_the_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro = project(dir.path());
+        std::fs::write(dir.path().join("p.intent.json"), r#"{"schema": 1, "nets": {"USB_D_P": {"role": "diff_pair", "pair": "USB_D_N", "impedance_ohm": 90}, "USB_D_N": {"role": "diff_pair", "pair": "USB_D_P", "impedance_ohm": 90}, "GND": {"role": "plane"}}}"#).unwrap();
+        // The routed width from the design intent (0.2104 mm prepreg, er 4.4 by default).
+        let handler = handler_with("", "").await;
+        let (err, got) = call(&handler, "get_design_intent", json!({"project": pro})).await;
+        assert!(!err, "{got}");
+        let w = got["requirements"].as_array().and_then(|r| r.iter().find(|r| r["net"] == "USB_D_P")).and_then(|r| r["impedance_widths"][0]["opt_mm"].as_f64()).unwrap_or(0.3);
+        let (pitch, gap) = (0.635, 0.15);
+        let seg = |net: &str, a: (f64, f64), b: (f64, f64)| format!("(segment (start {} {}) (end {} {}) (width {w}) (layer \"F.Cu\") (net \"{net}\"))", a.0, a.1, b.0, b.1);
+        let board = format!(
+            r#"(kicad_pcb (version 20260206) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
+            (zone (net "GND") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 30 0) (xy 30 50) (xy 0 50))))
+            (footprint "SSOP" (layer "F.Cu") (at 0 0) (property "Reference" "U3")
+              (pad "4" smd rect (at 5 10) (size 1.5 0.35) (layers "F.Cu") (net "USB_D_P"))
+              (pad "5" smd rect (at 5 10.635) (size 1.5 0.35) (layers "F.Cu") (net "USB_D_N"))
+              (pad "6" smd rect (at 5 11.27) (size 1.5 0.35) (layers "F.Cu") (net "X")))
+            {} {} {} {})"#,
+            seg("USB_D_P", (5.0, 10.0), (14.0, 10.0)),
+            seg("USB_D_N", (5.0, 10.0 + pitch), (6.26, 10.0 + pitch)),
+            seg("USB_D_N", (6.26, 10.0 + pitch), (6.5, 10.0 + w + gap)),
+            seg("USB_D_N", (6.5, 10.0 + w + gap), (14.0, 10.0 + w + gap)),
+        );
+        std::fs::write(dir.path().join("p.kicad_pcb"), board).unwrap();
+        let (err, out) = call(&handler, "check_design_intent", json!({"project": pro})).await;
+        assert!(!err, "{out}");
+        let checks = out["checks"].as_array().expect("checks");
+        let n = checks.iter().find(|c| c["kind"] == "impedance" && c["subject"] == "USB_D_N").expect("impedance check");
+        assert!(n["measured"]["escape_mm"].as_f64().unwrap() > 1.2, "{n}");
+        assert_eq!(n["status"], "pass", "{n}");
+    }
+}

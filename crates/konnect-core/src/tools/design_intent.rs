@@ -4462,13 +4462,85 @@ struct ImpedanceProfile {
     z_max_ohm: Option<f64>,
     gap_min_mm: Option<f64>,
     gap_max_mm: Option<f64>,
+    /// Pass 31 (board run #17): copper within one pin pitch of a pad of its
+    /// own net, the package escape. Reported with its impedance range, left
+    /// out of the tolerance fraction and of the modelled length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    escape_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    escape_z_ohm: Option<(f64, f64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    escape_basis: Option<&'static str>,
     reasons: Vec<String>,
+}
+
+const ESCAPE_BASIS: &str = "within one pin pitch of a pad of its own net (pitch: centre distance to the nearest other pad of the footprint) is the package escape, where the pins set the spacing: reported, not counted against tolerance. TI SPRAAR7J §3.3 (docdb ti-spraar7j): deviations from pair symmetry occur naturally in package escape and must be as short as possible, with break-out within 0.25 in of the package; one pitch is far inside that";
+
+/// Where a pair net's copper is the package escape: each pad of the net
+/// (outline, layer, through-hole) with its footprint's pin pitch.
+#[derive(Debug, Clone)]
+struct EscapeZone {
+    outline: Vec<(f64, f64)>,
+    layer: &'static str,
+    smd: bool,
+    pitch: f64,
+}
+
+fn escape_zones(pads: &[CopperPad], net: &str) -> Vec<EscapeZone> {
+    pads.iter()
+        .filter(|p| p.net.as_deref() == Some(net))
+        .filter_map(|p| {
+            let pitch = pads
+                .iter()
+                .filter(|o| o.reference == p.reference && o.number != p.number)
+                .map(|o| (o.center.0 - p.center.0).hypot(o.center.1 - p.center.1))
+                .filter(|d| *d > 1e-6)
+                .fold(f64::INFINITY, f64::min);
+            pitch.is_finite().then(|| EscapeZone { outline: p.outline.clone(), layer: p.layer, smd: p.smd, pitch })
+        })
+        .collect()
+}
+
+fn point_outline_distance(p: (f64, f64), outline: &[(f64, f64)]) -> f64 {
+    if outline.len() >= 3 && point_in_polygon(p, outline) {
+        return 0.0;
+    }
+    let n = outline.len();
+    (0..n)
+        .map(|i| {
+            let (a, b) = (outline[i], outline[(i + 1) % n]);
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let l2 = dx * dx + dy * dy;
+            let t = if l2 > 0.0 { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
+            (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// The fraction of segment `a`–`b` on `layer` that lies in an escape zone,
+/// sampled every 0.01 mm.
+fn escape_fraction(a: (f64, f64), b: (f64, f64), layer: &str, zones: &[EscapeZone]) -> f64 {
+    let zones: Vec<&EscapeZone> = zones.iter().filter(|z| !z.smd || z.layer == layer).collect();
+    if zones.is_empty() {
+        return 0.0;
+    }
+    let len = (b.0 - a.0).hypot(b.1 - a.1);
+    let n = ((len / 0.01).ceil() as usize).clamp(1, 20_000);
+    let inside = (0..n)
+        .filter(|i| {
+            let t = (*i as f64 + 0.5) / n as f64;
+            let p = (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
+            zones.iter().any(|z| point_outline_distance(p, &z.outline) <= z.pitch + 1e-9)
+        })
+        .count();
+    inside as f64 / n as f64
 }
 
 impl ImpedanceProfile {
     fn status(&self) -> &'static str {
         let modelled = self.in_tolerance_mm + self.out_of_tolerance_mm;
-        if modelled < 0.5 * self.total_mm || modelled <= 0.0 {
+        let total = self.total_mm - self.escape_mm.unwrap_or(0.0);
+        if modelled < 0.5 * total || modelled <= 0.0 {
             "unverified"
         } else if self.out_of_tolerance_mm > 0.1 * modelled {
             "fail"
@@ -4551,6 +4623,7 @@ fn impedance_profile(
     partner: Option<&NetCopper>,
     target: f64,
     tol: f64,
+    escape: &[EscapeZone],
 ) -> ImpedanceProfile {
     let mut p = ImpedanceProfile::default();
     let note = |p: &mut ImpedanceProfile, reason: String| {
@@ -4603,6 +4676,18 @@ fn impedance_profile(
             None => (None, len),
         };
         let z = model.impedance(*w, gap);
+        // A pair's escape at the pins: reported, not judged (board run #17).
+        let escaped = if partner.is_some() { escape_fraction(*a, *b, layer, escape) } else { 0.0 };
+        if escaped > 0.0 {
+            p.escape_mm = Some(p.escape_mm.unwrap_or(0.0) + escaped * len);
+            let (lo, hi) = p.escape_z_ohm.unwrap_or((z.z_ohm, z.z_ohm));
+            p.escape_z_ohm = Some((lo.min(z.z_ohm), hi.max(z.z_ohm)));
+            p.escape_basis = Some(ESCAPE_BASIS);
+        }
+        let modelled_len = modelled_len * (1.0 - escaped);
+        if modelled_len <= 1e-9 {
+            continue;
+        }
         if !z.in_range {
             p.outside_fit_mm += modelled_len;
         }
@@ -4617,6 +4702,8 @@ fn impedance_profile(
     for v in [&mut p.total_mm, &mut p.in_tolerance_mm, &mut p.out_of_tolerance_mm, &mut p.unmodelled_mm, &mut p.uncoupled_mm, &mut p.outside_fit_mm] {
         *v = r3(*v);
     }
+    p.escape_mm = p.escape_mm.map(r3);
+    p.escape_z_ohm = p.escape_z_ohm.map(|(a, b)| ((a * 100.0).round() / 100.0, (b * 100.0).round() / 100.0));
     p
 }
 
@@ -4838,7 +4925,8 @@ fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
         }
         if let (Some(target), true) = (n.impedance_ohm, routed) {
             let partner = n.pair.as_ref().map(|p| copper.get(p).unwrap_or(&empty));
-            let z = impedance_profile(&layers, &planes, &zones, net_copper, partner, target, n.impedance_tolerance_pct.unwrap_or(10.0) / 100.0);
+            let escape = if partner.is_some() { escape_zones(&pads, &r.net) } else { Vec::new() };
+            let z = impedance_profile(&layers, &planes, &zones, net_copper, partner, target, n.impedance_tolerance_pct.unwrap_or(10.0) / 100.0, &escape);
             checks.push(Check {
                 kind: "impedance",
                 subject: r.net.clone(),
@@ -4846,7 +4934,7 @@ fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
                 measured: serde_json::to_value(&z).unwrap_or(Value::Null),
                 required: json!({"target_ohm": target, "tolerance_pct": n.impedance_tolerance_pct.unwrap_or(10.0), "pair_with": n.pair}),
                 detail: format!(
-                    "per segment on its own layer's model ({stack_note}); a pair is measured edge to edge against the partner's parallel overlapping segments; fails when over 10 % of the modelled length is out of tolerance, unverified when under half the length can be modelled"
+                    "per segment on its own layer's model ({stack_note}); a pair is measured edge to edge against the partner's parallel overlapping segments; copper within one pin pitch of its own pads is the package escape (escape_mm, reported, not judged); fails when over 10 % of the modelled length is out of tolerance, unverified when under half the length can be modelled"
                 ),
             });
         }
@@ -6143,6 +6231,50 @@ mod per_layer_tests {
         let power = reqs.iter().find(|r| r.net == "+5V").unwrap();
         assert_eq!(power.inner_current_width_mm, None);
         assert_eq!(power.track_width_mm, power.current_width_mm);
+    }
+
+    /// Pass 31 (board run #17): the straight escape from 0.635 mm-pitch pins
+    /// runs at the pins' gap, not the pair's. Within one pitch of the pads it
+    /// is escape (reported, TI SPRAAR7J §3.3), not out of tolerance.
+    #[test]
+    fn the_pin_escape_is_reported_not_counted_against_tolerance() {
+        let tree = board("");
+        let reqs = requirements_on(&intent(), Some(&tree));
+        let w = reqs.iter().find(|r| r.net == "USB_D_P").unwrap().impedance_widths[0].opt_mm;
+        let gap = 0.15;
+        let pitch = 0.635;
+        let pads = r#"(footprint "SSOP" (layer "F.Cu") (at 0 0) (property "Reference" "U3")
+            (pad "4" smd rect (at 5 10) (size 1.5 0.35) (layers "F.Cu") (net "USB_D_P"))
+            (pad "5" smd rect (at 5 10.635) (size 1.5 0.35) (layers "F.Cu") (net "USB_D_N"))
+            (pad "6" smd rect (at 5 11.27) (size 1.5 0.35) (layers "F.Cu") (net "X")))"#;
+        let routed = board(&[
+            pads.to_string(),
+            // P straight on; N escapes at the pin pitch for 1.26 mm, then jogs to the pair gap.
+            seg("USB_D_P", "F.Cu", w, (5.0, 10.0), (14.0, 10.0)),
+            seg("USB_D_N", "F.Cu", w, (5.0, 10.0 + pitch), (6.26, 10.0 + pitch)),
+            seg("USB_D_N", "F.Cu", w, (6.26, 10.0 + pitch), (6.5, 10.0 + w + gap)),
+            seg("USB_D_N", "F.Cu", w, (6.5, 10.0 + w + gap), (14.0, 10.0 + w + gap)),
+        ]
+        .join("\n"));
+        let checks = check_board(&routed, &intent());
+        let n = checks.iter().find(|c| c.kind == "impedance" && c.subject == "USB_D_N").unwrap();
+        assert_eq!(n.status, "pass", "{:?}", n.measured);
+        let escape = n.measured["escape_mm"].as_f64().unwrap();
+        assert!(escape > 1.2 && escape < 1.6, "the 1.26 mm escape is reported: {:?}", n.measured);
+        assert_eq!(n.measured["out_of_tolerance_mm"].as_f64().unwrap(), 0.0, "{:?}", n.measured);
+        assert!(n.measured["escape_basis"].as_str().unwrap().contains("SPRAAR7J"));
+        // The same run 2 mm long is beyond one pitch: its far part counts.
+        let long = board(&[
+            pads.to_string(),
+            seg("USB_D_P", "F.Cu", w, (5.0, 10.0), (14.0, 10.0)),
+            seg("USB_D_N", "F.Cu", w, (5.0, 10.0 + pitch), (8.0, 10.0 + pitch)),
+            seg("USB_D_N", "F.Cu", w, (8.0, 10.0 + pitch), (8.24, 10.0 + w + gap)),
+            seg("USB_D_N", "F.Cu", w, (8.24, 10.0 + w + gap), (14.0, 10.0 + w + gap)),
+        ]
+        .join("\n"));
+        let checks = check_board(&long, &intent());
+        let n = checks.iter().find(|c| c.kind == "impedance" && c.subject == "USB_D_N").unwrap();
+        assert!(n.measured["out_of_tolerance_mm"].as_f64().unwrap() > 1.0, "{:?}", n.measured);
     }
 
     #[test]
