@@ -557,8 +557,8 @@ enum FailStage {
     Reload { busy: bool, failure: konnect_ipc::IpcFailure },
     /// KiCad reloaded, but its board could not be read back.
     Readback(konnect_ipc::IpcFailure),
-    /// KiCad reloaded, but its board does not match the checkpoint.
-    Mismatch,
+    /// KiCad reloaded, but its board does not match the checkpoint: where.
+    Mismatch(String),
 }
 
 enum PutBack {
@@ -633,9 +633,67 @@ fn restore_into_open_board(
         return finish(LiveOutcome::Failed { stage: FailStage::Reload { busy, failure: konnect_ipc::IpcFailure::from_error(error) }, put_back: put_back(written) });
     }
     match client.save_document_to_string_in(held.document()) {
-        Ok(after) if sha256_hex(&after) == sha256_hex(restored) => finish(LiveOutcome::Restored),
-        Ok(_) => finish(LiveOutcome::Failed { stage: FailStage::Mismatch, put_back: put_back(written) }),
+        Ok(after) => match board_text_difference(&after, restored) {
+            None => finish(LiveOutcome::Restored),
+            Some(diff) => finish(LiveOutcome::Failed { stage: FailStage::Mismatch(diff), put_back: put_back(written) }),
+        },
         Err(error) => finish(LiveOutcome::Failed { stage: FailStage::Readback(konnect_ipc::IpcFailure::from_error(error)), put_back: put_back(written) }),
+    }
+}
+
+/// Where two board texts differ as KiCad reads them, or `None` when they
+/// hold the same board. Equal byte for byte, or equal as trees with angles
+/// compared modulo 360° (Pass 31, board run #2): `SaveDocumentToString`
+/// writes a text angle as the editor holds it (`FormatAngle(GetTextAngle())`,
+/// docdb `kicad-10-0-8-pcb-io-kicad-sexpr`), and a footprint rotated over IPC
+/// holds `-90`; KiCad's file loader normalises it, so the reload reads `270`.
+/// An offline load and save of the module's checkpoints by KiCad's own
+/// loader differs in nothing else. Angles are the third value of `(at x y a)`
+/// and the value of `(angle a)`.
+pub(crate) fn board_text_difference(a: &str, b: &str) -> Option<String> {
+    if a == b {
+        return None;
+    }
+    let (Ok(ta), Ok(tb)) = (konnect_sexp::parse_sexp(a), konnect_sexp::parse_sexp(b)) else {
+        return Some("a board text does not parse".to_string());
+    };
+    let mut path = Vec::new();
+    tree_difference(&ta, &tb, None, &mut path)
+}
+
+fn angles_equal(a: &str, b: &str) -> bool {
+    match (a.parse::<f64>(), b.parse::<f64>()) {
+        (Ok(x), Ok(y)) => {
+            let d = (x - y).rem_euclid(360.0);
+            d < 1e-6 || 360.0 - d < 1e-6
+        }
+        _ => false,
+    }
+}
+
+fn tree_difference(a: &SexpNode, b: &SexpNode, angle: Option<()>, path: &mut Vec<String>) -> Option<String> {
+    use konnect_sexp::SexpNode as N;
+    let at = |path: &[String]| if path.is_empty() { "the top level".to_string() } else { path.join(" > ") };
+    match (a, b) {
+        (N::Atom(x), N::Atom(y)) if x == y || (angle.is_some() && angles_equal(x, y)) => None,
+        (N::Str(x), N::Str(y)) if x == y => None,
+        (N::List(xs), N::List(ys)) => {
+            let head = a.head().unwrap_or("?").to_string();
+            if xs.len() != ys.len() {
+                return Some(format!("{} > {head}: {} vs {} elements", at(path), xs.len(), ys.len()));
+            }
+            path.push(head.clone());
+            for (i, (x, y)) in xs.iter().zip(ys).enumerate() {
+                let is_angle = (head == "at" && i == 3 && xs.len() >= 4) || (head == "angle" && i == 1 && xs.len() == 2);
+                if let Some(diff) = tree_difference(x, y, is_angle.then_some(()), path) {
+                    path.pop();
+                    return Some(diff);
+                }
+            }
+            path.pop();
+            None
+        }
+        _ => Some(format!("{}: {} vs {}", at(path), a.as_str().unwrap_or("(list)"), b.as_str().unwrap_or("(list)"))),
     }
 }
 
@@ -685,7 +743,7 @@ fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], s
             *busy,
         ),
         FailStage::Readback(failure) => (format!("KiCad reloaded the board, but it could not be read back ({})", failure.message()), "KiCad's board was reloaded from the checkpoint file but is unverified: check it before saving", true, false),
-        FailStage::Mismatch => ("KiCad reloaded the board, but its board does not match the checkpoint".to_string(), "KiCad shows the reloaded board, which differs from the checkpoint: do not save it unchecked (File > Revert reloads the board file)", false, false),
+        FailStage::Mismatch(diff) => (format!("KiCad reloaded the board, but its board does not match the checkpoint (first difference, angles compared modulo 360°: {diff})"), "KiCad shows the reloaded board, which differs from the checkpoint: do not save it unchecked (File > Revert reloads the board file)", false, false),
     };
     match put_back {
         Ok(back) => {
@@ -1212,6 +1270,9 @@ mod live_restore_tests {
         /// Saves its own board over the file, then answers AS_BUSY: the
         /// write-back's revision check then fails (re-review R3).
         SavesThenBusy,
+        /// Reads the file the way KiCad's loader does: a text angle the live
+        /// board held as `-90` reads back `270` (Pass 31, board run #2).
+        NormalisesAngles,
     }
 
     fn status(code: kiapi::common::ApiStatusCode, error: &str) -> kiapi::common::ApiResponse {
@@ -1255,6 +1316,10 @@ mod live_restore_tests {
                     Revert::SavesThenBusy => {
                         std::fs::write(&path, KICAD_SAVE).unwrap();
                         status(kiapi::common::ApiStatusCode::AsBusy, "KiCad is busy and cannot respond to API requests right now")
+                    }
+                    Revert::NormalisesAngles => {
+                        *live.lock().unwrap() = std::fs::read_to_string(&path).unwrap().replace(" -90)", " 270)");
+                        response(None)
                     }
                     Revert::LoadsSomethingElse => {
                         *live.lock().unwrap() = "(kicad_pcb (version 20260206) (generator \"pcbnew\"))\n".into();
@@ -1331,6 +1396,41 @@ mod live_restore_tests {
         assert!(commands.lock().unwrap().iter().any(|c| c.ends_with("RevertDocument")));
         // Low 9: checkpoints ignore themselves in git.
         assert!(std::fs::read_to_string(dir.path().join(".konnect/checkpoints/.gitignore")).unwrap().lines().any(|l| l == "*"));
+    }
+
+    /// Pass 31 (board run #2): a footprint at 270° whose live text reads
+    /// `-90` reloads as `270`. The reload is the checkpoint, so the restore
+    /// succeeds; a board that really differs still fails.
+    #[tokio::test]
+    async fn a_reload_that_only_normalises_angles_is_the_checkpoint() {
+        const ROTATED: &str = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal)) (footprint \"R\" (layer \"F.Cu\") (uuid \"f1\") (at 10 10 -90) (property \"Reference\" \"U1\" (at 0 -5.85 -90) (layer \"F.SilkS\") (uuid \"t1\"))) (segment (start 0 0) (end 1 0) (width 0.2) (layer \"F.Cu\") (net \"A\") (uuid \"s1\")))\n";
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, ROTATED).unwrap();
+        let id = write_checkpoint(&board, ROTATED, "before-rip-up", "live").unwrap();
+        std::fs::write(&board, AFTER).unwrap();
+        let live = Arc::new(Mutex::new(AFTER.to_string()));
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let server = mock_with(&board, live.clone(), commands.clone(), Revert::NormalisesAngles);
+        let handler = handler_at(server.address()).await;
+        let result = restore(&handler, &board, &id).await;
+        assert_ne!(result["isError"], true, "{result}");
+        let body: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(body["restored"], id, "{body}");
+        assert!(live.lock().unwrap().contains("(at 0 -5.85 270)"), "KiCad's reload normalised the angle");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), ROTATED, "the file holds the checkpoint");
+    }
+
+    #[test]
+    fn angles_compare_modulo_a_turn_and_nothing_else_does() {
+        let a = "(kicad_pcb (footprint \"R\" (at 1 2 -90) (fp_text user \"x\" (at 0 0 -180)) (pad \"1\" smd rect (at 0 0 90) (angle -45))))";
+        let b = "(kicad_pcb (footprint \"R\" (at 1 2 270) (fp_text user \"x\" (at 0 0 180)) (pad \"1\" smd rect (at 0 0 450) (angle 315))))";
+        assert_eq!(board_text_difference(a, b), None);
+        // A coordinate is not an angle, and the third value of a two-value `at` is absent.
+        assert!(board_text_difference("(kicad_pcb (at -90 0))", "(kicad_pcb (at 270 0))").is_some());
+        assert!(board_text_difference("(kicad_pcb (at 0 0 90))", "(kicad_pcb (at 0 0 91))").unwrap().contains("at"));
+        assert!(board_text_difference("(kicad_pcb (net \"A\"))", "(kicad_pcb (net \"B\"))").unwrap().contains("net"));
+        assert!(board_text_difference("(kicad_pcb (a) (b))", "(kicad_pcb (a))").is_some());
     }
 
     #[tokio::test]
