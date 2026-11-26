@@ -2902,7 +2902,7 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **Neck-downs off:** every job sends `automatic_neckdown: false` and `fanout.enabled: false`.
 - **New request fields:**
   - `freerouting_fanout` (boolean, default `false`): turns Freerouting's SMD fanout pre-pass back on; its neck-downs come with it.
-  - `optimizer_improvement_threshold` (0–0.1, default `0.001`; Freerouting's own default is 0.01).
+  - `optimizer_improvement_threshold` (0–0.1, default `0.001`; Freerouting's own default is 0.01). It is harmless but measured to have no effect on the module and eth jobs (Pass 31 review M3).
   - `optimizer_max_passes` (1–1000).
 - **New response keys:**
   - `necked_wires`: an array of `{net, layer, width_mm, class_width_mm, at}`, or `{unchecked}`;

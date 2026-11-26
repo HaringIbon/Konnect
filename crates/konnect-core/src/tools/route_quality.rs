@@ -1015,7 +1015,9 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
                 "nets": [net, other],
                 "at": [r3(at.0), r3(at.1)],
                 "why": "boxed in by the neighbour's unlocked copper: rip both up and let Freerouting lay them together, every step DRC-gated (locked copper stays)",
+                "on_failure": "if the import leaves either net open (unconnected_by_net), restore_checkpoint the checkpoint of step 1: a rip-and-reroute can lose a connection the router cannot remake (seen live on eth: /DBG_UART_RX)",
                 "steps": [
+                    {"tool": "checkpoint_board", "args": {"board": board_arg, "label": "before-reroute-with-neighbour"}},
                     {"tool": "rip_up_nets", "args": {"board": board_arg, "nets": [net, other], "dry_run": false}},
                     {"tool": "export_specctra_dsn", "args": {"board": board_arg, "nets": [net, other], "output": "<new .dsn path>"}},
                     {"tool": "route_specctra_dsn", "args": {"max_passes": 20}},
@@ -1262,13 +1264,14 @@ mod debug_windows {
     #[test]
     #[ignore = "diagnostic"]
     fn print_module_windows() {
-        let Ok(text) = std::fs::read_to_string("/home/ubuntu/Projects/kicad/boards/stm32_nrf_module/stm32_nrf_module.kicad_pcb") else { return };
-        let tree = konnect_sexp::parse_sexp(&text).unwrap();
-        for c in chains(&tree) {
-            let d = defects(&c);
-            if d.short_jogs.is_empty() && d.acute.is_empty() { continue; }
-            let w = chain_windows(&c);
-            eprintln!("{} locked={} pts={:?} jogs={:?} windows={:?}", c.net, c.locked, c.points.iter().map(|p| (r3(p.0), r3(p.1))).collect::<Vec<_>>(), d.short_jogs, w.iter().map(|(s, e, cs)| (s, e, cs.len())).collect::<Vec<_>>());
+        for path in ["/home/ubuntu/Projects/kicad/boards/stm32_nrf_module/stm32_nrf_module.kicad_pcb", "/home/ubuntu/Projects/kicad/boards/eth_board/eth_board.kicad_pcb"] {
+            let Ok(text) = std::fs::read_to_string(path) else { continue };
+            let tree = konnect_sexp::parse_sexp(&text).unwrap();
+            for c in chains(&tree) {
+                let d = defects(&c);
+                if d.short_jogs.is_empty() && d.acute.is_empty() && d.back_tracks.is_empty() { continue; }
+                eprintln!("JOG {path} | {} | locked={} | layer {} w {} | jogs {:?} | acute {:?} | back {:?} | chain {:?}", c.net, c.locked, c.layer, c.width, d.short_jogs.iter().map(|p| (r3(p.0), r3(p.1))).collect::<Vec<_>>(), d.acute, d.back_tracks, c.points.iter().map(|p| (r3(p.0), r3(p.1))).collect::<Vec<_>>());
+            }
         }
     }
 }
