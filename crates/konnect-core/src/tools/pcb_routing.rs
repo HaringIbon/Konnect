@@ -201,7 +201,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "net": { "type": "string" },
                     "width": { "type": "number", "description": "mm; default from the net class" },
                     "lock": { "type": "boolean", "default": false },
-                    "drc_gate": { "type": "boolean", "default": true, "description": "Run KiCad DRC before and after (project rules, zones refilled) and undo the path if it adds any DRC error" },
+                    "drc_gate": { "type": "boolean", "default": true, "description": "Run KiCad DRC before and after (project rules, zones refilled) and undo the path if it adds any DRC error. Always on when writing the saved file (KiCad closed): false is refused there" },
                     "routes": { "type": "array", "description": "Several nets in one undo step and one DRC gate (a differential pair must go in together): each {net?, width?, paths, vias} as at the top level", "items": {
                         "type": "object",
                         "properties": {
@@ -3298,9 +3298,17 @@ async fn route_path_offline(
             ))
         }
     };
+    // Review M4 / user decision 6: a write to the saved file always runs
+    // the DRC trial (kicad-cli parses and checks the board before it lands).
+    if !dry_run && !drc_gate {
+        return Ok(CallToolResult::error_kind(
+            ToolErrorKind::InvalidArgument { field: "drc_gate".into(), reason: "a write to the saved board file always runs the DRC trial".into() },
+            "route_path refused: drc_gate false is not allowed when writing the saved board file (KiCad does not hold it); omit drc_gate, or use dry_run",
+        ));
+    }
     let held = if dry_run { None } else { crate::tools::pcb_board::refuse_if_board_open_in_kicad(ctx, file, "route").await? };
-    if let Some(refusal) = held {
-        return Ok(refusal);
+    if held.is_some() {
+        return Ok(saved_file_held_refusal("route_path", file));
     }
     let tree = konnect_sexp::parse_sexp(&text).context("parse the saved board")?;
     let pads = crate::tools::fanout::copper_pads(&tree);
@@ -3362,6 +3370,17 @@ async fn route_path_offline(
         }
     }
     Ok(result)
+}
+
+/// Review L3: a saved-file write refused because KiCad holds the board (or
+/// its lock is there) names the live path, not "no IPC path".
+pub(crate) fn saved_file_held_refusal(tool: &str, file: &Path) -> CallToolResult {
+    let lock = crate::tools::live_board::editor_lock(file);
+    let message = match lock {
+        crate::tools::live_board::EditorLock::Absent => format!("{tool} refused: KiCad holds this board, so the saved file is not written; call {tool} without board_source 'saved' to work on KiCad's board live"),
+        _ => format!("{tool} refused: KiCad's editor lock for this board is present, so the saved file is not written. If KiCad has the board open (or is still starting), retry once it answers: {tool} then works on KiCad's board live; if no KiCad runs, the lock is left from a crash: delete it and retry"),
+    };
+    CallToolResult::error_kind(ToolErrorKind::Conflict { paths: vec![file.display().to_string()] }, message)
 }
 
 fn route_outcome_result(outcome: RouteOutcome, lock: bool, basis: &str) -> CallToolResult {

@@ -369,9 +369,15 @@ mod route_path_offline {
         std::fs::write(&lock, "{\"hostname\":\"h\",\"username\":\"kicad\"}").unwrap();
         let (err, held) = call(&handler, "route_path", route(&board, around.clone(), json!({}))).await;
         assert!(err, "{held}");
+        assert!(held["message"].as_str().unwrap().contains("lock"), "review L3: names the lock, not 'no IPC path': {held}");
+        assert!(!held.to_string().contains("no IPC path"), "{held}");
         let (err, _) = call(&handler, "route_path", route(&board, around.clone(), json!({"dry_run": true}))).await;
         assert!(!err);
         std::fs::remove_file(&lock).unwrap();
+        // Review M4: no unchecked write to the saved file.
+        let (err, unchecked) = call(&handler, "route_path", route(&board, json!([{"ref": "R1", "pad": "1"}, {"ref": "R2", "pad": "1"}]), json!({"drc_gate": false}))).await;
+        assert!(err && unchecked["error"]["field"] == "drc_gate", "{unchecked}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), text, "nothing written");
         // Written, checkpointed, and a second DRC of the file is clean.
         let (err, done) = call(&handler, "route_path", route(&board, around, json!({}))).await;
         assert!(!err, "{done}");

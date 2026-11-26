@@ -979,8 +979,8 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         return Ok(CallToolResult::json(&body));
     }
     if basis == "saved_file" {
-        if let Some(refusal) = crate::tools::pcb_board::refuse_if_board_open_in_kicad(ctx, &file, "route cleanup").await? {
-            return Ok(refusal);
+        if crate::tools::pcb_board::refuse_if_board_open_in_kicad(ctx, &file, "route cleanup").await?.is_some() {
+            return Ok(crate::tools::pcb_routing::saved_file_held_refusal("tidy_routes", &file));
         }
         let checkpoint = crate::tools::board_history::write_checkpoint(&board, &before, "before-tidy", "saved file")?;
         match konnect_sexp::writer::write_atomic_if_unchanged(&file, &before, &after_text) {
