@@ -3302,7 +3302,10 @@ mod rip_up_state_dispatch_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), board(BLOCKERS));
         for id in [3, 4] {
             let back = call(&handler, id, json!({"board": path.display().to_string(), "airwires": "mst"})).await;
-            assert_eq!(back["rip_up_state"]["source"], if id == 3 { "route_log_rewound" } else { "route_log" }, "{}", back["rip_up_state"]);
+            // Pass 32 (#9): the second check, with nothing done since the
+            // first, sees what the first saw (the rewound state), so the
+            // two give the same advice.
+            assert_eq!(back["rip_up_state"]["source"], "route_log_rewound", "{}", back["rip_up_state"]);
             assert_eq!(back["rip_up_state"]["open_nets"], json!(["N"]));
             assert_eq!(back["rip_up_state"]["tried"], json!(["X", "Y"]), "kept while the board stays in this state");
             let names = actions(&back);
