@@ -3025,6 +3025,32 @@ fn clip_convex(a: Pt, b: Pt, poly: &[Pt]) -> Option<(f64, f64)> {
 }
 
 /// Length of segment a→b inside a circle.
+/// Pass 32 (#16): each via's site, the smallest index of the group of
+/// same-net vias whose copper overlaps it (transitively, union–find).
+fn merged_via_sites(vias: &[&konnect_sexp::board::Via]) -> Vec<usize> {
+    let mut parent: Vec<usize> = (0..vias.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    for i in 0..vias.len() {
+        for j in i + 1..vias.len() {
+            let (a, b) = (vias[i], vias[j]);
+            if (a.x - b.x).hypot(a.y - b.y) < (a.size + b.size) / 2.0 - 1e-6 {
+                let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+                if ri != rj {
+                    let (lo, hi) = (ri.min(rj), ri.max(rj));
+                    parent[hi] = lo;
+                }
+            }
+        }
+    }
+    (0..vias.len()).map(|i| root(&mut parent, i)).collect()
+}
+
 fn length_inside_circle(a: Pt, b: Pt, centre: Pt, r: f64) -> f64 {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let (fx, fy) = (a.0 - centre.0, a.1 - centre.1);
@@ -3219,7 +3245,25 @@ fn plane_connection_checks(
         // unfilled zone): a way down that reaches only an island or an
         // unfilled zone is not proven, see `doubt`.
         let landing_on_plane = |ls: Vec<(&String, Landing)>| -> Vec<(String, Landing)> { ls.into_iter().filter(|(l, _)| my_planes.contains(l)).map(|(l, q)| (l.clone(), q)).collect() };
-        let via_landing: Vec<Vec<(String, Landing)>> = net_vias.iter().map(|v| landing_on_plane(via_lands_on(z, v, layers))).collect();
+        let mut via_landing: Vec<Vec<(String, Landing)>> = net_vias.iter().map(|v| landing_on_plane(via_lands_on(z, v, layers))).collect();
+        // Pass 32 (#16): same-net vias whose copper overlaps are one way
+        // down (one site), so two pads on them share it instead of each
+        // passing "on its own via" (eth U6.9 / C39.1, 0.02 mm apart).
+        let via_site = merged_via_sites(&net_vias);
+        let mut via_members: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (k, &s) in via_site.iter().enumerate() {
+            via_members.entry(s).or_default().push(k);
+        }
+        for (&s, members) in via_members.iter().filter(|(_, m)| m.len() > 1) {
+            let union: Vec<(String, Landing)> = members.iter().flat_map(|&k| via_landing[k].clone()).collect();
+            via_landing[s] = union;
+        }
+        let merged_note = |s: usize| -> Option<String> {
+            let members = via_members.get(&s).filter(|m| m.len() > 1)?;
+            let at = |k: usize| format!("({}, {})", r3(net_vias[k].x), r3(net_vias[k].y));
+            let gap = members.iter().skip(1).map(|&k| (net_vias[k].x - net_vias[s].x).hypot(net_vias[k].y - net_vias[s].y)).fold(0.0, f64::max);
+            Some(format!("its via at {} overlaps {} other via(s) of the net ({}; {} mm apart): one way down, not one each", at(s), members.len() - 1, members.iter().skip(1).map(|&k| at(k)).collect::<Vec<_>>().join(", "), r3(gap)))
+        };
         let pad_landing: Vec<Vec<(String, Landing)>> = net_pads
             .iter()
             .map(|p| {
@@ -3269,7 +3313,7 @@ fn plane_connection_checks(
                     for node in [*a, *b] {
                         if let Some(l) = &graph.layer[node] {
                             if l != pad.layer && via_lands[*via].contains(l) {
-                                targets.insert(node, PlaneTarget::Via(*via));
+                                targets.insert(node, PlaneTarget::Via(via_site[*via]));
                             }
                         }
                     }
@@ -3320,7 +3364,7 @@ fn plane_connection_checks(
                                 let len = (b.0 - a.0).hypot(b.1 - a.1);
                                 let mut inside = if layer == pad.layer { length_inside_convex(a, b, &pad.outline) } else { 0.0 };
                                 inside += match target {
-                                    PlaneTarget::Via(k) => length_inside_circle(a, b, (net_vias[k].x, net_vias[k].y), net_vias[k].size / 2.0),
+                                    PlaneTarget::Via(k) => via_members.get(&k).into_iter().flatten().map(|&m| length_inside_circle(a, b, (net_vias[m].x, net_vias[m].y), net_vias[m].size / 2.0)).fold(0.0, f64::max),
                                     PlaneTarget::Pad(j) => length_inside_convex(a, b, &net_pads[j].outline),
                                 };
                                 let out = (len - inside).max(0.0);
@@ -3662,6 +3706,11 @@ fn plane_connection_checks(
                 if !others.is_empty() {
                     m.insert("via_shared_with".into(), json!(others));
                 }
+                if let PlaneTarget::Via(k) = p.target {
+                    if let Some(note) = merged_note(k) {
+                        m.insert("via_merged".into(), json!(note));
+                    }
+                }
             }
             if let (Value::Object(m), Some(pj)) = (&mut measured, pour_json) {
                 m.insert("pour".into(), pj);
@@ -3671,8 +3720,10 @@ fn plane_connection_checks(
             // tombstone the part.
             if let Some((p, _)) = assigned {
                 if let PlaneTarget::Via(k) = p.target {
-                    let v = net_vias[k];
-                    let overlaps = polygon_distance(&[(v.x, v.y); 3], &pad.outline) < v.size / 2.0 - 1e-6;
+                    let overlaps = via_members.get(&k).into_iter().flatten().any(|&m| {
+                        let v = net_vias[m];
+                        polygon_distance(&[(v.x, v.y); 3], &pad.outline) < v.size / 2.0 - 1e-6
+                    });
                     if overlaps && pads_of(&pad.reference) == 2 && short_side(pad) < SMALL_PAD_MM {
                         warnings.push(format!(
                             "via overlaps a {:.2} mm pad of a 2-pad part: an open via wicks solder and can tombstone it; use a filled and capped via, or keep it about 0.25 mm outside the pad edge (Eurocircuits PCB assembly guidelines: tombstoning, https://www.eurocircuits.com/pcb-assembly-guidelines-tombstoning/, not in the doc DB); the fill/cap state is not in the board file",
@@ -8090,6 +8141,31 @@ mod third_review_tests {
         for _ in 0..5 {
             let again: Vec<Value> = check_board(&tree, &intent()).into_iter().filter(|c| c.kind == "plane_connection").map(|c| c.measured["target"]["via"].clone()).collect();
             assert_eq!(again, checks.iter().map(|c| c.measured["target"]["via"].clone()).collect::<Vec<_>>());
+        }
+    }
+
+    /// Pass 32 (#16, eth U6.9 / C39.1): two vias 0.02 mm apart are one
+    /// way down. Before, each pad "passed on its own via"; now one of them
+    /// shares (and the sharing rules judge it), and the merge is named.
+    #[test]
+    fn overlapping_vias_are_one_way_down_not_one_each() {
+        let c1 = part("C1", "F.Cu", (10.0, 10.0), &[("2", "GND", 0.0, 0.0)]);
+        let c2 = part("C2", "F.Cu", (12.0, 10.0), &[("2", "GND", 0.0, 0.0)]);
+        let (va, vb) = ((11.0, 11.0), (11.02, 11.0));
+        let routed = format!("{c1} {c2} {} {} {} {}", via("GND", va), via("GND", vb), seg("GND", "F.Cu", 0.3, (10.0, 10.0), va), seg("GND", "F.Cu", 0.3, (12.0, 10.0), vb));
+        let tree = board(LAYERS4, &format!("{} {routed}", gnd_planes()));
+        let checks: Vec<Check> = check_board(&tree, &intent()).into_iter().filter(|c| c.kind == "plane_connection").collect();
+        assert_eq!(checks.len(), 2);
+        let shared: Vec<&Check> = checks.iter().filter(|c| c.measured.get("via_shared_with").is_some()).collect();
+        assert_eq!(shared.len(), 2, "both pads see the one site as shared: {checks:?}");
+        assert!(checks.iter().all(|c| c.measured["via_merged"].as_str().is_some_and(|n| n.contains("one way down") && n.contains("0.02 mm apart"))), "{checks:?}");
+        assert!(checks.iter().any(|c| c.status != "pass"), "two capacitors never share a via: {checks:?}");
+        // Vias 0.6 mm apart (copper clear) stay two ways down: each passes.
+        let apart = format!("{c1} {c2} {} {} {} {}", via("GND", va), via("GND", (11.7, 11.0)), seg("GND", "F.Cu", 0.3, (10.0, 10.0), va), seg("GND", "F.Cu", 0.3, (12.0, 10.0), (11.7, 11.0)));
+        let tree = board(LAYERS4, &format!("{} {apart}", gnd_planes()));
+        for c in check_board(&tree, &intent()).into_iter().filter(|c| c.kind == "plane_connection") {
+            assert_eq!(c.status, "pass", "{c:?}");
+            assert!(c.measured.get("via_merged").is_none(), "{c:?}");
         }
     }
 
