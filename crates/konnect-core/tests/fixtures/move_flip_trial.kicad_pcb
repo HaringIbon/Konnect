@@ -12,6 +12,7 @@
   (footprint "TP" (layer "F.Cu") (at 6 27) (property "Reference" "TP1") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "/HA")))
   (footprint "TP" (layer "F.Cu") (at 9 27) (property "Reference" "TP2") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "/HB")))
   (footprint "TP" (layer "F.Cu") (at 12 27) (property "Reference" "TP3") (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "/HB")))
+  (footprint "TP" (layer "B.Cu") (at 27 3) (property "Reference" "TP9") (pad "1" smd rect (at 0 0) (size 1 1) (layers "B.Cu") (net "/HA")))
   (segment (start 10.500 11.000) (end 19.500 11.000) (width 0.15) (layer "F.Cu") (net "/HA"))
   (segment (start 10.500 11.350) (end 19.500 11.350) (width 0.15) (layer "F.Cu") (net "/HB"))
   (segment (start 10.500 11.700) (end 19.500 11.700) (width 0.15) (layer "F.Cu") (net "/HA"))

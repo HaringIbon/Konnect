@@ -2203,6 +2203,9 @@ pub(crate) fn plan_low_inductance(
                     *advice = m;
                 }
                 Err(tried) => {
+                    if tried.get("only_working_move_adds_a_side").is_some() {
+                        advice["text"] = tried["text"].clone();
+                    }
                     advice["move_search"] = tried;
                 }
             }
@@ -2731,6 +2734,11 @@ fn move_search(ctx: &MoveCtx, target: usize, named: &[String]) -> Result<serde_j
     let mut why: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut tried = 0usize;
     let norm = |a: f64| ((a % 360.0) + 360.0) % 360.0;
+    // User decision D5 (2026-11-26): only populated sides. A move to a side
+    // with no parts today would add an assembly side; it is never proposed,
+    // only reported when it is the one move that works.
+    let populated = |back: bool| ctx.yards.iter().any(|y| y.back == back) || ctx.pads.iter().any(|p| p.smd && (p.layer == "B.Cu") == back);
+    let mut new_side_only: Option<serde_json::Value> = None;
     let outer = ctx;
     for reference in &movers {
         // Review M1: the copper attached to the mover's pads stays behind
@@ -2836,10 +2844,11 @@ fn move_search(ctx: &MoveCtx, target: usize, named: &[String]) -> Result<serde_j
                 continue;
             }
             let side = if back { "B.Cu" } else { "F.Cu" };
+            let creates_side = back != back0 && !populated(back);
             let pads_after: Vec<serde_json::Value> = m.pads.iter().map(|q| json!({"pad": format!("{}.{}", q.reference, q.number), "at": [round4(q.center.0), round4(q.center.1)], "net": q.net})).collect();
             let flip = back != back0;
             let name = format!("{}.{}", tpad.reference, tpad.number);
-            return Ok(json!({
+            let advice = json!({
                 "kind": "move_part_to",
                 "reference": reference,
                 "x": round4(m.at.0),
@@ -2864,8 +2873,27 @@ fn move_search(ctx: &MoveCtx, target: usize, named: &[String]) -> Result<serde_j
                     site.at.0, site.at.1,
                     if tracks.iter().any(|t| t.net.as_deref().is_some_and(|n| !ctx.wanted.contains(n))) { " and re-route its signal nets" } else { "" }
                 ),
-            }));
+            });
+            if creates_side {
+                new_side_only.get_or_insert(advice);
+                continue;
+            }
+            return Ok(advice);
         }
+    }
+    if let Some(m) = new_side_only {
+        let side = m["side"].as_str().unwrap_or("").to_string();
+        return Err(json!({
+            "movers": movers,
+            "positions_tried": tried,
+            "site_searches": searches,
+            "refused": why,
+            "only_working_move_adds_a_side": m,
+            "text": format!(
+                "the only move that frees a site puts {} on {side}, a side with no parts today: not proposed, since it adds an assembly side (JLCPCB Standard PCBA, about $100 more per order, WORKFLOW §4.5; user decision D5). Next best: declare an intent exception with its source, or move a larger neighbour by hand",
+                m["reference"].as_str().unwrap_or("")
+            ),
+        }));
     }
     Err(json!({
         "movers": movers,
@@ -4304,6 +4332,21 @@ mod low_inductance_tests {
             assert!(a["text"].as_str().unwrap().contains("flip_component first"), "{a}");
             assert_eq!(a["pads_after"][0]["at"], serde_json::json!([14.52, 15.0]), "{a}");
         }
+    }
+
+    /// User decision D5: the same board with no part on B.Cu. The flip is
+    /// the only move that works, but it would add an assembly side: not
+    /// proposed; the advice says so and names the next best.
+    #[test]
+    fn a_move_that_adds_an_assembly_side_is_reported_not_proposed() {
+        let text = include_str!("../../tests/fixtures/move_flip_trial_one_side.kicad_pcb");
+        let r = run(text, &intent(Some(WIDE)));
+        let d = r.decision("C1.1");
+        let a = d.site_advice.as_ref().unwrap();
+        assert_ne!(a["kind"], "move_part_to", "{a}");
+        let only = &a["move_search"]["only_working_move_adds_a_side"];
+        assert_eq!((only["side"].as_str(), only["reference"].as_str()), (Some("B.Cu"), Some("C1")), "{a}");
+        assert!(a["text"].as_str().unwrap().contains("a side with no parts today") && a["text"].as_str().unwrap().contains("Next best"), "{a}");
     }
 
     /// Pass 28 F5 (its chained case, J1.B12, now has a dog-leg site): a pad
