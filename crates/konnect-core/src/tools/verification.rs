@@ -474,7 +474,7 @@ fn layer_rule(name: &str, constraint: &str, value: f64, layer: &str) -> String {
 /// `.kicad_dru` rule does override a Board Setup minimum (kicad-cli trial,
 /// `reviews/pass31-artefacts/minrule`), so the minimums a rule can express
 /// are offered as `apply_fab_rules` custom rules, which work with KiCad open.
-fn live_rules_alternative(refusal: CallToolResult, args: &serde_json::Value, board: &Path) -> CallToolResult {
+pub(crate) fn live_rules_alternative(refusal: CallToolResult, args: &serde_json::Value, board: &Path) -> CallToolResult {
     let text = match refusal.content.first() {
         Some(crate::mcp::protocol::ToolContent::Text { text }) => text.clone(),
         _ => return refusal,

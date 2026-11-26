@@ -495,3 +495,15 @@ async fn tidy_routes_straightens_unlocked_jogs_and_leaves_locked_copper() {
     let written = std::fs::read_to_string(&board).unwrap();
     assert!(written.contains("5555010"), "the locked C copper is still there");
 }
+
+/// #10: the live-board refusal is plain text; the alternative is attached.
+#[test]
+fn a_plain_text_refusal_gets_the_live_alternative_too() {
+    let refusal = crate::mcp::protocol::CallToolResult::error("KiCAD currently holds this board open");
+    let out = crate::tools::verification::live_rules_alternative(refusal, &json!({"min_trace_width": 0.1}), Path::new("/x/b.kicad_pcb"));
+    assert!(out.is_error);
+    let text = match &out.content[0] { crate::mcp::protocol::ToolContent::Text { text } => text.clone(), _ => unreachable!() };
+    let body: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["message"], "KiCAD currently holds this board open");
+    assert!(body["needs_action"][0]["args"]["custom_rules"][0]["rule"].as_str().unwrap().contains("track_width (min 0.1mm)"));
+}
