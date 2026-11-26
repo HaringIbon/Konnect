@@ -779,6 +779,12 @@ pub(crate) fn apply_edits(text: &str, edits: &[&TidyEdit]) -> anyhow::Result<(St
     Ok((out, created))
 }
 
+/// Whether KiCad's board after a tidy commit fails the gate: a new DRC
+/// error, or more unconnected items.
+pub(crate) fn gate_failed(gate: &Value) -> bool {
+    gate["new_drc_errors"].as_u64().unwrap_or(0) > 0 || gate["unconnected_after"].as_u64() > gate["unconnected_before"].as_u64()
+}
+
 /// What KiCad's DRC and the design intent say about a set of edits.
 struct Verdict {
     trial: crate::tools::pcb_routing::RouteTrial,
@@ -836,7 +842,9 @@ async fn accept(cli: &str, board: &std::path::Path, before: &str, edits: Vec<Tid
             trials += 1;
             let offset = accepted.len();
             let own: BTreeSet<usize> = verdict.blamed.iter().filter(|k| **k >= offset).map(|k| k - offset).collect();
-            if verdict.trial.passes() && verdict.intent_worse.is_empty() {
+            // Review L4: a cleanup must not change connectivity at all, not
+            // just keep the count (new_unconnected empty).
+            if verdict.trial.passes() && verdict.trial.new_unconnected.is_empty() && verdict.intent_worse.is_empty() {
                 accepted.extend(group.drain(..));
                 break;
             }
@@ -1012,12 +1020,23 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
     .await?;
     match committed {
         Ok(gate) => {
-            let worse = gate["new_drc_errors"].as_u64().unwrap_or(0) > 0 || gate["unconnected_after"].as_u64() > gate["unconnected_before"].as_u64();
+            let worse = gate_failed(&gate);
             body["drc_gate"] = gate;
             body["checkpoint_before"] = json!(checkpoint);
             body["undo"] = json!(format!("one KiCad undo step ('Tidy routes'), or restore_checkpoint '{checkpoint}'"));
             if worse {
-                body["warning"] = json!(format!("KiCad's board after the commit fails the gate the offline trial passed; restore_checkpoint '{checkpoint}' puts it back"));
+                // Review M1: no copper that fails the gate stays on KiCad's
+                // board; the checkpoint taken before the commit goes back.
+                let restored = crate::tools::board_history::restore_for_recovery(ctx, &board, &checkpoint).await;
+                let message = format!(
+                    "tidy_routes rolled back: KiCad's board after the commit failed the DRC gate the offline trial passed ({}); checkpoint '{checkpoint}' was restored: {restored}",
+                    body["drc_gate"]
+                );
+                body["rolled_back"] = json!(true);
+                body["restore"] = json!(restored);
+                body["message"] = json!(message.clone());
+                body["error"] = json!(ToolErrorKind::HandlerError { reason: message });
+                return Ok(CallToolResult::error(body.to_string()));
             }
             Ok(CallToolResult::json(&body))
         }
@@ -1111,5 +1130,17 @@ mod debug_windows {
             let w = chain_windows(&c);
             eprintln!("{} locked={} pts={:?} jogs={:?} windows={:?}", c.net, c.locked, c.points.iter().map(|p| (r3(p.0), r3(p.1))).collect::<Vec<_>>(), d.short_jogs, w.iter().map(|(s, e, cs)| (s, e, cs.len())).collect::<Vec<_>>());
         }
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn the_live_gate_fails_on_a_new_error_or_more_unconnected() {
+        assert!(!gate_failed(&json!({"new_drc_errors": 0, "unconnected_before": 2, "unconnected_after": 2})));
+        assert!(gate_failed(&json!({"new_drc_errors": 1, "unconnected_before": 2, "unconnected_after": 2})));
+        assert!(gate_failed(&json!({"new_drc_errors": 0, "unconnected_before": 2, "unconnected_after": 3})));
     }
 }
