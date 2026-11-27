@@ -118,9 +118,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "integration",
-        description: "JLCPCB parts database, local Freerouting MCP routing, datasheet URLs",
+        description: "JLCPCB parts database, local Freerouting MCP routing and post-route cleanup (tidy_routes), datasheet URLs",
         category: "integration",
-        tool_count: 10,
+        tool_count: 11,
     },
     ToolsetMeta {
         name: "verification",

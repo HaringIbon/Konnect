@@ -159,6 +159,14 @@ struct Manifest {
     padstacks: Vec<ManifestPadstack>,
     #[serde(default)]
     routing_group: Option<Vec<String>>,
+    /// The DSN's sha256 (Pass 31): lets export_specctra_dsn replace its own job.
+    #[serde(default)]
+    #[allow(dead_code)]
+    dsn_sha256: Option<String>,
+    /// "saved_file" when exported from the board file with KiCad closed
+    /// (Pass 31, board run #14).
+    #[serde(default)]
+    source_basis: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -375,7 +383,14 @@ fn validate_manifest(board_path: &Path, board_source: &str, manifest: &Manifest)
         );
     }
     let actual_hash = sha256_hex(board_source.as_bytes());
-    if actual_hash != manifest.source_sha256 {
+    // Exported from the saved file with KiCad closed (Pass 31): KiCad's text
+    // of the same board is formatted differently, so the job stands when the
+    // file is still the one exported and KiCad holds that board.
+    let from_saved_file = manifest.source_basis.as_deref() == Some("saved_file")
+        && std::fs::read_to_string(board_path).is_ok_and(|file| {
+            sha256_hex(file.as_bytes()) == manifest.source_sha256 && crate::tools::board_history::same_board_difference(board_source, &file).is_none()
+        });
+    if actual_hash != manifest.source_sha256 && !from_saved_file {
         bail!(
             "live board revision does not match routing manifest (expected {}, got {})",
             manifest.source_sha256,

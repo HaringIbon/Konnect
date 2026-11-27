@@ -2317,3 +2317,119 @@ The originals in `boards/` are untouched (md5 before and after).
 | L8 | New fields use the project's Fab text defaults (`board.design_settings.defaults.fab_text_*`: size, thickness, italic, upright), else 1 mm and 0.15 mm, as KiCad's `StyleFromSettings` does | `new_fields_use_the_projects_fab_text_style` |
 
 **Counts:** `konnect-core --lib` 2147 passed, 0 failed, 26 ignored; `konnect-ipc --lib` 84 passed, 1 ignored.
+
+## Pass 31: board-run fixes (routing, rules, restore)
+
+**Problem:** the 2026-11-25 board run (`reviews/board-run-2026-11-25.md` §3) ranked the tool problems that cost the most AI reasoning on the module and Ethernet boards. This pass takes items #1, #2, #6, #7, #10, #11, #12 (two of its three parts), #14 and #17, plus #18 (jagged autorouted copper, added by the user). Pass 32 runs in parallel on the fan-out and placement items.
+
+**Design note:** `reviews/pass31-design.md`. **Report:** `reviews/pass31-report.md`. **Artefacts:** `reviews/pass31-artefacts/`.
+
+Every item was reproduced on f443ecc first: a test that fails there, or a live run with the f443ecc binary (`reviews/pass31-artefacts/baseline-bin/`).
+
+### Research (document DB)
+
+- **Freerouting 2.3.0:**
+  - **Fanout neck-down:** the SMD fanout pre-pass retries a failed escape at 3/4, 3/5 and 1/2 of the class half-width (`freerouting-2-3-0-insertfoundconnectionalgo-java`, `insert_fanout_micro_neckdown`). 0.15 → 0.1124 and 0.17 → 0.102 are exactly the board-run numbers.
+  - **Pin neck-down:** `automatic_neckdown` narrows a trace to a pin narrower than it (`-mazesearchalgo-java`, `-pin-java`).
+  - **Defaults:** both are on by default (`-defaultsettings-java`). The fanout runs on a wall-clock budget per pin (`-fanoutsettings-java`).
+  - **Job settings:** `POST /jobs/{id}/settings` is parsed by Gson (`-jobcontrollerv1-java`), so only the `@SerializedName` keys count.
+- **KiCad 10.0.8:**
+  - **Angles:** `SaveDocumentToString` writes a text angle raw (`kicad-10-0-8-pcb-io-kicad-sexpr`), and the file loader normalises it.
+  - **API:** there is no design-rule write. `BoardDesignRules` is empty (`kicad-10-0-8-board-proto`), `UpdateBoardStackup` is unimplemented (`-board-commands-proto`), and `SetNetClasses` sets definitions only (`-project-commands-proto`, `-api-handler-common`).
+  - **What `RevertDocument` reloads:** the board, and the `.kicad_dru` (`OnBoardLoaded` → `InitEngine`, `kicad-10-0-8-pcb-edit-frame`). It does not reload the `.kicad_pro`: the project is reloaded only when its path changes (`kicad-10-0-8-files`).
+  - **Project writes:** a board save writes the in-memory project back (`-settings-manager`, `-json-settings`). KiCad writes the `.kicad_dru` only on Save As.
+  - **Route quality constraints:** `track_angle` and `track_segment_length` exist (`kicad-10-doc-pcbnew-advanced`, `kicad-10-0-8-drc-track-angle`).
+- **kicad-cli trials** (`reviews/pass31-artefacts/minrule`, `viarule`):
+  - a `.kicad_dru` rule overrides a Board Setup minimum (68 `via_diameter` errors → 0);
+  - **one bad rule (an unknown constraint, or a condition that does not parse) silently drops the whole rules file**;
+  - a bare via hole is first a copper clearance error under the default 0.2 mm class clearance.
+- **Design sources:**
+  - `jlcpcb-pcb-capabilities-2026-11`: via hole-to-hole 0.2 mm, via hole to track 0.2 mm, pad hole-to-hole 0.45 mm, PTH to track 0.28 mm;
+  - `ti-spraar7j` §3.3: pair symmetry deviations occur in the package escape; §3.11: bends looser than 135°;
+  - `ti-scaa082-hs-layout` §2.5: avoid right-angle bends, use two 45° corners.
+
+### What changed
+
+| # | Tool | What |
+|---|---|---|
+| 1 | `route_specctra_dsn` | **Neck-downs off:** every job sends `automatic_neckdown: false` and `fanout.enabled: false` (`freerouting_fanout: true` opts back in). **Settings fixed:** they go under Freerouting's Gson names. `max_passes` and `job_timeout_seconds` had never taken effect, because Konnect sent `maxPasses`/`jobTimeoutString`. **Read-back:** the echoed settings are compared with what was sent (`router_settings_applied`, with a warning on a mismatch). Wires narrower than their DSN class are listed (`necked_wires`) before the import |
+| 2 | `restore_checkpoint` | **Comparison:** the live read-back is compared with the checkpoint as a tree, with angles taken modulo 360° and a footprint's own version/generator ignored. **Mismatch message:** a real mismatch names its first difference |
+| 6 | `apply_fab_rules` | **New via rules:** `via hole to via hole` and `via hole to track`, both 0.2 mm (JLCPCB). **PTH rules:** match pads only; `A.isPlated()` had matched vias. **Custom rules:** `custom_rules [{name, rule, source}]` are written as `custom: <name>` under a `# source:` line, kept last (also by `apply_design_intent`), idempotent; `replace_custom` removes the ones not passed. **Load check:** the file is proved to load in KiCad (a sentinel rule must fire), else refused |
+| 7 | `route_path` | **Trial before commit:** the route is laid on the board text and checked by kicad-cli DRC before anything is committed, so a refusal leaves no undo entry (was 2). **Located refusals:** `violations[]` gives each finding's position (the obstacle's), layer and both items (`REF.PAD` and net, track or via and net). **Gate:** the live commit keeps its post-commit gate (`gated_commit_with_baseline`) |
+| 10 | rules writers | **`apply_fab_rules`:** writes with KiCad open; it writes only the `.kicad_dru`. **`set_design_rules` and `create_netclass`:** still refused while KiCad holds the board, since no safe live path exists. **`set_design_rules` refusal:** carries `why_not_live` and ready `apply_fab_rules` `custom_rules` args for track width, via diameter and via drill. Clearance and hole-to-hole are not offered, with the reason |
+| 11 | `check_routability` | New top-level `tiebreak {nets, export_args, route_args, import_args}`, set exactly when the recommendation is the tight tiebreak |
+| 12 | `rip_up_nets`, `export_specctra_dsn` | **`rip_up_nets`:** a region alone takes every net's unlocked copper in it. **`export_specctra_dsn`:** replaces its own earlier job, identified by the manifest's `dsn_sha256` and board path (`replaced_previous_job`). The `fanout_to_plane` part is left to Pass 32 |
+| 14 | `route_path`, `export_specctra_dsn` | **KiCad closed: `route_path`:** dry-runs on the saved file, and writes it when no KiCad lock is present (after a checkpoint, if the file is unchanged). **KiCad closed: `export_specctra_dsn`:** runs KiCad's exporter on the saved file; the manifest records `source_basis`. **Import:** `apply_specctra_ses` accepts such a job once KiCad holds the same board |
+| 17 | `check_design_intent` | **Pair escape:** pair copper within one pin pitch of its own pads is the package escape. It is reported (`escape_mm`, `escape_z_ohm`, `escape_basis`) and not judged against tolerance (TI SPRAAR7J §3.3) |
+| 18 | new `tidy_routes`; `check_design_intent`, `apply_specctra_ses`, `route_specctra_dsn` | **Quality metric (`route_quality`):** short jogs, acute joints, back-tracks (also at pads and as overlapping spurs) and detour ratio, with locations. It appears in `check_design_intent` (`routing_quality`, `needs_action[tidy_routes]`) and in the import result. **`tidy_routes`** (toolset `integration`, dry run by default): replaces each defect window on unlocked, non-pair copper by the straight or one-45° run, never longer. Each window is its own edit. Candidates must keep the clearance the router left to other nets' pads, tracks and vias, else the window is reported as boxed in. Edits are accepted by KiCad DRC (no new error or unconnected item) and by the design intent (no check gets worse); blamed or bisected edits get their other path once. **Optimizer:** `route_specctra_dsn` sends `optimizer.improvement_threshold` 0.001. Measured in the review fixes below: it has no effect on these boards, and the optimizer still stops after one pass |
+
+### Tests
+
+`pass31_tests` (through `tools/call` and the served schemas): fab custom rules (kept last, idempotent, KiCad lock, `replace_custom`, malformed bodies refused), `set_design_rules` live alternative (JSON and text refusals), `route_specctra_dsn` arguments, `check_routability` tiebreak, export own-job detection, pair escape through `check_design_intent`.
+
+Needing kicad-cli (ignored by default, run for this pass):
+- `route_path` offline: a clash refused with its location, a dry run, KiCad's lock, the write, and DRC clean afterwards;
+- the chained #6 → #7 test: the f443ecc rules refuse a fan-out via 0.275 mm from a track on In1, and the new rules accept it;
+- `export_specctra_dsn` offline and own-job replacement;
+- `tidy_routes` offline (unlocked jogs straightened, locked copper untouched, DRC and connectivity unchanged);
+- a rules file KiCad would drop is refused;
+- DRC oracle: the via rules fire at 0.18 mm and stay silent at 0.21 mm, and the PTH rules still hold plated pads.
+
+Unit tests:
+- `freerouting_mcp`: Gson body, echo comparison, necked wires (including the module's real session: six 0.15 mm wires in 0.2 mm classes);
+- `board_history`: a 270° reload restores, and angle-modulo comparison;
+- `route_quality`: staircase, back-track, acute joint, clean copper, and the finished boards' counts;
+- `routability`: the tiebreak field.
+
+### Live (KiCad 10.0.8 pcbnew on Xvfb, debug build; copies in `reviews/pass31-artefacts/`; f443ecc binary for the baseline)
+
+| Item | f443ecc | Pass 31 |
+|---|---|---|
+| #2 restore, module copy, U1 rotated to 270° over IPC (checkpoint text `-90`) | "KiCad reloaded the board, but its board does not match the checkpoint" | restored live (`RevertDocument`) |
+| #6/#10 `apply_fab_rules` with KiCad holding the module | refused (project lock) | written: via rules, a cited custom rule, `kicad_accepts_rules: true` |
+| #10 `set_design_rules` with KiCad holding the module | refused, no way forward | refused, with `why_not_live` and ready `apply_fab_rules` args |
+| #7 `route_path` across U4.51 (other net) | "rolled back … 2 undo entries", no location | refused before any commit: 3 errors, first at (115.15, 106.65) F.Cu between the new /NRF_SWDCLK track and U4.51 (/NRF_SWDIO); KiCad's board identical before and after |
+| #14 parity | — | **Refusal:** the same route checked on the saved file (`board_source: "saved"`) gave the same three errors at the same place. **Valid route:** /NRF_RST re-laid after a rip-up. Offline: 0 new errors, unconnected 1 → 0. Live trial and post-commit gate: the same |
+| #1 eth copy, all unlocked copper ripped (`rip_up_nets` with a region alone: 380 items, 76 nets), export → Freerouting → `accept: per_net` | settings echo absent; **13 wires on 10 nets necked to 0.75×** (accepted only because the board's classes are widened to rule/0.75: the eth work-around); 34 nets imported, 2 unconnected left | echo: `automatic_neckdown` false, `fanout.enabled` false, `max_passes` 40, threshold 0.001, `job_timeout` 15 min; **0 necked wires**, 35 nets imported, **0 rejected**, 4 unconnected left |
+| #18 `tidy_routes` | — | **Module live:** 4 edits (/NRF_SWDCLK staircase by U4.53, /SWCLK, /NRF_RST acute joint, /NRST overlapping spur), DRC gate 0 new; jogs 12 → 11, acute 3 → 2 (the rest are in locked GND copper). **eth live** after the autoroute: 4 edits, 0 new errors. **eth offline**, finished board: 1 edit; 11 windows are in locked hand routes and 8 are boxed in. U4 → J7 render: `renders/module-u4-j7-before-after.png` |
+| #17 eth `check_design_intent` | USB2_D± failed on the escape before the board's 45° work-around | USB2_D_N escape 1.17 mm (90.6–109 Ω) and USB2_D_P 2.70 mm reported, both pass; intent 230 pass / 0 fail, unchanged |
+
+The originals in `boards/` are untouched (md5 before and after in `reviews/pass31-artefacts/`).
+
+### Known limits
+
+- **Freerouting fanout:** turning its fanout off removes the neck-downs and the wall-clock dependence, but it may route a little less on dense SMD boards. In the eth comparison, 4 unconnected were left against the baseline's 2 (one run each; Freerouting is not reproducible). `freerouting_fanout: true` brings it back, neck-downs included.
+- **`tidy_routes` is conservative:**
+  - only straight or one-45° replacements, never longer;
+  - never on locked copper, pairs or skew-matched nets;
+  - most remaining jogs on the finished boards are in locked hand routes, or boxed in by neighbours.
+  
+  Moving neighbours is not attempted.
+- **`.kicad_pro` writes with KiCad open:** `set_design_rules` and `create_netclass` still need KiCad closed. `SetNetClasses` could set class definitions live, but not the assignments, and KiCad's netclass caches are not rebuilt. That claim rests on the source; it was not tried live.
+- **`apply_specctra_ses`:** stays live-only. An offline export is imported once KiCad holds the board.
+
+### Pass 31 review fixes (Opus review `reviews/pass31-opus-review.md`, conditional go)
+
+**User decisions (2026-11-26):**
+- Defaults 1, 2, 4, 7 and 8 kept.
+- **3:** JLCPCB's published PTH values.
+- **5:** escape capped at 1 mm, on IC pins only.
+- **6:** saved-file writes only with the DRC gate on.
+- **#18 follow-ups** in this pass.
+
+| # | Fix | Evidence |
+|---|---|---|
+| H1 | **Ordering:** board minimums go first in the `.kicad_dru` (`board_minimums` → `board-min: <name>`), under every fab, intent and custom rule; `set_design_rules` offers them there. **Warning:** a custom rule with no net, class, part or area condition that shares a constraint with a managed rule is listed in `broad_custom_rules`, with a warning | `board_minimums_never_switch_off_intent_or_fab_width_rules` (kicad-cli, the reviewer's case): with the offered 0.1 mm minimum in place, a 0.13 mm +5V track still fails `intent: width +5V`, and a 0.11 mm track still fails the fab floor. The catch-all custom variant is flagged |
+| H2 | **Comparison:** a saved-file job is matched to KiCad's board with the items keyed by KIID, not in order | **Live, fresh copies with unlocked copper stripped:** both exported and routed offline while another pcbnew ran, then imported with pcbnew holding them. Module: 17/17 nets, DRC 0 errors, 0 unconnected. eth: 35 nets, 0 rejected, DRC 0 errors. **Test:** `item_order_does_not_matter_but_items_do` |
+| M1 | **Rollback:** `tidy_routes` restores its checkpoint (`restore_for_recovery`) when KiCad's board fails the post-commit gate, and returns an error with `rolled_back` | `the_live_gate_fails_on_a_new_error_or_more_unconnected` (decision); the rollback path itself was not forced live |
+| M2 | **Jog definition:** a jog is a zig-zag (turns of opposite hand); a chamfered corner is not. Finished boards: module 12 → 8 jogs, eth 28 → 16 | `a_chamfer_is_not_a_jog_but_a_zig_zag_is` |
+| M3 | **Measured, no effect.** The stripped module job (offline, deterministic with the fanout off), with optimizer threshold 0.01, 0.001 or the optimizer off, gives identical results: 3 jogs, 168 segments, 306.8 mm, 6 unrouted; the optimizer stops after one pass at 0.0000 % improvement. Pull-tight accuracy 100 or 20 is worse: 5 jogs, 318.0 mm. **Stripped eth job:** threshold 0.01 and 0.001 are identical (10 jogs, 338 segments, 521.9 mm, 23 unrouted). The optimizer itself helps a little (off: 12 jogs, 351 segments, 524.5 mm). Pull-tight 100 gives 8 jogs and 20 unrouted, but 567.5 mm (+9 %). **Kept:** the threshold. **Added:** `pull_tight_accuracy` as an option, not a default. **Docs:** the claim is dropped | `review-fixes/m3/` |
+| M4 | **Gate always on for saved-file writes:** `route_path` refuses `drc_gate: false` when writing the saved file; `tidy_routes` always gates | `route_path_works_on_the_saved_file_and_names_what_it_hits` (extended) |
+| L1, L2 | **L1:** a failed saved-file export carries no success note. **L2:** a failed re-export puts the earlier own job back | `a_failed_re_export_keeps_the_earlier_job` |
+| L3 | **Message:** a saved-file write refused for a held board names the live path or the lock | offline route test |
+| L4 | **Connectivity:** tidy accepts an edit only when no unconnected item changes (`new_unconnected` empty) | — |
+| L5 | **Escape cap** (user decision 5): pair escape = min(pin pitch, 1.0 mm), on parts with 3 or more pads that are not connectors. eth USB2_D± still pass (escape 0.81 / 1.16 mm) | escape test (connector case added) |
+| L6 | **Wording:** `kicad_open` now names Board Setup › Custom Rules as the other writer | — |
+| L7 | **Timeout:** Freerouting's job timeout defaults to the overall timeout less a tenth (at least 60 s) | `the_default_job_timeout_leaves_room_for_the_result` |
+| Default 3 | **PTH values:** track to PTH hole 0.28 mm; pad hole-to-hole 0.45 mm (`jlcpcb-pcb-capabilities-2026-11`). Both finished boards stay DRC-clean | DRC oracle (seeds moved) |
+| #18 | **Candidates:** two-bend octilinear runs. **`propose_locked`** (dry run): hand-route replacements are checked and listed, never written. **`needs_action[reroute_with_neighbour]`:** for windows boxed in by another net's unlocked copper, checkpointed first. **`pull_tight_accuracy`** (see M3) | **Live fresh builds** (stripped copy → offline job → live import → `tidy_routes`): module jogs 6 → 4 (finished board 8), acute 2 (locked GND). eth 17 → 17, with 1 edit. The reroute actions on eth gave jogs 17 → 16, but one rip-and-reroute left /DBG_UART_RX open (unconnected 3 → 4), hence the checkpoint guard. **Hand-route jogs:** listed with offline-checked replacements in `reviews/pass31-report.md` |

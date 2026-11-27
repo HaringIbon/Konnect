@@ -2411,6 +2411,21 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         text
     };
     let tiebreak_group: BTreeSet<String> = worst_nets.iter().cloned().chain(blocked_nets.iter().cloned()).collect();
+    // Pass 31 (board run #11): the tiebreak group as data, so a script does
+    // not parse the sentence; set exactly when the recommendation below is
+    // the tight tiebreak.
+    let tiebreak = (verdict == "tight"
+        && !reasons.iter().all(|r| r.metric == "planes")
+        && !(stalled || worse || (grouped_failed && !rip_up_candidates.is_empty())))
+    .then(|| {
+        json!({
+            "nets": tiebreak_group,
+            "export_args": { "nets": tiebreak_group },
+            "route_args": { "max_passes": 15 },
+            "import_args": { "accept": "per_net" },
+            "note": "a short time-boxed Freerouting pass of these nets: export_specctra_dsn with export_args, route_specctra_dsn with route_args, apply_specctra_ses with import_args",
+        })
+    });
     let recommendation: String = match verdict {
         "doomed" => format!(
             "Do not autoroute yet: a doomed reason is a proof (a full-board cut or a pin escape that cannot fit, with existing copper kept), so no router can finish. Act on the named place first ({}), then check again.",
@@ -2488,6 +2503,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let mut out = json!({
         "verdict": verdict,
         "recommendation": recommendation,
+        "tiebreak": tiebreak,
         "needs_action": needs_action,
         "reasons": reasons.iter().map(Reason::json).collect::<Vec<_>>(),
         "rip_up_state": rip_up_state,

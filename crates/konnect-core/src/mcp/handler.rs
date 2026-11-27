@@ -3406,6 +3406,38 @@ mod rip_up_state_dispatch_tests {
         serde_json::from_str(result["content"][0]["text"].as_str().expect("text")).expect("JSON")
     }
 
+    /// Pass 31 (board run #12): a region alone selects every net's copper
+    /// touching it, through dispatch against the mock KiCad.
+    #[tokio::test]
+    async fn rip_up_nets_takes_a_region_alone() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        let start = board(BLOCKERS);
+        std::fs::write(&path, &start).unwrap();
+        std::fs::write(dir.path().join("~b.kicad_pcb.lck"), "{\"hostname\":\"mock\",\"username\":\"kicad\"}").unwrap();
+        let live = Arc::new(Mutex::new(start.clone()));
+        let server = kicad(&path, live.clone());
+        let handler = McpHandler::new(ServerConfig {
+            kicad_cli: String::new(),
+            kicad_binary: String::new(),
+            ipc_address: server.address().into(),
+            project_dir: None,
+            jlcpcb_db_path: None,
+            auto_load_toolsets: true,
+            eager_toolsets: true,
+        })
+        .await
+        .unwrap();
+        let board_arg = path.display().to_string();
+        let plan = tool(&handler, 1, "rip_up_nets", json!({"board": board_arg, "region": {"x0": 9.5, "y0": 0, "x1": 10.5, "y1": 20}})).await;
+        assert_eq!(plan["nets"], json!(["X"]), "{plan}");
+        assert_eq!(plan["count"], 1);
+        let wide = tool(&handler, 2, "rip_up_nets", json!({"board": board_arg, "region": {"x0": 0, "y0": 0, "x1": 20, "y1": 20}})).await;
+        assert_eq!(wide["nets"].as_array().unwrap().len(), 2, "{wide}");
+        assert_eq!(*live.lock().unwrap(), start, "a dry run changes nothing");
+    }
+
     #[tokio::test]
     async fn the_undo_path_works_on_a_board_kicad_holds_and_its_memory_stays_true() {
         // Pass 28 review, chained through the MCP handler against a mock

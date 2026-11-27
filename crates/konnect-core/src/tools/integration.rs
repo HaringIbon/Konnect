@@ -158,7 +158,11 @@ pub fn tools() -> Vec<ToolDef> {
                     "jar_path": { "type": "string", "description": freerouting_jar_path_description() },
                     "max_passes": { "type": "integer", "minimum": 1, "maximum": 100 },
                     "optimizer_enabled": { "type": "boolean" },
-                    "job_timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 86400 },
+                    "optimizer_improvement_threshold": { "type": "number", "minimum": 0, "maximum": 0.1, "default": 0.001, "description": "The optimizer stops when a pass improves the score by less than this fraction. Freerouting's own 0.01 stops it before its first pass on a nearly complete board and after one pass while nets stay unrouted, which leaves jogs and detours (Pass 31)" },
+                    "optimizer_max_passes": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Optimizer passes at most (Freerouting's default 100); job_timeout_seconds bounds the time" },
+                    "pull_tight_accuracy": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Freerouting's trace_pull_tight_accuracy (its default 500; smaller pulls traces tighter and runs slower)" },
+                    "freerouting_fanout": { "type": "boolean", "default": false, "description": "Run Freerouting's own SMD fanout pre-pass. Off by default: its escapes neck traces to 3/4, 3/5 or 1/2 of the class width (rejected by the import's DRC) and depend on wall-clock time per pin. Freerouting's pin neck-down (automatic_neckdown) is always off, so no trace is laid under its class width" },
+                    "job_timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "Freerouting's own time limit, after which it returns what it has. Omitted: overall_timeout_seconds less a tenth (at least 60 s), so a long run ends with a result instead of being killed" },
                     "overall_timeout_seconds": { "type": "integer", "minimum": 10, "maximum": 86400, "default": 900 }
                 },
                 "required": ["dsn_path", "ses_output_path"]
@@ -167,6 +171,36 @@ pub fn tools() -> Vec<ToolDef> {
         ),
     ];
     tools.extend(super::lcsc_assign::tools());
+    tools.push(
+        tool!(
+            "tidy_routes",
+            "Clean up autorouted copper (Pass 31): on unlocked tracks only (hand routes and \
+             fan-out stay), never on pair or skew-matched nets, replace jog staircases (segments \
+             under 0.5 mm between two turns), acute joints (interior under 90°) and back-tracks \
+             by the straight, one-bend or two-bend octilinear run between the same two points \
+             (never longer), and remove a segment lying back over another. A window boxed in by \
+             another net's unlocked copper gets needs_action[reroute_with_neighbour] (rip both up, \
+             route them together, every step DRC-gated). Each edit is accepted only when KiCad's \
+             DRC of the board with it (project rules, zones refilled) adds no error and no \
+             unconnected item and no design-intent check gets worse; failing edits are dropped \
+             by blame or bisection and listed in rejected. Returns the quality before and after \
+             (segments, short jogs, acute joints, back-tracks). Dry run by default. Live: one \
+             KiCad undo step after a checkpoint; KiCad closed: the saved file, after a \
+             checkpoint.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string" },
+                    "nets": { "type": "array", "items": { "type": "string" }, "description": "Only these nets; omit for every eligible net" },
+                    "propose_locked": { "type": "boolean", "default": false, "description": "Also check replacements for locked copper (hand routes) under the same DRC and intent checks and list them in locked_proposals with their paths; never written (dry run only)" },
+                    "dry_run": { "type": "boolean", "default": true }
+                },
+                "required": ["board"]
+            }),
+            |args, ctx| async move { crate::tools::route_quality::handle_tidy_routes(args, ctx).await }
+        )
+        .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback)
+    );
     tools
 }
 
@@ -2318,6 +2352,12 @@ async fn handle_check_freerouting(
     }
 }
 
+/// The Freerouting job timeout used when the caller gives none: inside
+/// Konnect's overall timeout with a margin to download the result.
+pub(crate) fn default_job_timeout(overall_seconds: u64) -> u64 {
+    overall_seconds.saturating_sub((overall_seconds / 10).max(60)).max(1)
+}
+
 async fn handle_route_specctra_dsn(
     args: &serde_json::Value,
     _ctx: &ToolContext,
@@ -2347,11 +2387,23 @@ async fn handle_route_specctra_dsn(
         .map(u32::try_from)
         .transpose()
         .map_err(|_| anyhow::anyhow!("max_passes is too large"))?;
-    let job_timeout_seconds = args["job_timeout_seconds"].as_u64();
     let overall_timeout_seconds = args["overall_timeout_seconds"].as_u64().unwrap_or(900);
+    // Review L7: Freerouting's own timeout ends a long run with its result;
+    // Konnect's overall timeout kills it and loses everything. By default the
+    // job stops a minute (or a tenth) before Konnect would give up.
+    let job_timeout_seconds = args["job_timeout_seconds"].as_u64().or(Some(default_job_timeout(overall_timeout_seconds)));
+    let optimizer_enabled = args["optimizer_enabled"].as_bool();
     let settings = crate::freerouting_mcp::RouteSettings {
         max_passes,
-        optimizer_enabled: args["optimizer_enabled"].as_bool(),
+        optimizer_enabled,
+        freerouting_fanout: args["freerouting_fanout"].as_bool().unwrap_or(false),
+        // Pass 31 #18: Freerouting's 1 % stops the optimizer before its first
+        // pass on a nearly complete board (score × 1.01 ≥ 1000) and after one
+        // pass while connections stay unrouted (their penalty swamps the
+        // gain); 0.1 % lets it tidy. Not sent when the optimizer is off.
+        optimizer_improvement_threshold: if optimizer_enabled == Some(false) { None } else { Some(args["optimizer_improvement_threshold"].as_f64().unwrap_or(0.001)) },
+        optimizer_max_passes: args["optimizer_max_passes"].as_u64().map(|v| v.min(1000) as u32),
+        pull_tight_accuracy: args["pull_tight_accuracy"].as_u64().map(|v| v.min(10_000) as u32),
         job_timeout_seconds,
         poll_interval: std::time::Duration::from_secs(3),
         overall_timeout: std::time::Duration::from_secs(overall_timeout_seconds),
@@ -2364,6 +2416,13 @@ async fn handle_route_specctra_dsn(
     // violations); report that, and say so plainly when it is not.
     let routing = evidence.routing.as_ref();
     let complete = routing.and_then(|r| r.complete());
+    // Board run #1: no wire may be narrower than its class; with the
+    // neck-downs off there are none, and any found are named here, before
+    // the import would reject their nets by DRC.
+    let necked = match (std::fs::read_to_string(&dsn), std::fs::read_to_string(&ses_output)) {
+        (Ok(d), Ok(s)) => crate::freerouting_mcp::necked_wires(&d, &s).map_err(|e| format!("{e:#}")),
+        _ => Err("the DSN or the session could not be read".to_string()),
+    };
     let warning = match (routing.and_then(|r| r.final_score), complete) {
         (Some(s), Some(false)) => Some(format!(
             "Freerouting's job finished (state {}), but the router reports {} unrouted and {} \
@@ -2386,7 +2445,37 @@ async fn handle_route_specctra_dsn(
         )),
         (w, false) => w,
     };
+    let mut warning = warning;
+    let mut add_warning = |text: String| {
+        warning = Some(match warning.take() {
+            Some(w) => format!("{w} {text}"),
+            None => text,
+        });
+    };
+    if !evidence.router_settings_mismatch.is_empty() {
+        add_warning(format!(
+            "Freerouting did not report running with these settings Konnect sent: {} (router_settings_applied); the result may hold necked or unoptimised copper.",
+            evidence.router_settings_mismatch.join(", ")
+        ));
+    }
+    let necked_json = match &necked {
+        Ok(list) => {
+            if !list.is_empty() {
+                let nets: std::collections::BTreeSet<&str> = list.iter().map(|w| w.net.as_str()).collect();
+                add_warning(format!(
+                    "{} wire(s) on {} net(s) are narrower than their class ({}; necked_wires): where that is under a DRC minimum (an intent width or the fab floor), apply_specctra_ses accept 'per_net' rejects the net (track_width).",
+                    list.len(),
+                    nets.len(),
+                    nets.iter().take(8).copied().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            json!(list.iter().take(40).collect::<Vec<_>>())
+        }
+        Err(reason) => json!({"unchecked": reason}),
+    };
     Ok(CallToolResult::json(&json!({
+        "necked_wires": necked_json,
+        "router_settings_applied": evidence.router_settings_applied,
         "routing": {
             "complete": complete,
             "initial_unrouted": routing.and_then(|r| r.initial_unrouted),

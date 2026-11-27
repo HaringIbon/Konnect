@@ -2894,3 +2894,85 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`stale_fills[].net`:** now the net after the plan, which differs for a re-netted pour.
 
 **`delete_zones`:** description text only.
+
+## Unreleased (fork): board-run fixes (Pass 31)
+
+**`route_specctra_dsn`:**
+- **Job settings now reach Freerouting:** they are sent under Freerouting's Gson names (`max_passes`, `job_timeout`, `optimizer.*`). Before this, `max_passes` and `job_timeout_seconds` were ignored and every run used Freerouting's own 9999 passes and 12 h. **Runs that relied on the old, effectively unlimited passes now stop at the `max_passes` given.**
+- **Neck-downs off:** every job sends `automatic_neckdown: false` and `fanout.enabled: false`.
+- **New request fields:**
+  - `freerouting_fanout` (boolean, default `false`): turns Freerouting's SMD fanout pre-pass back on; its neck-downs come with it.
+  - `optimizer_improvement_threshold` (0–0.1, default `0.001`; Freerouting's own default is 0.01). It is harmless but measured to have no effect on the module and eth jobs (Pass 31 review M3).
+  - `optimizer_max_passes` (1–1000).
+- **New response keys:**
+  - `necked_wires`: an array of `{net, layer, width_mm, class_width_mm, at}`, or `{unchecked}`;
+  - `router_settings_applied`: the echoed value of each key that was sent.
+- `warning` now also names settings Freerouting did not echo back, and necked wires.
+
+**`route_path`:**
+- **New request fields:** `dry_run` (default `false`) and `board_source`.
+- **Board access:** `LivePreferredWithFallback` (was `LiveOnly`). With KiCad closed, the call works on the saved file: a dry run always, a write only when KiCad's lock is absent.
+- **Refusals** are decided before any commit:
+  - the error body now carries `violations[]` (`{rule, severity, description, at, layer, items[{description, at, uuid, new, kind, pad, net, layers}]}`), `new_unconnected`, `drc_trial`, `basis` and `undo`;
+  - a refusal leaves no undo entry (was 2).
+- **Success:** adds `basis` (`live` or `saved_file`) and `drc_trial`. A saved-file write adds `written` and `checkpoint_before`, and its `undo` names that checkpoint.
+- **Internal:** `gated_commit` was replaced by `gated_commit_with_baseline(…, baseline: Option<DrcReport>)`.
+
+**`export_specctra_dsn`:**
+- **With KiCad closed:** KiCad's exporter runs on the saved file. The response gains `basis: "saved_file"` and `basis_note`. `exporter: "strict"` is refused in that case.
+- **Own job:** an existing DSN and manifest pair is replaced when the manifest names this board and records the DSN's current sha256 (`replaced_previous_job: true`). Anything else is still refused.
+- **Manifest:** new optional keys `dsn_sha256` and `source_basis`. Older manifests still parse.
+
+**`apply_specctra_ses`:**
+- **Saved-file jobs:** a job exported from the saved file (`source_basis: "saved_file"`) passes the revision check when the board file still has the exported hash and KiCad holds the same board. "The same" means equal as a tree, with a footprint's own version/generator ignored and angles taken modulo 360°.
+- **Response:** new `routing_quality` (whole-board counts, plus the imported nets that have defects).
+
+**`apply_fab_rules`:**
+- **Rule changes:**
+  - new rules `fab: jlcpcb via hole to via hole` (0.2 mm) and `fab: jlcpcb via hole to track` (0.2 mm);
+  - `track to PTH hole` and the two `hole to hole` rules now match pads only.
+- **New request fields:** `custom_rules` (`[{name, rule, source}]`) and `replace_custom` (default `false`). Custom rules are written as `custom: <name>` and kept last, also by `apply_design_intent`.
+- **No longer refused while KiCad holds the project.** The tool writes only the `.kicad_dru`.
+- **Refusal:** a resulting file that KiCad would drop (a sentinel rule does not fire) is refused with an `invalid_argument` on `custom_rules`.
+- **New response keys:** `custom_rules`, `custom_rules_removed`, `kicad_accepts_rules` (`true`, `false` or `null`), `kicad_open`; `warning` when the check could not run.
+
+**`set_design_rules`:** the refusal while KiCad holds the board now carries `why_not_live`, `needs_action[apply_fab_rules]` (ready-made `custom_rules` args) and `not_offered`.
+
+**`restore_checkpoint`:**
+- **Live restore:** the read-back is compared as a tree, with angles taken modulo 360° and a footprint's own version/generator ignored.
+- **Mismatch message:** now names the first difference.
+
+**`check_routability`:** new top-level `tiebreak` (`{nets, export_args, route_args, import_args, note}`, or `null`), placed after `recommendation`.
+
+**`rip_up_nets`:** a `region` alone is accepted.
+
+**`check_design_intent`:**
+- **Pair impedance:** `measured` gains `escape_mm`, `escape_z_ohm` and `escape_basis` when a pair has copper within one pin pitch of its pads. That copper is no longer counted in `in_tolerance_mm`/`out_of_tolerance_mm`, so **a pair that failed only on its pin escape now passes.**
+- **New `routing_quality`:** `{segments, short_jogs, acute_joints, back_tracks, nets_flagged, nets[], definitions, needs_action[tidy_routes]}`. It is advisory: pass/fail is unchanged.
+
+**New tool `tidy_routes`** (toolset `integration`): `{board, nets?, dry_run = true}`.
+
+## Unreleased (fork): Pass 31 review fixes
+
+- **`apply_fab_rules`:**
+  - **New request field `board_minimums`** (`[{name, rule, source}]`): written as `board-min: <name>` directly after `(version)`, so every fab, intent and custom rule overrides them.
+  - **New response keys:** `board_minimums` (names) and `broad_custom_rules` (`[{rule, overrides, why}]`); `warning` when that list is non-empty.
+  - **Rule values:** `track to PTH hole` is now 0.28 mm (was 0.33), and both pad `hole to hole` rules are 0.45 mm (were 0.5 and 0.254).
+- **`set_design_rules`:** the live alternative's args use `board_minimums` (were `custom_rules`).
+- **`apply_specctra_ses`:** a saved-file job is now matched to KiCad's board with the items compared as a set keyed by KIID (it was in order). The offline hand-off works.
+- **`route_path`:**
+  - writing the saved file with `drc_gate: false` is refused (`invalid_argument`, field `drc_gate`);
+  - a write refused because KiCad holds the board, or its lock is present, is a `conflict` naming the live path.
+- **`tidy_routes`:**
+  - **New request field `propose_locked`** (dry run only): adds `locked_proposals[{…, path, replaces_kiids}]` to the response.
+  - **New response key `needs_action[reroute_with_neighbour]`:** `{nets, at, why, on_failure, steps}`.
+  - **Rollback:** a live commit that fails the post-commit gate is rolled back through its checkpoint, and the result is an error with `rolled_back: true`.
+  - **Connectivity:** an edit that changes connectivity in any way is rejected.
+- **`route_quality` / `routing_quality`:** `short_jogs` counts only zig-zags (turns of opposite hand). A chamfered corner is no longer counted.
+- **`route_specctra_dsn`:**
+  - **New request field `pull_tight_accuracy`.**
+  - **`job_timeout_seconds` now has a default:** `overall_timeout_seconds` less a tenth, at least 60 s.
+- **`export_specctra_dsn`:**
+  - an earlier own job is put back when the re-export fails;
+  - a failed saved-file export no longer carries `basis`/`basis_note`.
+- **`check_design_intent`:** the pair escape is now at most 1.0 mm, and applies only to parts with 3 or more pads that are not connectors (references J, P, CN).

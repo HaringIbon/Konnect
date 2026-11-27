@@ -281,11 +281,11 @@ pub fn tools() -> Vec<ToolDef> {
                     },
                     "output": {
                         "type": "string",
-                        "description": "New .dsn file path. Existing files are never replaced."
+                        "description": "New .dsn file path. An existing file is replaced only when it and its manifest are an earlier export of this board by this tool, unchanged since (replaced_previous_job)"
                     },
                     "manifest_output_path": {
                         "type": "string",
-                        "description": "Optional new reverse-manifest JSON path. Defaults to <output>.konnect.json. Existing files are never replaced."
+                        "description": "Optional new reverse-manifest JSON path. Defaults to <output>.konnect.json. Replaced only together with its DSN, as for output."
                     },
                     "native_bridge_mode": {
                         "type": "string",
@@ -725,6 +725,7 @@ fn write_specctra_export_pair(
             .with_context(|| format!("create manifest output directory {}", parent.display()))?;
     }
 
+    let manifest = &manifest_with_dsn_hash(manifest, dsn);
     // Both writes are create-new and individually atomic. If the second write
     // loses a race, remove only the exact DSN this call just created so callers
     // never receive half of a routing job.
@@ -758,6 +759,7 @@ async fn export_specctra_with_kicad(
     source_snapshot: &str,
     strict_reason: &str,
     group: Option<&crate::specctra::native::RoutingGroup>,
+    saved_file: bool,
 ) -> anyhow::Result<CallToolResult> {
     let python = crate::specctra::native::kicad_python(&ctx.config.kicad_cli);
     let native = match crate::specctra::native::export(&python, board_path, source_snapshot, group).await
@@ -777,13 +779,17 @@ async fn export_specctra_with_kicad(
         }
     };
     // The board must not have changed while KiCad's exporter ran on the copy.
-    let board_for_stability = board_path.to_path_buf();
-    let addr = ctx.config.ipc_address.clone();
-    let stable = with_ipc(addr, move |client| {
-        let document = client.find_open_board(&board_for_stability)?;
-        client.save_document_to_string_in(document)
-    })
-    .await?;
+    let stable = if saved_file {
+        konnect_sexp::writer::read_consistent(board_path).map_err(|e| e.to_string())
+    } else {
+        let board_for_stability = board_path.to_path_buf();
+        let addr = ctx.config.ipc_address.clone();
+        with_ipc(addr, move |client| {
+            let document = client.find_open_board(&board_for_stability)?;
+            client.save_document_to_string_in(document)
+        })
+        .await?
+    };
     if stable.as_deref() != Ok(source_snapshot) {
         return Ok(CallToolResult::error_kind(
             ToolErrorKind::Conflict {
@@ -794,7 +800,18 @@ async fn export_specctra_with_kicad(
     }
 
     let (output, manifest_path) = (output_path.to_path_buf(), manifest_output_path.to_path_buf());
-    let (dsn, manifest) = (native.bundle.dsn.clone(), native.bundle.manifest.clone());
+    let manifest = if saved_file {
+        match serde_json::from_str::<serde_json::Value>(&native.bundle.manifest) {
+            Ok(serde_json::Value::Object(mut map)) => {
+                map.insert("source_basis".into(), serde_json::json!("saved_file"));
+                serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_else(|_| native.bundle.manifest.clone())
+            }
+            _ => native.bundle.manifest.clone(),
+        }
+    } else {
+        native.bundle.manifest.clone()
+    };
+    let (dsn, manifest) = (native.bundle.dsn.clone(), manifest);
     task::spawn_blocking(move || write_specctra_export_pair(&output, &dsn, &manifest_path, &manifest))
         .await
         .map_err(|error| anyhow::anyhow!("Specctra output writer panicked: {error}"))??;
@@ -1046,6 +1063,63 @@ async fn handle_export_specctra_dsn(
     args: &serde_json::Value,
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
+    let mut replaced: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let result = export_specctra_dsn_impl(args, ctx, &mut replaced).await;
+    // Review L2: the earlier job was set aside, not deleted: a failed
+    // re-export puts it back; a successful one drops it.
+    let failed = result.as_ref().map(|r| r.is_error).unwrap_or(true);
+    for (original, backup) in &replaced {
+        if failed {
+            let _ = std::fs::remove_file(original);
+            let _ = std::fs::rename(backup, original);
+        } else {
+            let _ = std::fs::remove_file(backup);
+        }
+    }
+    let result = result?;
+    if replaced.is_empty() || result.is_error {
+        return Ok(result);
+    }
+    // Pass 31 (board run #12): say that an earlier job of this tool's was replaced.
+    let mut result = result;
+    if let Some(crate::mcp::protocol::ToolContent::Text { text }) = result.content.first_mut() {
+        if let Ok(mut body) = serde_json::from_str::<serde_json::Value>(text) {
+            body["replaced_previous_job"] = serde_json::json!(true);
+            *text = body.to_string();
+        }
+    }
+    Ok(result)
+}
+
+/// The DSN and manifest at these paths are an earlier export of this board
+/// by this tool: the manifest names the board and records the DSN's sha256
+/// (written since Pass 31), and the DSN on disk has that hash. Anything else
+/// is not Konnect's to replace.
+pub(crate) fn own_previous_job(dsn: &Path, manifest: &Path, board: &Path) -> bool {
+    let (Ok(dsn_text), Ok(manifest_text)) = (std::fs::read_to_string(dsn), std::fs::read_to_string(manifest)) else { return false };
+    let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&manifest_text) else { return false };
+    let Ok(board) = board.canonicalize() else { return false };
+    manifest["board_path"].as_str() == Some(board.display().to_string().as_str())
+        && manifest["dsn_sha256"].as_str() == Some(crate::tools::route_log::sha256_hex(&dsn_text).as_str())
+}
+
+/// The manifest with the DSN's sha256, so a later export can tell its own
+/// job from a file it must not replace. Not JSON (tests): unchanged.
+pub(crate) fn manifest_with_dsn_hash(manifest: &str, dsn: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(manifest) {
+        Ok(serde_json::Value::Object(mut map)) => {
+            map.insert("dsn_sha256".into(), serde_json::json!(crate::tools::route_log::sha256_hex(dsn)));
+            serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_else(|_| manifest.to_string())
+        }
+        _ => manifest.to_string(),
+    }
+}
+
+async fn export_specctra_dsn_impl(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+    replaced: &mut Vec<(PathBuf, PathBuf)>,
+) -> anyhow::Result<CallToolResult> {
     let board_path = get_path(args, "board")?;
     let output_path = get_path(args, "output")?;
     let manifest_output_path = args["manifest_output_path"]
@@ -1095,14 +1169,22 @@ async fn handle_export_specctra_dsn(
             "must be 'prefer', 'require', or 'disable'",
         ));
     }
-    let conflicts = existing_export_targets(&[&output_path, &manifest_output_path]);
+    let mut conflicts = existing_export_targets(&[&output_path, &manifest_output_path]);
+    if conflicts.len() == 2 && own_previous_job(&output_path, &manifest_output_path, &board_path) {
+        for path in [&output_path, &manifest_output_path] {
+            let backup = path.with_file_name(format!("{}.konnect-previous", path.file_name().and_then(|n| n.to_str()).unwrap_or("job")));
+            std::fs::rename(path, &backup).with_context(|| format!("set the earlier job {} aside", path.display()))?;
+            replaced.push((path.clone(), backup));
+        }
+        conflicts.clear();
+    }
     if !conflicts.is_empty() {
         return Ok(CallToolResult::error_kind(
             ToolErrorKind::Conflict {
                 paths: conflicts.clone(),
             },
             format!(
-                "Specctra export is non-destructive; remove or choose new output paths: {}",
+                "Specctra export is non-destructive; remove or choose new output paths: {} (only a DSN and manifest pair this tool wrote for this board, unchanged since, is replaced)",
                 conflicts.join(", ")
             ),
         ));
@@ -1143,12 +1225,51 @@ async fn handle_export_specctra_dsn(
     let (source_snapshot, rules) = match export {
         Ok(captured) => captured,
         Err(reason) => {
-            return Ok(CallToolResult::error_kind(
-                ToolErrorKind::HandlerError {
-                    reason: reason.clone(),
-                },
-                format!("Specctra export refused: {reason}"),
-            ));
+            // Pass 31 (board run #14): KiCad closed or holding no editor for
+            // the board: export the saved file with KiCad's own exporter.
+            let probe = crate::tools::with_bound_board_ipc_classified(ctx, &board_path, |_, _| Ok(())).await?;
+            let closed = match probe {
+                Ok(crate::tools::BoardBinding::Unserved { .. }) | Err(konnect_ipc::IpcFailure::Unreachable(_)) => true,
+                Err(konnect_ipc::IpcFailure::Target { error, .. }) => error.proves_not_open(),
+                _ => false,
+            };
+            if !closed || exporter == "strict" {
+                return Ok(CallToolResult::error_kind(
+                    ToolErrorKind::HandlerError {
+                        reason: reason.clone(),
+                    },
+                    format!("Specctra export refused: {reason}{}", if closed { " (with KiCad closed only KiCad's exporter runs: use exporter 'auto' or 'kicad')" } else { "" }),
+                ));
+            }
+            let snapshot = konnect_sexp::writer::read_consistent(&board_path)
+                .map_err(|e| anyhow::anyhow!("read {}: {e}", board_path.display()))?;
+            let mut result = export_specctra_with_kicad(
+                ctx,
+                &board_path,
+                &output_path,
+                &manifest_output_path,
+                &snapshot,
+                "KiCad is closed: the saved board file is exported",
+                group.as_ref(),
+                true,
+            )
+            .await?;
+            // Review L1: only a successful export carries the saved-file note.
+            if result.is_error {
+                return Ok(result);
+            }
+            if let Some(crate::mcp::protocol::ToolContent::Text { text }) = result.content.first_mut() {
+                if let Ok(mut body) = serde_json::from_str::<serde_json::Value>(text) {
+                    body["basis"] = serde_json::json!("saved_file");
+                    body["basis_note"] = serde_json::json!(if !matches!(crate::tools::live_board::editor_lock(&board_path), crate::tools::live_board::EditorLock::Absent) {
+                        "KiCad's editor lock for this board is present but no KiCad answers: the saved file may be older than an editor's unsaved work"
+                    } else {
+                        "exported from the saved file; apply_specctra_ses accepts this job once KiCad holds this same board (the file unchanged since the export)"
+                    });
+                    *text = body.to_string();
+                }
+            }
+            return Ok(result);
         }
     };
     // The strict exporter first, unless the caller asked for KiCad's or the
@@ -1181,6 +1302,7 @@ async fn handle_export_specctra_dsn(
                 &source_snapshot,
                 &strict_reason,
                 group.as_ref(),
+                false,
             )
             .await;
         }
