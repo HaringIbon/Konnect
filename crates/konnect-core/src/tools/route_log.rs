@@ -97,6 +97,53 @@ pub(crate) struct Event {
     /// `pin_swap`: the applied swap, as `optimise::swap_key` writes it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub swaps: Vec<String>,
+    /// `pin_swap` (Pass 32 #8): per moved net, the pads (`REF.PAD`) it left.
+    /// Kept as `pin_swap_history` (hashes dropped) once the event falls out
+    /// of the window, so the pin-swap advice remembers every applied swap.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub left: BTreeMap<String, Vec<String>>,
+}
+
+/// Applied pin swaps kept beyond the window, at most.
+const MAX_SWAP_HISTORY: usize = 100;
+
+/// Pass 32 (#8): what the applied swaps say, for the pin-swap advice's tabu
+/// memory (`wikipedia-tabu-search`: the attributes a move changed are tabu,
+/// an aspiration criterion overrides).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct SwapHistory {
+    /// Per net, every pad an applied swap moved it off.
+    pub left: BTreeMap<String, BTreeSet<String>>,
+    /// Nets that an import after their last swap still left open: the
+    /// aspiration criterion (the current assignment was routed and failed).
+    pub failed: BTreeSet<String>,
+}
+
+/// Pass 32 review L1: whether the board is the result of an import (or a
+/// later state of it): the last `import` event or an event after it carries
+/// this board's hash. `lock_routing` locks autorouted copper, so the lock
+/// state alone cannot tell an autorouted board from a hand-routed one.
+pub(crate) fn after_import(events: &[Event], board_sha256: &str) -> bool {
+    events.iter().rposition(|e| e.kind == "import").is_some_and(|k| events[k..].iter().any(|e| e.board_sha256.as_deref() == Some(board_sha256)))
+}
+
+pub(crate) fn swap_history(events: &[Event]) -> SwapHistory {
+    let mut h = SwapHistory::default();
+    let mut last_swap: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, e) in events.iter().enumerate() {
+        if matches!(e.kind.as_str(), "pin_swap" | "pin_swap_history") {
+            for (net, pads) in &e.left {
+                h.left.entry(net.clone()).or_default().extend(pads.iter().cloned());
+                last_swap.insert(net.clone(), i);
+            }
+        }
+    }
+    for (net, &i) in &last_swap {
+        if events[i + 1..].iter().any(|e| e.kind == "import" && e.open_nets.iter().any(|n| n == net)) {
+            h.failed.insert(net.clone());
+        }
+    }
+    h
 }
 
 /// `<board dir>/.konnect/route-log/<stem>.json` (the board path resolved
@@ -260,7 +307,17 @@ pub(crate) fn append(board: &Path, mut event: Event) -> anyhow::Result<()> {
     let mut events = read(board);
     events.push(event);
     let start = events.len().saturating_sub(MAX_EVENTS);
-    let text = serde_json::to_string_pretty(&events[start..])?;
+    // Pass 32 (#8): applied swaps outside the window stay as history (no
+    // board hashes, so no state logic reads them as a place in the log).
+    let mut kept: Vec<Event> = events[..start]
+        .iter()
+        .filter(|e| matches!(e.kind.as_str(), "pin_swap" | "pin_swap_history") && !e.left.is_empty())
+        .map(|e| Event { kind: "pin_swap_history".into(), at_unix: e.at_unix, swaps: e.swaps.clone(), nets: e.nets.clone(), left: e.left.clone(), ..Event::default() })
+        .collect();
+    let drop = kept.len().saturating_sub(MAX_SWAP_HISTORY);
+    kept.drain(..drop);
+    kept.extend(events[start..].iter().cloned());
+    let text = serde_json::to_string_pretty(&kept)?;
     konnect_sexp::writer::write_atomic(&path, &text).map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
     Ok(())
 }
@@ -398,6 +455,20 @@ pub(crate) fn state_since_last_precheck(events: &[Event], board_sha256: &str, sc
         }
     }
     let last = events.iter().rposition(same_scope(scope))?;
+    // Pass 32 (#9): nothing happened since the last pre-check of this
+    // scope (only other pre-checks) and the board is the one it saw: this
+    // call sees what that pre-check saw, so consecutive pre-checks with no
+    // board change give the same advice. Before, the second one lost the
+    // import the first had seen ("then_route_group", "rerouted") and its
+    // advice flipped between blocked_by_protected_or_recent_nets,
+    // rip_up_and_reroute and stop_rip_up (board run, module NRF_IRQ and
+    // eth VBUS/CC1). A first pre-check had no state; the old reading stays.
+    if events[last].board_sha256.as_deref() == Some(board_sha256) && events[last + 1..].iter().all(|e| e.kind == "precheck") {
+        if let Some(mut seen) = state_since_last_precheck(&events[..last], board_sha256, scope) {
+            seen["board_unchanged_since_last_precheck"] = json!(true);
+            return Some(seen);
+        }
+    }
     // The call that left the board as it is decides (Pass 28 review M4).
     // A rip-up or import after the pre-check is a forward step, even when
     // it reproduces a state logged earlier (a rip-up creates no new UUIDs,
@@ -426,6 +497,8 @@ fn forward_state(events: &[Event], last: usize, board_sha256: &str) -> Value {
     let ripped: BTreeSet<String> = after.iter().filter(|e| e.kind == "rip_up").flat_map(|e| e.nets.iter().cloned()).collect();
     let routed: BTreeSet<String> = after.iter().filter(|e| e.kind == "import").flat_map(|e| e.nets.iter().cloned()).collect();
     let rerouted = after.iter().any(|e| e.kind == "import");
+    // Review M2: the nets an import had in its job and left open.
+    let import_open: BTreeSet<String> = after.iter().filter(|e| e.kind == "import").flat_map(|e| e.open_nets.iter().cloned()).collect();
     let mut earlier: BTreeSet<String> = p.earlier.iter().cloned().collect();
     earlier.extend(ripped.iter().cloned());
     let unchanged = p.board_sha256.as_deref() == Some(board_sha256);
@@ -438,6 +511,7 @@ fn forward_state(events: &[Event], last: usize, board_sha256: &str) -> Value {
         "ripped_since": ripped,
         "then_route_group": routed,
         "rerouted": rerouted,
+        "import_open": import_open,
         "calls_since": calls(after),
         "tried": [],
         "board_unchanged_since_last_precheck": unchanged,
@@ -646,6 +720,48 @@ mod tests {
         assert_eq!(s["source"], "route_log");
         assert_eq!(s["calls_since"].as_array().unwrap().iter().map(|c| c["undo_entries"].as_u64().unwrap()).sum::<u64>(), 3);
         assert_eq!(s["ripped_since"], json!(["X"]));
+    }
+
+    /// Pass 32 (#9): two pre-checks in a row with no board change see the
+    /// same state (the import before the first), so their advice cannot flip.
+    #[test]
+    fn consecutive_prechecks_with_no_change_see_the_same_state() {
+        let mut p0 = pre("a", None);
+        p0.open_nets = vec!["X".into(), "Y".into()];
+        p0.blocked_nets = vec!["X".into()];
+        p0.proposed = vec!["Z".into()];
+        let mut import = ev("import", &["Z", "Y"]);
+        import.board_sha256 = Some("c".into());
+        import.open_nets = vec!["X".into()];
+        let events = vec![p0, import];
+        let first = state_since_last_precheck(&events, "c", "board").unwrap();
+        assert_eq!((first["rerouted"].as_bool(), first["then_route_group"].clone()), (Some(true), json!(["Y", "Z"])));
+        // The first pre-check logs itself at the same board.
+        let mut p1 = pre("c", None);
+        p1.open_nets = vec!["X".into()];
+        p1.round = 1;
+        let mut events = events;
+        events.push(p1);
+        let second = state_since_last_precheck(&events, "c", "board").unwrap();
+        for key in ["rerouted", "then_route_group", "open_nets", "blocked_nets", "ripped", "ripped_since", "round", "tried"] {
+            assert_eq!(second[key], first[key], "{key}: {second} vs {first}");
+        }
+        assert_eq!(second["board_unchanged_since_last_precheck"], true);
+        // And a third, after a pre-check of another scope only.
+        let mut other = pre("c", None);
+        other.scope = Some("group:X".into());
+        events.push(other);
+        let mut p2 = pre("c", None);
+        p2.round = 1;
+        events.push(p2);
+        let third = state_since_last_precheck(&events, "c", "board").unwrap();
+        assert_eq!(third["then_route_group"], first["then_route_group"]);
+        // A real change after the pre-check still moves the state on.
+        let mut rip = ev("rip_up", &["Q"]);
+        rip.board_sha256 = Some("d".into());
+        events.push(rip);
+        let moved = state_since_last_precheck(&events, "d", "board").unwrap();
+        assert_eq!(moved["ripped_since"], json!(["Q"]));
     }
 
     #[test]

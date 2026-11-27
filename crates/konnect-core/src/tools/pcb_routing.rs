@@ -307,7 +307,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "drc_gate":    { "type": "boolean", "default": true, "description": "Run KiCad DRC before and after (project rules, zones refilled) and undo the fan-out if it adds any DRC error" },
                     "dry_run":     { "type": "boolean", "default": false },
                     "exclude_pads": { "type": "array", "items": { "type": "string" }, "description": "Pads ('REF.PAD') to leave out of this fan-out, e.g. one whose via the DRC gate refused" },
-                    "verbosity":   { "type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary: pads lists only the pads that need action (unconnected, failing, unverified, no_site), each with its decision and self-check; full: also all_pads, fanouts, skipped and self_check.pads" }
+                    "verbosity":   { "type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary: pads lists only the pads that need action (unconnected, failing, unverified, no_site), each with its decision and self-check; full: every pad in pads (those that need action first, needs_action true), plus all_pads, fanouts, skipped and self_check.pads" }
                 },
                 "required": ["board"]
             }),
@@ -849,7 +849,7 @@ async fn handle_lock_routing(
 /// width raised to any `.kicad_dru` minimum that names the net; the class
 /// via size. A board with no readable project gets the built-in defaults
 /// for every net.
-fn netclass_fanout_options(
+pub(crate) fn netclass_fanout_options(
     board: &Path,
 ) -> impl Fn(&str) -> crate::tools::fanout::FanoutOptions + Send + 'static {
     use crate::tools::fanout::FanoutOptions;
@@ -1115,9 +1115,12 @@ fn fanout_ipc_items(
             items.push(konnect_ipc::builders::pack_any(&via, "kiapi.board.types.Via"));
         }
         if !item.in_pad {
-            let mut stub = konnect_ipc::builders::build_track(&item.net, code, &item.layer, item.track_width_mm, item.pad_x, item.pad_y, item.via_x, item.via_y);
-            stub.locked = locked;
-            items.push(konnect_ipc::builders::pack_any(&stub, "kiapi.board.types.Track"));
+            // Pass 32 (#5): a dog-leg stub is two tracks through its elbow.
+            for w in item.stub_points().windows(2) {
+                let mut stub = konnect_ipc::builders::build_track(&item.net, code, &item.layer, item.track_width_mm, w[0].0, w[0].1, w[1].0, w[1].1);
+                stub.locked = locked;
+                items.push(konnect_ipc::builders::pack_any(&stub, "kiapi.board.types.Track"));
+            }
         }
     }
     Ok(items)
@@ -1371,6 +1374,33 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
         "self_check": check,
     });
     if echo.verbose {
+        // Pass 32 (#12): `full` lists every pad in `pads`: the rows that
+        // need action first (`needs_action: true`), then every other pad's
+        // decision with its self-check row.
+        let mut rows: Vec<serde_json::Value> = action_pads
+            .iter()
+            .cloned()
+            .map(|mut r| {
+                r["needs_action"] = json!(true);
+                r
+            })
+            .collect();
+        let listed = |d: &crate::tools::fanout::PadDecision| {
+            action_pads.iter().any(|r| match (r["pad_uuid"].as_str(), d.pad_uuid.as_deref()) {
+                (Some(a), Some(b)) => a == b,
+                _ => r["pad"] == json!(d.pad) && r["at"] == json!(d.at),
+            })
+        };
+        for d in fanout.pads.iter().filter(|d| !listed(d)) {
+            let row = check_rows.iter().find(|row| same_pad(d, row));
+            rows.push(json!({
+                "pad": d.pad, "pad_uuid": d.pad_uuid, "at": d.at, "net": d.net,
+                "status": row.map(|r| r["status"].clone()), "connection": row.map(|r| r["connection"].clone()), "detail": row.map(|r| r["detail"].clone()),
+                "decision": d.action, "decision_reason": d.reason, "via": d.via, "elbow": d.elbow, "site_advice": d.site_advice,
+                "needs_action": false,
+            }));
+        }
+        out["pads"] = json!(rows);
         out["all_pads"] = json!(fanout.pads);
         out["fanouts"] = json!(fanout.fanouts);
         out["skipped"] = json!(fanout.skipped);
@@ -1396,7 +1426,7 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             skipped.push(json!({"reference": reference, "pad": pad, "net": net, "reason": refused_reason(r)}));
         }
         out["skipped"] = json!(skipped);
-        out["verbosity_note"] = json!("summary: pads lists only the pads that need action and skipped only the skips that are not a pass; verbosity 'full' adds all_pads, fanouts, every skip and self_check.pads");
+        out["verbosity_note"] = json!("summary: pads lists only the pads that need action and skipped only the skips that are not a pass; verbosity 'full' lists every pad in pads (needs_action true first) and adds all_pads, fanouts, every skip and self_check.pads");
     }
     out
 }
@@ -3742,6 +3772,9 @@ struct ApplyEvidence {
     nets: Vec<NetOutcome>,
     /// Every net still open on the board after the import, from KiCad's DRC.
     unconnected_by_net: BTreeMap<String, usize>,
+    /// Pass 32 review M2: the job's nets (the DSN manifest's), for the route
+    /// log's "job nets still open" (also those the router gave no route).
+    job_nets: BTreeSet<String>,
     rounds: usize,
     trials: usize,
     undo: crate::tools::route_verdict::UndoPlan,
@@ -3923,7 +3956,9 @@ fn fanout_item_units(fanout: &crate::tools::fanout::FanoutPlan) -> Vec<String> {
             units.push(pad.clone());
         }
         if !item.in_pad {
-            units.push(pad);
+            for _ in 1..item.stub_points().len() {
+                units.push(pad.clone());
+            }
         }
     }
     units
@@ -5026,6 +5061,7 @@ async fn handle_apply_specctra_ses(
             refill_zones: plan.refill_zones,
             nets: outcomes.into_values().collect(),
             unconnected_by_net: final_unconnected,
+            job_nets: plan.job_nets.iter().cloned().collect(),
             rounds: decision.rounds,
             trials: decision.trials,
             undo: verdict::undo_plan(decision.accepted.len(), with_routes.len()),
@@ -5084,7 +5120,18 @@ async fn handle_apply_specctra_ses(
             // The route log records what was actually routed and what is
             // still open (Pass 27 review P2): check_routability reads it.
             let imported: Vec<String> = evidence.nets.iter().filter(|o| o.status == "imported").map(|o| o.net.clone()).collect();
-            let still_open: Vec<String> = evidence.nets.iter().filter(|o| o.unconnected_after.unwrap_or(0) > 0).map(|o| o.net.clone()).collect();
+            // Pass 32 review M2: every job net still open on the board, also a
+            // rejected one or one the router gave no route (/CC2 and a USB
+            // half on the module), not only the imported-but-incomplete.
+            let still_open: Vec<String> = evidence
+                .nets
+                .iter()
+                .filter(|o| o.unconnected_after.unwrap_or(0) > 0)
+                .map(|o| o.net.clone())
+                .chain(evidence.unconnected_by_net.iter().filter(|(n, c)| **c > 0 && evidence.job_nets.contains(*n)).map(|(n, _)| n.clone()))
+                .collect::<BTreeSet<String>>()
+                .into_iter()
+                .collect();
             let log_note = crate::tools::route_log::append(
                 &board,
                 crate::tools::route_log::Event {
@@ -7971,6 +8018,7 @@ mod fanout_handler_tests {
             via_gap_mm: None,
             hole_gap_mm: None,
             shares_via_of: None,
+            elbow: None,
         };
         // An own via (via + stub), a shared stub or tie (stub only), a via in the pad (via only).
         let plan = FanoutPlan { fanouts: vec![item("1", true, false), item("2", false, false), item("3", true, true)], ..FanoutPlan::default() };
@@ -8016,11 +8064,11 @@ mod fanout_handler_tests {
         use crate::tools::fanout::{FanoutPlan, PadDecision, PlannedFanout};
         let fanout = |pad: &str, via: bool, in_pad: bool| PlannedFanout {
             reference: "C1".into(), pad: pad.into(), net: "GND".into(), layer: "F.Cu".into(), pad_x: 0.0, pad_y: 0.0, via_x: 1.0, via_y: 0.0,
-            stub_mm: 0.5, in_pad, via, via_size_mm: 0.6, via_drill_mm: 0.3, track_width_mm: 0.3, placement: Some("side"), via_gap_mm: None, hole_gap_mm: None, shares_via_of: None,
+            stub_mm: 0.5, in_pad, via, via_size_mm: 0.6, via_drill_mm: 0.3, track_width_mm: 0.3, placement: Some("side"), via_gap_mm: None, hole_gap_mm: None, shares_via_of: None, elbow: None,
         };
         let decision = |pad: &str| PadDecision {
             pad: pad.into(), pad_uuid: None, at: [0.0, 0.0], net: "GND".into(), layer: "F.Cu".into(), action: "via", reason: "own via".into(), source: None,
-            via: Some([1.0, 0.0]), placement: Some("side"), stub_mm: Some(0.1), via_gap_mm: None, hole_gap_mm: None, shares_via_of: None, symmetry: None, site_advice: None,
+            via: Some([1.0, 0.0]), placement: Some("side"), stub_mm: Some(0.1), via_gap_mm: None, hole_gap_mm: None, shares_via_of: None, symmetry: None, site_advice: None, elbow: None,
         };
         let mut plan = FanoutPlan { fanouts: vec![fanout("1", true, false), fanout("2", false, false), fanout("3", true, true)], pads: vec![decision("C1.1"), decision("C1.2")], ..FanoutPlan::default() };
         assert_eq!(fanout_item_units(&plan), vec!["C1.1@0.000,0.000", "C1.1@0.000,0.000", "C1.2@0.000,0.000", "C1.3@0.000,0.000"]);
@@ -8043,7 +8091,7 @@ mod fanout_handler_tests {
             p.fanouts = (0..n)
                 .map(|i| crate::tools::fanout::PlannedFanout {
                     reference: "C1".into(), pad: i.to_string(), net: "GND".into(), layer: "F.Cu".into(), pad_x: 0.0, pad_y: 0.0, via_x: 1.0, via_y: 0.0,
-                    stub_mm: 1.0, in_pad: false, via: true, via_size_mm: 0.6, via_drill_mm: 0.3, track_width_mm: 0.3, placement: None, via_gap_mm: None, hole_gap_mm: None, shares_via_of: None,
+                    stub_mm: 1.0, in_pad: false, via: true, via_size_mm: 0.6, via_drill_mm: 0.3, track_width_mm: 0.3, placement: None, via_gap_mm: None, hole_gap_mm: None, shares_via_of: None, elbow: None,
                 })
                 .collect();
             p
