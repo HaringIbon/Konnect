@@ -65,11 +65,13 @@ pub(crate) fn tools() -> Vec<ToolDef> {
              the ordinary writer, and the response's schematic_sync compares KiCad's netlist of the \
              schematic with the board (with the step that resyncs when they disagree; only: \
              'schematic' restores just the schematic). KiCad's reload is verified item by item by KIID \
-             (KiCad lists tracks in another order after a reload; angles modulo 360°). If KiCad does \
-             not reload (busy, an error), the previous board file is put back; if its reload differs \
-             from the checkpoint, KiCad's board from before the restore is written to the file and \
-             reloaded, so the editor and the file never disagree. The response says what disk and \
-             editor hold. Revision-checked write.",
+             (KiCad lists tracks in another order after a reload; angles modulo 360°; an item \
+             without a KIID is matched by content). If KiCad does not reload (busy, an error), the \
+             previous board file is put back; if its reload really differs from the checkpoint, \
+             KiCad's board from before the restore is written to the file and reloaded, so the \
+             editor and the file never disagree, and the error names the differing item, gives \
+             board_state, retry false and the way out (restore with the board closed in KiCad). \
+             Revision-checked write.",
             json!({
                 "type": "object",
                 "properties": {

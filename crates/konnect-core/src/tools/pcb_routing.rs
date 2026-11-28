@@ -4086,7 +4086,7 @@ pub(crate) async fn drc_with_project_rules(
 const DRC_CACHE_SIZE: usize = 16;
 type DrcCache = std::collections::VecDeque<(String, (cli::DrcReport, String))>;
 static DRC_CACHE: std::sync::Mutex<DrcCache> = std::sync::Mutex::new(std::collections::VecDeque::new());
-/// Hits since start (tests and the route_path response's `drc_runs_saved`).
+/// Cache hits since the process started (read by the tests).
 pub(crate) static DRC_CACHE_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn drc_cache_key(cli_path: &str, stem: &str, source: &str, rules: Option<&str>, project: Option<&str>, refill: bool) -> String {
