@@ -321,6 +321,9 @@ pub(crate) fn lower_grouped(
         None => (dsn, Vec::new()),
     };
     let dsn = edge_clearance_keepouts(&dsn, board_edge_clearance_mm(board_path))?;
+    // Pass 33 (board run N2): one board, one DSN text, whatever order KiCad
+    // listed it in (net codes follow the editor's history).
+    let dsn = canonical_dsn(&dsn);
     // Not `validate_dsn_syntax`: Topola's reader rejects KiCad's own image
     // outlines (`(outline (polygon …))`, which every stock footprint with a
     // courtyard polygon produces). The structural parse below plus the
@@ -683,6 +686,178 @@ pub(crate) fn lower_grouped(
 }
 
 /// Remove every `(plane …)` form, keeping the rest of the DSN byte-for-byte.
+/// The spans of the child lists of the list opening at `open`, and the
+/// index of its closing parenthesis. DSN strings are `"…"` without escapes
+/// (`(string_quote ")`).
+fn child_spans(text: &str, open: usize) -> (Vec<(usize, usize)>, usize) {
+    let b = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut in_str = false;
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            // `(string_quote ")` declares the quote: it opens no string.
+            b'"' if !in_str && text[..i].trim_end().ends_with("string_quote") => {}
+            b'"' => in_str = !in_str,
+            b'(' if !in_str => {
+                depth += 1;
+                if depth == 2 {
+                    start = i;
+                }
+            }
+            b')' if !in_str => {
+                if depth == 2 {
+                    spans.push((start, i + 1));
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return (spans, i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (spans, b.len())
+}
+
+/// The first `n` tokens of a form (its head and name).
+fn form_tokens(form: &str, n: usize) -> Vec<String> {
+    let inner = form.trim_start();
+    dsn_tokens(inner.strip_prefix('(').unwrap_or(inner)).into_iter().take(n).collect()
+}
+
+/// Natural order key: digit runs compared as numbers (J1-2 before J1-10).
+fn natural_key(s: &str) -> Vec<(u8, u64, String)> {
+    let mut out = Vec::new();
+    let mut digits = String::new();
+    let mut other = String::new();
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            if !other.is_empty() {
+                out.push((1, 0, std::mem::take(&mut other)));
+            }
+            digits.push(c);
+        } else {
+            if !digits.is_empty() {
+                out.push((0, digits.parse().unwrap_or(u64::MAX), std::mem::take(&mut digits)));
+            }
+            other.push(c);
+        }
+    }
+    if !digits.is_empty() {
+        out.push((0, digits.parse().unwrap_or(u64::MAX), digits));
+    }
+    if !other.is_empty() {
+        out.push((1, 0, other));
+    }
+    out
+}
+
+/// The list opening at `open` with its child lists reordered by `key`
+/// (stable; text between children kept as the first separator).
+fn reorder<K: Ord>(text: &str, open: usize, mut rewrite: impl FnMut(&str) -> String, key: impl Fn(&str) -> K) -> String {
+    let (spans, close) = child_spans(text, open);
+    if spans.is_empty() {
+        return text[open..=close.min(text.len() - 1)].to_string();
+    }
+    let sep = if spans.len() > 1 { &text[spans[0].1..spans[1].0] } else { "" };
+    let mut children: Vec<String> = spans.iter().map(|(a, e)| rewrite(&text[*a..*e])).collect();
+    children.sort_by_cached_key(|c| key(c));
+    let mut out = text[open..spans[0].0].to_string();
+    out.push_str(&children.join(sep));
+    out.push_str(&text[spans.last().unwrap().1..=close]);
+    out
+}
+
+/// Pass 33 (board run N2): Freerouting routes in the order the DSN lists
+/// things (insertion order: `(network)` nets give the net numbers, then
+/// components in `(placement)` order with their image's pins, then
+/// `(wiring)`; docdb `freerouting-2-3-0-undoableobjects-java`,
+/// `freerouting-2-3-0-network-java`, `freerouting-2-3-0-item-java`;
+/// reports/pass33-artefacts/research/freerouting-neck-determinism.md). KiCad's exporter
+/// lists nets by net code, which follows the editor's history, so two clean
+/// builds of one board give two DSNs and two routings. Sorted here:
+/// placement components by image and their places by reference; library
+/// images and padstacks by name; network nets by name (pins sorted), then
+/// classes by name (their nets sorted); wiring by its text. Layers and the
+/// rest of the structure keep KiCad's order (a layer's index is meaningful).
+pub(crate) fn canonical_dsn(dsn: &str) -> String {
+    let Some(root) = dsn.find('(') else { return dsn.to_string() };
+    let (sections, close) = child_spans(dsn, root);
+    let mut out = String::with_capacity(dsn.len());
+    let mut copied = 0;
+    for (a, e) in sections {
+        let section = &dsn[a..e];
+        let head = form_tokens(section, 1).pop().unwrap_or_default();
+        let group = |heads: &[&str], form: &str| {
+            let t = form_tokens(form, 2);
+            let rank = t.first().and_then(|h| heads.iter().position(|x| x == h)).unwrap_or(heads.len());
+            (rank, natural_key(t.get(1).map(|n| n.trim_matches('"')).unwrap_or("")), form.to_string())
+        };
+        let rewritten = match head.as_str() {
+            "placement" => reorder(section, 0, |component| reorder(component, 0, |p| p.to_string(), |place| group(&["place"], place)), |c| group(&["component"], c)),
+            "library" => reorder(section, 0, |item| item.to_string(), |item| group(&["image", "padstack"], item)),
+            "network" => reorder(
+                section,
+                0,
+                |item| {
+                    let t = form_tokens(item, 1);
+                    match t.first().map(String::as_str) {
+                        Some("net") => reorder(item, 0, |pins| sort_atoms(pins, 1), |c| group(&["pins"], c)),
+                        Some("class") => sort_class_nets(item),
+                        _ => item.to_string(),
+                    }
+                },
+                |item| group(&["net", "class"], item),
+            ),
+            "wiring" => reorder(section, 0, |w| w.to_string(), |w| group(&["wire", "via"], w)),
+            _ => section.to_string(),
+        };
+        out.push_str(&dsn[copied..a]);
+        out.push_str(&rewritten);
+        copied = e;
+    }
+    let _ = close;
+    out.push_str(&dsn[copied..]);
+    out
+}
+
+/// A flat list `(head a b c)` with its atoms after the first `keep` sorted
+/// naturally (a net's pins).
+fn sort_atoms(form: &str, keep: usize) -> String {
+    let inner = form.trim();
+    let inner = inner.strip_prefix('(').and_then(|i| i.strip_suffix(')')).unwrap_or(inner);
+    if !child_spans(form.trim(), 0).0.is_empty() {
+        return form.to_string();
+    }
+    let atoms = dsn_tokens(inner);
+    if atoms.len() <= keep {
+        return form.to_string();
+    }
+    let (head, rest) = atoms.split_at(keep);
+    let mut rest = rest.to_vec();
+    rest.sort_by_cached_key(|a| natural_key(a.trim_matches('"')));
+    format!("({} {})", head.join(" "), rest.join(" "))
+}
+
+/// A class `(class NAME net… (rule …) …)` with its net names sorted.
+fn sort_class_nets(form: &str) -> String {
+    // The first child list, found quote-aware: net names hold brackets
+    // ("unconnected-(J1-SBU1-PadA8)").
+    let Some(first_list) = child_spans(form, 0).0.first().map(|(a, _)| *a) else { return sort_atoms(form, 2) };
+    let head = &form[..first_list];
+    let atoms = dsn_tokens(head.trim_start_matches('('));
+    if atoms.len() <= 2 {
+        return form.to_string();
+    }
+    let mut nets = atoms[2..].to_vec();
+    nets.sort_by_cached_key(|a| natural_key(a.trim_matches('"')));
+    format!("({} {} {} {}", atoms[0], atoms[1], nets.join(" "), &form[first_list..])
+}
+
 fn strip_planes(dsn: &str) -> Result<(String, Vec<RemovedPlane>)> {
     let mut out = String::with_capacity(dsn.len());
     let mut removed = Vec::new();
@@ -1408,6 +1583,38 @@ fn fix_wiring(dsn: &str) -> Result<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pass 33 (board run N2): the same board listed in another order gives
+    /// the same DSN text; the content is unchanged.
+    #[test]
+    fn the_dsn_is_canonical_whatever_order_kicad_listed_it_in() {
+        let a = "(pcb x\n  (parser (string_quote \"))\n  (structure (layer F.Cu (type signal)) (layer B.Cu (type signal)))\n  (placement\n    (component B:Img\n      (place R2 1 1 front 0)\n      (place R10 2 2 front 0)\n    )\n    (component A:Img\n      (place U1 3 3 front 0 (PN \"X\"))\n    )\n  )\n  (library\n    (padstack Via[0-1]_600:300_um (shape (circle F.Cu 600)))\n    (image B:Img (pin Rect 1 0 0))\n    (image A:Img (pin Rect 1 0 0))\n  )\n  (network\n    (net \"/Z\"\n      (pins R2-1 R10-1 U1-1)\n    )\n    (net +5V\n      (pins U1-2 R2-2)\n    )\n    (class kicad_default \"/Z\" +5V\n      (circuit (use_via Via[0-1]_600:300_um))\n      (rule (width 200))\n    )\n  )\n  (wiring\n    (wire (path F.Cu 200 1 1 2 2)(net \"/Z\")(type fix))\n    (wire (path B.Cu 200 0 0 1 1)(net +5V)(type fix))\n  )\n)\n";
+        let b = "(pcb x\n  (parser (string_quote \"))\n  (structure (layer F.Cu (type signal)) (layer B.Cu (type signal)))\n  (placement\n    (component A:Img\n      (place U1 3 3 front 0 (PN \"X\"))\n    )\n    (component B:Img\n      (place R10 2 2 front 0)\n      (place R2 1 1 front 0)\n    )\n  )\n  (library\n    (image A:Img (pin Rect 1 0 0))\n    (image B:Img (pin Rect 1 0 0))\n    (padstack Via[0-1]_600:300_um (shape (circle F.Cu 600)))\n  )\n  (network\n    (net +5V\n      (pins R2-2 U1-2)\n    )\n    (net \"/Z\"\n      (pins U1-1 R10-1 R2-1)\n    )\n    (class kicad_default +5V \"/Z\"\n      (circuit (use_via Via[0-1]_600:300_um))\n      (rule (width 200))\n    )\n  )\n  (wiring\n    (wire (path B.Cu 200 0 0 1 1)(net +5V)(type fix))\n    (wire (path F.Cu 200 1 1 2 2)(net \"/Z\")(type fix))\n  )\n)\n";
+        assert_ne!(a, b);
+        let (ca, cb) = (canonical_dsn(a), canonical_dsn(b));
+        assert_eq!(ca, cb);
+        // Natural order (R2 before R10), nets before classes, the layer
+        // order kept, and nothing lost.
+        assert!(ca.find("place R2").unwrap() < ca.find("place R10").unwrap(), "{ca}");
+        assert!(ca.find("(net +5V").unwrap() < ca.find("(net \"/Z\"").unwrap() && ca.find("(net \"/Z\"").unwrap() < ca.find("(class").unwrap(), "{ca}");
+        assert!(ca.find("layer F.Cu").unwrap() < ca.find("layer B.Cu").unwrap());
+        let words = |t: &str| { let mut w: Vec<String> = t.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|s| !s.is_empty()).map(str::to_string).collect(); w.sort(); w };
+        assert_eq!(words(&ca), words(a));
+        assert!(crate::specctra::parse_dsn_sexp(&ca).is_ok());
+        assert_eq!(canonical_dsn(&ca), ca, "idempotent");
+    }
+
+    /// The module's real DSN (2026-11-27 run) keeps every token and parses.
+    #[test]
+    fn a_real_dsn_stays_whole_when_made_canonical() {
+        let dsn = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/module_20261125_job.dsn")).unwrap();
+        let c = canonical_dsn(&dsn);
+        let words = |t: &str| { let mut w: Vec<String> = t.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|s| !s.is_empty()).map(str::to_string).collect(); w.sort(); w };
+        assert_eq!(words(&c), words(&dsn));
+        assert!(crate::specctra::parse_dsn_sexp(&c).is_ok());
+        assert_ne!(c, dsn, "KiCad's listing is not canonical");
+        assert_eq!(canonical_dsn(&c), c);
+    }
 
     #[test]
     fn via_names_carry_size_and_drill() {

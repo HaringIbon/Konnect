@@ -643,6 +643,28 @@ pub(crate) async fn refuse_if_board_open_in_kicad(
     )
 }
 
+/// Pass 33 (P31 final check N2): why a saved-file write is refused, so the
+/// refusal names the right remedy.
+pub(crate) enum SavedFileHold {
+    /// KiCad answered over IPC that it holds this board.
+    KiCad,
+    /// No KiCad answered, but its editor lock is there.
+    LockOnly,
+    /// Another IPC outcome (uncertain, recovered, unresolved, lost): its own
+    /// refusal.
+    Other(CallToolResult),
+}
+
+/// As [`refuse_if_board_open_in_kicad`], naming which check fired.
+pub(crate) async fn saved_file_hold(ctx: &ToolContext, board_path: &std::path::Path, what: &str) -> anyhow::Result<Option<SavedFileHold>> {
+    Ok(match live_board::observe(ctx, board_path, |_, _| Ok(())).await? {
+        LiveBoard::Answered(()) => Some(SavedFileHold::KiCad),
+        LiveBoard::NeverReached(_) => board_lock_refusal(board_path).map(|_| SavedFileHold::LockOnly),
+        LiveBoard::Rejected(_) | LiveBoard::Unserved { .. } | LiveBoard::NotOpen { .. } => None,
+        _ => refuse_if_board_open_in_kicad(ctx, board_path, what).await?.map(SavedFileHold::Other),
+    })
+}
+
 // ─── Zone construction, shared by `add_zone` and its `add_copper_pour` alias ──
 
 /// KiCad's own defaults for a freshly drawn zone. Shared by both tools so the

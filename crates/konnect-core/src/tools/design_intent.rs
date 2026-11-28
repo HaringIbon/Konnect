@@ -5737,7 +5737,9 @@ pub fn tools() -> Vec<ToolDef> {
              the managed rules off), and board_minimums ('board-min: <name>', kept first, \
              under every other rule). Rewritten in place, never duplicated. Other rules are kept. The result is proved to load in KiCad (a sentinel \
              rule must fire: kicad-cli drops a whole rules file with one bad rule). Works with \
-             KiCad open (KiCad never writes the .kicad_dru). Dry run by default.",
+             KiCad open: Konnect writes the .kicad_dru (KiCad writes it only on Save As to a new \
+             project) and its DRC gates read it at once; KiCad's own engine reads it at the next \
+             board load (restore_checkpoint, or reopening the board). Dry run by default.",
             json!({
                 "type": "object",
                 "properties": {

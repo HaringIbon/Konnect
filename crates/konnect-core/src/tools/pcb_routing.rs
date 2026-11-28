@@ -3438,9 +3438,9 @@ async fn route_path_offline(
             "route_path refused: drc_gate false is not allowed when writing the saved board file (KiCad does not hold it); omit drc_gate, or use dry_run",
         ));
     }
-    let held = if dry_run { None } else { crate::tools::pcb_board::refuse_if_board_open_in_kicad(ctx, file, "route").await? };
-    if held.is_some() {
-        return Ok(saved_file_held_refusal("route_path", file));
+    let held = if dry_run { None } else { crate::tools::pcb_board::saved_file_hold(ctx, file, "route").await? };
+    if let Some(hold) = held {
+        return Ok(saved_file_held_refusal("route_path", file, hold));
     }
     let tree = konnect_sexp::parse_sexp(&text).context("parse the saved board")?;
     let pads = crate::tools::fanout::copper_pads(&tree);
@@ -3523,11 +3523,15 @@ async fn route_path_offline(
 
 /// Review L3: a saved-file write refused because KiCad holds the board (or
 /// its lock is there) names the live path, not "no IPC path".
-pub(crate) fn saved_file_held_refusal(tool: &str, file: &Path) -> CallToolResult {
-    let lock = crate::tools::live_board::editor_lock(file);
-    let message = match lock {
-        crate::tools::live_board::EditorLock::Absent => format!("{tool} refused: KiCad holds this board, so the saved file is not written; call {tool} without board_source 'saved' to work on KiCad's board live"),
-        _ => format!("{tool} refused: KiCad's editor lock for this board is present, so the saved file is not written. If KiCad has the board open (or is still starting), retry once it answers: {tool} then works on KiCad's board live; if no KiCad runs, the lock is left from a crash: delete it and retry"),
+/// Pass 33 (P31 final check N2): the remedy follows the check that fired.
+/// KiCad answering over IPC that it holds the board is the usual case (its
+/// editor lock is always there then): drop `board_source: "saved"`.
+pub(crate) fn saved_file_held_refusal(tool: &str, file: &Path, hold: crate::tools::pcb_board::SavedFileHold) -> CallToolResult {
+    use crate::tools::pcb_board::SavedFileHold;
+    let message = match hold {
+        SavedFileHold::KiCad => format!("{tool} refused: KiCad holds this board (it answered over IPC), so the saved file is not written; call {tool} again without board_source 'saved' (or with 'live') to work on KiCad's board live"),
+        SavedFileHold::LockOnly => format!("{tool} refused: KiCad's editor lock for this board is present but no KiCad answered over IPC, so the saved file is not written. If KiCad is still starting, retry once it answers ({tool} then works on KiCad's board live); if no KiCad runs, the lock is left from a crash: delete it and retry"),
+        SavedFileHold::Other(result) => return result,
     };
     CallToolResult::error_kind(ToolErrorKind::Conflict { paths: vec![file.display().to_string()] }, message)
 }

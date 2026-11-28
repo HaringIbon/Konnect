@@ -107,3 +107,70 @@ async fn route_path_independent_batch_keeps_the_good_route_and_locates_the_bad_o
     assert!(err, "{refused}");
     assert_eq!(refused["refused_routes"].as_array().unwrap().len(), 2, "{refused}");
 }
+
+/// P31 final check N6 (H2 call site): a job exported from the saved file is
+/// accepted for KiCad's text of the same board listing its tracks in
+/// another order, and refused for a board that really changed.
+#[tokio::test]
+#[ignore = "needs kicad-cli and KiCad's Python"]
+async fn an_offline_job_is_accepted_for_the_same_board_in_another_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    let copper = "\t(segment (start 9.2 10) (end 9.2 12) (width 0.2) (locked yes) (layer \"F.Cu\") (net \"A\") (uuid \"66660000-0000-4000-8000-000000000001\"))\n\t(segment (start 20.8 10) (end 20.8 12) (width 0.2) (locked yes) (layer \"F.Cu\") (net \"C\") (uuid \"66660000-0000-4000-8000-000000000002\"))\n";
+    let text = crate::tools::pass31_tests::two_part_board().replace("\t(gr_rect", &format!("{copper}\t(gr_rect"));
+    std::fs::write(&board, &text).unwrap();
+    let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass33.sock").await;
+    let dsn = dir.path().join("job.dsn");
+    let (err, exported) = call(&handler, "export_specctra_dsn", json!({"board": board, "output": dsn})).await;
+    assert!(!err, "{exported}");
+    let manifest = std::fs::read_to_string(dir.path().join("job.dsn.konnect.json")).unwrap();
+    let file = std::fs::read_to_string(&board).unwrap();
+    // KiCad's live text of the same board: the two tracks swapped.
+    let a = file.find("\t(segment (start 9.2").unwrap();
+    let b = file.find("\t(segment (start 20.8").unwrap();
+    let first = &file[a..b];
+    let end = b + file[b..].find(")\n").unwrap() + 2;
+    let second = &file[b..end];
+    let live = format!("{}{}{}{}", &file[..a], second, first, &file[end..]);
+    assert_ne!(live, file);
+    let accepted = crate::specctra_ses::parse_import_plan(&board, &live, &manifest, "(session x)");
+    let message = accepted.err().map(|e| format!("{e:#}")).unwrap_or_default();
+    assert!(!message.contains("revision does not match"), "the same board in another order: {message}");
+    let changed = live.replace("(end 9.2 12)", "(end 9.2 12.5)");
+    let refused = crate::specctra_ses::parse_import_plan(&board, &changed, &manifest, "(session x)").err().map(|e| format!("{e:#}")).unwrap_or_default();
+    assert!(refused.contains("revision does not match"), "{refused}");
+}
+
+/// P31 final check N2: KiCad holding the board (it answers over IPC) gets
+/// the remedy "without board_source 'saved'", not the stale-lock text.
+#[tokio::test]
+async fn a_saved_file_write_refused_while_kicad_holds_the_board_names_the_live_path() {
+    use konnect_ipc::gen::kiapi;
+    use prost::Message;
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    std::fs::write(&board, crate::tools::pass31_tests::two_part_board()).unwrap();
+    std::fs::write(dir.path().join("~t.kicad_pcb.lck"), "{}").unwrap();
+    let path = board.clone();
+    let server = crate::test_support::MockIpcServer::spawn("held", move |request| {
+        let command = request.message.unwrap();
+        let name = command.type_url.rsplit('/').next().unwrap().to_string();
+        let document = kiapi::common::types::DocumentSpecifier {
+            r#type: kiapi::common::types::DocumentType::DoctypePcb as i32,
+            identifier: Some(kiapi::common::types::document_specifier::Identifier::BoardFilename("t.kicad_pcb".into())),
+            project: Some(kiapi::common::types::ProjectSpecifier { name: "t".into(), path: path.parent().unwrap().display().to_string() }),
+        };
+        let ok = |message: Option<prost_types::Any>| kiapi::common::ApiResponse { status: Some(kiapi::common::ApiResponseStatus { status: kiapi::common::ApiStatusCode::AsOk as i32, error_message: String::new() }), header: None, message };
+        match name.as_str() {
+            "kiapi.common.commands.GetOpenDocuments" => ok(Some(prost_types::Any { type_url: "type.googleapis.com/kiapi.common.commands.GetOpenDocumentsResponse".into(), value: kiapi::common::commands::GetOpenDocumentsResponse { documents: vec![document] }.encode_to_vec() })),
+            other => ok(Some(prost_types::Any { type_url: format!("type.googleapis.com/{other}Response"), value: vec![] })),
+        }
+    });
+    let handler = handler_with("kicad-cli", server.address()).await;
+    let args = json!({"board": board, "board_source": "saved", "paths": [{"layer": "F.Cu", "points": [{"x": 9.2, "y": 10.0}, {"x": 9.2, "y": 12.0}]}], "width": 0.2, "net": "A"});
+    let (err, refused) = call(&handler, "route_path", args).await;
+    assert!(err, "{refused}");
+    let text = refused.to_string();
+    assert!(text.contains("without board_source 'saved'") && text.contains("answered over IPC"), "{text}");
+    assert!(!text.contains("left from a crash"), "{text}");
+}

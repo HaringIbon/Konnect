@@ -1717,8 +1717,8 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         return Ok(CallToolResult::json(&body));
     }
     if basis == "saved_file" {
-        if crate::tools::pcb_board::refuse_if_board_open_in_kicad(ctx, &file, "route cleanup").await?.is_some() {
-            return Ok(crate::tools::pcb_routing::saved_file_held_refusal("tidy_routes", &file));
+        if let Some(hold) = crate::tools::pcb_board::saved_file_hold(ctx, &file, "route cleanup").await? {
+            return Ok(crate::tools::pcb_routing::saved_file_held_refusal("tidy_routes", &file, hold));
         }
         let checkpoint = crate::tools::board_history::write_checkpoint(&board, &before, "before-tidy", "saved file")?;
         match konnect_sexp::writer::write_atomic_if_unchanged(&file, &before, &after_text) {
@@ -2106,6 +2106,28 @@ mod pass33_metric_tests {
         let around = Around { pads: &[], tracks: &[], vias: &[] };
         let o = optimise_chain(&c, &around, false).unwrap();
         assert!(o.score_after < o.score_before && o.points.len() < c.points.len(), "{o:?}");
+    }
+
+    /// P31 final check N6 (L4): an edit that keeps the unconnected count but
+    /// changes which pads are unconnected is refused (it breaks one
+    /// connection and makes another).
+    #[tokio::test]
+    #[ignore = "needs kicad-cli"]
+    async fn an_edit_that_swaps_which_pad_is_unconnected_is_refused() {
+        let fp = |r: &str, x: f64, y: f64, n2: &str| format!("(footprint \"T:R\" (layer \"F.Cu\") (uuid \"{r}-fp\") (at {x} {y}) (property \"Reference\" \"{r}\" (at 0 -2 0) (layer \"F.Fab\") (uuid \"{r}-ref\") (effects (font (size 1 1) (thickness 0.15)))) (pad \"1\" smd rect (at -0.8 0) (size 0.8 0.8) (layers \"F.Cu\" \"F.Mask\") (net \"A\") (uuid \"{r}-p1\")) (pad \"2\" smd rect (at 0.8 0) (size 0.8 0.8) (layers \"F.Cu\" \"F.Mask\") (net \"{n2}\") (uuid \"{r}-p2\")))");
+        let text = format!(
+            "(kicad_pcb (version 20260206) (generator \"pcbnew\") (generator_version \"10.0\") (general (thickness 1.6) (legacy_teardrops no)) (paper \"A4\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user) (1 \"F.Mask\" user) (3 \"B.Mask\" user) (13 \"F.Fab\" user)) (setup (pad_to_mask_clearance 0)) (gr_rect (start 0 0) (end 40 25) (stroke (width 0.1) (type default)) (fill no) (layer \"Edge.Cuts\") (uuid \"edge\")) {} {} {} (segment (start 9.2 10) (end 19.2 10) (width 0.2) (layer \"F.Cu\") (net \"A\") (uuid \"44440000-0000-4000-8000-000000000001\")))\n",
+            fp("R1", 10.0, 10.0, "B"), fp("R2", 20.0, 10.0, "C"), fp("R3", 10.0, 18.0, "D")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("t.kicad_pcb");
+        std::fs::write(&board, &text).unwrap();
+        // R1.1–R2.1 goes, R1.1–R3.1 comes: one pad of A stays unconnected.
+        let edit = TidyEdit { net: "A".into(), kind: "short_jogs", at: (9.2, 10.0), remove: vec!["44440000-0000-4000-8000-000000000001".into()], add: vec![("F.Cu".into(), 0.2, (9.2, 10.0), (9.2, 18.0))], length_before: 10.0, length_after: 8.0, alternatives: vec![], locked: false, defects_before: 1, defects_after: 0 };
+        let cli = std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".into());
+        let (accepted, rejected, _) = accept(&cli, &board, &text, vec![edit], None).await.unwrap();
+        assert!(accepted.is_empty(), "{accepted:?}");
+        assert_eq!(rejected.len(), 1);
     }
 
     /// N8: a 90.0° joint is not acute (rounding), a joint inside a pad's
