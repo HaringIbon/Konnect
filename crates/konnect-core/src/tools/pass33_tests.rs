@@ -221,3 +221,23 @@ async fn check_design_intents_tidy_advice_converges_when_followed() {
     }
     panic!("the advice did not converge: {seen:?}");
 }
+
+/// Review M2 (the reviewer's G/B case, `pass33-review-artefacts/scripts/indep.py`):
+/// a good partial route on a multi-pad net is not refused because another
+/// route in the batch shorts, in either order.
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn a_good_partial_route_is_kept_when_another_in_the_batch_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = board_from(dir.path(), "pass33_module_unrouted_cut.kicad_pcb");
+    let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass33.sock").await;
+    let g = json!({"net": "/NRST", "paths": [{"layer": "F.Cu", "points": [{"ref": "U1", "pad": "7"}, {"x": 110.25, "y": 118.6}, {"ref": "C12", "pad": "1"}]}]});
+    let b = json!({"net": "GND", "paths": [{"layer": "F.Cu", "points": [{"ref": "C12", "pad": "2"}, {"x": 110.425, "y": 117.95}]}]});
+    for routes in [json!([g, b]), json!([b, g])] {
+        let (err, r) = call(&handler, "route_path", json!({"board": board, "dry_run": true, "independent": true, "width": 0.2, "routes": routes})).await;
+        assert!(!err, "{r}");
+        let refused: Vec<&str> = r["refused_routes"].as_array().unwrap().iter().map(|x| x["net"].as_str().unwrap()).collect();
+        assert_eq!(refused, vec!["GND"], "{r}");
+        assert_eq!(r["would_commit"], true, "{r}");
+    }
+}
