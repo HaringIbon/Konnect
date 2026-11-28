@@ -122,9 +122,10 @@ pub(crate) struct LoneContext<'a> {
     /// A supply net: a supply-like name or the intent's role `power` (plane
     /// nets are fan-out work and never reach here).
     pub supply: &'a dyn Fn(&str) -> bool,
-    /// Nets an import (`apply_specctra_ses`) routed, by the route log:
-    /// locked copper of these came from `lock_routing`, not a hand route.
-    pub imported: &'a BTreeSet<String>,
+    /// Nets whose locked copper an import in effect created, so the lock is
+    /// `lock_routing`'s, not a hand route (review M3b,
+    /// `ladder::lock_routing_nets`).
+    pub lock_routing: &'a BTreeSet<String>,
     /// Grouped passes tried and left open, as `neighbours:<net>` /
     /// `plain:<net>` (the route log, [`super`] tiebreak ladder).
     pub tried: &'a BTreeSet<String>,
@@ -146,7 +147,7 @@ fn narrowest_end(model: &BoardModel, w: &Airwire) -> Option<(String, f64)> {
 /// action.
 pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], routing_layers: &[String], ctx: &LoneContext) -> Vec<Value> {
     let supply_name = crate::tools::pcb_routing::supply_like;
-    let mut out = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
     // (airwire, why) per hand-routing reason, in a stable order.
     let mut hand: Vec<(&Airwire, &'static str)> = Vec::new();
     let mut power: Vec<&Airwire> = Vec::new();
@@ -166,7 +167,7 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
         }
         // Pass 32 review L-b: locked copper is a hand route only when no
         // import routed the net; `lock_routing` locks autorouted copper too.
-        let lock_from_autoroute = (ctx.locked)(&w.net) && ctx.imported.contains(&w.net);
+        let lock_from_autoroute = (ctx.locked)(&w.net) && ctx.lock_routing.contains(&w.net);
         if (ctx.locked)(&w.net) && !lock_from_autoroute {
             hand.push((w, "hand_route_locked"));
             continue;
@@ -186,7 +187,7 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
             let nets_of = |r: &str| -> BTreeSet<String> { model.pads.iter().filter(|p| p.reference == r).filter_map(|p| p.net.clone()).collect() };
             let shared: Vec<String> = nets_of(&parts[0])
                 .intersection(&nets_of(&parts[1]))
-                .filter(|n| **n != w.net && !model.plane.nets.is_plane(n) && !supply_name(n) && !(ctx.supply)(n) && !(ctx.pair)(n) && (ctx.imported.contains(*n) || !(ctx.locked)(n)) && !n.starts_with("unconnected-"))
+                .filter(|n| **n != w.net && !model.plane.nets.is_plane(n) && !supply_name(n) && !(ctx.supply)(n) && !(ctx.pair)(n) && (ctx.lock_routing.contains(*n) || !(ctx.locked)(n)) && !n.starts_with("unconnected-"))
                 .cloned()
                 .collect();
             if !shared.is_empty() {
@@ -198,25 +199,41 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
                     hand.push((w, "neighbours_tried"));
                     continue;
                 }
-                let mut rip = shared.clone();
+                let mut rip: BTreeSet<String> = shared.iter().cloned().collect();
                 if lock_from_autoroute {
-                    rip.push(w.net.clone());
+                    rip.insert(w.net.clone());
                 }
+                let key: BTreeSet<String> = group.iter().cloned().collect();
+                // Review M3b: one row per group, one rip-up for it.
+                if let Some(row) = out.iter_mut().find(|a| a["action"] == "route_with_neighbours" && a["then_route_group"].as_array().is_some_and(|g| g.iter().filter_map(|n| n.as_str()).map(str::to_string).collect::<BTreeSet<_>>() == key)) {
+                    let mut nets: Vec<String> = row["nets"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
+                    nets.push(w.net.clone());
+                    let mut all: BTreeSet<String> = row["rip_up_args"]["nets"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
+                    all.extend(rip);
+                    row["nets"] = json!(nets);
+                    row["rip_up_args"] = json!({"nets": all, "include_locked": all.iter().any(|n| (ctx.locked)(n)), "dry_run": true});
+                    acted = true;
+                    continue;
+                }
+                // Review M3a: include_locked from every net of the rip set (a
+                // locked neighbour that an import routed is ripped too).
+                let include_locked = rip.iter().any(|n| (ctx.locked)(n));
                 out.push(json!({
                     "action": "route_with_neighbours",
                     "tool": "rip_up_nets",
                     "net": w.net,
+                    "nets": [w.net],
                     "airwire": super::airwire_json(w),
                     "parts": parts,
                     "rip_up_nets": shared,
-                    "rip_up_args": {"nets": rip, "include_locked": lock_from_autoroute, "dry_run": true},
+                    "rip_up_args": {"nets": rip, "include_locked": include_locked, "dry_run": true},
                     "then_route_group": group,
                     "why": format!(
-                        "{} stayed open after the last reroute although no airwire of it is blocked on every layer, so no rip-up round names it: the nets it shares parts {} and {} with compete for the same lanes. Rip them up (dry run first) and route all of them in one grouped pass (export_specctra_dsn nets: then_route_group); this is what routed the module's NRF_IRQ and the eth board's RXD1{}",
+                        "{} stayed open after the last reroute although no airwire of it is blocked on every layer, so no rip-up round names it: the nets it shares parts {} and {} with compete for the same lanes. Rip them up (dry run first; follow rip_up_args, which sets include_locked when a net's locked copper is lock_routing's) and route all of them in one grouped pass (export_specctra_dsn nets: then_route_group); this is what routed the module's NRF_IRQ and the eth board's RXD1{}",
                         w.net,
                         parts[0],
                         parts[1],
-                        if lock_from_autoroute { format!(". Its own copper is locked only because lock_routing locked the autorouted copper (the route log shows an import routed {}), so it is ripped too (include_locked)", w.net) } else { String::new() }
+                        if include_locked { ". Locked copper in the rip set came from an import (lock_routing locked it; no hand route is ripped)".to_string() } else { String::new() }
                     ),
                 }));
                 acted = true;

@@ -428,6 +428,19 @@ fn board_l(extra: &str) -> String {
 }
 
 /// Log an import (as apply_specctra_ses does) that left this board.
+/// Board L's import, logged as apply_specctra_ses logs it, with its
+/// before-import checkpoint: the board before the import had neither the
+/// VBUS stub nor the /S stub (the import created them; lock_routing then
+/// locked them), so their locks are lock_routing's (review M3b).
+fn log_board_l_import(board: &Path) {
+    use crate::tools::route_log::{append, sha256_hex, Event};
+    let before = board_l("").replace(&seg2(1, (5.0, 9.0), (10.0, 9.0), "VBUS", true, 0.25), "").replace(&seg2(2, (5.0, 15.0), (10.0, 15.0), "/S", true, 0.25), "");
+    let id = crate::tools::board_history::write_checkpoint(board, &before, "before-import", "test").unwrap();
+    let sha = sha256_hex(&std::fs::read_to_string(board).unwrap());
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    append(board, Event { kind: "import".into(), nets: s(&["VBUS", "/S", "/S2"]), open_nets: s(&["+5V", "VBUS", "/S", "/H", "/L"]), board_sha256: Some(sha), before_sha256: Some(sha256_hex(&before)), checkpoint: Some(id), ..Event::default() }).unwrap();
+}
+
 fn log_import(board: &Path, nets: &[&str], open: &[&str]) {
     use crate::tools::route_log::{append, sha256_hex, Event};
     let sha = sha256_hex(&std::fs::read_to_string(board).unwrap());
@@ -457,7 +470,7 @@ async fn every_net_an_import_left_open_gets_its_own_action_through_the_served_to
     let args = json!({"board": board, "airwires": "mst"});
     let p0 = call(&h, 1, "check_routability", args.clone()).await;
     assert_eq!(p0["verdict"], "fine");
-    log_import(&board, &["VBUS", "/S", "/S2"], &["+5V", "VBUS", "/S", "/H", "/L"]);
+    log_board_l_import(&board);
     let p1 = call(&h, 2, "check_routability", args.clone()).await;
     assert!(p1["tiebreak"].is_null(), "no tiebreak on a fine verdict (review L-e): {}", p1["tiebreak"]);
     let power = action(&p1, "route_power_by_hand").unwrap_or_else(|| panic!("{}", p1["needs_action"]));
@@ -467,7 +480,7 @@ async fn every_net_an_import_left_open_gets_its_own_action_through_the_served_to
     let rwn = action(&p1, "route_with_neighbours").unwrap_or_else(|| panic!("{}", p1["needs_action"]));
     assert_eq!(rwn["net"], "/S");
     assert_eq!(rwn["rip_up_args"]["include_locked"], true, "{rwn}");
-    assert_eq!(rwn["rip_up_args"]["nets"], json!(["/S2", "/S"]), "{rwn}");
+    assert_eq!(rwn["rip_up_args"]["nets"], json!(["/S", "/S2"]), "{rwn}");
     let hand = hand_rows(&p1);
     assert_eq!(hand, vec![("/H".to_string(), "hand_route_locked".to_string()), ("/L".to_string(), "no_neighbour_no_fence".to_string())], "{}", p1["needs_action"]);
     // Every open net named exactly once.
@@ -492,7 +505,7 @@ async fn following_the_lone_advice_closes_those_nets() {
     let h = handler().await;
     let args = json!({"board": board, "airwires": "mst"});
     call(&h, 1, "check_routability", args.clone()).await;
-    log_import(&board, &["VBUS", "/S", "/S2"], &["+5V", "VBUS", "/S", "/H", "/L"]);
+    log_board_l_import(&board);
     let p1 = call(&h, 2, "check_routability", args.clone()).await;
     let open1: Vec<String> = p1["rip_up_state"]["open_nets"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
     let mut tracks = String::new();
@@ -714,7 +727,7 @@ fn tie_planner_reserved_trunk_fanout_and_precheck_agree_on_the_module() {
     let fanned = konnect_sexp::parse_sexp(&board_with_plan(&text, &plan)).unwrap();
     let model = BoardModel::read_with_intent(&crate::tools::canonical::canonical_board(&fanned), &intent);
     let rules = NetRules::for_board(&path).unwrap();
-    let opts = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None, power_nets: Default::default(), imported_nets: Default::default() };
+    let opts = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None, power_nets: Default::default(), lock_routing_nets: Default::default(), ladder: Default::default() };
     let pre: Value = analyse(&model, &rules, &mst_airwires(&model), None, &opts).unwrap();
     let actions: Vec<&str> = pre["needs_action"].as_array().unwrap().iter().filter_map(|a| a["action"].as_str()).collect();
     assert!(!actions.contains(&"fan_out_plane_pads"), "{actions:?}");
@@ -723,4 +736,134 @@ fn tie_planner_reserved_trunk_fanout_and_precheck_agree_on_the_module() {
     let mut b = crate::tools::plane_status::PlaneNets::read(&fanned, &intent).fanout_nets();
     b.sort();
     assert_eq!(a, b, "via room, fan-out and pre-check share the plane nets");
+}
+
+// ─── Review fixes M1–M3 (agreed decision 2026-11-28 row 2) ─────────────────
+
+/// Board X with /P2 copper the neighbours rung must rip, and a far hole H1.
+fn board_xc(p2_copper: bool, hole_x: f64) -> String {
+    let mut parts = vec![
+        HEAD2.to_string(),
+        part2("R1", 5.0, 5.0, &["/P", "/P2"]),
+        part2("R2", 25.0, 25.0, &["/P", "/P2"]),
+        part2("R3", 5.0, 27.0, &["/Q"]),
+        part2("R4", 25.0, 3.0, &["/Q"]),
+        format!("(footprint \"H\" (layer \"F.Cu\") (at {hole_x} 38) (property \"Reference\" \"H1\") (pad \"\" np_thru_hole circle (at 0 0) (size 1 1) (drill 1) (layers \"*.Cu\")))"),
+    ];
+    if p2_copper {
+        parts.push(seg2(9, (5.0, 7.0), (12.0, 7.0), "/P2", false, 0.25));
+    }
+    parts.join(" ") + ")"
+}
+
+fn log_kind(board: &Path, kind: &str, nets: &[&str], open: &[&str], tool: Option<&str>) {
+    use crate::tools::route_log::{append, sha256_hex, Event};
+    let sha = sha256_hex(&std::fs::read_to_string(board).unwrap());
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    append(board, Event { kind: kind.into(), tool: tool.map(str::to_string), nets: s(nets), open_nets: s(open), board_sha256: Some(sha), ..Event::default() }).unwrap();
+}
+
+/// M3 (agreed row 2, item 1): a neighbours rung whose rip set has copper is
+/// not tried by an import that ran without its rip-up: the rung stays
+/// offered (and the ladder is not exhausted). Its in-progress state after
+/// the rip-up is reported with the remaining steps.
+#[tokio::test]
+async fn a_rung_whose_rip_up_did_not_run_is_not_tried_and_a_half_run_rung_is_in_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("X.kicad_pcb");
+    std::fs::write(&board, board_xc(true, 2.0)).unwrap();
+    std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    let h = handler().await;
+    let args = json!({"board": board, "airwires": "mst"});
+    assert_eq!(call(&h, 1, "check_routability", args.clone()).await["tiebreak"]["kind"], "plain");
+    log_kind(&board, "import", &[], &["/P", "/P2", "/Q"], None);
+    let p1 = call(&h, 2, "check_routability", args.clone()).await;
+    assert_eq!(p1["tiebreak"]["kind"], "neighbours", "{}", p1["tiebreak"]);
+    // The grouped pass ran without the rip-up (nothing deleted): no try.
+    log_kind(&board, "import", &[], &["/P", "/P2", "/Q"], None);
+    let p2 = call(&h, 3, "check_routability", args.clone()).await;
+    assert!(p2["tiebreak_exhausted"].is_null(), "{}", p2["tiebreak_exhausted"]);
+    assert_eq!(p2["tiebreak"]["kind"], "neighbours", "{}", p2["tiebreak"]);
+    // Now the rip-up (it deletes /P2's segment), and a check before the export.
+    std::fs::write(&board, board_xc(false, 2.0)).unwrap();
+    log_kind(&board, "rip_up", &["/P2"], &[], None);
+    let p3 = call(&h, 4, "check_routability", args.clone()).await;
+    assert_eq!((p3["tiebreak"]["kind"].as_str(), p3["tiebreak"]["in_progress"].as_bool()), (Some("neighbours"), Some(true)), "{}", p3["tiebreak"]);
+    assert_eq!(p3["tiebreak"]["steps_remaining"][0], "export_specctra_dsn");
+    // The import: now the neighbours rung is tried. Its rip-up removed /P2's
+    // copper, which is in the plain rung's basis too: the plain job on this
+    // board is another one, so it is offered once more (released, said so).
+    log_kind(&board, "import", &[], &["/P", "/P2", "/Q"], None);
+    let p4 = call(&h, 5, "check_routability", args.clone()).await;
+    assert_eq!(p4["tiebreak"]["kind"], "plain", "{}", p4["tiebreak"]);
+    assert!(p4["rip_up_state"]["ladder"]["released"].as_array().unwrap().iter().any(|r| r.as_str().unwrap().starts_with("the plain pass")), "{}", p4["rip_up_state"]["ladder"]);
+    // That plain pass fails too: the ladder stops, each rung once per basis.
+    log_kind(&board, "import", &[], &["/P", "/P2", "/Q"], None);
+    let p5 = call(&h, 6, "check_routability", args).await;
+    assert!(p5["tiebreak"].is_null() && !p5["tiebreak_exhausted"].is_null(), "{} {}", p5["tiebreak"], p5["tiebreak_exhausted"]);
+    let mut kinds: Vec<&str> = p5["tiebreak_exhausted"]["tried"].as_array().unwrap().iter().filter_map(|t| t["kind"].as_str()).collect();
+    kinds.sort();
+    assert_eq!(kinds, ["neighbours", "plain"], "{}", p5["tiebreak_exhausted"]);
+}
+
+/// Agreed row 2, item 2: when a neighbour's copper changes, the neighbours
+/// rung is released (with the reason) and the plain rung is kept.
+#[tokio::test]
+async fn a_change_to_the_rip_sets_copper_releases_the_neighbours_rung_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("X.kicad_pcb");
+    // /P2 is not open here: only /P and /Q are; /P2's route is the neighbour.
+    let text = |p2_end: f64| {
+        [
+            HEAD2.to_string(),
+            part2("R1", 5.0, 5.0, &["/P", "/P2"]),
+            part2("R2", 25.0, 25.0, &["/P", "/P2"]),
+            part2("R3", 5.0, 27.0, &["/Q"]),
+            part2("R4", 25.0, 3.0, &["/Q"]),
+            seg2(9, (5.0, 7.0), (p2_end, 7.0), "/P2", false, 0.25),
+            seg2(10, (p2_end, 7.0), (25.0, 27.0), "/P2", false, 0.25),
+        ]
+        .join(" ")
+            + ")"
+    };
+    std::fs::write(&board, text(12.0)).unwrap();
+    std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    let h = handler().await;
+    let args = json!({"board": board, "airwires": "mst"});
+    let p0 = call(&h, 1, "check_routability", args.clone()).await;
+    assert_eq!(p0["tiebreak"]["kind"], "plain", "{}", p0["tiebreak"]);
+    log_kind(&board, "import", &[], &["/P", "/Q"], None);
+    let p1 = call(&h, 2, "check_routability", args.clone()).await;
+    assert_eq!(p1["tiebreak"]["kind"], "neighbours", "{}", p1["tiebreak"]);
+    log_kind(&board, "rip_up", &["/P2"], &[], None);
+    log_kind(&board, "import", &["/P2"], &["/P", "/Q"], None);
+    let p2 = call(&h, 3, "check_routability", args.clone()).await;
+    assert!(!p2["tiebreak_exhausted"].is_null(), "both rungs tried: {} {}", p2["tiebreak"], p2["tiebreak_exhausted"]);
+    // A hand edit of /P2's route (the neighbour), logged.
+    std::fs::write(&board, text(14.0)).unwrap();
+    log_kind(&board, "tool", &[], &[], Some("route_path"));
+    let p3 = call(&h, 4, "check_routability", args).await;
+    let released = p3["rip_up_state"]["ladder"]["released"].as_array().unwrap();
+    assert!(released.iter().any(|r| r.as_str().unwrap().starts_with("the neighbours pass")), "{}", p3["rip_up_state"]["ladder"]);
+    assert!(!released.iter().any(|r| r.as_str().unwrap().starts_with("the plain pass")), "the plain rung is kept: {}", p3["rip_up_state"]["ladder"]);
+    assert_ne!(p3["tiebreak"]["kind"], "plain", "{}", p3["tiebreak"]);
+}
+
+/// Review M3b: imports undone by a restore do not make a lock lock_routing's.
+#[test]
+fn imports_undone_by_a_restore_are_not_in_effect() {
+    use crate::tools::route_log::Event;
+    use crate::tools::routability::ladder::imports_in_effect;
+    let ev = |kind: &str, sha: &str| Event { kind: kind.into(), board_sha256: Some(sha.into()), ..Event::default() };
+    let mut imp = ev("import", "B");
+    imp.before_sha256 = Some("A".into());
+    let events = vec![ev("precheck", "A"), imp, ev("precheck", "B")];
+    assert_eq!(imports_in_effect(&events, "B"), vec![1], "the import's result");
+    assert!(imports_in_effect(&events, "A").is_empty(), "restored to before the import");
+    let mut more = events.clone();
+    more.push(ev("tool", "A"));
+    assert!(imports_in_effect(&more, "A").is_empty());
+    // An import that routed nothing leaves the board as it was: still in effect.
+    let same = vec![ev("precheck", "A"), ev("import", "A")];
+    assert_eq!(imports_in_effect(&same, "A"), vec![1]);
 }

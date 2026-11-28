@@ -102,13 +102,28 @@ pub(crate) struct Event {
     /// of the window, so the pin-swap advice remembers every applied swap.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub left: BTreeMap<String, Vec<String>>,
-    /// `precheck` (Pass 34, board-run N4): the grouped passes it offered,
-    /// `plain:<net>` (the tight tiebreak) or `neighbours:<net>` (a lone
-    /// group), and those already tried and left open.
+    /// `precheck` (Pass 34 review M1/M2): the tiebreak rungs it offered,
+    /// each with its basis on this board (`routability::ladder`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub groups_offered: Vec<String>,
+    pub rungs_offered: Vec<RungRecord>,
+    /// `precheck`: the basis on this board of every rung the ladder knows
+    /// (key → basis), so a tried rung's end basis is the one its import left.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rung_bases: BTreeMap<String, String>,
+}
+
+/// One tiebreak rung as a pre-check offered it (Pass 34 review M1/M2): its
+/// job (kind, group, rip set), the basis of that job on the offering board,
+/// and whether its rip set had copper to rip.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RungRecord {
+    pub kind: String,
+    pub nets: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub groups_tried: Vec<String>,
+    pub rip: Vec<String>,
+    pub basis: String,
+    #[serde(default)]
+    pub rip_needed: bool,
 }
 
 /// Applied pin swaps kept beyond the window, at most.
@@ -519,10 +534,6 @@ fn forward_state(events: &[Event], last: usize, board_sha256: &str) -> Value {
         "then_route_group": routed,
         "rerouted": rerouted,
         "import_open": import_open,
-        // Pass 34 (N4): carried only on a forward step (a rewind or a stale
-        // log starts the tiebreak ladder afresh).
-        "groups_offered": p.groups_offered,
-        "groups_tried": p.groups_tried,
         "calls_since": calls(after),
         "tried": [],
         "board_unchanged_since_last_precheck": unchanged,

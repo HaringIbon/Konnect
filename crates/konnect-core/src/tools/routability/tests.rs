@@ -30,7 +30,7 @@ fn rules() -> NetRules {
 }
 
 fn options() -> Options {
-    Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: true, previous: None, power_nets: Default::default(), imported_nets: Default::default() }
+    Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: true, previous: None, power_nets: Default::default(), lock_routing_nets: Default::default(), ladder: Default::default() }
 }
 
 fn end(x: f64, y: f64, layers: EndLayers) -> AirwireEnd {

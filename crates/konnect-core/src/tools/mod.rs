@@ -51,6 +51,8 @@ mod pass31_tests;
 mod pass32_tests;
 #[cfg(test)]
 mod pass34_tests;
+#[cfg(test)]
+mod review34_tests;
 pub(crate) mod route_verdict;
 pub(crate) mod routability;
 pub(crate) mod pin_swap;

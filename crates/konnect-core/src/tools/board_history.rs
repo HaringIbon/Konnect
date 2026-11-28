@@ -141,6 +141,15 @@ pub(crate) fn write_checkpoint(board: &Path, content: &str, label: &str, source:
     write_checkpoint_with(board, content, label, source)
 }
 
+/// The board text of checkpoint `id` of `board`, if it exists (Pass 34
+/// review M3b: what a net's copper was before an import).
+pub(crate) fn checkpoint_board_text(board: &Path, id: &str) -> Option<String> {
+    if !valid_id(id) {
+        return None;
+    }
+    std::fs::read_to_string(checkpoint_dir(board).join(format!("{id}.kicad_pcb"))).ok()
+}
+
 /// The schematic a checkpoint of `board` carries.
 pub(crate) fn checkpoint_schematic_path(board: &Path) -> PathBuf {
     sidecar_path(board, "kicad_sch")
