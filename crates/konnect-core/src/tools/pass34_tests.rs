@@ -339,13 +339,13 @@ fn the_tie_planner_keeps_reserved_hand_route_corridors_clear() {
     }
     let moving = tie_parts_to_place(&tree, &intent);
     assert!(["C2", "C3", "C4"].iter().all(|r| moving.contains(*r)), "{moving:?}");
-    let (corridors, skipped) = reserved_corridors(&module_trunk(&tree), &tree, &moving).unwrap();
-    assert_eq!(skipped.len(), 1, "the U3.1 → C2.1 path follows C2: {skipped:?}");
-    assert!(skipped[0]["why"].as_str().unwrap().contains("C2.1"));
+    let (corridors, skipped) = reserved_corridors(&module_trunk(&tree), &tree, &moving, &|_| 0.2, &|_| 0.2).unwrap();
+    assert_eq!(skipped.len(), 1, "the U3.1 → C2.1 leg follows C2: {skipped:?}");
+    assert_eq!(skipped[0]["leg"], json!(["U3.1", "C2.1"]), "{skipped:?}");
     let place = |reserved: &[crate::tools::design_intent::Corridor]| {
         let mut t = tree.clone();
         for _ in 0..2 {
-            let (plans, _) = plan_ties_reserved(&t, &intent, 0.2, None, reserved);
+            let (plans, _) = plan_ties_reserved(&t, &intent, 0.2, None, reserved, &|_| 0.2);
             if plans.is_empty() {
                 break;
             }
@@ -703,9 +703,9 @@ fn tie_planner_reserved_trunk_fanout_and_precheck_agree_on_the_module() {
     let mut room = ViaRoom::new(&bare, &intent, &options).unwrap();
     room.li.pad_hole_gap = hole_rules_for_board(&path);
     let moving = tie_parts_to_place(&bare, &intent);
-    let (corridors, _) = reserved_corridors(&module_trunk(&bare), &bare, &moving).unwrap();
+    let (corridors, _) = reserved_corridors(&module_trunk(&bare), &bare, &moving, &|_| 0.2, &|_| 0.2).unwrap();
     for _ in 0..2 {
-        let (plans, _) = plan_ties_reserved(&bare, &intent, 0.2, Some(&room), &corridors);
+        let (plans, _) = plan_ties_reserved(&bare, &intent, 0.2, Some(&room), &corridors, &|_| 0.2);
         if plans.is_empty() {
             break;
         }
@@ -888,4 +888,55 @@ async fn a_neck_the_rules_allow_is_advised_at_the_pads_width() {
     let nd = &row["neck_down"];
     assert_eq!((nd["possible"].as_bool(), nd["to_mm"].as_f64()), (Some(true), Some(0.15)), "{row}");
     assert!(nd["governing_min"]["min_mm"].as_f64().unwrap() <= 0.15 + 1e-9, "{row}");
+}
+
+/// Review D-8 / L1 / L2 (agreed row 3): corridor widths follow route_path's
+/// resolution (path, route, top level, net class), clearance is the net's
+/// rule, and a path naming a moving part keeps its fixed-to-fixed legs.
+#[test]
+fn reserved_corridors_resolve_width_and_drop_only_the_moving_legs() {
+    use crate::tools::design_intent::{reserved_corridors, tie_parts_to_place};
+    use crate::tools::fanout::tree_with_footprint_at;
+    let dir = tempfile::tempdir().unwrap();
+    let path = module(dir.path());
+    let (intent, _) = crate::tools::design_intent::intent_for_board(&path).unwrap();
+    let tree = tree_with_footprint_at(&konnect_sexp::parse_sexp(MODULE).unwrap(), "C2", 135.0, 100.0, 0.0);
+    let moving = tie_parts_to_place(&tree, &intent);
+    assert!(moving.contains("C2"));
+    // One path J5.1 → (x, y) → U3.1 → C2.1: the last leg goes, the rest stay.
+    let pads = crate::tools::fanout::copper_pads(&tree);
+    let j5 = pads.iter().find(|p| p.reference == "J5" && p.number == "1").unwrap().center;
+    let pts = json!([{"ref": "J5", "pad": "1"}, {"x": j5.0 + 1.0, "y": j5.1}, {"ref": "U3", "pad": "1"}, {"ref": "C2", "pad": "1"}]);
+    let class = |_: &str| 0.3;
+    let rule = |_: &str| 0.25;
+    let (c, sk) = reserved_corridors(&json!([{"net": "+5V", "paths": [{"layer": "B.Cu", "points": pts}]}]), &tree, &moving, &class, &rule).unwrap();
+    assert_eq!(c.len(), 2, "the fixed legs J5.1 → waypoint → U3.1 are kept: {c:?}");
+    assert_eq!(sk.len(), 1);
+    assert!(c.iter().all(|k| (k.half_width - 0.15).abs() < 1e-9 && (k.clearance - 0.25).abs() < 1e-9), "no width: the net class; clearance: the net rule: {c:?}");
+    let (c, _) = reserved_corridors(&json!([{"net": "+5V", "width": 0.2, "paths": [{"layer": "B.Cu", "points": pts}]}]), &tree, &moving, &class, &rule).unwrap();
+    assert!(c.iter().all(|k| (k.half_width - 0.1).abs() < 1e-9), "the route's width");
+    let (c, _) = reserved_corridors(&json!({"width": 0.26, "routes": [{"net": "+5V", "paths": [{"layer": "B.Cu", "width": 0.4, "points": pts}, {"layer": "B.Cu", "points": pts}]}]}), &tree, &moving, &class, &rule).unwrap();
+    assert!((c[0].half_width - 0.2).abs() < 1e-9 && (c[2].half_width - 0.13).abs() < 1e-9, "path width first, then the top-level width: {c:?}");
+}
+
+/// Review D-8: the refusal note names the blocking nets and their lock
+/// state, and the reply names the route_path dry run as the check.
+#[tokio::test]
+async fn plan_tie_placement_names_what_blocks_and_the_check() {
+    use crate::tools::fanout::tree_with_footprint_at;
+    let dir = tempfile::tempdir().unwrap();
+    let path = module(dir.path());
+    let mut tree = konnect_sexp::parse_sexp(MODULE).unwrap();
+    for (k, r) in ["C2", "C3", "C4"].iter().enumerate() {
+        tree = tree_with_footprint_at(&tree, r, 135.0 + 3.0 * k as f64, 100.0, 0.0);
+    }
+    std::fs::write(&path, crate::tools::pass32_tests::sexp_text(&tree)).unwrap();
+    let h = handler().await;
+    let r = call(&h, 1, "plan_tie_placement", json!({"project": path.with_extension("kicad_pro"), "via_size": 0.45, "reserved_routes": module_trunk(&tree)})).await;
+    assert!(r["reserved"]["check"].as_str().unwrap().contains("route_path"), "{}", r["reserved"]);
+    let note = r["notes"].as_array().unwrap().iter().find(|n| n["status"] == "places_refused_for_copper").unwrap_or_else(|| panic!("{}", r["notes"]));
+    assert!(note["blocking"].as_object().unwrap().keys().any(|k| k.starts_with("+5V (reserved)")), "{note}");
+    // The {width, routes} form passes the served schema too.
+    let o = call(&h, 2, "plan_tie_placement", json!({"project": path.with_extension("kicad_pro"), "via_size": 0.45, "reserved_routes": {"width": 0.2, "routes": module_trunk(&tree)}})).await;
+    assert_eq!(o["reserved"]["segments"], r["reserved"]["segments"], "{}", o["reserved"]);
 }
