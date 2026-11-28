@@ -791,7 +791,6 @@ fn path_len(p: &[(f64, f64)]) -> f64 {
 /// preference). Each replacement is no longer than the run it replaces and
 /// makes no turn over 90° with the neighbouring segments; it has fewer
 /// corners, or (for an acute or reversed turn) no more.
-#[cfg(test)]
 pub(crate) fn chain_windows(c: &Chain) -> Vec<(usize, usize, Vec<Vec<(f64, f64)>>)> {
     let p = &c.points;
     let n = p.len();
@@ -1189,6 +1188,38 @@ pub(crate) fn optimise_chain(c: &Chain, around: &Around, allow_direct: bool) -> 
     (current < before && path_len(&p) <= path_len(&c.points) + moved + 1e-6).then_some(Optimised { points: p, extra_remove: extra, score_before: before, score_after: current })
 }
 
+/// The Pass 31 window tidy of one chain (each jog or bad-turn window
+/// replaced by its first clear octilinear run), kept as the last
+/// alternative when DRC refuses the optimiser's results, and only when it
+/// lowers the chain's defect score.
+pub(crate) fn windows_tidy(c: &Chain, around: &Around) -> Option<Vec<(f64, f64)>> {
+    let score = |pts: &[(f64, f64)]| chain_defects(&Chain { points: pts.to_vec(), ..c.clone() }, around.pads, around.vias).score();
+    let mut p = c.points.clone();
+    let mut changed = false;
+    for (s, e, cands) in chain_windows(c).into_iter().rev() {
+        let old = &c.points[s..=e];
+        let floor = pad_clearance(old, c.width, &c.layer, &c.net, around.pads, around.tracks, around.vias).min(0.2) - 1e-6;
+        if let Some(first) = cands.into_iter().find(|cand| pad_clearance(cand, c.width, &c.layer, &c.net, around.pads, around.tracks, around.vias) >= floor) {
+            let mut next = p[..s].to_vec();
+            next.extend(first);
+            next.extend_from_slice(&p[e + 1..]);
+            p = next;
+            changed = true;
+        }
+    }
+    let p = merge_collinear(p);
+    (changed && score(&p) < score(&c.points)).then_some(p)
+}
+
+/// Per net, the defect score of the board (the metric's per-net score).
+pub(crate) fn net_scores(tree: &SexpNode) -> BTreeMap<String, usize> {
+    let mut d = pinned_turns(tree);
+    for (net, x) in board_defects(tree) {
+        d.entry(net).or_default().extend(x);
+    }
+    d.into_iter().map(|(n, x)| (n, x.score())).collect()
+}
+
 fn octilinear_path(p: &[(f64, f64)]) -> bool {
     p.windows(2).all(|w| octilinear(w[0], w[1]))
 }
@@ -1308,7 +1339,13 @@ pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::desi
             continue;
         };
         // The octilinear-only result, tried when DRC refuses the first.
-        let alternative = optimise_chain(c, &around, false).filter(|o| o.points != best.points);
+        let mut alternatives: Vec<Vec<(f64, f64)>> = Vec::new();
+        if let Some(o) = optimise_chain(c, &around, false).filter(|o| o.points != best.points) {
+            alternatives.push(o.points);
+        }
+        if let Some(w) = windows_tidy(c, &around).filter(|w| *w != best.points && !alternatives.contains(w)) {
+            alternatives.push(w);
+        }
         let after = chain_defects(&Chain { points: best.points.clone(), ..c.clone() }, &pads, &vias);
         let seg_list = |pts: &Vec<(f64, f64)>| pts.windows(2).map(|w| (c.layer.clone(), c.width, w[0], w[1])).collect::<Vec<_>>();
         let mut remove: Vec<String> = c.uuids.clone();
@@ -1323,7 +1360,7 @@ pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::desi
             add: seg_list(&best.points),
             length_before: r3(old_len),
             length_after: r3(path_len(&best.points)),
-            alternatives: alternative.map(|a| seg_list(&a.points)).into_iter().collect(),
+            alternatives: alternatives.iter().map(seg_list).collect(),
             locked: c.locked,
             defects_before: best.score_before,
             defects_after: best.score_after,
@@ -1616,23 +1653,44 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
     let _ = &reroute_actions;
     // A refused edit gets its next replacement path, judged on the board
     // with the accepted edits (one more round).
-    let mut retry = Vec::new();
+    // Each alternative in turn (Pass 33: the octilinear-only result, then
+    // the Pass 31 window tidy), judged on the board with the accepted edits.
     let mut rejected = Vec::new();
-    for (mut e, why) in first_rejected {
-        if e.alternatives.is_empty() {
-            rejected.push((e, why));
-        } else {
-            e.add = e.alternatives.remove(0);
-            e.length_after = r3(e.add.iter().map(|s| len(s.2, s.3)).sum::<f64>());
-            retry.push(e);
+    let mut pending = first_rejected;
+    for _ in 0..2 {
+        let mut retry = Vec::new();
+        for (mut e, why) in pending.drain(..) {
+            if e.alternatives.is_empty() {
+                rejected.push((e, why));
+            } else {
+                e.add = e.alternatives.remove(0);
+                e.length_after = r3(e.add.iter().map(|s| len(s.2, s.3)).sum::<f64>());
+                retry.push(e);
+            }
         }
-    }
-    if !retry.is_empty() {
+        if retry.is_empty() {
+            break;
+        }
         let (base_text, _) = apply_edits(&before, &accepted.iter().collect::<Vec<_>>())?;
         let (more, still, n) = accept(&ctx.config.kicad_cli, &file, &base_text, retry, intent.as_ref()).await?;
         trials += n;
         accepted.extend(more);
-        rejected.extend(still);
+        pending = still;
+    }
+    rejected.extend(pending);
+    // Pass 33 (P31 N4): a net's whole-board defect score must fall, or its
+    // edits go (an edit can create a defect the chain alone does not show,
+    // e.g. a via return past a pad).
+    if let (Ok(tree_before), Ok((text_after, _))) = (konnect_sexp::parse_sexp(&before), apply_edits(&before, &accepted.iter().collect::<Vec<_>>())) {
+        if let Ok(tree_after) = konnect_sexp::parse_sexp(&text_after) {
+            let (was, now) = (net_scores(&tree_before), net_scores(&tree_after));
+            let worse: BTreeSet<String> = accepted.iter().filter(|e| e.kind != "overlap").map(|e| e.net.clone()).filter(|n| now.get(n).copied().unwrap_or(0) >= was.get(n).copied().unwrap_or(0)).collect();
+            if !worse.is_empty() {
+                let (drop, keep): (Vec<TidyEdit>, Vec<TidyEdit>) = accepted.into_iter().partition(|e| worse.contains(&e.net) && e.kind != "overlap");
+                accepted = keep;
+                rejected.extend(drop.into_iter().map(|e| (e, "the net's whole-board defect score would not fall (another defect appears elsewhere on it)".to_string())));
+            }
+        }
     }
     // Locked proposals were checked with the rest; they are reported, never applied.
     let (proposals, accepted): (Vec<TidyEdit>, Vec<TidyEdit>) = accepted.into_iter().partition(|e| e.locked);
