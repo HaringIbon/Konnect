@@ -6192,7 +6192,8 @@ async fn read_intent_board(args: &Value, ctx: &ToolContext, what: &str) -> anyho
         ),
         BoardRead::Refused(result) => return Ok(Err(result)),
     };
-    let tree = konnect_sexp::parse_sexp(&snapshot).context("parse board")?;
+    // Pass 34 (N3): canonical order (geometry, not item order or KIIDs).
+    let tree = crate::tools::canonical::parse_board(&snapshot).context("parse board")?;
     Ok(Ok((intent, board, tree, from)))
 }
 

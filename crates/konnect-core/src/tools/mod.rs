@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod board_extents_tests;
 pub(crate) mod board_history;
+pub(crate) mod canonical;
 pub(crate) mod held_board;
 #[cfg(test)]
 mod board_layer_refusal_tests;
@@ -47,6 +48,8 @@ mod tier2_chain_tests;
 #[cfg(test)]
 mod pass31_tests;
 mod pass32_tests;
+#[cfg(test)]
+mod pass34_tests;
 pub(crate) mod route_verdict;
 pub(crate) mod routability;
 pub(crate) mod pin_swap;

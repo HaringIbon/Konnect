@@ -999,6 +999,11 @@ async fn handle_fanout_to_plane(
         let settings = settings.clone();
         let intent = intent.clone();
         move |tree: &konnect_sexp::SexpNode| -> anyhow::Result<_> {
+            // Pass 34 (N3): plan on the board in canonical order, so the plan
+            // is a function of the geometry, not of KiCad's item order (an
+            // item shuffle alone moved 11 of 65 module vias at f4068cc).
+            let canonical = crate::tools::canonical::canonical_board(tree);
+            let tree = &canonical;
             // The plane nets by the one rule every Tier 2 tool shares
             // (`plane_status`, Pass 26 review H1).
             let nets = nets_for_plan.clone().unwrap_or_else(|| crate::tools::plane_status::PlaneNets::read(tree, &intent).fanout_nets());

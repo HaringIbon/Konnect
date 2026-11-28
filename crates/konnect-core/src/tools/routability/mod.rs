@@ -239,7 +239,9 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
         Err(konnect_ipc::IpcFailure::Recovered(message)) => return Ok(crate::tools::ipc_recovered_result(&message)),
         Err(konnect_ipc::IpcFailure::Uncertain(message)) => return Ok(crate::tools::ipc_uncertain_result(&message)),
     };
-    let tree = konnect_sexp::parse_sexp(&content)?;
+    // Pass 34 (N3): read in canonical order, so the advice depends on the
+    // geometry only, not on KiCad's item order or KIIDs.
+    let tree = crate::tools::canonical::parse_board(&content)?;
     // The rip-up memory (Pass 27 review P2): from the board's route log of
     // what rip_up_nets and apply_specctra_ses did, unless overridden.
     let board_sha = crate::tools::route_log::sha256_hex(&content);
@@ -297,10 +299,13 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
             )));
         }
     }
-    let (airwires, airwire_source) = match airwires {
+    let (mut airwires, airwire_source) = match airwires {
         Some(a) => (a, "kicad_drc"),
         None => (mst_airwires(&model), "mst"),
     };
+    // Pass 34 (N3): KiCad reports them in its item order; the analysis caps
+    // and examples take the first N, so put them in one order first.
+    canonical_airwires(&mut airwires);
     let options = Options {
         signal_layers,
         cell_mm,
@@ -1027,6 +1032,18 @@ pub(crate) fn airwires_from_drc(items: &[crate::tools::cli::DrcViolation], model
     out
 }
 
+/// Pass 34 (N3): airwires in one order that depends on geometry and names
+/// only: each airwire's ends ordered, then the list by net and ends.
+pub(crate) fn canonical_airwires(airwires: &mut [Airwire]) {
+    let end_key = |e: &AirwireEnd| (e.pad.clone().unwrap_or_default(), (e.at.0 * 1e4).round() as i64, (e.at.1 * 1e4).round() as i64);
+    for w in airwires.iter_mut() {
+        if end_key(&w.b) < end_key(&w.a) {
+            std::mem::swap(&mut w.a, &mut w.b);
+        }
+    }
+    airwires.sort_by(|x, y| (x.net.as_str(), end_key(&x.a), end_key(&x.b)).cmp(&(y.net.as_str(), end_key(&y.a), end_key(&y.b))));
+}
+
 struct DisjointSet(Vec<usize>);
 
 impl DisjointSet {
@@ -1139,7 +1156,21 @@ pub(crate) fn net_mst_airwires(net: &str, pads: &[&CopperPad], tracks: &[&TrackI
                 }
             }
         }
-        edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Pass 34 (N3): equal lengths are common on a grid; break them by
+        // the ends' coordinates, not by item order (`wikipedia-kruskal-algorithm`:
+        // the tree is unique only for distinct weights).
+        let at = |k: usize| anchors[k].1.at;
+        edges.sort_by(|a, b| {
+            let (pa, qa) = (at(a.1), at(a.2));
+            let (pb, qb) = (at(b.1), at(b.2));
+            let lo = |p: Pt, q: Pt| if (p.0, p.1) <= (q.0, q.1) { (p, q) } else { (q, p) };
+            let (ka, kb) = (lo(pa, qa), lo(pb, qb));
+            a.0.total_cmp(&b.0)
+                .then(ka.0 .0.total_cmp(&kb.0 .0))
+                .then(ka.0 .1.total_cmp(&kb.0 .1))
+                .then(ka.1 .0.total_cmp(&kb.1 .0))
+                .then(ka.1 .1.total_cmp(&kb.1 .1))
+        });
         for (_, i, j) in edges {
             if set.union(anchors[i].0, anchors[j].0) {
                 out.push(Airwire { net: net.to_string(), a: anchors[i].1.clone(), b: anchors[j].1.clone() });
