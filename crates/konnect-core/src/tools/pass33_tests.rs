@@ -284,3 +284,29 @@ async fn saved_file_writes_refuse_while_kicad_lists_no_document() {
     assert!(err && refused.to_string().contains("lists no board document yet"), "{refused}");
     assert_eq!(std::fs::read_to_string(&board).unwrap(), before, "the saved file is untouched");
 }
+
+/// The startup race as seen live: pcbnew runs with the board but serves no
+/// IPC yet and has no lock. A process named `pcbnew` whose command line names
+/// the board makes every saved-file write refuse as busy.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn saved_file_writes_refuse_while_a_pcbnew_for_the_board_is_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    std::fs::write(&board, crate::tools::pass31_tests::two_part_board()).unwrap();
+    let before = std::fs::read_to_string(&board).unwrap();
+    // A stand-in pcbnew: `tail -f <board>` under the name pcbnew.
+    let fake = dir.path().join("pcbnew");
+    std::os::unix::fs::symlink("/usr/bin/tail", &fake).unwrap();
+    let mut child = std::process::Command::new(&fake).arg("-f").arg(&board).stdout(std::process::Stdio::null()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(crate::tools::pcb_board::kicad_process_for(&board), Some(child.id()));
+    let handler = handler_with("kicad-cli", "ipc:///nonexistent/konnect-pass33.sock").await;
+    let route = json!({"board": board, "net": "A", "width": 0.2, "paths": [{"layer": "F.Cu", "points": [{"x": 9.2, "y": 10.0}, {"x": 9.2, "y": 12.0}]}]});
+    let (err, refused) = call(&handler, "route_path", route.clone()).await;
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(err && refused.to_string().contains("does not answer yet") && refused.to_string().contains("editor_not_ready"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), before, "the saved file is untouched");
+    assert_eq!(crate::tools::pcb_board::kicad_process_for(&board), None, "gone with the process");
+}

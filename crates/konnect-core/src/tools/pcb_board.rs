@@ -311,7 +311,7 @@ where
             }
             // A lock outranks the never-reached verdict: it is persistent evidence
             // that an editor may hold newer state even where no IPC session ever did.
-            LiveBoard::NeverReached(_) => match board_lock_refusal(board_path) {
+            LiveBoard::NeverReached(_) => match board_lock_refusal(board_path).or_else(|| kicad_starting_refusal(board_path, what)) {
                 Some(refusal) => BoardWrite::Refused(refusal),
                 None => BoardWrite::File(NoLiveBoard::Unreachable),
             },
@@ -636,7 +636,7 @@ pub(crate) async fn refuse_if_board_open_in_kicad(
             LiveBoard::Uncertain(message) => Some(crate::tools::ipc_uncertain_result(&message)),
             LiveBoard::Recovered(message) => Some(crate::tools::ipc_recovered_result(&message)),
             LiveBoard::Unresolved(error) => Some(crate::tools::ipc_target_error_result(&error)),
-            LiveBoard::NeverReached(_) => board_lock_refusal(board_path),
+            LiveBoard::NeverReached(_) => board_lock_refusal(board_path).or_else(|| kicad_starting_refusal(board_path, what)),
             LiveBoard::LostAfterObservation {
                 situation,
                 ipc_unreachable,
@@ -663,6 +663,47 @@ pub(crate) fn still_loading_refusal(what: &str) -> CallToolResult {
     CallToolResult::error_kind(ToolErrorKind::EditorNotReady { retry_after_s: 15, original_kind: "no_open_documents".into(), reason: message.clone() }, message)
 }
 
+/// Pass 33 (the startup race, seen live): for its first seconds pcbnew runs
+/// but serves no IPC and has not written its editor lock, so nothing says
+/// "KiCad holds this board" and a saved-file write races the load. A running
+/// `pcbnew` or `kicad` process whose command line names this board or its
+/// project (`/proc/*/cmdline`, Linux) is that evidence. Elsewhere: `None`.
+pub(crate) fn kicad_process_for(board: &std::path::Path) -> Option<u32> {
+    let board = board.canonicalize().unwrap_or_else(|_| board.to_path_buf());
+    let project = board.with_extension("kicad_pro");
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else { continue };
+        let args: Vec<String> = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).to_string()).collect();
+        let Some(exe) = args.first() else { continue };
+        let name = std::path::Path::new(exe).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !matches!(name, "pcbnew" | "kicad") {
+            continue;
+        }
+        let cwd = std::fs::read_link(entry.path().join("cwd")).ok();
+        let names_it = args.iter().skip(1).any(|a| {
+            let p = std::path::Path::new(a);
+            let p = if p.is_absolute() { p.to_path_buf() } else { cwd.clone().map(|c| c.join(p)).unwrap_or_else(|| p.to_path_buf()) };
+            let p = p.canonicalize().unwrap_or(p);
+            p == board || p == project
+        });
+        if names_it {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+/// The busy refusal while a KiCad process for this board is starting.
+pub(crate) fn kicad_starting_refusal(board: &std::path::Path, what: &str) -> Option<CallToolResult> {
+    let pid = kicad_process_for(board)?;
+    let message = format!(
+        "KiCad (process {pid}) is running with this board but does not answer yet (starting or loading): the {what} was not written to the saved file, which KiCad may be reading. Nothing changed; retry in about 15 s (the call then works on KiCad's board live; to edit the file instead, close KiCad first)"
+    );
+    Some(CallToolResult::error_kind(ToolErrorKind::EditorNotReady { retry_after_s: 15, original_kind: "kicad_starting".into(), reason: message.clone() }, message))
+}
+
 /// Pass 33 (P31 final check N2): why a saved-file write is refused, so the
 /// refusal names the right remedy.
 pub(crate) enum SavedFileHold {
@@ -679,7 +720,10 @@ pub(crate) enum SavedFileHold {
 pub(crate) async fn saved_file_hold(ctx: &ToolContext, board_path: &std::path::Path, what: &str) -> anyhow::Result<Option<SavedFileHold>> {
     Ok(match live_board::observe(ctx, board_path, |_, _| Ok(())).await? {
         LiveBoard::Answered(()) => Some(SavedFileHold::KiCad),
-        LiveBoard::NeverReached(_) => board_lock_refusal(board_path).map(|_| SavedFileHold::LockOnly),
+        LiveBoard::NeverReached(_) => match board_lock_refusal(board_path) {
+            Some(_) => Some(SavedFileHold::LockOnly),
+            None => kicad_starting_refusal(board_path, what).map(SavedFileHold::Other),
+        },
         LiveBoard::NotOpen { error, .. } if kicad_still_loading(&error) => Some(SavedFileHold::Other(still_loading_refusal(what))),
         LiveBoard::Rejected(_) | LiveBoard::Unserved { .. } | LiveBoard::NotOpen { .. } => None,
         _ => refuse_if_board_open_in_kicad(ctx, board_path, what).await?.map(SavedFileHold::Other),
