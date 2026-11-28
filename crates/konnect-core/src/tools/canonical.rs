@@ -13,7 +13,8 @@
 //! (`arxiv-2407-00009-parallel-fpga-routing-pathfinder`: net-order
 //! dependence, fixed by a stable order); a minimum spanning tree is unique
 //! only for distinct weights, else the tie-break decides
-//! (`wikipedia-kruskal-algorithm`). So every advice tool reads the board
+//! (`wikipedia-minimum-spanning-tree`, Uniqueness; `wikipedia-kruskal-algorithm`).
+//! So every advice tool reads the board
 //! through [`canonical_board`]: a total order on the items, keyed by their
 //! text without `uuid`/`tstamp`.
 //!

@@ -963,6 +963,9 @@ async fn handle_fanout_to_plane(
         settings.share_max_gap_mm = Some(gap);
     }
     settings.avoid_courtyards = args["avoid_courtyards"].as_bool().unwrap_or(settings.avoid_courtyards);
+    // Pass 34 (board-run N9): keep new vias clear of every hole-to-hole rule
+    // the board's DRC applies (warnings included).
+    settings.pad_hole_gap = crate::tools::fanout::hole_rules_for_board(&board);
     // The judge's limits and exceptions come from the intent beside the board.
     let (intent, intent_file) = match crate::tools::design_intent::intent_for_board(&board) {
         Ok(found) => found,
@@ -1372,6 +1375,8 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             "share_with_ic": if settings.share_with_ic { "auto" } else { "never" },
             "via_in_pad": if settings.via_in_pad { "filled_capped" } else { "never" },
             "via_hole_gap_mm": settings.hole_gap_mm,
+            // Pass 34 (N9): the via-to-pad-hole minimum the plan keeps.
+            "pad_hole_to_hole_mm": settings.pad_hole_gap.as_ref().map(|(v, from)| json!({"min_mm": v, "from": from})),
             "share_max_gap_mm": settings.share_max_gap_mm.map_or(json!("butted (no connecting trace beyond the own-via gap)"), |g| json!(g)),
             "avoid_courtyards": settings.avoid_courtyards,
         }) },

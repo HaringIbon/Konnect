@@ -5126,14 +5126,19 @@ fn jlcpcb_rules() -> Vec<(&'static str, &'static str)> {
         // DRC oracle test); the pad type does.
         ("NPTH diameter", "(condition \"A.Pad_Type == 'NPTH, mechanical'\")\n  (constraint hole_size (min 0.5mm))"),
         ("annular ring, via and PTH", "(layer outer)\n  (condition \"A.isPlated()\")\n  (constraint annular_width (min 0.075mm))"),
-        // A pad's hole is involved (KiCad tries A and B both ways round);
-        // two vias are the via rule's below. `A.isPlated()` matched vias too
-        // (Pass 31, board run #6).
-        // JLCPCB "Pad Hole-to-Hole Spacing 0.45mm", any net
-        // (jlcpcb-pcb-capabilities-2026-11; user decision 2026-11-26, was the
-        // community 0.5 / 0.254 mm).
-        ("hole to hole, different nets", "(layer outer)\n  (condition \"A.Type == 'pad' && A.Net != B.Net\")\n  (constraint hole_to_hole (min 0.45mm))"),
-        ("hole to hole, same net", "(layer outer)\n  (condition \"A.Type == 'pad' && A.Net == B.Net\")\n  (constraint hole_to_hole (min 0.45mm))"),
+        // Pass 34 (board-run N9): hole to hole by object type. JLCPCB gives
+        // "Pad Hole-to-Hole Spacing 0.45mm" and "Via Hole-to-Hole Spacing
+        // 0.2mm" (jlcpcb-pcb-capabilities-2026-11-28, re-fetched; same as
+        // -2026-11), and no figure for a via next to a pad hole. Before, one
+        // rule (`A.Type == 'pad'`, KiCad tries A and B both ways round) held
+        // pad/pad and via/pad to 0.45 under the name "different nets".
+        // Pad/pad: JLCPCB's pad figure, any nets (user decision 2026-11-26).
+        ("pad hole to pad hole", "(layer outer)\n  (condition \"A.Type == 'pad' && B.Type == 'pad'\")\n  (constraint hole_to_hole (min 0.45mm))"),
+        // Via/pad (plated or not): not stated by JLCPCB; a pad hole is
+        // involved, so its pad figure, the conservative choice (default D-6,
+        // awaiting the user; the alternative is the via figure, 0.2 mm).
+        // fanout_to_plane reads this rule and keeps its vias clear of it.
+        ("via hole to pad hole", "(layer outer)\n  (condition \"A.Type == 'via' && B.Type == 'pad'\")\n  (constraint hole_to_hole (min 0.45mm))"),
         // JLCPCB "Via Hole-to-Hole Spacing 0.2mm" (jlcpcb-pcb-capabilities-2026-11).
         ("via hole to via hole", "(layer outer)\n  (condition \"A.Type == 'via' && B.Type == 'via'\")\n  (constraint hole_to_hole (min 0.2mm))"),
         ("track to NPTH", "(condition \"A.Pad_Type == 'NPTH, mechanical' && B.Type == 'track'\")\n  (constraint hole_clearance (min 0.254mm))"),
@@ -6219,7 +6224,11 @@ async fn handle_plan_tie_placement(args: &Value, ctx: &ToolContext) -> anyhow::R
     if !(probe.via_drill_mm > 0.0 && probe.via_size_mm > probe.via_drill_mm) {
         return Ok(invalid("via_size", "need via_size > via_drill > 0"));
     }
-    let room = if args["via_room"].as_bool().unwrap_or(true) { crate::tools::fanout::ViaRoom::new(&tree, &intent, &options_for) } else { None };
+    let mut room = if args["via_room"].as_bool().unwrap_or(true) { crate::tools::fanout::ViaRoom::new(&tree, &intent, &options_for) } else { None };
+    // Pass 34 (N9): the via room keeps the same hole-to-hole gap as the fan-out.
+    if let Some(r) = room.as_mut() {
+        r.li.pad_hole_gap = crate::tools::fanout::hole_rules_for_board(&board);
+    }
     let (plans, notes) = plan_ties_with(&tree, &intent, clearance, room.as_ref());
     let starving: Vec<&String> = plans.iter().filter(|p| p.via_room.as_ref().is_some_and(|v| v["ok"] == false)).map(|p| &p.reference).collect();
     Ok(CallToolResult::json(&json!({
@@ -6826,6 +6835,13 @@ mod drc_oracle {
         b += &footprint("Q2", 30.0 + 0.3 + 0.45 + e, 40.0, &pth(2));
         b += &footprint("Q3", 40.0, 40.0, &pth(1));
         b += &footprint("Q4", 40.0 + 0.3 + 0.45 + e, 40.0, &pth(1));
+        // Via hole to pad hole (0.45, Pass 34): a 0.3 mm via beside a plated
+        // pad's 0.3 mm hole (same net, so only the holes count) and beside an
+        // NPTH peg (board-run N9: a fan-out via 0.356 mm from J1's peg).
+        b += &footprint("Q6", 30.0, 45.0, &pth(1));
+        b += &via(30.0 + 0.3 + 0.45 + e, 45.0, 0.45, 0.3, 1);
+        b += &footprint("H3", 40.0, 45.0, "(pad \"\" np_thru_hole circle (at 0 0) (size 0.65 0.65) (drill 0.65) (layers \"*.Cu\" \"*.Mask\"))");
+        b += &via(40.0 + 0.325 + 0.15 + 0.45 + e, 45.0, 0.45, 0.3, 1);
         // Via hole to via hole (0.2), any nets: one net here so the 0.45 mm
         // copper (0.075 rings) may touch.
         b += &via(70.0, 40.0, 0.45, 0.3, 1);
@@ -6927,7 +6943,7 @@ mod drc_oracle {
         b += &via(30.0 + 0.3 + gap, 40.0, 0.45, 0.3, 2);
         let via_board = format!("{b})\n");
         let found = drc(&via_board, &dru);
-        for rule in ["fab: jlcpcb track to PTH hole", "fab: jlcpcb hole to hole, different nets", "fab: jlcpcb via hole to track", "fab: jlcpcb via hole to via hole"] {
+        for rule in ["fab: jlcpcb track to PTH hole", "fab: jlcpcb pad hole to pad hole", "fab: jlcpcb via hole to pad hole", "fab: jlcpcb via hole to track", "fab: jlcpcb via hole to via hole"] {
             assert!(fired(&found, rule).is_empty(), "'{rule}' fired on a via within JLCPCB's via limits: {found:#?}");
         }
         // Under 0.2 mm the via rules fire. Copper clearance (0.2 by default)
@@ -6947,7 +6963,7 @@ mod drc_oracle {
         p += &footprint("P7", 30.0 + 0.3 + gap, 40.0, &th(2, "B"));
         let pad_board = format!("{p})\n");
         let found = drc(&pad_board, &dru);
-        for rule in ["fab: jlcpcb track to PTH hole", "fab: jlcpcb hole to hole, different nets"] {
+        for rule in ["fab: jlcpcb track to PTH hole", "fab: jlcpcb pad hole to pad hole"] {
             assert!(!fired(&found, rule).is_empty(), "'{rule}' must still hold plated pads: {found:#?}");
         }
     }

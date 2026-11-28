@@ -1158,7 +1158,7 @@ pub(crate) fn net_mst_airwires(net: &str, pads: &[&CopperPad], tracks: &[&TrackI
         }
         // Pass 34 (N3): equal lengths are common on a grid; break them by
         // the ends' coordinates, not by item order (`wikipedia-kruskal-algorithm`:
-        // the tree is unique only for distinct weights).
+        // the tree is unique only for distinct weights; wikipedia-minimum-spanning-tree).
         let at = |k: usize| anchors[k].1.at;
         edges.sort_by(|a, b| {
             let (pa, qa) = (at(a.1), at(a.2));

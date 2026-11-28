@@ -530,6 +530,9 @@ struct PadInfo {
     /// roundrect corner ratio.
     shape: String,
     roundrect_ratio: f64,
+    /// Pass 34 (N9): the drilled hole, plated or not, as a slot (its two
+    /// centre-line ends, the same point for a round hole) and its radius.
+    drill: Option<(Point, Point, f64)>,
 }
 
 impl PadInfo {
@@ -638,10 +641,119 @@ fn collect_pads(tree: &SexpNode) -> Vec<PadInfo> {
                 uuid: pad.find_str("uuid").or_else(|| pad.find_str("tstamp")).map(str::to_string),
                 shape: pad.get(3).and_then(SexpNode::as_str).unwrap_or("rect").to_string(),
                 roundrect_ratio: pad.find_f64("roundrect_rratio").unwrap_or(0.25),
+                drill: pad_drill(pad, center, pad_at.get_f64(3).unwrap_or(0.0)),
             });
         }
     }
     pads
+}
+
+/// Pass 34 (N9): a pad's drill as a slot in board coordinates: `(drill D)`
+/// is round; `(drill oval W H)` a slot along its longer side; an `offset`
+/// moves it in the pad's frame. `None` for an undrilled pad.
+fn pad_drill(pad: &SexpNode, center: Point, angle: f64) -> Option<(Point, Point, f64)> {
+    let drill = pad.find("drill")?;
+    let nums: Vec<f64> = drill.children()?.iter().skip(1).filter_map(|c| c.as_str()?.parse::<f64>().ok()).collect();
+    let (w, h) = match nums.as_slice() {
+        [d, ..] if drill.get(1).and_then(SexpNode::as_str) != Some("oval") => (*d, *d),
+        [w, h, ..] => (*w, *h),
+        [d] => (*d, *d),
+        _ => return None,
+    };
+    if w <= 0.0 && h <= 0.0 {
+        return None;
+    }
+    let off = drill.find("offset").map(|o| (o.get_f64(1).unwrap_or(0.0), o.get_f64(2).unwrap_or(0.0))).unwrap_or((0.0, 0.0));
+    let half = (w.max(h) - w.min(h)) / 2.0;
+    let (ea, eb) = if w >= h { ((off.0 - half, off.1), (off.0 + half, off.1)) } else { ((off.0, off.1 - half), (off.0, off.1 + half)) };
+    let to_board = |p: Point| konnect_sexp::geometry::transform_pad(p.0, p.1, center.0, center.1, angle);
+    Some((to_board(ea), to_board(eb), w.min(h) / 2.0))
+}
+
+/// Pass 34 (board-run N9): the hole-to-hole minimum the board's rules hold a
+/// via to next to a pad's hole, hole edge to hole edge: the largest `min` of
+/// every `.kicad_dru` rule with a `hole_to_hole` constraint whose condition
+/// can match a via and a pad (any severity: KiCad DRC warns, and a warning
+/// left by the fan-out is still a fab-rule breach), and the project's
+/// `min_hole_to_hole`. A rule's condition is read term by term: `A.Type` /
+/// `B.Type` comparisons are decided for the pair (via, pad) both ways round,
+/// every other term is taken as possibly true. Module rebuild 1 of the
+/// 2026-11-27 board run had a fan-out via 0.356 mm from J1's NPTH peg under
+/// a 0.45 mm rule the fan-out never read.
+pub(crate) fn hole_rules_for_board(board: &std::path::Path) -> Option<(f64, String)> {
+    let mut best: Option<(f64, String)> = None;
+    let mut take = |v: f64, from: String| {
+        if v > 0.0 && best.as_ref().is_none_or(|(b, _)| v > *b + 1e-9) {
+            best = Some((v, from));
+        }
+    };
+    if let Some(project) = std::fs::read_to_string(board.with_extension("kicad_pro")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
+        if let Some(v) = project["board"]["design_settings"]["rules"]["min_hole_to_hole"].as_f64() {
+            take(v, "the project's min_hole_to_hole".to_string());
+        }
+    }
+    if let Ok(dru) = std::fs::read_to_string(board.with_extension("kicad_dru")) {
+        for (name, condition, min) in hole_to_hole_rules(&dru) {
+            if condition_can_match(condition.as_deref().unwrap_or(""), "via", "pad") || condition_can_match(condition.as_deref().unwrap_or(""), "pad", "via") {
+                take(min, format!("rule '{name}'"));
+            }
+        }
+    }
+    best
+}
+
+/// `(name, condition, min mm)` of every `.kicad_dru` rule with a
+/// `hole_to_hole` minimum.
+pub(crate) fn hole_to_hole_rules(dru: &str) -> Vec<(String, Option<String>, f64)> {
+    let Ok(tree) = konnect_sexp::parse_sexp(&format!("(dru\n{dru}\n)")) else { return Vec::new() };
+    let mm = |atom: &str| -> Option<f64> {
+        let atom = atom.trim();
+        if let Some(v) = atom.strip_suffix("mm") {
+            v.parse().ok()
+        } else if let Some(v) = atom.strip_suffix("mil") {
+            v.parse::<f64>().ok().map(|v| v * 0.0254)
+        } else {
+            atom.parse().ok()
+        }
+    };
+    let mut out = Vec::new();
+    for rule in tree.find_all("rule") {
+        let name = rule.get(1).and_then(SexpNode::as_str).unwrap_or("").to_string();
+        let condition = rule.find("condition").and_then(|c| c.get(1)).and_then(SexpNode::as_str).map(str::to_string);
+        for c in rule.find_all("constraint") {
+            if c.get(1).and_then(SexpNode::as_str) == Some("hole_to_hole") {
+                if let Some(min) = c.find("min").and_then(|m| m.get(1)).and_then(SexpNode::as_str).and_then(mm) {
+                    out.push((name.clone(), condition.clone(), min));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a DRC condition can hold for an item of type `a` (as `A`) and
+/// one of type `b` (as `B`): `X.Type == 't'` / `!=` terms are decided, any
+/// other term may hold. `||` of `&&` terms, parentheses ignored.
+pub(crate) fn condition_can_match(condition: &str, a: &str, b: &str) -> bool {
+    let text = condition.replace(['(', ')'], " ");
+    if text.trim().is_empty() {
+        return true;
+    }
+    text.split("||").any(|conj| {
+        conj.split("&&").all(|term| {
+            let t = term.trim();
+            for (side, ty) in [("A", a), ("B", b)] {
+                for (op, eq) in [("==", true), ("!=", false)] {
+                    let lhs = format!("{side}.Type {op} '");
+                    if let Some(rest) = t.strip_prefix(&lhs) {
+                        let value = rest.trim_end_matches('\'').trim();
+                        return (value.eq_ignore_ascii_case(ty)) == eq;
+                    }
+                }
+            }
+            true
+        })
+    })
 }
 
 /// An obstacle of some net (`None`: no net, an obstacle for every net).
@@ -656,6 +768,10 @@ enum Obstacle {
     Poly { corners: [Point; 4], net: Option<String>, layers: Layers, reference: String, center: Point, large: bool },
     Segment { a: Point, b: Point, half_width: f64, net: Option<String>, layer: String },
     Circle { center: Point, radius: f64, net: Option<String> },
+    /// Pass 34 (N9): a pad's drilled hole (a slot `a`–`b` of `radius`) that
+    /// a new via's drill must keep `keep` from (the rule's hole-to-hole
+    /// minimum plus the via's drill radius), whatever the nets. Not copper.
+    Hole { a: Point, b: Point, radius: f64, keep: f64, reference: String, rule: String },
 }
 
 #[derive(Clone)]
@@ -977,6 +1093,10 @@ pub(crate) struct LowInductance {
     /// Pass 32 (#3): plan only the pads whose centre lies in this box
     /// (the tie planner's via-room check); every obstacle still counts.
     pub scope: Option<Bbox>,
+    /// Pass 34 (board-run N9): the board's hole-to-hole minimum for a via
+    /// next to a pad's hole (plated or not), hole edge to hole edge, and the
+    /// rule it comes from ([`hole_rules_for_board`]). `None`: not checked.
+    pub pad_hole_gap: Option<(f64, String)>,
 }
 
 impl Default for LowInductance {
@@ -992,6 +1112,7 @@ impl Default for LowInductance {
             plane_layers: None,
             ties: Vec::new(),
             scope: None,
+            pad_hole_gap: None,
         }
     }
 }
@@ -1286,6 +1407,7 @@ fn name_blocker(obstacle: &Obstacle, net: &str) -> String {
         Obstacle::Circle { net: owner, .. } => {
             if owner.as_deref() == Some(net) { "drill spacing to a same-net via".to_string() } else { format!("via of {}", owner.as_deref().unwrap_or("no net")) }
         }
+        Obstacle::Hole { reference, rule, .. } => format!("hole to hole with {}'s hole ({rule})", if reference.ends_with('.') { reference.trim_end_matches('.').to_string() } else { reference.clone() }),
     }
 }
 
@@ -1764,6 +1886,10 @@ fn nearby<'a>(obstacles: &'a [Obstacle], pad: &PadInfo, reach: f64) -> Vec<&'a O
                 !(sx1 < x0 || sx0 > x1 || sy1 < y0 || sy0 > y1)
             }
             Obstacle::Circle { center, radius, .. } => inside(*center, *radius),
+            Obstacle::Hole { a, b, radius, keep, .. } => {
+                let m = radius + keep;
+                !(a.0.max(b.0) + m < x0 || a.0.min(b.0) - m > x1 || a.1.max(b.1) + m < y0 || a.1.min(b.1) - m > y1)
+            }
         })
         .collect()
 }
@@ -1793,6 +1919,16 @@ pub(crate) fn plan_low_inductance(
     let (mut obstacles, copper) = routed_copper(tree);
     for pad in &pads {
         obstacles.push(pad_obstacle(pad));
+    }
+    // Pass 34 (N9): every drilled pad's hole keeps the rule's hole-to-hole
+    // gap from a new via's drill (the largest drill of the nets planned).
+    if let Some((gap, rule)) = &li.pad_hole_gap {
+        let drill_r = nets.iter().map(|n| options_for(n).via_drill_mm / 2.0).fold(0.0, f64::max);
+        for pad in &pads {
+            if let Some((a, b, radius)) = pad.drill {
+                obstacles.push(Obstacle::Hole { a, b, radius, keep: gap + drill_r, reference: format!("{}.{}", pad.reference, pad.number), rule: rule.clone() });
+            }
+        }
     }
     let mut result = FanoutPlan { nets: nets.to_vec(), plane_source: geometry.plane_source(nets), mode: "low_inductance", ..FanoutPlan::default() };
     let name = |p: &PadInfo| format!("{}.{}", p.reference, p.number);
@@ -2603,6 +2739,8 @@ fn moved_conflict(ctx: &MoveCtx, m: &Moved, reference: &str) -> Option<&'static 
                     layer == p.layer && net.as_deref() != p.net.as_deref() && segment_polygon_distance(*a, *b, &corners) < half_width + clear - EPS
                 }
                 Obstacle::Circle { center, radius, .. } => point_polygon_distance(*center, &corners) < radius + clear - EPS,
+                // A hole is not copper: the pad's own copper ring is its Poly.
+                Obstacle::Hole { .. } => false,
             };
             if hit {
                 return Some("a pad lands on other copper");
@@ -2754,7 +2892,7 @@ fn move_search(ctx: &MoveCtx, target: usize, named: &[String]) -> Result<serde_j
                     (same(*a, p) && same(*b, q)) || (same(*a, q) && same(*b, p))
                 }),
                 Obstacle::Circle { center, .. } => vias.iter().any(|v| (v.x - center.0).abs() < 1e-6 && (v.y - center.1).abs() < 1e-6),
-                Obstacle::Poly { .. } => false,
+                Obstacle::Poly { .. } | Obstacle::Hole { .. } => false,
             };
             if gone {
                 skip.insert(k);
@@ -3473,6 +3611,11 @@ fn site_is_clear_path<'a>(
                     }
                 } else if via_site && gap < via_r + radius + clear.max(0.25) {
                     // Same-net vias still need drill-to-drill spacing.
+                    return false;
+                }
+            }
+            Obstacle::Hole { a, b, radius, keep, .. } => {
+                if via_site && point_segment_distance(site, *a, *b) < radius + keep - EPS {
                     return false;
                 }
             }
