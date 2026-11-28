@@ -302,7 +302,8 @@ fn is_acute(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> bool {
     t <= 150.0 && 180.0 - t < 90.0 - acute_tolerance(len(a, b), len(b, c))
 }
 
-/// Defects inside one chain, without board context (tests, tidy windows).
+/// Defects inside one chain, without board context (tests).
+#[cfg(test)]
 pub(crate) fn defects(c: &Chain) -> ChainDefects {
     defects_in(c, &c.points, &[])
 }
@@ -502,6 +503,58 @@ fn with_pad_exits(c: &Chain, pads: &[crate::tools::fanout::CopperPad]) -> (Vec<(
     (out, offset)
 }
 
+/// One chain's defects with the board around it: pad exits, in-pad tiny
+/// steps, off-centre via kinks and stubs (Pass 33). Used by the metric and
+/// by tidy_routes to decide whether an edit removes defects (P31 N4).
+pub(crate) fn chain_defects(c: &Chain, pads: &[crate::tools::fanout::CopperPad], vias: &[Via]) -> ChainDefects {
+    let via_at = |net: &str, q: (f64, f64)| vias.iter().find(|v| v.0 == net && near(v.1, q));
+    let (pts, offset) = with_pad_exits(c, pads);
+    let in_pad: Vec<bool> = pts
+        .windows(2)
+        .enumerate()
+        .map(|(i, w)| {
+            // Virtual segments are never tiny steps.
+            if i < offset || i >= offset + c.points.len() - 1 {
+                return true;
+            }
+            pads.iter().any(|pad| pad.net.as_deref() == Some(c.net.as_str()) && (!pad.smd || pad.layer == c.layer) && crate::tools::fanout::point_in_polygon(w[0], &pad.outline) && crate::tools::fanout::point_in_polygon(w[1], &pad.outline))
+        })
+        .collect();
+    let mut d = defects_in(c, &pts, &in_pad);
+    let p = &c.points;
+    let n = p.len();
+    // (a) A bend just before a via to reach it off the track's line.
+    for end in [0usize, 1] {
+        let (v, last, prev) = if end == 0 { (p[0], p.get(1), p.get(2)) } else { (p[n - 1], n.checked_sub(2).map(|i| &p[i]), n.checked_sub(3).map(|i| &p[i])) };
+        let (Some(&last), Some(&prev)) = (last, prev) else { continue };
+        if via_at(&c.net, v).is_none() {
+            continue;
+        }
+        let l = len(last, v);
+        let t = turn(prev, last, v);
+        let offset = line_distance(v, prev, last);
+        if (TINY_MM..KINK_MM).contains(&l) && (20.0..=90.0 + 1e-6).contains(&t) && offset < KINK_OFFSET_MM {
+            d.off_centre.push((v.0, v.1, r3(offset), "kink_into_via"));
+        }
+    }
+    // (b) A short via-to-pad stub entering the pad off its centre line.
+    let length: f64 = p.windows(2).map(|w| len(w[0], w[1])).sum();
+    if n >= 2 && length < STUB_MM {
+        for (v, e, entry_from) in [(p[0], p[n - 1], p[n - 2]), (p[n - 1], p[0], p[1])] {
+            if via_at(&c.net, v).is_none() {
+                continue;
+            }
+            if let Some(pad) = pad_at(pads, &c.net, &c.layer, e) {
+                let offset = line_distance(pad.center, entry_from, e);
+                if offset > STUB_OFFSET_MM && len(pad.center, e) > 1e-3 {
+                    d.off_centre.push((v.0, v.1, r3(offset), "via_stub_off_pad_centre"));
+                }
+            }
+        }
+    }
+    d
+}
+
 /// Pass 33: the defects that need the board: pad exits, in-pad tiny steps,
 /// off-centre via kinks and stubs, via overshoots past a pad, layer hops.
 /// Per net, merged with each chain's own defects.
@@ -511,52 +564,8 @@ pub(crate) fn board_defects(tree: &SexpNode) -> BTreeMap<String, ChainDefects> {
     let vias = board_vias(tree);
     let segs = segments(tree);
     let mut out: BTreeMap<String, ChainDefects> = BTreeMap::new();
-    let via_at = |net: &str, q: (f64, f64)| vias.iter().find(|v| v.0 == net && near(v.1, q));
     for c in &all {
-        let (pts, offset) = with_pad_exits(c, &pads);
-        let in_pad: Vec<bool> = pts
-            .windows(2)
-            .enumerate()
-            .map(|(i, w)| {
-                // Virtual segments are never tiny steps.
-                if i < offset || i >= offset + c.points.len() - 1 {
-                    return true;
-                }
-                pads.iter().any(|pad| pad.net.as_deref() == Some(c.net.as_str()) && (!pad.smd || pad.layer == c.layer) && crate::tools::fanout::point_in_polygon(w[0], &pad.outline) && crate::tools::fanout::point_in_polygon(w[1], &pad.outline))
-            })
-            .collect();
-        let mut d = defects_in(c, &pts, &in_pad);
-        let p = &c.points;
-        let n = p.len();
-        // (a) A bend just before a via to reach it off the track's line.
-        for end in [0usize, 1] {
-            let (v, last, prev) = if end == 0 { (p[0], p.get(1), p.get(2)) } else { (p[n - 1], n.checked_sub(2).map(|i| &p[i]), n.checked_sub(3).map(|i| &p[i])) };
-            let (Some(&last), Some(&prev)) = (last, prev) else { continue };
-            if via_at(&c.net, v).is_none() {
-                continue;
-            }
-            let l = len(last, v);
-            let t = turn(prev, last, v);
-            let offset = line_distance(v, prev, last);
-            if (TINY_MM..KINK_MM).contains(&l) && (20.0..=90.0 + 1e-6).contains(&t) && offset < KINK_OFFSET_MM {
-                d.off_centre.push((v.0, v.1, r3(offset), "kink_into_via"));
-            }
-        }
-        // (b) A short via-to-pad stub entering the pad off its centre line.
-        let length: f64 = p.windows(2).map(|w| len(w[0], w[1])).sum();
-        if n >= 2 && length < STUB_MM {
-            for (v, e, entry_from) in [(p[0], p[n - 1], p[n - 2]), (p[n - 1], p[0], p[1])] {
-                if via_at(&c.net, v).is_none() {
-                    continue;
-                }
-                if let Some(pad) = pad_at(&pads, &c.net, &c.layer, e) {
-                    let offset = line_distance(pad.center, entry_from, e);
-                    if offset > STUB_OFFSET_MM && len(pad.center, e) > 1e-3 {
-                        d.off_centre.push((v.0, v.1, r3(offset), "via_stub_off_pad_centre"));
-                    }
-                }
-            }
-        }
+        let d = chain_defects(c, &pads, &vias);
         out.entry(c.net.clone()).or_default().extend(d);
     }
     // Via returns: one segment per layer at a via, reversing (> 150°), and
@@ -782,6 +791,7 @@ fn path_len(p: &[(f64, f64)]) -> f64 {
 /// preference). Each replacement is no longer than the run it replaces and
 /// makes no turn over 90° with the neighbouring segments; it has fewer
 /// corners, or (for an acute or reversed turn) no more.
+#[cfg(test)]
 pub(crate) fn chain_windows(c: &Chain) -> Vec<(usize, usize, Vec<Vec<(f64, f64)>>)> {
     let p = &c.points;
     let n = p.len();
@@ -1009,6 +1019,178 @@ pub(crate) struct TidyEdit {
     pub alternatives: Vec<Vec<(String, f64, (f64, f64), (f64, f64))>>,
     /// On locked copper: a proposal only, checked but never written.
     pub locked: bool,
+    /// Pass 33 (P31 N4): the chain's defect score before and after; an
+    /// edit is planned only when it falls.
+    pub defects_before: usize,
+    pub defects_after: usize,
+}
+
+/// Where a chain's first defect is.
+fn first_defect(d: &ChainDefects) -> Option<(f64, f64)> {
+    d.short_jogs.first().copied()
+        .or_else(|| d.stair_steps.first().copied())
+        .or_else(|| d.tiny_steps.first().map(|t| (t.0, t.1)))
+        .or_else(|| d.off_centre.first().map(|t| (t.0, t.1)))
+        .or_else(|| d.acute.first().map(|t| (t.0, t.1)))
+        .or_else(|| d.back_tracks.first().copied())
+}
+
+/// The kind of defect an edit removed (the first class whose count fell).
+fn removed_kind(before: &ChainDefects, after: &ChainDefects) -> &'static str {
+    if after.back_tracks.len() < before.back_tracks.len() {
+        "back_track"
+    } else if after.acute.len() < before.acute.len() {
+        "acute_joint"
+    } else if after.off_centre.len() < before.off_centre.len() {
+        "off_centre_via"
+    } else if after.tiny_steps.len() < before.tiny_steps.len() {
+        "tiny_steps"
+    } else if after.stair_steps.len() < before.stair_steps.len() {
+        "stair_steps"
+    } else {
+        "short_jogs"
+    }
+}
+
+/// The board around a chain, for the optimiser.
+pub(crate) struct Around<'a> {
+    pub pads: &'a [crate::tools::fanout::CopperPad],
+    pub tracks: &'a [Seg],
+    pub vias: &'a [Via],
+}
+
+/// A chain re-laid by [`optimise_chain`]: its new points, the in-pad tail
+/// segments it makes redundant, and the defect score before and after.
+#[derive(Debug, Clone)]
+pub(crate) struct Optimised {
+    pub points: Vec<(f64, f64)>,
+    pub extra_remove: Vec<String>,
+    pub score_before: usize,
+    pub score_after: usize,
+}
+
+fn merge_collinear(p: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(p.len());
+    for q in p {
+        if merged.last().is_some_and(|l| len(*l, q) < 1e-6) {
+            continue;
+        }
+        merged.push(q);
+        while merged.len() >= 3 {
+            let k = merged.len();
+            if turn(merged[k - 3], merged[k - 2], merged[k - 1]) < 0.01 {
+                merged.remove(k - 2);
+            } else {
+                break;
+            }
+        }
+    }
+    merged
+}
+
+/// Pass 33 (items 2–3, P31 N4, board run N11): re-lay one chain so that it
+/// has fewer defects by the metric, never longer, never closer to another
+/// net than the router left it (or 0.2 mm clear anyway).
+///
+/// The search is KiCad's push-and-shove optimizer's `mergeFull`
+/// (`kicad-10-0-8-pns-optimizer-cpp` 544–581, 683–750): for every span of
+/// the chain, longest first, try a bypass between its two ends and keep the
+/// first that is clear and better, then start again until nothing improves.
+/// Bypasses: the direct segment when the span is the whole chain between
+/// two pads or vias (`allow_direct`; the hand-routed /NRF_SWDIO is one),
+/// then the straight, one-bend (the one leaving along the pad's exit first,
+/// "stub + 45°") and two-bend octilinear runs. Sub-spans give the partial
+/// straightening a boxed-in window allows (PNS `tightenSegment`,
+/// Freerouting `PullTightAlgo45`, docdb `freerouting-2-3-0-pulltightalgo45-java`).
+/// A chain end inside a pad but off its centre may move to the centre; the
+/// segments wholly inside that pad then go (they connect nothing the pad
+/// does not).
+pub(crate) fn optimise_chain(c: &Chain, around: &Around, allow_direct: bool) -> Option<Optimised> {
+    let score = |pts: &[(f64, f64)]| chain_defects(&Chain { points: pts.to_vec(), ..c.clone() }, around.pads, around.vias).score();
+    let before = score(&c.points);
+    if before == 0 || c.points.len() < 2 {
+        return None;
+    }
+    let terminal = |q: (f64, f64)| pad_at(around.pads, &c.net, &c.layer, q).is_some() || around.vias.iter().any(|v| v.0 == c.net && near(v.1, q));
+    let mut p = c.points.clone();
+    let mut extra = Vec::new();
+    let mut moved = 0.0;
+    // Ends inside a pad, off its centre: move them to the centre.
+    for end in [0usize, 1] {
+        let k = if end == 0 { 0 } else { p.len() - 1 };
+        if let Some(pad) = pad_at(around.pads, &c.net, &c.layer, p[k]) {
+            if len(pad.center, p[k]) > 1e-3 && pad.smd {
+                let inside: Vec<String> = around
+                    .tracks
+                    .iter()
+                    .filter(|t| t.net == c.net && t.layer == c.layer && !t.locked && !c.uuids.contains(&t.uuid))
+                    .filter(|t| crate::tools::fanout::point_in_polygon(t.a, &pad.outline) && crate::tools::fanout::point_in_polygon(t.b, &pad.outline))
+                    .map(|t| t.uuid.clone())
+                    .collect();
+                moved += len(p[k], pad.center);
+                p[k] = pad.center;
+                extra.extend(inside);
+            }
+        }
+    }
+    let both_terminal = terminal(p[0]) && terminal(*p.last().unwrap());
+    let exit_first = pad_at(around.pads, &c.net, &c.layer, p[0]).and_then(pad_exit);
+    let mut current = score(&p);
+    for _ in 0..24 {
+        let n = p.len();
+        let mut next: Option<Vec<(f64, f64)>> = None;
+        'search: for step in (1..n).rev() {
+            for i in 0..n - step {
+                let j = i + step;
+                let old = &p[i..=j];
+                let mut cands: Vec<Vec<(f64, f64)>> = Vec::new();
+                if allow_direct && i == 0 && j == n - 1 && both_terminal {
+                    cands.push(vec![p[i], p[j]]);
+                }
+                let mut oct = candidates(p[i], p[j]);
+                if let (0, Some(exit)) = (i, exit_first) {
+                    // Stub + 45°: the bypass leaving along the pad's exit first.
+                    oct.sort_by_key(|cand| {
+                        let d = dir(cand[0], cand[1]);
+                        if d.0 * exit.0 + d.1 * exit.1 > 0.99 { 0 } else { 1 }
+                    });
+                }
+                cands.extend(oct.into_iter().filter(|cand| octilinear_path(cand)));
+                for cand in cands {
+                    if cand.len() > old.len() || (cand.len() == old.len() && step > 1 && cand == old) || path_len(&cand) > path_len(old) + 1e-6 {
+                        continue;
+                    }
+                    let mut trial = p[..i].to_vec();
+                    trial.extend(cand.iter().copied());
+                    trial.extend_from_slice(&p[j + 1..]);
+                    let trial = merge_collinear(trial);
+                    if trial.len() >= p.len() && score(&trial) >= current {
+                        continue;
+                    }
+                    let s = score(&trial);
+                    if s >= current {
+                        continue;
+                    }
+                    let floor = pad_clearance(old, c.width, &c.layer, &c.net, around.pads, around.tracks, around.vias).min(0.2) - 1e-6;
+                    if pad_clearance(&cand, c.width, &c.layer, &c.net, around.pads, around.tracks, around.vias) < floor {
+                        continue;
+                    }
+                    next = Some(trial);
+                    current = s;
+                    break 'search;
+                }
+            }
+        }
+        match next {
+            Some(q) => p = q,
+            None => break,
+        }
+    }
+    (current < before && path_len(&p) <= path_len(&c.points) + moved + 1e-6).then_some(Optimised { points: p, extra_remove: extra, score_before: before, score_after: current })
+}
+
+fn octilinear_path(p: &[(f64, f64)]) -> bool {
+    p.windows(2).all(|w| octilinear(w[0], w[1]))
 }
 
 /// Nets tidy_routes leaves alone: pairs and skew-matched nets (an edit to
@@ -1094,55 +1276,71 @@ pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::desi
         .filter(|n| n.head() == Some("via"))
         .filter_map(|v| Some((child(v, "net").and_then(|n| atom(n, 1)).unwrap_or("").to_string(), point(v, "at")?, child(v, "size").and_then(|n| atom(n, 1))?.parse().ok()?)))
         .collect();
+    let around = Around { pads: &pads, tracks: &tracks, vias: &vias };
     for c in &all {
         if c.net.is_empty() || (!only.is_empty() && !only.contains(&c.net)) {
             continue;
         }
-        let windows = chain_windows(c);
-        if windows.is_empty() {
+        let d = chain_defects(c, &pads, &vias);
+        if d.score() == 0 {
             continue;
         }
+        let at = first_defect(&d).unwrap_or(c.points[c.points.len() / 2]);
         if c.locked && !propose_locked {
-            skipped.push(json!({"net": c.net, "at": [r3(c.points[1].0), r3(c.points[1].1)], "why": "locked copper (hand route or fan-out) is never changed; propose_locked: true checks replacements for it without writing them"}));
+            skipped.push(json!({"net": c.net, "at": [r3(at.0), r3(at.1)], "why": "locked copper (hand route or fan-out) is never changed; propose_locked: true checks replacements for it without writing them"}));
             continue;
         }
         if protected.contains(&c.net) {
-            skipped.push(json!({"net": c.net, "at": [r3(c.points[1].0), r3(c.points[1].1)], "why": "pair or skew-matched net: both halves would have to change together"}));
+            skipped.push(json!({"net": c.net, "at": [r3(at.0), r3(at.1)], "why": "pair or skew-matched net: both halves would have to change together"}));
             continue;
         }
-        for (s, e, cands) in windows {
-            let all_cands = cands.clone();
-            let old = &c.points[s..=e];
-            // Not closer to another net's pad or track than the router put
-            // it (its copper passed DRC there), unless 0.25 mm clear anyway.
-            let floor = pad_clearance(old, c.width, &c.layer, &c.net, &pads, &tracks, &vias).min(0.2) - 1e-6;
-            let cands: Vec<Vec<(f64, f64)>> = cands.into_iter().filter(|cand| pad_clearance(cand, c.width, &c.layer, &c.net, &pads, &tracks, &vias) >= floor).collect();
-            let Some((first, rest)) = cands.split_first() else {
-                let neighbour = all_cands.first().and_then(|cand| nearest_other_net(cand, &c.layer, &c.net, &pads, &tracks, &vias));
-                skipped.push(json!({"net": c.net, "at": [r3(c.points[s + 1].0), r3(c.points[s + 1].1)], "why": "boxed in: no straight, one-bend or two-bend octilinear replacement keeps the clearance the router left to neighbouring pads, tracks and vias", "neighbour": neighbour.as_ref().map(|n| &n.0)}));
-                if let Some((other, false)) = neighbour {
-                    if !c.locked && !protected.contains(&other) {
-                        reroutes.push((c.net.clone(), other, c.points[s + 1]));
-                    }
+        let best = optimise_chain(c, &around, true);
+        let Some(best) = best else {
+            // Boxed in: no bypass of any span is clear and better.
+            let ideal = vec![c.points[0], *c.points.last().unwrap()];
+            let neighbour = nearest_other_net(&ideal, &c.layer, &c.net, &pads, &tracks, &vias);
+            skipped.push(json!({"net": c.net, "at": [r3(at.0), r3(at.1)], "why": "boxed in: no direct, straight, one-bend or two-bend bypass of any part of the chain removes a defect while keeping the clearance the router left to neighbouring pads, tracks and vias", "neighbour": neighbour.as_ref().map(|n| &n.0)}));
+            if let Some((other, false)) = neighbour {
+                if !c.locked && !protected.contains(&other) {
+                    reroutes.push((c.net.clone(), other, at));
                 }
-                continue;
-            };
-            let seg_list = |pts: &Vec<(f64, f64)>| pts.windows(2).map(|w| (c.layer.clone(), c.width, w[0], w[1])).collect::<Vec<_>>();
-            let kinds: Vec<f64> = (s + 1..e).map(|i| turn(c.points[i - 1], c.points[i], c.points[i + 1])).collect();
-            let kind = if kinds.iter().any(|t| *t > 150.0) { "back_track" } else if kinds.iter().any(|t| *t > 90.0 + 1e-6) { "acute_joint" } else { "short_jogs" };
-            let uuids: Vec<String> = c.uuids[s..e].to_vec();
-            removed.extend(uuids.iter().cloned());
-            edits.push(TidyEdit {
-                net: c.net.clone(),
-                kind,
-                at: c.points[s + 1],
-                remove: uuids,
-                add: seg_list(first),
-                length_before: r3(path_len(old)),
-                length_after: r3(path_len(first)),
-                alternatives: rest.iter().map(seg_list).collect(),
-                locked: c.locked,
-            });
+            }
+            continue;
+        };
+        // The octilinear-only result, tried when DRC refuses the first.
+        let alternative = optimise_chain(c, &around, false).filter(|o| o.points != best.points);
+        let after = chain_defects(&Chain { points: best.points.clone(), ..c.clone() }, &pads, &vias);
+        let seg_list = |pts: &Vec<(f64, f64)>| pts.windows(2).map(|w| (c.layer.clone(), c.width, w[0], w[1])).collect::<Vec<_>>();
+        let mut remove: Vec<String> = c.uuids.clone();
+        remove.extend(best.extra_remove.iter().cloned());
+        removed.extend(remove.iter().cloned());
+        let old_len: f64 = path_len(&c.points) + tracks.iter().filter(|t| best.extra_remove.contains(&t.uuid)).map(|t| len(t.a, t.b)).sum::<f64>();
+        edits.push(TidyEdit {
+            net: c.net.clone(),
+            kind: removed_kind(&d, &after),
+            at,
+            remove,
+            add: seg_list(&best.points),
+            length_before: r3(old_len),
+            length_after: r3(path_len(&best.points)),
+            alternatives: alternative.map(|a| seg_list(&a.points)).into_iter().collect(),
+            locked: c.locked,
+            defects_before: best.score_before,
+            defects_after: best.score_after,
+        });
+    }
+    // Pass 33: defects tidy_routes does not re-lay are named, so a caller
+    // that follows the advice knows to stop (standing rule): vias are never
+    // moved or removed here.
+    for (net, d) in board_defects(tree) {
+        if net.is_empty() || (!only.is_empty() && !only.contains(&net)) {
+            continue;
+        }
+        for (x, y) in &d.layer_hops {
+            skipped.push(json!({"net": net, "at": [r3(*x), r3(*y)], "kind": "layer_hop", "why": "reported only: tidy_routes never removes or moves a via; one via could serve both branches here (re-route the branch to the other via with route_path, or leave it)"}));
+        }
+        for (x, y, e) in &d.overshoots {
+            skipped.push(json!({"net": net, "at": [r3(*x), r3(*y)], "kind": "via_overshoot", "why": format!("reported only: tidy_routes never moves a via; this one sits {e} mm beyond the nearest legal site past its pad")}));
         }
     }
     let segs = segments(tree);
@@ -1161,7 +1359,7 @@ pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::desi
         }
         let l = segs.iter().find(|s| s.uuid == uuid).map(|s| len(s.a, s.b)).unwrap_or(0.0);
         removed.insert(uuid.clone());
-        edits.push(TidyEdit { net, kind: "overlap", at, remove: vec![uuid], add: vec![], length_before: r3(l), length_after: 0.0, alternatives: vec![], locked: false });
+        edits.push(TidyEdit { net, kind: "overlap", at, remove: vec![uuid], add: vec![], length_before: r3(l), length_after: 0.0, alternatives: vec![], locked: false, defects_before: 0, defects_after: 0 });
     }
     (edits, skipped, reroutes)
 }
@@ -1350,11 +1548,11 @@ async fn accept(cli: &str, board: &std::path::Path, before: &str, edits: Vec<Tid
 }
 
 fn edit_json(e: &TidyEdit) -> Value {
-    json!({"net": e.net, "kind": e.kind, "at": [r3(e.at.0), r3(e.at.1)], "segments_removed": e.remove.len(), "segments_added": e.add.len(), "length_before_mm": e.length_before, "length_after_mm": e.length_after, "locked": e.locked})
+    json!({"net": e.net, "kind": e.kind, "at": [r3(e.at.0), r3(e.at.1)], "segments_removed": e.remove.len(), "segments_added": e.add.len(), "length_before_mm": e.length_before, "length_after_mm": e.length_after, "defect_score_before": e.defects_before, "defect_score_after": e.defects_after, "locked": e.locked})
 }
 
 fn quality_summary(q: &Value) -> Value {
-    json!({"segments": q["segments"], "short_jogs": q["short_jogs"], "acute_joints": q["acute_joints"], "back_tracks": q["back_tracks"], "nets_flagged": q["nets_flagged"]})
+    json!({"segments": q["segments"], "short_jogs": q["short_jogs"], "stair_steps": q["stair_steps"], "tiny_steps": q["tiny_steps"], "acute_joints": q["acute_joints"], "back_tracks": q["back_tracks"], "off_centre_vias": q["off_centre_vias"], "via_overshoots": q["via_overshoots"], "layer_hops": q["layer_hops"], "defect_score": q["defect_score"], "nets_flagged": q["nets_flagged"]})
 }
 
 /// `tidy_routes`: plan, judge by DRC and the intent, then commit live or
@@ -1775,6 +1973,81 @@ mod pass33_metric_tests {
         assert_eq!(reset["via_overshoots"], 0);
         // The via east of J7.3 is reported at the nearest legal site.
         assert!(reset["at"]["via_returns_at_nearest_site"].to_string().contains("119.9"), "{reset}");
+    }
+
+    fn fixture_tree(name: &str) -> SexpNode {
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap();
+        konnect_sexp::parse_sexp(&text).unwrap()
+    }
+
+    fn plan_for(name: &str, net: &str) -> Vec<TidyEdit> {
+        let tree = fixture_tree(name);
+        let only: BTreeSet<String> = [net.to_string()].into();
+        tidy_plan_with(&tree, None, &only, false).0
+    }
+
+    /// Pass 33 item 3: /NRF_SWDIO's pad-exit stair becomes the direct
+    /// segment U4.51 → J7.2, the shape the user hand-routed (575c5f7).
+    #[test]
+    fn the_swdio_stair_becomes_the_direct_pad_to_pad_segment() {
+        let edits = plan_for("pass33_module_j7_41ca058.kicad_pcb", "/NRF_SWDIO");
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        let e = &edits[0];
+        assert_eq!(e.add.len(), 1, "one segment: {:?}", e.add);
+        assert_eq!((e.add[0].2, e.add[0].3), ((115.15, 106.65), (117.715, 109.27)));
+        assert!(e.length_after < e.length_before && e.defects_after < e.defects_before, "{e:?}");
+        // Without the direct segment: stub + 45°, octilinear, also clean.
+        assert!(e.alternatives.first().is_some_and(|a| a.iter().all(|s| octilinear(s.2, s.3))), "{:?}", e.alternatives);
+    }
+
+    /// The off-centre stub at J7.3 and the kink into the trunk's via are
+    /// straightened (the stub ends on the pad centre).
+    #[test]
+    fn the_reset_kinks_are_straightened_onto_the_centres() {
+        let edits = plan_for("pass33_module_j7_41ca058.kicad_pcb", "/NRF_RESET");
+        let stub = edits.iter().find(|e| e.add.iter().any(|s| s.3 == (118.985, 108.0) || s.2 == (118.985, 108.0))).expect("J7.3 stub re-laid");
+        assert_eq!(stub.add.len(), 1, "{stub:?}");
+        assert_eq!(stub.remove.len(), 2, "the stub and its in-pad tail: {stub:?}");
+        let at = |q: (f64, f64), x: f64, y: f64| (q.0 - x).abs() < 1e-3 && (q.1 - y).abs() < 1e-3;
+        let kink = edits.iter().find(|e| e.add.iter().any(|s| at(s.3, 113.325, 109.0814) || at(s.2, 113.325, 109.0814))).expect("trunk kink re-laid");
+        assert!(kink.defects_after < kink.defects_before);
+    }
+
+    /// The R10 branch's tiny steps at the locked via (575c5f7) go; the
+    /// locked hand routes are never planned.
+    #[test]
+    fn the_r10_tiny_steps_go_and_the_hand_routes_stay() {
+        let edits = plan_for("pass33_module_j7_575c5f7.kicad_pcb", "/NRF_RESET");
+        assert!(!edits.is_empty());
+        let tree = fixture_tree("pass33_module_j7_575c5f7.kicad_pcb");
+        let locked: BTreeSet<String> = segments(&tree).into_iter().filter(|s| s.locked).map(|s| s.uuid).collect();
+        assert!(edits.iter().all(|e| e.remove.iter().all(|u| !locked.contains(u))), "{edits:?}");
+        let (after, _) = apply_edits(&std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pass33_module_j7_575c5f7.kicad_pcb")).unwrap(), &edits.iter().collect::<Vec<_>>()).unwrap();
+        let q = route_quality(&konnect_sexp::parse_sexp(&after).unwrap(), 50);
+        let reset = net(&q, "/NRF_RESET");
+        assert!(reset.is_none_or(|r| r["tiny_steps"] == 0), "{reset:?}");
+    }
+
+    /// P31 N4: an edit is planned only when the chain's defect score falls,
+    /// never for a replacement that moves a jog; every planned chain ends
+    /// with a lower score and is never longer.
+    #[test]
+    fn every_planned_edit_lowers_the_defect_score() {
+        for name in ["pass33_module_j7_41ca058.kicad_pcb", "pass33_module_j7_0df8f84.kicad_pcb", "pass33_module_j7_575c5f7.kicad_pcb"] {
+            let tree = fixture_tree(name);
+            for e in tidy_plan_with(&tree, None, &BTreeSet::new(), false).0 {
+                if e.kind != "overlap" {
+                    assert!(e.defects_after < e.defects_before && e.length_after <= e.length_before + 1e-6, "{name}: {e:?}");
+                }
+            }
+        }
+        // A step whose only straight replacement leaves a jog elsewhere:
+        // (0,0) → (2,0) → (2,0.3) → (4,0.3) → (4,0) → (6,0), boxed so that
+        // only the middle can change: no edit with an equal score.
+        let c = Chain { net: "N".into(), layer: "F.Cu".into(), width: 0.2, points: vec![(0.0, 0.0), (2.0, 0.0), (2.0, 0.3), (2.3, 0.3), (2.3, 0.0), (6.0, 0.0)], uuids: vec![], locked: false };
+        let around = Around { pads: &[], tracks: &[], vias: &[] };
+        let o = optimise_chain(&c, &around, false).unwrap();
+        assert!(o.score_after < o.score_before && o.points.len() < c.points.len(), "{o:?}");
     }
 
     /// N8: a 90.0° joint is not acute (rounding), a joint inside a pad's

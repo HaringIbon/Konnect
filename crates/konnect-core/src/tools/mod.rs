@@ -47,6 +47,8 @@ mod tier2_chain_tests;
 #[cfg(test)]
 mod pass31_tests;
 mod pass32_tests;
+#[cfg(test)]
+mod pass33_tests;
 pub(crate) mod route_verdict;
 pub(crate) mod routability;
 pub(crate) mod pin_swap;

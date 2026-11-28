@@ -699,7 +699,8 @@ fn editor_back(client: &konnect_ipc::client::KiCadIpcClient, held: &crate::tools
     }
 }
 
-/// Where two board texts differ as KiCad reads them, or `None` when they
+/// Where two board texts differ as KiCad reads them in order (kept for the
+/// tests that pin what the KIID comparison adds), or `None` when they
 /// hold the same board. Equal byte for byte, or equal as trees (whitespace
 /// aside; a footprint's own `version`/`generator` ignored, which the editor's
 /// text carries and the file does not) with angles compared modulo 360°
@@ -710,6 +711,7 @@ fn editor_back(client: &konnect_ipc::client::KiCadIpcClient, held: &crate::tools
 /// An offline load and save of the module's checkpoints by KiCad's own
 /// loader differs in nothing else. Angles are the third value of `(at x y a)`
 /// and the value of `(angle a)`.
+#[cfg(test)]
 pub(crate) fn board_text_difference(a: &str, b: &str) -> Option<String> {
     if a == b {
         return None;
