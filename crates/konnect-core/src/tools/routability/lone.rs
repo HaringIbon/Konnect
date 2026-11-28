@@ -186,7 +186,7 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
             let nets_of = |r: &str| -> BTreeSet<String> { model.pads.iter().filter(|p| p.reference == r).filter_map(|p| p.net.clone()).collect() };
             let shared: Vec<String> = nets_of(&parts[0])
                 .intersection(&nets_of(&parts[1]))
-                .filter(|n| **n != w.net && !model.plane.nets.is_plane(n) && !supply_name(n) && !(ctx.supply)(n) && !(ctx.pair)(n) && !((ctx.locked)(n) && !ctx.imported.contains(*n)) && !n.starts_with("unconnected-"))
+                .filter(|n| **n != w.net && !model.plane.nets.is_plane(n) && !supply_name(n) && !(ctx.supply)(n) && !(ctx.pair)(n) && (ctx.imported.contains(*n) || !(ctx.locked)(n)) && !n.starts_with("unconnected-"))
                 .cloned()
                 .collect();
             if !shared.is_empty() {
