@@ -739,6 +739,7 @@ pub(crate) fn route_quality(tree: &SexpNode, limit: usize) -> Value {
             "via_overshoots": d.overshoots.len(),
             "layer_hops": d.layer_hops.len(),
             "worst_detour_ratio": r3(detour),
+            "defect_score": score,
             "locked": locked,
             "at": {
                 "short_jogs": xy(&d.short_jogs),
@@ -1045,6 +1046,8 @@ pub(crate) struct TidyEdit {
     /// edit is planned only when it falls.
     pub defects_before: usize,
     pub defects_after: usize,
+    /// Review Q6: the new path's shape (form, length, angle).
+    pub shape: Value,
 }
 
 /// Where a chain's first defect is.
@@ -1166,7 +1169,8 @@ pub(crate) fn optimise_chain(c: &Chain, around: &Around, allow_direct: bool) -> 
                 let j = i + step;
                 let old = &p[i..=j];
                 let mut cands: Vec<Vec<(f64, f64)>> = Vec::new();
-                if allow_direct && i == 0 && j == n - 1 && both_terminal {
+                let direct_ok = allow_direct && i == 0 && j == n - 1 && both_terminal && !octilinear(p[i], p[j]);
+                if direct_ok {
                     cands.push(vec![p[i], p[j]]);
                 }
                 let mut oct = candidates(p[i], p[j]);
@@ -1178,6 +1182,17 @@ pub(crate) fn optimise_chain(c: &Chain, around: &Around, allow_direct: bool) -> 
                     });
                 }
                 cands.extend(oct.into_iter().filter(|cand| octilinear_path(cand)));
+                // Every bypass of this span that is clear, touches no other
+                // copper of its own net (review L8) and lowers the score;
+                // the lowest score wins, and on a tie an octilinear one
+                // beats the direct segment (user decision Q6, 2026-11-28:
+                // the direct segment only where octilinear cannot reach the
+                // same score).
+                // Preference on equal score: a clean octilinear run (every
+                // leg at least JOG_MM), then the direct segment, then an
+                // octilinear run with a short leg (a dog-leg into a pad or
+                // via, the 27 of 32 cases of the decision's measurement).
+                let mut best: Option<(usize, u8, Vec<(f64, f64)>)> = None;
                 for cand in cands {
                     if cand.len() > old.len() || (cand.len() == old.len() && step > 1 && cand == old) || path_len(&cand) > path_len(old) + 1e-6 {
                         continue;
@@ -1186,17 +1201,30 @@ pub(crate) fn optimise_chain(c: &Chain, around: &Around, allow_direct: bool) -> 
                     trial.extend(cand.iter().copied());
                     trial.extend_from_slice(&p[j + 1..]);
                     let trial = merge_collinear(trial);
-                    if trial.len() >= p.len() && score(&trial) >= current {
-                        continue;
-                    }
                     let s = score(&trial);
                     if s >= current {
+                        continue;
+                    }
+                    let pref: u8 = if !octilinear_path(&cand) {
+                        1
+                    } else if cand.windows(2).all(|w| len(w[0], w[1]) >= JOG_MM - 1e-9) {
+                        0
+                    } else {
+                        2
+                    };
+                    if best.as_ref().is_some_and(|(bs, bp, _)| (*bs, *bp) <= (s, pref)) {
                         continue;
                     }
                     let floor = pad_clearance(old, c.width, &c.layer, &c.net, around.pads, around.tracks, around.vias).min(0.2) - 1e-6;
                     if pad_clearance(&cand, c.width, &c.layer, &c.net, around.pads, around.tracks, around.vias) < floor {
                         continue;
                     }
+                    if touches_own_net(&cand, c, around) {
+                        continue;
+                    }
+                    best = Some((s, pref, trial));
+                }
+                if let Some((s, _, trial)) = best {
                     next = Some(trial);
                     current = s;
                     break 'search;
@@ -1243,13 +1271,83 @@ pub(crate) fn net_scores(tree: &SexpNode) -> BTreeMap<String, usize> {
     d.into_iter().map(|(n, x)| (n, x.score())).collect()
 }
 
+/// Review L8: whether a bypass runs over its own net's copper other than at
+/// its two ends: a pad (one the ends are not in), a via, or a track that is
+/// not the chain's own (a junction or loop DRC does not see).
+fn touches_own_net(cand: &[(f64, f64)], c: &Chain, around: &Around) -> bool {
+    let (s, e) = (cand[0], *cand.last().unwrap());
+    let at_end = |q: (f64, f64)| len(q, s) < 1e-3 || len(q, e) < 1e-3;
+    let samples: Vec<(f64, f64)> = cand
+        .windows(2)
+        .flat_map(|w| {
+            let n = ((len(w[0], w[1]) / 0.02).ceil() as usize).clamp(1, 5000);
+            (0..=n).map(move |k| {
+                let t = k as f64 / n as f64;
+                (w[0].0 + t * (w[1].0 - w[0].0), w[0].1 + t * (w[1].1 - w[0].1))
+            })
+        })
+        .collect();
+    let half = c.width / 2.0;
+    for v in around.vias.iter().filter(|v| v.0 == c.net && !at_end(v.1)) {
+        if cand.windows(2).any(|w| seg_point_distance(v.1, w[0], w[1]) < v.2 / 2.0 + half - 1e-6) {
+            return true;
+        }
+    }
+    for pad in around.pads.iter().filter(|p| p.net.as_deref() == Some(c.net.as_str()) && (!p.smd || p.layer == c.layer)) {
+        if crate::tools::fanout::point_in_polygon(s, &pad.outline) || crate::tools::fanout::point_in_polygon(e, &pad.outline) {
+            continue;
+        }
+        let m = pad.outline.len();
+        if samples.iter().any(|q| crate::tools::fanout::point_in_polygon(*q, &pad.outline) || (0..m).any(|i| seg_point_distance(*q, pad.outline[i], pad.outline[(i + 1) % m]) < half - 1e-6)) {
+            return true;
+        }
+    }
+    for t in around.tracks.iter().filter(|t| t.net == c.net && t.layer == c.layer && !c.uuids.contains(&t.uuid)) {
+        // A track touching an end is the junction the chain already has (or
+        // an in-pad tail that goes with it).
+        if [t.a, t.b].iter().any(|q| len(*q, s) < c.width || len(*q, e) < c.width) {
+            continue;
+        }
+        if samples.iter().any(|q| seg_point_distance(*q, t.a, t.b) < half + t.width / 2.0 - 1e-6) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Review Q6: a re-laid path's shape for the response: `direct` (it holds a
+/// segment off the octilinear directions), `stub+45` (a one-bend run whose
+/// first leg leaves along the pad's exit) or `octilinear`; its length and
+/// the largest angle of a segment off the nearest 45° direction.
+fn shape_of(points: &[(f64, f64)], exit: Option<(f64, f64)>) -> Value {
+    let off_axis = |a: (f64, f64), b: (f64, f64)| {
+        let deg = (b.1 - a.1).atan2(b.0 - a.0).to_degrees().rem_euclid(45.0);
+        deg.min(45.0 - deg)
+    };
+    let worst = points.windows(2).map(|w| off_axis(w[0], w[1])).fold(0.0f64, f64::max);
+    let form = if !octilinear_path(points) {
+        "direct"
+    } else if points.len() == 3 && exit.is_some_and(|x| { let d = dir(points[0], points[1]); d.0 * x.0 + d.1 * x.1 > 0.99 }) && !octilinear_axis(points[1], points[2]) {
+        "stub+45"
+    } else {
+        "octilinear"
+    };
+    let angle = if points.len() == 2 { Some(r3((points[1].1 - points[0].1).atan2(points[1].0 - points[0].0).to_degrees())) } else { None };
+    json!({"form": form, "segments": points.len() - 1, "length_mm": r3(path_len(points)), "angle_deg": angle, "max_off_octilinear_deg": r3(worst)})
+}
+
+/// A segment along x or y.
+fn octilinear_axis(a: (f64, f64), b: (f64, f64)) -> bool {
+    (b.0 - a.0).abs() < 1e-4 || (b.1 - a.1).abs() < 1e-4
+}
+
 fn octilinear_path(p: &[(f64, f64)]) -> bool {
     p.windows(2).all(|w| octilinear(w[0], w[1]))
 }
 
 /// Nets tidy_routes leaves alone: pairs and skew-matched nets (an edit to
 /// one half changes the pair), by the intent and by _P/_N, +/- names.
-fn protected_nets(intent: Option<&crate::tools::design_intent::DesignIntent>, nets: &BTreeSet<String>) -> BTreeSet<String> {
+pub(crate) fn protected_nets(intent: Option<&crate::tools::design_intent::DesignIntent>, nets: &BTreeSet<String>) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     if let Some(intent) = intent {
         for (name, n) in &intent.nets {
@@ -1307,13 +1405,30 @@ fn nearest_other_net(path: &[(f64, f64)], layer: &str, net: &str, pads: &[crate:
 
 #[cfg(test)]
 pub(crate) fn tidy_plan(tree: &SexpNode, intent: Option<&crate::tools::design_intent::DesignIntent>, only: &BTreeSet<String>) -> (Vec<TidyEdit>, Vec<Value>) {
-    let (edits, skipped, _) = tidy_plan_with(tree, intent, only, false);
+    let (edits, skipped, _) = tidy_plan_with(tree, intent, only, &PlanOptions::default());
     (edits, skipped)
 }
 
 /// The plan, optionally with proposals on locked copper, and the boxed-in
 /// windows' local reroutes (net, neighbour, place).
-pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::design_intent::DesignIntent>, only: &BTreeSet<String>, propose_locked: bool) -> (Vec<TidyEdit>, Vec<Value>, Vec<(String, String, (f64, f64))>) {
+/// How `tidy_routes` plans: proposals on locked copper, the direct
+/// (any-angle) segment allowed (`any_angle`, user decision Q6), and the
+/// nets the last call refused on this same board (review M1).
+#[derive(Debug, Clone)]
+pub(crate) struct PlanOptions {
+    pub propose_locked: bool,
+    pub any_angle: bool,
+    pub refused: BTreeMap<String, String>,
+}
+
+impl Default for PlanOptions {
+    fn default() -> Self {
+        Self { propose_locked: false, any_angle: true, refused: BTreeMap::new() }
+    }
+}
+
+pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::design_intent::DesignIntent>, only: &BTreeSet<String>, options: &PlanOptions) -> (Vec<TidyEdit>, Vec<Value>, Vec<(String, String, (f64, f64))>) {
+    let propose_locked = options.propose_locked;
     let mut reroutes: Vec<(String, String, (f64, f64))> = Vec::new();
     let all = chains(tree);
     let nets: BTreeSet<String> = all.iter().map(|c| c.net.clone()).collect();
@@ -1348,7 +1463,11 @@ pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::desi
             skipped.push(json!({"net": c.net, "at": [r3(at.0), r3(at.1)], "why": "pair or skew-matched net: both halves would have to change together"}));
             continue;
         }
-        let best = optimise_chain(c, &around, true);
+        if let Some(why) = options.refused.get(&c.net) {
+            skipped.push(json!({"net": c.net, "at": [r3(at.0), r3(at.1)], "why": format!("refused by the last tidy_routes call on this same board ({why}); not tried again until the board changes")}));
+            continue;
+        }
+        let best = optimise_chain(c, &around, options.any_angle);
         let Some(best) = best else {
             // Boxed in: no bypass of any span is clear and better.
             let ideal = vec![c.points[0], *c.points.last().unwrap()];
@@ -1363,7 +1482,7 @@ pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::desi
         };
         // The octilinear-only result, tried when DRC refuses the first.
         let mut alternatives: Vec<Vec<(f64, f64)>> = Vec::new();
-        if let Some(o) = optimise_chain(c, &around, false).filter(|o| o.points != best.points) {
+        if let Some(o) = optimise_chain(c, &around, false).filter(|o| options.any_angle && o.points != best.points) {
             alternatives.push(o.points);
         }
         if let Some(w) = windows_tidy(c, &around).filter(|w| *w != best.points && !alternatives.contains(w)) {
@@ -1387,6 +1506,7 @@ pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::desi
             locked: c.locked,
             defects_before: best.score_before,
             defects_after: best.score_after,
+            shape: shape_of(&best.points, pad_at(&pads, &c.net, &c.layer, best.points[0]).and_then(pad_exit)),
         });
     }
     // Pass 33: defects tidy_routes does not re-lay are named, so a caller
@@ -1419,7 +1539,7 @@ pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::desi
         }
         let l = segs.iter().find(|s| s.uuid == uuid).map(|s| len(s.a, s.b)).unwrap_or(0.0);
         removed.insert(uuid.clone());
-        edits.push(TidyEdit { net, kind: "overlap", at, remove: vec![uuid], add: vec![], length_before: r3(l), length_after: 0.0, alternatives: vec![], locked: false, defects_before: 0, defects_after: 0 });
+        edits.push(TidyEdit { net, kind: "overlap", at, remove: vec![uuid], add: vec![], length_before: r3(l), length_after: 0.0, alternatives: vec![], locked: false, defects_before: 0, defects_after: 0, shape: Value::Null });
     }
     (edits, skipped, reroutes)
 }
@@ -1608,11 +1728,73 @@ async fn accept(cli: &str, board: &std::path::Path, before: &str, edits: Vec<Tid
 }
 
 fn edit_json(e: &TidyEdit) -> Value {
-    json!({"net": e.net, "kind": e.kind, "at": [r3(e.at.0), r3(e.at.1)], "segments_removed": e.remove.len(), "segments_added": e.add.len(), "length_before_mm": e.length_before, "length_after_mm": e.length_after, "defect_score_before": e.defects_before, "defect_score_after": e.defects_after, "locked": e.locked})
+    json!({"net": e.net, "kind": e.kind, "at": [r3(e.at.0), r3(e.at.1)], "segments_removed": e.remove.len(), "segments_added": e.add.len(), "length_before_mm": e.length_before, "length_after_mm": e.length_after, "defect_score_before": e.defects_before, "defect_score_after": e.defects_after, "shape": e.shape, "locked": e.locked})
 }
 
 fn quality_summary(q: &Value) -> Value {
     json!({"segments": q["segments"], "short_jogs": q["short_jogs"], "stair_steps": q["stair_steps"], "tiny_steps": q["tiny_steps"], "acute_joints": q["acute_joints"], "back_tracks": q["back_tracks"], "off_centre_vias": q["off_centre_vias"], "via_overshoots": q["via_overshoots"], "layer_hops": q["layer_hops"], "defect_score": q["defect_score"], "nets_flagged": q["nets_flagged"]})
+}
+
+/// Review M1 and the coordinator's convergence check: per board state (the
+/// route log's hash), the nets the last `tidy_routes` call could not
+/// improve (refused by DRC or the per-net check, or boxed in), so the next
+/// call plans nothing it already failed on, and `check_design_intent` stops
+/// sending the AI to `tidy_routes` for them. Kept beside the route log
+/// (`<stem>.tidy.json`), the last 8 states.
+fn tidy_memory_path(board: &std::path::Path) -> std::path::PathBuf {
+    crate::tools::route_log::log_path(board).with_extension("tidy.json")
+}
+
+pub(crate) fn tidy_refused_on(board: &std::path::Path, board_sha256: &str) -> BTreeMap<String, String> {
+    let memory: Value = std::fs::read_to_string(tidy_memory_path(board)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    memory["states"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|st| st["board_sha256"] == board_sha256)
+        .flat_map(|st| st["refused"].as_object().cloned().unwrap_or_default())
+        .map(|(k, v)| (k, v.as_str().unwrap_or("").to_string()))
+        .collect()
+}
+
+pub(crate) fn remember_tidy_refused(board: &std::path::Path, shas: &[String], refused: &BTreeMap<String, String>) {
+    let path = tidy_memory_path(board);
+    let mut memory: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({"states": []}));
+    let mut states: Vec<Value> = memory["states"].as_array().cloned().unwrap_or_default();
+    for sha in shas {
+        states.retain(|st| st["board_sha256"] != sha.as_str());
+        states.push(json!({"board_sha256": sha, "refused": refused}));
+    }
+    let keep = states.len().saturating_sub(8);
+    memory["states"] = json!(states.split_off(keep));
+    if let Some(dir) = path.parent() {
+        let _ = crate::tools::route_log::ensure_ignored(dir, "Konnect's route logs (check_routability, tidy_routes)");
+    }
+    let _ = konnect_sexp::writer::write_atomic(&path, &memory.to_string());
+}
+
+/// Review L1: the nets whose whole-board defect score would not fall with
+/// these edits applied to `before` (an edit can create a defect its chain
+/// alone does not show, e.g. an acute joint at a junction).
+pub(crate) fn nets_not_improved(before: &str, edits: &[&TidyEdit]) -> BTreeSet<String> {
+    let (Ok(tree_before), Ok((text_after, _))) = (konnect_sexp::parse_sexp(before), apply_edits(before, edits)) else { return BTreeSet::new() };
+    let Ok(tree_after) = konnect_sexp::parse_sexp(&text_after) else { return BTreeSet::new() };
+    let (was, now) = (net_scores(&tree_before), net_scores(&tree_after));
+    edits.iter().filter(|e| e.kind != "overlap").map(|e| e.net.clone()).filter(|n| now.get(n).copied().unwrap_or(0) >= was.get(n).copied().unwrap_or(0)).collect()
+}
+
+/// Review L2: the live delete list, each KIID once (two edits may share an
+/// in-pad tail; KiCad refuses a repeated identifier).
+pub(crate) fn live_remove_list(edits: &[TidyEdit]) -> Vec<String> {
+    edits.iter().flat_map(|e| e.remove.iter().cloned()).collect::<BTreeSet<String>>().into_iter().collect()
+}
+
+fn points_of(add: &[(String, f64, (f64, f64), (f64, f64))]) -> Vec<(f64, f64)> {
+    let mut pts: Vec<(f64, f64)> = add.iter().map(|s| s.2).collect();
+    if let Some(last) = add.last() {
+        pts.push(last.3);
+    }
+    pts
 }
 
 /// `tidy_routes`: plan, judge by DRC and the intent, then commit live or
@@ -1644,7 +1826,20 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
             "tidy_routes refused: propose_locked checks replacements for locked copper and never writes them; call it with dry_run true",
         ));
     }
-    let (edits, skipped, reroutes) = tidy_plan_with(&tree, intent.as_ref(), &only, propose_locked);
+    // Review M1: what the last call refused on this very board is not
+    // planned again (convergence: a second call plans nothing it failed on).
+    let sha_before = crate::tools::route_log::sha256_hex(&before);
+    let options = PlanOptions { propose_locked, any_angle: args["any_angle"].as_bool().unwrap_or(true), refused: tidy_refused_on(&board, &sha_before) };
+    let (edits, skipped, reroutes) = tidy_plan_with(&tree, intent.as_ref(), &only, &options);
+    // Boxed-in chains are remembered too: the next call and the advice skip them.
+    let mut stuck: BTreeMap<String, String> = options.refused.clone();
+    for row in &skipped {
+        if let (Some(n), Some(why)) = (row["net"].as_str(), row["why"].as_str()) {
+            if why.starts_with("boxed in") {
+                stuck.entry(n.to_string()).or_insert_with(|| "boxed in".to_string());
+            }
+        }
+    }
     let board_arg = json!(board);
     let reroute_actions: Vec<Value> = {
         let mut seen = BTreeSet::new();
@@ -1670,15 +1865,21 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
     };
     let planned: Vec<Value> = edits.iter().map(edit_json).collect();
     if edits.is_empty() {
-        return Ok(CallToolResult::json(&json!({"basis": basis, "dry_run": dry_run, "edits": [], "skipped": skipped, "needs_action": reroute_actions, "quality_before": quality_summary(&quality_before), "next_step": "nothing to tidy on unlocked, non-pair copper"})));
+        remember_tidy_refused(&board, &[sha_before.clone()], &stuck);
+        return Ok(CallToolResult::json(&json!({"basis": basis, "dry_run": dry_run, "edits": [], "skipped": skipped, "needs_action": reroute_actions, "quality_before": quality_summary(&quality_before), "next_step": "nothing to tidy on unlocked, non-pair copper: every defect left is listed in skipped with why (locked, pair, boxed in, refused on this board, or reported only)"})));
     }
+    // Review L1: the per-net check runs before the DRC trial, so the trial
+    // judges the set that is written.
+    let mut rejected = Vec::new();
+    let worse = nets_not_improved(&before, &edits.iter().collect::<Vec<_>>());
+    let (edits, dropped): (Vec<TidyEdit>, Vec<TidyEdit>) = edits.into_iter().partition(|e| e.kind == "overlap" || !worse.contains(&e.net));
+    rejected.extend(dropped.into_iter().map(|e| (e, "the net's whole-board defect score would not fall (another defect appears elsewhere on it)".to_string())));
     let (mut accepted, first_rejected, mut trials) = accept(&ctx.config.kicad_cli, &file, &before, edits, intent.as_ref()).await?;
     let _ = &reroute_actions;
     // A refused edit gets its next replacement path, judged on the board
     // with the accepted edits (one more round).
     // Each alternative in turn (Pass 33: the octilinear-only result, then
     // the Pass 31 window tidy), judged on the board with the accepted edits.
-    let mut rejected = Vec::new();
     let mut pending = first_rejected;
     for _ in 0..2 {
         let mut retry = Vec::new();
@@ -1688,6 +1889,7 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
             } else {
                 e.add = e.alternatives.remove(0);
                 e.length_after = r3(e.add.iter().map(|s| len(s.2, s.3)).sum::<f64>());
+                e.shape = shape_of(&points_of(&e.add), None);
                 retry.push(e);
             }
         }
@@ -1701,19 +1903,23 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         pending = still;
     }
     rejected.extend(pending);
-    // Pass 33 (P31 N4): a net's whole-board defect score must fall, or its
-    // edits go (an edit can create a defect the chain alone does not show,
-    // e.g. a via return past a pad).
-    if let (Ok(tree_before), Ok((text_after, _))) = (konnect_sexp::parse_sexp(&before), apply_edits(&before, &accepted.iter().collect::<Vec<_>>())) {
-        if let Ok(tree_after) = konnect_sexp::parse_sexp(&text_after) {
-            let (was, now) = (net_scores(&tree_before), net_scores(&tree_after));
-            let worse: BTreeSet<String> = accepted.iter().filter(|e| e.kind != "overlap").map(|e| e.net.clone()).filter(|n| now.get(n).copied().unwrap_or(0) >= was.get(n).copied().unwrap_or(0)).collect();
-            if !worse.is_empty() {
-                let (drop, keep): (Vec<TidyEdit>, Vec<TidyEdit>) = accepted.into_iter().partition(|e| worse.contains(&e.net) && e.kind != "overlap");
-                accepted = keep;
-                rejected.extend(drop.into_iter().map(|e| (e, "the net's whole-board defect score would not fall (another defect appears elsewhere on it)".to_string())));
-            }
-        }
+    // Pass 33 (P31 N4) and review L1: after the DRC rounds (an edit may have
+    // been refused, or replaced by an alternative) the net check runs again;
+    // when it drops anything, the remaining set is trialled once more, so
+    // what is written is what a trial saw.
+    let mut retrial = false;
+    let worse = nets_not_improved(&before, &accepted.iter().collect::<Vec<_>>());
+    if !worse.is_empty() {
+        let (drop, keep): (Vec<TidyEdit>, Vec<TidyEdit>) = accepted.into_iter().partition(|e| worse.contains(&e.net) && e.kind != "overlap");
+        rejected.extend(drop.into_iter().map(|e| (e, "the net's whole-board defect score would not fall (another defect appears elsewhere on it)".to_string())));
+        let (again, still, n) = accept(&ctx.config.kicad_cli, &file, &before, keep, intent.as_ref()).await?;
+        trials += n;
+        rejected.extend(still);
+        accepted = again;
+        retrial = true;
+    }
+    for (e, why) in &rejected {
+        stuck.entry(e.net.clone()).or_insert_with(|| why.chars().take(120).collect());
     }
     // Locked proposals were checked with the rest; they are reported, never applied.
     let (proposals, accepted): (Vec<TidyEdit>, Vec<TidyEdit>) = accepted.into_iter().partition(|e| e.locked);
@@ -1733,9 +1939,15 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         "quality_after": quality_summary(&quality_after),
         "length_change_mm": r3(accepted.iter().map(|e| e.length_after - e.length_before).sum::<f64>()),
         "drc_trials": trials,
-        "method": "each edit replaces a jogged run of unlocked, non-pair copper by the straight or one-45° path between its ends (never longer) or removes a segment lying back over another; accepted only when KiCad's DRC (project rules, zones refilled) adds no error and no unconnected item and no design-intent check gets worse",
+        "retrial_after_net_check": retrial,
+        "any_angle": options.any_angle,
+        "method": "each edit re-lays a defective chain of unlocked, non-pair copper (never longer, octilinear on a score tie, the direct segment only where octilinear cannot reach its score) or removes a segment lying back over another; accepted only when KiCad's DRC (project rules, zones refilled) adds no error and no unconnected item, no design-intent check gets worse and the net's whole-board defect score falls",
     });
+    // Convergence memory: what this call could not improve, for this board
+    // state and (written) the next one.
+    let sha_after = crate::tools::route_log::sha256_hex(&after_text);
     if dry_run || accepted.is_empty() {
+        remember_tidy_refused(&board, &[sha_before.clone()], &stuck);
         body["next_step"] = json!(if accepted.is_empty() { "no edit passed the checks" } else { "call again with dry_run false to apply the accepted edits" });
         return Ok(CallToolResult::json(&body));
     }
@@ -1752,6 +1964,7 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         body["written"] = json!(file);
         body["checkpoint_before"] = json!(checkpoint);
         body["undo"] = json!(format!("restore_checkpoint '{checkpoint}'"));
+        remember_tidy_refused(&board, &[sha_before.clone(), sha_after.clone()], &stuck);
         return Ok(CallToolResult::json(&body));
     }
     // Live: one commit deleting the old copper and creating the new, then
@@ -1768,7 +1981,7 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         if now != before_live {
             anyhow::bail!("KiCad's board changed since it was checked; call tidy_routes again");
         }
-        let remove: Vec<String> = edits_live.iter().flat_map(|e| e.remove.iter().cloned()).collect();
+        let remove: Vec<String> = live_remove_list(&edits_live);
         let mut items = Vec::new();
         for e in &edits_live {
             let code = client.resolve_net_code_in(document.clone(), &e.net)?;
@@ -1793,12 +2006,20 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         let (report, _) = runtime.block_on(crate::tools::pcb_routing::drc_with_project_rules(&cli, &file_live, &after, refill))?;
         let added = crate::tools::pcb_routing::new_drc_errors(&baseline, &report).len();
         let count = |r: &crate::tools::cli::DrcReport| r.unconnected_items.as_ref().map(Vec::len);
-        Ok(json!({"new_drc_errors": added, "unconnected_before": count(&baseline), "unconnected_after": count(&report)}))
+        Ok(json!({"new_drc_errors": added, "unconnected_before": count(&baseline), "unconnected_after": count(&report), "board_after_sha256": crate::tools::route_log::sha256_hex(&after)}))
     })
     .await?;
     match committed {
-        Ok(gate) => {
+        Ok(mut gate) => {
             let worse = gate_failed(&gate);
+            if !worse {
+                if let Some(after_live) = gate.get("board_after_sha256").and_then(Value::as_str) {
+                    remember_tidy_refused(&board, &[sha_before.clone(), after_live.to_string()], &stuck);
+                }
+            }
+            if let Some(o) = gate.as_object_mut() {
+                o.remove("board_after_sha256");
+            }
             body["drc_gate"] = gate;
             body["checkpoint_before"] = json!(checkpoint);
             body["undo"] = json!(format!("one KiCad undo step ('Tidy routes'), or restore_checkpoint '{checkpoint}'"));
@@ -2064,7 +2285,7 @@ mod pass33_metric_tests {
     fn plan_for(name: &str, net: &str) -> Vec<TidyEdit> {
         let tree = fixture_tree(name);
         let only: BTreeSet<String> = [net.to_string()].into();
-        tidy_plan_with(&tree, None, &only, false).0
+        tidy_plan_with(&tree, None, &only, &PlanOptions::default()).0
     }
 
     /// Pass 33 item 3: /NRF_SWDIO's pad-exit stair becomes the direct
@@ -2116,7 +2337,7 @@ mod pass33_metric_tests {
     fn every_planned_edit_lowers_the_defect_score() {
         for name in ["pass33_module_j7_41ca058.kicad_pcb", "pass33_module_j7_0df8f84.kicad_pcb", "pass33_module_j7_575c5f7.kicad_pcb"] {
             let tree = fixture_tree(name);
-            for e in tidy_plan_with(&tree, None, &BTreeSet::new(), false).0 {
+            for e in tidy_plan_with(&tree, None, &BTreeSet::new(), &PlanOptions::default()).0 {
                 if e.kind != "overlap" {
                     assert!(e.defects_after < e.defects_before && e.length_after <= e.length_before + 1e-6, "{name}: {e:?}");
                 }
@@ -2146,7 +2367,7 @@ mod pass33_metric_tests {
         let board = dir.path().join("t.kicad_pcb");
         std::fs::write(&board, &text).unwrap();
         // R1.1–R2.1 goes, R1.1–R3.1 comes: one pad of A stays unconnected.
-        let edit = TidyEdit { net: "A".into(), kind: "short_jogs", at: (9.2, 10.0), remove: vec!["44440000-0000-4000-8000-000000000001".into()], add: vec![("F.Cu".into(), 0.2, (9.2, 10.0), (9.2, 18.0))], length_before: 10.0, length_after: 8.0, alternatives: vec![], locked: false, defects_before: 1, defects_after: 0 };
+        let edit = TidyEdit { net: "A".into(), kind: "short_jogs", at: (9.2, 10.0), remove: vec!["44440000-0000-4000-8000-000000000001".into()], add: vec![("F.Cu".into(), 0.2, (9.2, 10.0), (9.2, 18.0))], length_before: 10.0, length_after: 8.0, alternatives: vec![], locked: false, defects_before: 1, defects_after: 0, shape: Value::Null };
         let cli = std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".into());
         let (accepted, rejected, _) = accept(&cli, &board, &text, vec![edit], None).await.unwrap();
         assert!(accepted.is_empty(), "{accepted:?}");
@@ -2175,6 +2396,118 @@ mod pass33_metric_tests {
         let gnd = net(&e, "GND");
         let stubs = gnd.map(|r| r["at"]["off_centre_vias"].as_array().unwrap().iter().filter(|o| o["kind"] == "via_stub_off_pad_centre").count()).unwrap_or(0);
         assert_eq!(stubs, 0, "{gnd:?}");
+    }
+
+    /// Review L8: a bypass never runs over a pad, via or track of its own
+    /// net other than at its ends (a topology change DRC does not see).
+    #[test]
+    fn a_bypass_never_crosses_its_own_nets_copper() {
+        // A stair from (0,0) to (4,1.2); a via of the same net sits on the
+        // straight line between the ends, another chain of the net too.
+        let c = Chain { net: "N".into(), layer: "F.Cu".into(), width: 0.2, points: vec![(0.0, 0.0), (2.0, 0.0), (2.0, 0.6), (2.6, 0.6), (2.6, 1.2), (4.0, 1.2)], uuids: vec!["a".into()], locked: false };
+        let free = Around { pads: &[], tracks: &[], vias: &[] };
+        assert!(optimise_chain(&c, &free, false).is_some(), "without the via it is tidied");
+        // Every octilinear bypass that removes the stair passes the point
+        // (2.3, 0.6) region: a same-net via there blocks them.
+        let vias = vec![("N".to_string(), (1.0, 0.55), 0.6), ("N".to_string(), (3.0, 0.65), 0.6)];
+        let blocked = Around { pads: &[], tracks: &[], vias: &vias };
+        if let Some(o) = optimise_chain(&c, &blocked, false) {
+            let old: Vec<((f64, f64), (f64, f64))> = c.points.windows(2).map(|w| (w[0], w[1])).collect();
+            for w in o.points.windows(2).filter(|w| !old.iter().any(|(a, b)| seg_point_distance(w[0], *a, *b) < 1e-6 && seg_point_distance(w[1], *a, *b) < 1e-6)) {
+                for v in &vias {
+                    assert!(seg_point_distance(v.1, w[0], w[1]) >= v.2 / 2.0 + c.width / 2.0 - 1e-6 || o.points.iter().any(|p| near(*p, v.1)), "{o:?} runs over the via at {:?}", v.1);
+                }
+            }
+        }
+    }
+
+    fn chain_of(points: &[(f64, f64)]) -> Chain {
+        Chain { net: "N".into(), layer: "F.Cu".into(), width: 0.2, points: points.to_vec(), uuids: vec!["c".into()], locked: false }
+    }
+
+    /// User decision Q6: a clean octilinear run (every leg ≥ 0.5 mm) wins a
+    /// score tie over the direct segment.
+    #[test]
+    fn a_clean_octilinear_run_wins_a_tie_over_the_direct_segment() {
+        let c = chain_of(&[(0.0, 0.0), (2.0, 0.0), (2.0, 0.6), (2.6, 0.6), (2.6, 1.2), (4.0, 1.2)]);
+        let vias = vec![("N".to_string(), (0.0, 0.0), 0.45), ("N".to_string(), (4.0, 1.2), 0.45)];
+        let around = Around { pads: &[], tracks: &[], vias: &vias };
+        let o = optimise_chain(&c, &around, true).unwrap();
+        assert_eq!(o.score_after, 0);
+        assert!(octilinear_path(&o.points), "octilinear wins the tie: {o:?}");
+        assert_eq!(shape_of(&o.points, None)["form"], "octilinear");
+    }
+
+    /// User decision Q6 (via ends): a via-to-via link whose only octilinear
+    /// form is a dog-leg under 0.5 mm (flagged as a via kink) goes direct.
+    #[test]
+    fn a_via_link_with_only_a_short_dog_leg_goes_direct() {
+        let c = chain_of(&[(0.0, 0.0), (1.5, 0.0), (1.5, 0.08), (3.0, 0.08)]);
+        let vias = vec![("N".to_string(), (0.0, 0.0), 0.45), ("N".to_string(), (3.0, 0.08), 0.45)];
+        let around = Around { pads: &[], tracks: &[], vias: &vias };
+        let o = optimise_chain(&c, &around, true).unwrap();
+        assert_eq!(o.points, vec![(0.0, 0.0), (3.0, 0.08)], "{o:?}");
+        let shape = shape_of(&o.points, None);
+        assert_eq!(shape["form"], "direct");
+        assert!(shape["angle_deg"].as_f64().unwrap() > 1.0 && shape["max_off_octilinear_deg"].as_f64().unwrap() > 1.0, "{shape}");
+        // any_angle false: octilinear only (the dog-leg, or nothing).
+        assert!(optimise_chain(&c, &around, false).is_none_or(|o| octilinear_path(&o.points)));
+    }
+
+    /// any_angle false plans no off-octilinear segment (the opt-out).
+    #[test]
+    fn any_angle_false_plans_octilinear_runs_only() {
+        let tree = fixture_tree("pass33_module_j7_41ca058.kicad_pcb");
+        let only: BTreeSet<String> = ["/NRF_SWDIO".to_string()].into();
+        let options = PlanOptions { any_angle: false, ..PlanOptions::default() };
+        for e in tidy_plan_with(&tree, None, &only, &options).0 {
+            assert!(e.add.iter().all(|s| octilinear(s.2, s.3)), "{e:?}");
+            assert!(e.alternatives.iter().flatten().all(|s| octilinear(s.2, s.3)));
+            assert_ne!(e.shape["form"], "direct");
+        }
+        // The default (any_angle) takes the direct pad-to-pad segment here:
+        // its octilinear form ends in a 0.055 mm leg into J7.2.
+        let e = &tidy_plan_with(&tree, None, &only, &PlanOptions::default()).0[0];
+        assert_eq!(e.shape["form"], "direct", "{:?}", e.shape);
+    }
+
+    /// Review M1 / convergence: a net the last call refused on this board is
+    /// skipped (named) and not planned again; on another board state it is.
+    #[test]
+    fn a_net_refused_on_this_board_is_not_planned_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("m.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let refused: BTreeMap<String, String> = [("/NRF_SWDIO".to_string(), "clearance".to_string())].into();
+        remember_tidy_refused(&board, &["sha-a".to_string()], &refused);
+        assert_eq!(tidy_refused_on(&board, "sha-a"), refused);
+        assert!(tidy_refused_on(&board, "sha-b").is_empty());
+        let tree = fixture_tree("pass33_module_j7_41ca058.kicad_pcb");
+        let only: BTreeSet<String> = ["/NRF_SWDIO".to_string()].into();
+        let (edits, skipped, _) = tidy_plan_with(&tree, None, &only, &PlanOptions { refused: tidy_refused_on(&board, "sha-a"), ..PlanOptions::default() });
+        assert!(edits.is_empty(), "{edits:?}");
+        assert!(skipped.iter().any(|s| s["why"].as_str().unwrap().contains("refused by the last tidy_routes call on this same board")), "{skipped:?}");
+        assert!(dir.path().join(".konnect/route-log/.gitignore").is_file());
+    }
+
+    /// Review L1: an edit that lowers its chain's score but raises the net's
+    /// whole-board score (here: a staircase added on the net) is caught.
+    #[test]
+    fn an_edit_that_makes_its_net_worse_is_caught() {
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pass33_module_j7_575c5f7.kicad_pcb")).unwrap();
+        let worse = TidyEdit { net: "/NRF_RESET".into(), kind: "short_jogs", at: (0.0, 0.0), remove: vec![], add: vec![("F.Cu".into(), 0.2, (101.0, 140.0), (102.0, 140.0)), ("F.Cu".into(), 0.2, (102.0, 140.0), (102.0, 140.2)), ("F.Cu".into(), 0.2, (102.0, 140.2), (103.0, 140.2))], length_before: 0.0, length_after: 2.2, alternatives: vec![], locked: false, defects_before: 1, defects_after: 0, shape: Value::Null };
+        assert!(nets_not_improved(&text, &[&worse]).contains("/NRF_RESET"));
+        let tree = konnect_sexp::parse_sexp(&text).unwrap();
+        let only: BTreeSet<String> = ["/NRF_RESET".to_string()].into();
+        let good = tidy_plan_with(&tree, None, &only, &PlanOptions::default()).0;
+        assert!(!good.is_empty() && nets_not_improved(&text, &good.iter().collect::<Vec<_>>()).is_empty(), "{good:?}");
+    }
+
+    /// Review L2: the live delete list names each KIID once.
+    #[test]
+    fn the_live_delete_list_has_no_repeats() {
+        let e = |ids: &[&str]| TidyEdit { net: "N".into(), kind: "short_jogs", at: (0.0, 0.0), remove: ids.iter().map(|s| s.to_string()).collect(), add: vec![], length_before: 0.0, length_after: 0.0, alternatives: vec![], locked: false, defects_before: 1, defects_after: 0, shape: Value::Null };
+        assert_eq!(live_remove_list(&[e(&["a", "tail"]), e(&["b", "tail"])]), vec!["a".to_string(), "b".to_string(), "tail".to_string()]);
     }
 
     /// N8: a 90.0° joint is not acute (rounding), a joint inside a pad's

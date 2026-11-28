@@ -174,3 +174,50 @@ async fn a_saved_file_write_refused_while_kicad_holds_the_board_names_the_live_p
     assert!(text.contains("without board_source 'saved'") && text.contains("answered over IPC"), "{text}");
     assert!(!text.contains("left from a crash"), "{text}");
 }
+
+/// User decision Q6: `any_angle` is schema-validated (a string is refused
+/// before the handler runs).
+#[tokio::test]
+async fn tidy_routes_any_angle_is_schema_validated() {
+    let handler = handler_with("kicad-cli", "ipc:///nonexistent/konnect-pass33.sock").await;
+    let (err, body) = call(&handler, "tidy_routes", json!({"board": "/nonexistent/m.kicad_pcb", "any_angle": "no"})).await;
+    assert!(err, "{body}");
+    assert!(body.to_string().contains("any_angle"), "{body}");
+}
+
+/// Review M1, the standing rule's chained test for the advice: follow
+/// check_design_intent's tidy_routes action until it stops; it must stop
+/// (no tidy action, or a different set of nets each time) within three
+/// rounds, and tidy_routes called again plans nothing.
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn check_design_intents_tidy_advice_converges_when_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = board_from(dir.path(), "pass33_module_j7_41ca058.kicad_pcb");
+    for (from, to) in [("pass33_module.intent.json", "m.intent.json"), ("pass33_module.kicad_pro", "m.kicad_pro")] {
+        std::fs::write(dir.path().join(to), fixture(from)).unwrap();
+    }
+    let project = dir.path().join("m.kicad_pro");
+    let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass33.sock").await;
+    let mut seen: Vec<serde_json::Value> = Vec::new();
+    for round in 0..4 {
+        let (err, check) = call(&handler, "check_design_intent", json!({"project": project})).await;
+        assert!(!err, "{check}");
+        let actions = check["routing_quality"]["needs_action"].as_array().cloned().unwrap_or_default();
+        let Some(action) = actions.first() else {
+            // Converged: nothing advised; what is left is said to be reported only.
+            assert!(check["routing_quality"]["defect_score"].as_u64() == Some(0) || check["routing_quality"]["note"].as_str().is_some_and(|n| n.contains("reported only")), "{}", check["routing_quality"]);
+            assert!(round <= 2, "converged only after {round} rounds");
+            let (_, again) = call(&handler, "tidy_routes", json!({"board": board})).await;
+            assert!(again["edits"].as_array().is_none_or(|e| e.is_empty()), "a second call plans nothing: {again}");
+            return;
+        };
+        assert!(!seen.contains(&action["args"]["nets"]), "the same advice twice: {action}");
+        seen.push(action["args"]["nets"].clone());
+        let mut args = action["args"].clone();
+        args["dry_run"] = json!(false);
+        let (err, done) = call(&handler, "tidy_routes", args).await;
+        assert!(!err, "{done}");
+    }
+    panic!("the advice did not converge: {seen:?}");
+}

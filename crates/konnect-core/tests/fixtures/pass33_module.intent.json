@@ -1,0 +1,347 @@
+{
+  "schema": 1,
+  "stackup": {
+    "outer_copper_oz": 1.0,
+    "inner_copper_oz": 0.5,
+    "outer_dielectric_mm": 0.2104,
+    "er": 4.4
+  },
+  "plane_layers": [
+    "In1.Cu",
+    "In2.Cu"
+  ],
+  "nets": {
+    "+3V3": {
+      "role": "plane"
+    },
+    "+5V": {
+      "role": "power",
+      "priority": 2,
+      "current_a": 0.5,
+      "max_temp_rise_c": 10.0,
+      "max_drop_mv": 100.0,
+      "source": "D1.1",
+      "why": "500 mA PTC hold current"
+    },
+    "/USB_C_N": {
+      "role": "diff_pair",
+      "priority": 1,
+      "pair": "/USB_C_P",
+      "max_length_mm": 15.0
+    },
+    "/USB_C_P": {
+      "role": "diff_pair",
+      "priority": 1,
+      "pair": "/USB_C_N",
+      "max_length_mm": 15.0,
+      "why": "connector to ESD stub: under 1/6 of an FS edge, lumped (research-power-usb §6)"
+    },
+    "/USB_D_N": {
+      "role": "diff_pair",
+      "priority": 1,
+      "pair": "/USB_D_P",
+      "impedance_ohm": 90.0,
+      "gap_mm": 0.2,
+      "max_length_mm": 50.0,
+      "max_skew_mm": 1.27
+    },
+    "/USB_D_P": {
+      "role": "diff_pair",
+      "priority": 1,
+      "pair": "/USB_D_N",
+      "impedance_ohm": 90.0,
+      "gap_mm": 0.2,
+      "max_length_mm": 50.0,
+      "max_skew_mm": 1.27,
+      "why": "USB FS pair, ESD array to MCU; 0.2 mm gap matches the 0.5 mm pin pitch (research-power-usb §6)"
+    },
+    "/VBUS_F": {
+      "role": "power",
+      "priority": 2,
+      "current_a": 0.5,
+      "max_temp_rise_c": 10.0
+    },
+    "GND": {
+      "role": "plane"
+    },
+    "VBUS": {
+      "role": "power",
+      "priority": 2,
+      "current_a": 0.5,
+      "max_temp_rise_c": 10.0
+    }
+  },
+  "ties": [
+    {
+      "part": "U2",
+      "to": "J1",
+      "max_mm": 5.0,
+      "why": "ESD array at the connector (USBLC6-2 DS4260)"
+    },
+    {
+      "part": "C4",
+      "to": "U1",
+      "pin": "24",
+      "max_mm": 2.0,
+      "why": "VDD decoupling (DS9826 Fig 13)"
+    },
+    {
+      "part": "C5",
+      "to": "U1",
+      "pin": "48",
+      "max_mm": 2.0,
+      "why": "VDD decoupling"
+    },
+    {
+      "part": "C7",
+      "to": "U1",
+      "pin": "9",
+      "max_mm": 2.0,
+      "why": "VDDA 10 nF"
+    },
+    {
+      "part": "C8",
+      "to": "U1",
+      "pin": "9",
+      "max_mm": 4.5,
+      "why": "VDDA 1 µF bulk; kept out of the PF0/PF1/NRST escape"
+    },
+    {
+      "part": "C9",
+      "to": "U1",
+      "pin": "36",
+      "max_mm": 2.0,
+      "why": "VDDIO2 decoupling"
+    },
+    {
+      "part": "C6",
+      "to": "U1",
+      "pin": "48",
+      "max_mm": 4.0,
+      "why": "VDD 4.7 µF bulk (DS9826 Fig 13)"
+    },
+    {
+      "part": "C10",
+      "to": "U1",
+      "pin": "36",
+      "max_mm": 4.0,
+      "why": "VDDIO2 4.7 µF"
+    },
+    {
+      "part": "C11",
+      "to": "U1",
+      "pin": "1",
+      "max_mm": 2.5,
+      "why": "VBAT"
+    },
+    {
+      "part": "C12",
+      "to": "U1",
+      "pin": "7",
+      "max_mm": 3.0,
+      "why": "NRST filter (DS9826 Fig 25)"
+    },
+    {
+      "part": "C2",
+      "to": "U3",
+      "pin": "1",
+      "max_mm": 2.0,
+      "why": "LDO input (ti-tlv755p §7.4)"
+    },
+    {
+      "part": "C3",
+      "to": "U3",
+      "pin": "5",
+      "max_mm": 2.0,
+      "why": "LDO output (ti-tlv755p §7.4)"
+    },
+    {
+      "part": "R1",
+      "to": "J1",
+      "pin": "A5",
+      "max_mm": 6.0,
+      "why": "CC1 Rd"
+    },
+    {
+      "part": "R2",
+      "to": "J1",
+      "pin": "B5",
+      "max_mm": 6.0,
+      "why": "CC2 Rd"
+    },
+    {
+      "part": "C13",
+      "to": "U4",
+      "pin": "28",
+      "max_mm": 2.5,
+      "why": "nRF VDD decoupling (Feather Rev E)"
+    },
+    {
+      "part": "C14",
+      "to": "U4",
+      "pin": "30",
+      "max_mm": 2.5,
+      "why": "nRF VDDH decoupling"
+    },
+    {
+      "part": "C15",
+      "to": "U4",
+      "pin": "28",
+      "max_mm": 4.0,
+      "why": "nRF 10 µF bulk"
+    }
+  ],
+  "swap_groups": [
+    {
+      "id": "stm_gpio",
+      "kind": "gpio",
+      "part": "U1",
+      "pads": [
+        "2",
+        "20",
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19",
+        "21",
+        "22",
+        "26",
+        "27",
+        "28",
+        "29",
+        "30",
+        "31",
+        "38",
+        "39",
+        "40",
+        "41",
+        "45",
+        "46"
+      ],
+      "pin_data": {
+        "mcu": "../../docs/raw/st-open-pin-data-stm32f072c8tx.xml",
+        "gpio": "../../docs/raw/st-open-pin-data-gpio-stm32f052-v1-0.xml",
+        "datasheet": "../../docs/text/st-ds9826-stm32f072xb.txt"
+      },
+      "signal_level_v": 3.3,
+      "source": "NRF_IRQ (EXTI input) and STATUS_LED (LED sink, 1.3 mA) need any GPIO; st-open-pin-data-stm32f072c8tx keeps the OSC/SWD/USB pins out; st-ds9826-stm32f072xb pin table for FT/TC levels"
+    },
+    {
+      "id": "stm_uart",
+      "kind": "peripheral",
+      "part": "U1",
+      "pads": [
+        "42",
+        "43",
+        "30",
+        "31",
+        "12",
+        "13",
+        "21",
+        "22",
+        "10",
+        "11",
+        "38"
+      ],
+      "signals": {
+        "/NRF_RX": "USART1_TX",
+        "/NRF_TX": "USART1_RX"
+      },
+      "instances": [
+        "USART1",
+        "USART2",
+        "USART3",
+        "USART4"
+      ],
+      "pin_data": {
+        "mcu": "../../docs/raw/st-open-pin-data-stm32f072c8tx.xml",
+        "gpio": "../../docs/raw/st-open-pin-data-gpio-stm32f052-v1-0.xml",
+        "datasheet": "../../docs/text/st-ds9826-stm32f072xb.txt"
+      },
+      "signal_level_v": 3.3,
+      "source": "st-open-pin-data-stm32f072c8tx, st-open-pin-data-gpio-stm32f052-v1-0: USART1..4 TX/RX pins and AF numbers"
+    },
+    {
+      "id": "nrf_gpio",
+      "kind": "gpio",
+      "part": "U4",
+      "pads": [
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "10",
+        "11",
+        "12",
+        "13",
+        "14",
+        "16",
+        "19",
+        "20",
+        "21",
+        "22",
+        "23",
+        "24",
+        "26",
+        "27",
+        "29",
+        "36",
+        "37",
+        "38",
+        "39",
+        "41",
+        "42",
+        "43",
+        "44",
+        "45",
+        "46",
+        "47",
+        "50",
+        "56",
+        "57",
+        "58",
+        "59",
+        "60",
+        "61",
+        "25",
+        "48",
+        "49"
+      ],
+      "device": "nRF52840",
+      "slow_nets": [
+        "/NRF_IRQ"
+      ],
+      "source": "nordic-nrf52840-ops-v0-5 §GPIO: 'All pins can be individually mapped to interface blocks' (UARTE and GPIO by PSEL); P0.00/P0.01 (32 kHz XL), P0.09/P0.10 (NFC), P0.18 (reset), USB and SWD pads left out"
+    },
+    {
+      "id": "usb_esd",
+      "kind": "esd_channels",
+      "part": "U2",
+      "channels": [
+        [
+          "1",
+          "6"
+        ],
+        [
+          "3",
+          "4"
+        ]
+      ],
+      "reversible": true,
+      "source": "st-usblc6-2: I/O1 on pins 1 and 6, I/O2 on 3 and 4 (pass-through channels)"
+    }
+  ],
+  "notes": [
+    "MDBT50Q-1MV2 on our +3V3 (VDD = VDDH), wired as the Feather nRF52840 Rev E; antenna at the top edge, a board keep-out on every layer (KEEPOUTS; raytac-mdbt50q-atms-verG §5.3).",
+    "No 32.768 kHz crystal: the SoftDevice runs on the calibrated RC oscillator."
+  ]
+}

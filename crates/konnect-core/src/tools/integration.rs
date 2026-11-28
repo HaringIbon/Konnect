@@ -178,24 +178,31 @@ pub fn tools() -> Vec<ToolDef> {
              fan-out stay), never on pair or skew-matched nets. Each chain (a run between pads, vias \
              and junctions) with defects by the routing-quality metric (zig-zag jogs, 0.5-1 mm \
              stair-steps, pad-exit steps, tiny steps, acute joints, back-tracks, off-centre via \
-             kinks and stubs) is re-laid: spans longest first, by the direct pad-to-pad segment, \
-             the pad stub + 45°, or straight, one-bend or two-bend octilinear runs, never longer \
-             and never closer to another net than the router left it; an end inside a pad moves to \
-             its centre. An edit is planned only when the chain's defect score falls, and kept only \
-             when the net's whole-board score falls too. Via overshoots and layer hops are reported \
-             in skipped (vias are never moved). A chain boxed in by another net's unlocked copper \
-             gets needs_action[reroute_with_neighbour]. Each edit is accepted only when KiCad's \
-             DRC of the board with it (project rules, zones refilled) adds no error and no \
-             unconnected item and no design-intent check gets worse; a refused edit tries its \
-             octilinear and its window-only alternatives, then is listed in rejected. Returns the \
-             quality before and after with defect_score. Dry run by default. Live: one KiCad undo \
-             step after a checkpoint; KiCad closed: the saved file, after a checkpoint.",
+             kinks and stubs) is re-laid, spans longest first, by straight, one-bend (the pad stub \
+             + 45° first) or two-bend octilinear runs, or by one direct segment at any angle for a \
+             whole chain between two pads or vias (pad to pad, via to pad, via to via) where no \
+             octilinear run reaches the same defect score (octilinear wins a tie; any_angle false \
+             turns the direct segment off). A run is never longer, never closer to another net's \
+             copper than min(the clearance the router left there, 0.2 mm), and never over a pad, via \
+             or track of its own net other than at its ends; an end inside a pad moves to its \
+             centre. An edit is planned only when the chain's defect score falls, and kept only when \
+             the net's whole-board score falls too; each edit names its shape (form, length, angle). \
+             Via overshoots and layer hops are reported in skipped (vias are never moved). A chain \
+             boxed in by another net's unlocked copper gets needs_action[reroute_with_neighbour]. \
+             Each edit is accepted only when KiCad's DRC of the board with it (project rules, zones \
+             refilled) adds no error and no unconnected item and no design-intent check gets worse; \
+             a refused edit tries its octilinear and its window-only alternatives, then is listed in \
+             rejected. What a call could not improve is remembered for that board state, so calling \
+             again plans nothing it already failed on (skipped says so). Returns the quality before \
+             and after with defect_score. Dry run by default. Live: one KiCad undo step after a \
+             checkpoint; KiCad closed: the saved file, after a checkpoint.",
             json!({
                 "type": "object",
                 "properties": {
                     "board": { "type": "string" },
                     "nets": { "type": "array", "items": { "type": "string" }, "description": "Only these nets; omit for every eligible net" },
                     "propose_locked": { "type": "boolean", "default": false, "description": "Also check replacements for locked copper (hand routes) under the same DRC and intent checks and list them in locked_proposals with their paths; never written (dry run only)" },
+                    "any_angle": { "type": "boolean", "default": true, "description": "Allow one direct segment at any angle for a whole chain between two pads or vias where no octilinear run reaches the same defect score (user decision Q6). false: octilinear runs only" },
                     "dry_run": { "type": "boolean", "default": true }
                 },
                 "required": ["board"]
