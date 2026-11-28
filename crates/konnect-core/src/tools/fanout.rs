@@ -3555,6 +3555,10 @@ pub(crate) fn plan_with_judge(
     settings: &LowInductance,
     intent: &crate::tools::design_intent::DesignIntent,
 ) -> (FanoutPlan, Vec<crate::tools::design_intent::PlaneVerdict>) {
+    // Pass 34 (N3; review L6): the fan-out handler's own call. The plan is a
+    // function of the geometry: planned on the board in canonical order.
+    let canonical = crate::tools::canonical::canonical_board(tree);
+    let tree = &canonical;
     let before = crate::tools::design_intent::plane_verdicts(tree, intent);
     if legacy {
         return (plan(tree, nets, options_for), before);

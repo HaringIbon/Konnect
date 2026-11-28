@@ -1003,9 +1003,10 @@ async fn handle_fanout_to_plane(
         let settings = settings.clone();
         let intent = intent.clone();
         move |tree: &konnect_sexp::SexpNode| -> anyhow::Result<_> {
-            // Pass 34 (N3): plan on the board in canonical order, so the plan
-            // is a function of the geometry, not of KiCad's item order (an
-            // item shuffle alone moved 11 of 65 module vias at f4068cc).
+            // Pass 34 (N3): plan_with_judge plans on the board in canonical
+            // order (an item shuffle alone moved 11 of 65 module vias at
+            // f4068cc); the rip-up completion and the plane nets read the
+            // same order.
             let canonical = crate::tools::canonical::canonical_board(tree);
             let tree = &canonical;
             // The plane nets by the one rule every Tier 2 tool shares

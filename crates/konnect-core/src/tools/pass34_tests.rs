@@ -25,30 +25,41 @@ fn fanout_rows(plan: &Value) -> Vec<String> {
     rows
 }
 
-fn plan_text(tree: &konnect_sexp::SexpNode) -> Vec<String> {
-    use crate::tools::fanout::{plan_with_judge, FanoutOptions, LowInductance};
+/// The plan the fan-out handler's own call (`plan_with_judge`) makes; with
+/// `raw`, the planner below it on the tree as given (no canonical order).
+fn plan_text_with(tree: &konnect_sexp::SexpNode, raw: bool) -> Vec<String> {
+    use crate::tools::fanout::{plan_low_inductance, plan_with_judge, FanoutOptions, LowInductance};
     let intent: crate::tools::design_intent::DesignIntent = serde_json::from_str(include_str!("../../tests/fixtures/stm32_nrf_module_before_routing.intent.json")).unwrap();
     let options = |_: &str| FanoutOptions { via_size_mm: 0.45, via_drill_mm: 0.3, ..FanoutOptions::default() };
     let nets = vec!["GND".to_string(), "+3V3".to_string()];
-    let (plan, _) = plan_with_judge(tree, &nets, &options, false, &LowInductance::default(), &intent);
+    let plan = if raw {
+        let before = crate::tools::design_intent::plane_verdicts(tree, &intent);
+        let mut li = LowInductance::default();
+        li.absorb(&before);
+        li.plane_layers = Some(crate::tools::plane_status::PlaneNets::read(tree, &intent).nets.into_values().map(|n| (n.net, n.layers.into_iter().filter(|l| l.starts_with("In")).collect())).collect());
+        plan_low_inductance(tree, &nets, &options, &li)
+    } else {
+        plan_with_judge(tree, &nets, &options, false, &LowInductance::default(), &intent).0
+    };
     let mut rows: Vec<String> = plan.fanouts.iter().map(|f| format!("{}.{} @({},{}) via ({},{}) elbow {:?}", f.reference, f.pad, f.pad_x, f.pad_y, f.via_x, f.via_y, f.elbow)).collect();
     rows.sort();
     rows
 }
 
-/// #1 (board-run N3), unit: the fan-out planned on the canonical tree is the
-/// same for every item order and KIID set; on the raw tree it is not (so
-/// the test can tell: KiCad's item order used to decide equal choices).
+/// #1 (board-run N3), unit, on the fan-out handler's own call (review L6):
+/// `plan_with_judge` gives the same plan for every item order and KIID set;
+/// the planner below it on the raw tree does not (so the test can tell:
+/// KiCad's item order used to decide equal choices).
 #[test]
 fn the_fanout_plan_is_a_function_of_the_geometry_only() {
-    use crate::tools::canonical::{canonical_board, permuted};
-    let base = plan_text(&canonical_board(&konnect_sexp::parse_sexp(MODULE).unwrap()));
+    use crate::tools::canonical::permuted;
+    let base = plan_text_with(&konnect_sexp::parse_sexp(MODULE).unwrap(), false);
     let mut raw_differs = false;
     for seed in [1u64, 2, 3, 4, 5] {
         let text = permuted(MODULE, seed, true);
         let tree = konnect_sexp::parse_sexp(&text).unwrap();
-        assert_eq!(plan_text(&canonical_board(&tree)), base, "seed {seed}");
-        raw_differs |= plan_text(&tree) != base;
+        assert_eq!(plan_text_with(&tree, false), base, "seed {seed}");
+        raw_differs |= plan_text_with(&tree, true) != base;
     }
     assert!(raw_differs, "the permutations never changed the raw plan: the test would not see the fault");
 }
@@ -1026,4 +1037,65 @@ async fn apply_fab_rules_says_where_the_board_setup_hole_minimums_govern() {
     assert!(vv["note"].as_str().unwrap().contains("0.2 mm is enforced"), "{vv}");
     let hc = setup.iter().find(|s| s["setting"] == "min_hole_clearance").unwrap();
     assert!(hc["by_pair"].as_array().unwrap().iter().any(|x| x["governed_by"] == "Board Setup min_hole_clearance"), "{hc}");
+}
+
+/// Review L6: the cross-tool chain through the served tools. Module, planes
+/// not poured, C2/C3/C4/C9/C10 parked, the build's fixed +5V trunk reserved:
+/// plan_tie_placement → set_component_placements → plan again (nothing left)
+/// → check_design_intent (ties met) → pour (the fixture's zones put back, as
+/// the build's planes phase pours them) → fanout_to_plane dry run (no
+/// no_site, the hole gap kept) → check_routability (no open plane pad).
+#[tokio::test]
+async fn the_cross_tool_chain_through_the_served_tools() {
+    use crate::tools::fanout::tree_with_footprint_at;
+    let dir = tempfile::tempdir().unwrap();
+    let path = module(dir.path());
+    let pro = path.with_extension("kicad_pro");
+    let mut poured = konnect_sexp::parse_sexp(MODULE).unwrap();
+    for (k, r) in ["C2", "C3", "C4", "C9", "C10"].iter().enumerate() {
+        poured = tree_with_footprint_at(&poured, r, 135.0 + 3.0 * k as f64, 100.0, 0.0);
+    }
+    let zones: Vec<konnect_sexp::SexpNode> = poured.children().unwrap().iter().filter(|c| c.head() == Some("zone") && c.find("keepout").is_none() && c.find("net").and_then(konnect_sexp::net::net_name).is_some_and(|n| n == "GND" || n == "+3V3")).cloned().collect();
+    assert_eq!(zones.len(), 2);
+    let bare = without_zones(&poured, &["GND", "+3V3"]);
+    std::fs::write(&path, crate::tools::pass32_tests::sexp_text(&bare)).unwrap();
+    let h = handler().await;
+    let trunk = module_trunk(&bare);
+    let mut id = 1;
+    for round in 0..3 {
+        let plan = call(&h, id, "plan_tie_placement", json!({"project": pro, "via_size": 0.45, "reserved_routes": trunk})).await;
+        id += 1;
+        assert_eq!(plan["via_room"]["checked"], true, "{}", plan["via_room"]);
+        let moves = plan["placements"].as_array().unwrap().clone();
+        if moves.is_empty() {
+            assert!(round > 0, "the first plan places the parked parts");
+            break;
+        }
+        assert!(round < 2, "a second plan has nothing left to do: {moves:?}");
+        call(&h, id, "set_component_placements", json!({"board": path, "placements": moves})).await;
+        id += 1;
+    }
+    let intent = call(&h, id, "check_design_intent", json!({"project": pro})).await;
+    id += 1;
+    let failing: Vec<&Value> = intent["checks"].as_array().unwrap().iter().filter(|c| c["kind"] == "tie" && c["status"] != "pass").collect();
+    assert!(failing.is_empty(), "{failing:?}");
+    // Pour: the fixture's two plane zones back into the placed board.
+    let mut placed = konnect_sexp::parse_sexp(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    if let konnect_sexp::SexpNode::List(items) = &mut placed {
+        items.extend(zones);
+    }
+    std::fs::write(&path, crate::tools::pass32_tests::sexp_text(&placed)).unwrap();
+    assert!(nearest_to_corridors(&placed, &crate::tools::design_intent::reserved_corridors(&trunk, &placed, &Default::default(), &|_| 0.2, &|_| 0.2).unwrap().0, &["C2", "C3", "C4", "C9", "C10"]) >= 0.2 - 1e-6, "the trunk stays clear");
+    let fan = call(&h, id, "fanout_to_plane", json!({"board": path, "nets": ["GND", "+3V3"], "dry_run": true, "via_size": 0.45, "via_drill": 0.3, "verbosity": "full"})).await;
+    id += 1;
+    assert!(fan["decisions"].get("no_site").is_none(), "{}", fan["decisions"]);
+    assert!(fan["settings"]["pad_hole_to_hole_mm"]["min_mm"].as_f64().is_some(), "{}", fan["settings"]);
+    let pre = call(&h, id, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    let actions: Vec<&str> = pre["needs_action"].as_array().unwrap().iter().filter_map(|a| a["action"].as_str()).collect();
+    assert!(!actions.contains(&"doomed"), "{actions:?}");
+    // The pre-check runs on the unfanned board here: its open plane pads are
+    // exactly the fan-out's planned pads (one rule in both tools).
+    let open_plane = pre["planes"]["unconnected_pads"].as_u64().unwrap();
+    let planned = fan["planned"].as_u64().unwrap();
+    assert_eq!(open_plane, planned, "pre-check open plane pads {open_plane} vs fan-out planned {planned}");
 }
