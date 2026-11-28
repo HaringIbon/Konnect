@@ -658,6 +658,16 @@ async fn live_the_board_side_is_one_kicad_commit_read_back_from_kicad() {
     assert_ne!(reloaded, saved, "the mock's reload lists the tracks in another order");
     assert_eq!(crate::tools::board_history::same_board_difference(&reloaded, &saved), None, "KiCad holds the board as before the swap");
     assert_eq!(std::fs::read_to_string(&board).unwrap(), saved, "the file holds the checkpoint");
+    // Review L5: with kicad-cli present the sync check runs and must say in
+    // sync; without it the field is null (and says why), never false.
+    if std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("kicad-cli").is_file())) {
+        let ctx = crate::tools::ToolContext::new(
+            ServerConfig { kicad_cli: "kicad-cli".into(), kicad_binary: String::new(), ipc_address: String::new(), project_dir: None, jlcpcb_db_path: None, auto_load_toolsets: false, eager_toolsets: false },
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        );
+        let checked = crate::tools::schematic_sync::check(&ctx, &reloaded, &dir.path().join("t.kicad_sch")).await;
+        assert_eq!(checked.in_sync, Some(true), "the undone swap leaves schematic and board in sync: {:?}", checked.json());
+    }
     assert_ne!(restored["schematic_sync"]["in_sync"], false, "{restored}");
     assert_eq!(std::fs::read_to_string(&sch).unwrap(), schematic_text([Some("C"), Some("B"), Some("A"), None]), "the schematic is back too");
     assert!(restored["files"].to_string().contains("t.kicad_sch") && restored["not_restored"] == json!([]), "{restored}");
