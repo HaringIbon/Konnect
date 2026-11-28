@@ -1783,6 +1783,11 @@ pub(crate) fn nets_not_improved(before: &str, edits: &[&TidyEdit]) -> BTreeSet<S
     edits.iter().filter(|e| e.kind != "overlap").map(|e| e.net.clone()).filter(|n| now.get(n).copied().unwrap_or(0) >= was.get(n).copied().unwrap_or(0)).collect()
 }
 
+/// Every net's quality row (the metric, unlimited).
+fn quality_before_rows(tree: &SexpNode) -> Vec<Value> {
+    route_quality(tree, usize::MAX)["nets"].as_array().cloned().unwrap_or_default()
+}
+
 /// Review L2: the live delete list, each KIID once (two edits may share an
 /// in-pad tail; KiCad refuses a repeated identifier).
 pub(crate) fn live_remove_list(edits: &[TidyEdit]) -> Vec<String> {
@@ -1831,12 +1836,34 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
     let sha_before = crate::tools::route_log::sha256_hex(&before);
     let options = PlanOptions { propose_locked, any_angle: args["any_angle"].as_bool().unwrap_or(true), refused: tidy_refused_on(&board, &sha_before) };
     let (edits, skipped, reroutes) = tidy_plan_with(&tree, intent.as_ref(), &only, &options);
-    // Boxed-in chains are remembered too: the next call and the advice skip them.
     let mut stuck: BTreeMap<String, String> = options.refused.clone();
-    for row in &skipped {
-        if let (Some(n), Some(why)) = (row["net"].as_str(), row["why"].as_str()) {
-            if why.starts_with("boxed in") {
-                stuck.entry(n.to_string()).or_insert_with(|| "boxed in".to_string());
+    // A net with a re-layable defect class but no planned edit and no
+    // skipped row (its defect sits at a joint on a pad or via, which no
+    // chain re-lay changes) is named and remembered, so the advice stops.
+    let mut skipped = skipped;
+    {
+        let planned_nets: BTreeSet<&str> = edits.iter().map(|e| e.net.as_str()).collect();
+        let skipped_nets: BTreeSet<String> = skipped.iter().filter_map(|r| r["net"].as_str().map(str::to_string)).collect();
+        for row in quality_before_rows(&tree) {
+            let Some(net) = row["net"].as_str() else { continue };
+            let relayable = ["short_jogs", "stair_steps", "tiny_steps", "acute_joints", "back_tracks", "off_centre_vias"].iter().any(|k| row[*k].as_u64().unwrap_or(0) > 0);
+            if !relayable || row["locked"] == true || planned_nets.contains(net) || skipped_nets.contains(net) || (!only.is_empty() && !only.contains(net)) {
+                continue;
+            }
+            let why = "its defects sit at a joint on a pad or via, or in a chain no bypass improves; tidy_routes has no edit for it";
+            skipped.push(json!({"net": net, "why": why}));
+            stuck.entry(net.to_string()).or_insert_with(|| why.to_string());
+        }
+    }
+    // Every net skipped and not planned (boxed in, locked chains, a pair,
+    // refused before, reported only) is remembered for this board state.
+    {
+        let planned_nets: BTreeSet<&str> = edits.iter().map(|e| e.net.as_str()).collect();
+        for row in &skipped {
+            if let (Some(n), Some(why)) = (row["net"].as_str(), row["why"].as_str()) {
+                if !planned_nets.contains(n) {
+                    stuck.entry(n.to_string()).or_insert_with(|| why.chars().take(120).collect());
+                }
             }
         }
     }
