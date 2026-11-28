@@ -3206,6 +3206,13 @@ pub(crate) fn tree_without_footprint(tree: &SexpNode, reference: &str) -> SexpNo
 /// none (or none was found within [`JOINT_NODES`] per component).
 /// `conflict` holds `(i, x, j, y)` with `i < j`.
 fn joint_full_cover(cands: &[Vec<Site>], conflict: &BTreeSet<(usize, usize, usize, usize)>) -> Option<Vec<usize>> {
+    joint_full_cover_capped(cands, conflict, JOINT_NODES)
+}
+
+/// [`joint_full_cover`] with the node cap as a parameter (Pass 34, review
+/// L-c3: the "keep the best cover found when capped" branch, tested with a
+/// tiny cap).
+fn joint_full_cover_capped(cands: &[Vec<Site>], conflict: &BTreeSet<(usize, usize, usize, usize)>, cap: usize) -> Option<Vec<usize>> {
     let n = cands.len();
     if cands.iter().any(|c| c.is_empty()) {
         return None;
@@ -3246,10 +3253,11 @@ fn joint_full_cover(cands: &[Vec<Site>], conflict: &BTreeSet<(usize, usize, usiz
             cur: Vec<usize>,
             best: Option<(f64, Vec<usize>)>,
             nodes: usize,
+            cap: usize,
         }
         fn go(s: &mut S, depth: usize, cost: f64) {
             s.nodes += 1;
-            if s.nodes > JOINT_NODES {
+            if s.nodes > s.cap {
                 return;
             }
             if s.best.as_ref().is_some_and(|(b, _)| cost + s.rest[depth] >= *b - 1e-9) {
@@ -3272,7 +3280,7 @@ fn joint_full_cover(cands: &[Vec<Site>], conflict: &BTreeSet<(usize, usize, usiz
                 }
             }
         }
-        let mut st = S { order: &order, cands, conflict, rest: &rest, cur: Vec::new(), best: None, nodes: 0 };
+        let mut st = S { order: &order, cands, conflict, rest: &rest, cur: Vec::new(), best: None, nodes: 0, cap };
         go(&mut st, 0, 0.0);
         let (_, chosen) = st.best?;
         for (d, &i) in order.iter().enumerate() {
@@ -4527,6 +4535,133 @@ mod low_inductance_tests {
             assert_eq!(r2.decision(pad).action, "via", "{:?}", r2.decision(pad));
             assert_eq!(r2.verdict(pad).status, "pass");
         }
+    }
+
+    /// Pass 34 (review L-c3): the node cap keeps the best full cover found
+    /// so far. Two members, the cheapest pair in conflict: uncapped, the
+    /// optimum (1, 0) at 2.1; capped at 3 nodes, the first cover found
+    /// (0, 1) at 6.0, not None.
+    #[test]
+    fn a_capped_joint_search_keeps_the_best_cover_it_found() {
+        let site = |cost: f64| Site { at: (0.0, 0.0), stub: 0.0, via_gap: 0.0, hole_gap: 0.0, placement: "side", cost, elbow: None };
+        let cands = vec![vec![site(1.0), site(1.1)], vec![site(1.0), site(5.0)]];
+        let conflict: BTreeSet<(usize, usize, usize, usize)> = [(0, 0, 1, 0)].into_iter().collect();
+        assert_eq!(joint_full_cover_capped(&cands, &conflict, JOINT_NODES), Some(vec![1, 0]));
+        assert_eq!(joint_full_cover_capped(&cands, &conflict, 3), Some(vec![0, 1]), "capped: the cover found first, kept");
+        assert_eq!(joint_full_cover_capped(&cands, &conflict, 1), None, "no cover found within the cap");
+    }
+
+    /// Pass 34 (review L-c1): the mover's kept pad must have a site in the
+    /// new place. Block, at the place the M1 advice picks, the via sites of
+    /// C1.2 (the pad already fanned out) with a via keep-out on its side:
+    /// the advice moves elsewhere, and following it gives both pads a via.
+    #[test]
+    fn a_move_is_refused_where_the_movers_kept_pad_has_no_site() {
+        let mut walls = String::new();
+        for (net, o) in [("SIG", 0.0), ("SIG2", 0.45)] {
+            for layer in ["F.Cu", "B.Cu"] {
+                for (a, b) in [((13.7 - o, 13.5 - o), (13.7 - o, 16.5 + o)), ((13.7 - o, 14.3 - o), (15.0, 14.3 - o)), ((13.7 - o, 15.7 + o), (15.0, 15.7 + o))] {
+                    walls.push_str(&seg(net, layer, a, b));
+                }
+            }
+        }
+        let fanned = format!("{} {}", gnd_via(16.15, 15.0), seg("GND", "F.Cu", (15.48, 15.0), (16.15, 15.0)));
+        let text = board(&format!("{} {walls} {fanned}", cap("C1", 15.0, 15.0, "+3V3", "GND")));
+        let first = run(&text, &intent(Some(WIDE)));
+        let a = first.decision("C1.1").site_advice.clone().unwrap();
+        assert_eq!(a["kind"], "move_part_to", "{a}");
+        let (x, y) = (a["x"].as_f64().unwrap(), a["y"].as_f64().unwrap());
+        // C1.2 at the new place is (x + 0.48, y): via keep-outs north and
+        // south of the part and east of its middle leave C1.2 no site there
+        // (C1.1's freed site, west of it, stays); the old via is left.
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| format!("(zone (layers \"F.Cu\" \"In1.Cu\" \"In2.Cu\" \"B.Cu\") (keepout (tracks allowed) (vias not_allowed)) (polygon (pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))))");
+        let ko = format!("{} {} {}", rect(x - 1.2, y - 2.0, x + 2.6, y - 0.45), rect(x - 1.2, y + 0.45, x + 2.6, y + 2.0), rect(x, y - 0.45, x + 2.6, y + 0.45));
+        let blocked = board(&format!("{} {walls} {fanned} {ko}", cap("C1", 15.0, 15.0, "+3V3", "GND")));
+        let second = run(&blocked, &intent(Some(WIDE)));
+        let b = second.decision("C1.1").site_advice.clone().unwrap();
+        if b["kind"] == "move_part_to" {
+            let (x2, y2) = (b["x"].as_f64().unwrap(), b["y"].as_f64().unwrap());
+            assert!((x2 - x).abs() > 1e-6 || (y2 - y).abs() > 1e-6, "the place that starves C1.2 is not proposed: {b}");
+            let moved = blocked.replace(&fanned, "").replace("(at 15 15) (property \"Reference\" \"C1\")", &format!("(at {x2} {y2}) (property \"Reference\" \"C1\")"));
+            let r2 = run(&moved, &intent(Some(WIDE)));
+            for pad in ["C1.1", "C1.2"] {
+                assert_eq!(r2.decision(pad).action, "via", "following the move: {:?}", r2.decision(pad));
+            }
+        } else {
+            assert!(b["move_search"]["refused"].to_string().contains("starves the part's other plane pad"), "{b}");
+        }
+    }
+
+    /// Pass 34 (review L3, L-c4): a pad rebuilt by the joint repair keeps
+    /// its share note (module C5.1 at 0.6 mm: "not shared with U1.1: it is
+    /// on the other side").
+    #[test]
+    fn a_jointly_repaired_reason_keeps_its_share_note() {
+        let (_dir, path, intent) = module_project();
+        let classes = crate::tools::pcb_routing::netclass_fanout_options_for_tests(&path);
+        let options = move |net: &str| FanoutOptions { via_size_mm: 0.6, via_drill_mm: 0.3, ..classes(net) };
+        let tree = konnect_sexp::parse_sexp(MODULE).unwrap();
+        let (plan, _) = plan_with_judge(&tree, &nets(), &options, false, &LowInductance::default(), &intent);
+        let d = plan.pads.iter().find(|d| d.pad == "C5.1").unwrap();
+        assert!(d.reason.contains("jointly assigned with"), "{}", d.reason);
+        assert!(d.reason.contains("not shared with U1.1: it is on the other side"), "the share note survives the repair: {}", d.reason);
+    }
+
+    /// Pass 34 (review L-d): the move advice's rip-up gets `board`, and the
+    /// `then: delete_vias` is dropped when rip_up_nets' footprint walk takes
+    /// the via (the module live chain: count 0).
+    #[test]
+    fn the_move_advice_rip_up_is_complete_and_has_no_redundant_delete() {
+        let mut walls = String::new();
+        for (net, o) in [("SIG", 0.0), ("SIG2", 0.45)] {
+            for layer in ["F.Cu", "B.Cu"] {
+                for (a, b) in [((13.7 - o, 13.5 - o), (13.7 - o, 16.5 + o)), ((13.7 - o, 14.3 - o), (15.0, 14.3 - o)), ((13.7 - o, 15.7 + o), (15.0, 15.7 + o))] {
+                    walls.push_str(&seg(net, layer, a, b));
+                }
+            }
+        }
+        let via = "(via (at 16.15 15) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"GND\") (uuid \"00000000-0000-4000-8000-000000000001\"))";
+        let stub = "(segment (start 15.48 15) (end 16.15 15) (width 0.3) (layer \"F.Cu\") (net \"GND\") (uuid \"00000000-0000-4000-8000-000000000002\"))";
+        let text = board(&format!("{} {walls} {via} {stub}", cap("C1", 15.0, 15.0, "+3V3", "GND")));
+        let r = run(&text, &intent(Some(WIDE)));
+        let mut a = r.decision("C1.1").site_advice.clone().unwrap();
+        assert_eq!(a["rip_up_args"]["then"]["tool"], "delete_vias", "f4068cc's advice: {a}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        std::fs::write(&path, &text).unwrap();
+        crate::tools::pcb_routing::complete_move_rip_args(&mut a, &konnect_sexp::parse_sexp(&text).unwrap(), &path);
+        assert_eq!(a["rip_up_args"]["args"]["board"], serde_json::json!(path), "{a}");
+        assert!(a["rip_up_args"]["then"].is_null(), "the footprint walk takes the via: {a}");
+        assert!(a["rip_up_args"]["then_note"].as_str().unwrap().contains("no delete_vias needed"));
+    }
+
+    /// Pass 34 (review L-d), through `tools/call`: the served fan-out's move
+    /// advice carries `board` in its rip-up arguments and no redundant
+    /// delete_vias.
+    #[tokio::test]
+    async fn the_served_move_advice_is_complete() {
+        let mut walls = String::new();
+        for (net, o) in [("SIG", 0.0), ("SIG2", 0.45)] {
+            for layer in ["F.Cu", "B.Cu"] {
+                for (a, b) in [((13.7 - o, 13.5 - o), (13.7 - o, 16.5 + o)), ((13.7 - o, 14.3 - o), (15.0, 14.3 - o)), ((13.7 - o, 15.7 + o), (15.0, 15.7 + o))] {
+                    walls.push_str(&seg(net, layer, a, b));
+                }
+            }
+        }
+        let via = "(via (at 16.15 15) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"GND\") (uuid \"00000000-0000-4000-8000-000000000001\"))";
+        let stub = "(segment (start 15.48 15) (end 16.15 15) (width 0.3) (layer \"F.Cu\") (net \"GND\") (uuid \"00000000-0000-4000-8000-000000000002\"))";
+        let text = board(&format!("{} {walls} {via} {stub}", cap("C1", 15.0, 15.0, "+3V3", "GND")));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        std::fs::write(&path, &text).unwrap();
+        std::fs::write(dir.path().join("b.intent.json"), serde_json::to_string(&intent(Some(WIDE))).unwrap()).unwrap();
+        let h = crate::tools::pass32_tests::handler().await;
+        let f = crate::tools::pass32_tests::call(&h, 1, "fanout_to_plane", serde_json::json!({"board": path, "nets": ["+3V3", "GND"], "dry_run": true, "via_size": 0.6, "via_drill": 0.3, "clearance": 0.2, "track_width": 0.25})).await;
+        let row = f["pads"].as_array().unwrap().iter().find(|p| p["pad"] == "C1.1").unwrap_or_else(|| panic!("{}", f["pads"]));
+        let a = &row["site_advice"];
+        assert_eq!(a["kind"], "move_part_to", "{row}");
+        assert_eq!(a["rip_up_args"]["args"]["board"], serde_json::json!(path), "{a}");
+        assert!(a["rip_up_args"]["then"].is_null(), "{a}");
     }
 
     /// Review L6: the other-side branch. C1 is hatched in on F.Cu; the

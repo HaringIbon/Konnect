@@ -639,3 +639,28 @@ pub(crate) fn d3_board() -> String {
     let cut = b.rfind(')').unwrap();
     format!("{} {} {})", &b[..cut], blocker("B1", -2.5, -0.45), blocker("B2", 0.45, 3.0))
 }
+
+/// Review L-c2 (M4 scope parity): a plane pad near the candidate that has
+/// no site with or without the part (U9.1, inside the via keep-out north of
+/// U1) is not "starved" by it: the candidate and its baseline are planned
+/// on the same scope, so the difference is the part's doing only.
+#[test]
+fn a_pad_with_no_site_either_way_does_not_refuse_a_place() {
+    use crate::tools::design_intent::plan_ties_with;
+    use crate::tools::fanout::{tree_with_footprint_at, FanoutOptions, ViaRoom};
+    let b = crate::tools::pass32_tests::via_room_board();
+    let cut = b.rfind(')').unwrap();
+    let boxed = "(footprint \"P\" (layer \"F.Cu\") (at 17 13) (property \"Reference\" \"U9\") (pad \"1\" smd rect (at 0 0) (size 0.5 0.5) (layers \"F.Cu\") (net \"+3V3\")))";
+    let tree = konnect_sexp::parse_sexp(&format!("{} {boxed})", &b[..cut])).unwrap();
+    let intent = crate::tools::pass32_tests::via_room_intent();
+    let options = |_: &str| FanoutOptions::default();
+    let room = ViaRoom::new(&tree, &intent, &options).unwrap();
+    let away = crate::tools::fanout::tree_without_footprint(&tree, "C1");
+    assert!(room.no_site(&away, (0.0, 0.0, 30.0, 30.0)).contains("U9.1"), "U9.1 has no site without C1");
+    let (with, _) = plan_ties_with(&tree, &intent, 0.2, Some(&room));
+    let q = &with[0];
+    assert!(q.meets && q.via_room.as_ref().unwrap()["ok"] == true, "{q:?}");
+    let placed = tree_with_footprint_at(&tree, "C1", q.x, q.y, q.rotation);
+    let starved: Vec<String> = room.no_site(&placed, (0.0, 0.0, 30.0, 30.0)).into_iter().filter(|p| p != "U9.1").collect();
+    assert!(starved.is_empty(), "{starved:?}");
+}
