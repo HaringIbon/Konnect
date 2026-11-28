@@ -182,3 +182,109 @@ async fn the_served_fanout_reports_the_hole_to_hole_gap_it_keeps() {
         }
     }
 }
+
+// ─── #4: via room before the pours (board-run N5) ───────────────────────────
+
+/// A tree without the zones of `nets` (the planes not poured yet).
+fn without_zones(tree: &konnect_sexp::SexpNode, nets: &[&str]) -> konnect_sexp::SexpNode {
+    let mut out = tree.clone();
+    if let konnect_sexp::SexpNode::List(items) = &mut out {
+        items.retain(|i| {
+            i.head() != Some("zone") || i.find("keepout").is_some() || !i.find("net").and_then(konnect_sexp::net::net_name).is_some_and(|n| nets.contains(&n))
+        });
+    }
+    out
+}
+
+fn role_plane_intent() -> crate::tools::design_intent::DesignIntent {
+    let mut intent = crate::tools::pass32_tests::via_room_intent();
+    intent.nets.insert("GND".into(), serde_json::from_value(json!({"role": "plane", "plane_layers": ["In1.Cu"]})).unwrap());
+    intent.nets.insert("+3V3".into(), serde_json::from_value(json!({"role": "plane", "plane_layers": ["In2.Cu"]})).unwrap());
+    intent
+}
+
+/// #4 unit: with no pour yet the intent's plane roles give the via room its
+/// planes, and the plan is the one the poured board gets (Pass 32's window
+/// test: C1 is kept off U1.2's only via site).
+#[test]
+fn the_via_room_is_checked_before_the_pours_from_the_intent_roles() {
+    use crate::tools::design_intent::plan_ties_with;
+    use crate::tools::fanout::{FanoutOptions, ViaRoom};
+    let poured = konnect_sexp::parse_sexp(&crate::tools::pass32_tests::via_room_board()).unwrap();
+    let bare = without_zones(&poured, &["GND", "+3V3"]);
+    let intent = role_plane_intent();
+    let options = |_: &str| FanoutOptions::default();
+    // f4068cc: no pour, no check ("no plane nets on the board").
+    let room = ViaRoom::new(&bare, &intent, &options).expect("the intent's plane roles make the via room checkable");
+    assert!(room.planes_note.contains("no plane pours yet") && room.planes_note.contains("GND on In1.Cu"), "{}", room.planes_note);
+    let real = ViaRoom::new(&poured, &intent, &options).unwrap();
+    let (a, _) = plan_ties_with(&bare, &intent, 0.2, Some(&room));
+    let (b, _) = plan_ties_with(&poured, &intent, 0.2, Some(&real));
+    assert_eq!((a[0].x, a[0].y, a[0].rotation), (b[0].x, b[0].y, b[0].rotation), "{a:?} vs {b:?}");
+    assert!(a[0].via_room.as_ref().unwrap()["checked"].as_u64().unwrap() > 1, "the check bound: {a:?}");
+    // No role and no pour: still not checkable, and the planner says why.
+    let mut none = intent.clone();
+    none.nets.clear();
+    assert!(ViaRoom::new(&bare, &none, &options).is_none());
+}
+
+/// #4 served: `via_room.checked` is true on a board with no pours, with the
+/// planes it used named.
+#[tokio::test]
+async fn plan_tie_placement_checks_the_via_room_before_the_pours_through_the_served_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    let bare = without_zones(&konnect_sexp::parse_sexp(&crate::tools::pass32_tests::via_room_board()).unwrap(), &["GND", "+3V3"]);
+    std::fs::write(&board, crate::tools::pass32_tests::sexp_text(&bare)).unwrap();
+    std::fs::write(board.with_extension("kicad_pro"), "{}").unwrap();
+    std::fs::write(dir.path().join("t.intent.json"), serde_json::to_string(&role_plane_intent()).unwrap()).unwrap();
+    let h = handler().await;
+    let r = call(&h, 1, "plan_tie_placement", json!({"project": board.with_extension("kicad_pro")})).await;
+    assert_eq!(r["via_room"]["checked"], true, "{}", r["via_room"]);
+    assert!(r["via_room"]["planes"].as_str().unwrap().contains("no plane pours yet"), "{}", r["via_room"]);
+    assert_eq!(r["detail"][0]["via_room"]["ok"], true, "{}", r["detail"]);
+}
+
+/// #4 chained (module): plan the ties before the pours (planes stripped,
+/// caps parked), apply, pour (the fixture's own zones), fan out: no plane
+/// pad without a site, and plane_status names the same plane nets the via
+/// room used.
+#[test]
+fn ties_planned_before_the_pours_keep_the_fanouts_room_after_them() {
+    use crate::tools::design_intent::plan_ties_with;
+    use crate::tools::fanout::{plan_with_judge, tree_with_footprint_at, FanoutOptions, LowInductance, ViaRoom};
+    let dir = tempfile::tempdir().unwrap();
+    let path = module(dir.path());
+    let (intent, _) = crate::tools::design_intent::intent_for_board(&path).unwrap();
+    let mut poured = konnect_sexp::parse_sexp(MODULE).unwrap();
+    for n in [9, 10] {
+        poured = tree_with_footprint_at(&poured, &format!("C{n}"), 131.0 + 3.0 * (n % 5) as f64, 100.0, 0.0);
+    }
+    let mut bare = without_zones(&poured, &["GND", "+3V3"]);
+    let classes = crate::tools::pcb_routing::netclass_fanout_options_for_tests(&path);
+    let options = move |net: &str| FanoutOptions { via_size_mm: 0.45, via_drill_mm: 0.3, ..classes(net) };
+    let room = ViaRoom::new(&bare, &intent, &options).expect("checked before the pours");
+    let mut placed = 0;
+    for _ in 0..2 {
+        let (plans, _) = plan_ties_with(&bare, &intent, 0.2, Some(&room));
+        if plans.is_empty() {
+            break;
+        }
+        for p in &plans {
+            assert_eq!(p.via_room.as_ref().map(|v| v["ok"].clone()), Some(json!(true)), "{p:?}");
+            bare = tree_with_footprint_at(&bare, &p.reference, p.x, p.y, p.rotation);
+            poured = tree_with_footprint_at(&poured, &p.reference, p.x, p.y, p.rotation);
+            placed += 1;
+        }
+    }
+    assert!(placed >= 2, "C9 and C10 placed");
+    let nets = crate::tools::plane_status::PlaneNets::read(&poured, &intent).fanout_nets();
+    let mut room_nets = room.nets.clone();
+    room_nets.sort();
+    let mut sorted = nets.clone();
+    sorted.sort();
+    assert_eq!(room_nets, sorted, "the via room's plane nets are plane_status's");
+    let (plan, _) = plan_with_judge(&poured, &nets, &options, false, &LowInductance::default(), &intent);
+    let no_site: Vec<&String> = plan.pads.iter().filter(|d| d.action == "no_site").map(|d| &d.pad).collect();
+    assert!(no_site.is_empty(), "{no_site:?}");
+}

@@ -65,7 +65,7 @@ async fn fanout_full_verbosity_lists_every_pad_through_the_served_tool() {
 /// and the strip y ≥ 17.2. C1 is tied to U1.2 (1.5 mm) and parked off its
 /// place. The best tie place (east of U1.2, level with it) puts C1's body
 /// over window E.
-fn via_room_board() -> String {
+pub(crate) fn via_room_board() -> String {
     let fill = |net: &str, layer: &str| format!("(zone (net \"{net}\") (layers \"{layer}\") (polygon (pts (xy 0 0) (xy 30 0) (xy 30 30) (xy 0 30))) (filled_polygon (layer \"{layer}\") (pts (xy 0 0) (xy 30 0) (xy 30 30) (xy 0 30))))");
     let ko = |x0: f64, y0: f64, x1: f64, y1: f64| format!("(zone (layers \"F.Cu\" \"In1.Cu\" \"In2.Cu\" \"B.Cu\") (keepout (tracks allowed) (vias not_allowed)) (polygon (pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))))");
     // Allowed: E = [16.6, 17.4] × [14.6, 15.4], and y ≥ 17.2 (beyond U1.2's 1.5 mm limit).
@@ -88,7 +88,7 @@ fn via_room_board() -> String {
     )
 }
 
-fn via_room_intent() -> crate::tools::design_intent::DesignIntent {
+pub(crate) fn via_room_intent() -> crate::tools::design_intent::DesignIntent {
     use crate::tools::design_intent::{DesignIntent, Tie};
     DesignIntent { schema: 1, ties: vec![Tie { part: "C1".into(), to: "U1".into(), pin: Some("2".into()), max_mm: Some(1.5), ..Default::default() }], ..Default::default() }
 }

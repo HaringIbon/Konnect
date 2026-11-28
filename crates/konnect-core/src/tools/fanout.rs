@@ -3056,35 +3056,105 @@ pub(crate) struct ViaRoom<'a> {
     pub nets: Vec<String>,
     pub options_for: &'a dyn Fn(&str) -> FanoutOptions,
     pub li: LowInductance,
+    /// Pass 34 (board-run N5): planes the board does not have yet. Before
+    /// the pours exist, the intent's role `plane` nets (plane_status's own
+    /// rule: pour coverage *or* intent role) get a virtual plane over the
+    /// board outline on their plane layers, added to every board the
+    /// planner sees, so the via room is checked in WORKFLOW §2's order
+    /// (place before planes).
+    pub virtual_planes: Vec<SexpNode>,
+    /// Which planes the check used, for the reply.
+    pub planes_note: String,
 }
 
 impl<'a> ViaRoom<'a> {
     pub(crate) fn new(tree: &SexpNode, intent: &crate::tools::design_intent::DesignIntent, options_for: &'a dyn Fn(&str) -> FanoutOptions) -> Option<Self> {
-        let nets = crate::tools::plane_status::PlaneNets::read(tree, intent).fanout_nets();
+        let mut nets = crate::tools::plane_status::PlaneNets::read(tree, intent).fanout_nets();
+        let mut virtual_planes = Vec::new();
+        let mut planes_note = format!("the board's plane pours ({})", nets.join(", "));
         if nets.is_empty() {
-            return None;
+            let (zones, note) = virtual_plane_zones(tree, intent)?;
+            virtual_planes = zones;
+            planes_note = note;
+            nets = intent.nets.iter().filter(|(_, n)| n.role == "plane").map(|(k, _)| k.clone()).collect();
         }
-        let before = crate::tools::design_intent::plane_verdicts(tree, intent);
+        let board = with_zones(tree, &virtual_planes);
+        let before = crate::tools::design_intent::plane_verdicts(&board, intent);
         let mut li = LowInductance::default();
         li.absorb(&before);
-        li.ties = crate::tools::design_intent::tie_radii(tree, intent);
+        li.ties = crate::tools::design_intent::tie_radii(&board, intent);
         li.plane_layers = Some(
-            crate::tools::plane_status::PlaneNets::read(tree, intent)
+            crate::tools::plane_status::PlaneNets::read(&board, intent)
                 .nets
                 .into_values()
                 .map(|n| (n.net, n.layers.into_iter().filter(|l| is_inner(l)).collect()))
                 .collect(),
         );
-        Some(Self { nets, options_for, li })
+        Some(Self { nets, options_for, li, virtual_planes, planes_note })
     }
 
     /// The pads in `region` the fan-out leaves without a site on `tree`.
     pub(crate) fn no_site(&self, tree: &SexpNode, region: Bbox) -> BTreeSet<String> {
         let mut li = self.li.clone();
         li.scope = Some(region);
-        let plan = plan_low_inductance(tree, &self.nets, self.options_for, &li);
+        let board = with_zones(tree, &self.virtual_planes);
+        let plan = plan_low_inductance(&board, &self.nets, self.options_for, &li);
         plan.pads.iter().filter(|d| d.action == "no_site").map(|d| d.pad.clone()).collect()
     }
+}
+
+/// `tree` with `zones` appended (none: a plain clone).
+fn with_zones(tree: &SexpNode, zones: &[SexpNode]) -> SexpNode {
+    let mut out = tree.clone();
+    if let SexpNode::List(items) = &mut out {
+        items.extend(zones.iter().cloned());
+    }
+    out
+}
+
+/// Pass 34 (N5): for a board with no plane pour yet, a filled zone over the
+/// board outline's box per intent role `plane` net and plane layer: the
+/// net's `plane_layers`, else the intent's `plane_layers`, else every inner
+/// copper layer. `None` when the intent names no plane net or the board has
+/// no outline.
+pub(crate) fn virtual_plane_zones(tree: &SexpNode, intent: &crate::tools::design_intent::DesignIntent) -> Option<(Vec<SexpNode>, String)> {
+    let role: Vec<(&String, &crate::tools::design_intent::NetIntent)> = intent.nets.iter().filter(|(_, n)| n.role == "plane").collect();
+    if role.is_empty() {
+        return None;
+    }
+    let outline = BoardOutline::read(tree);
+    if !outline.has_edges() {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &(a, b) in outline.edges() {
+        for p in [a, b] {
+            (x0, y0, x1, y1) = (x0.min(p.0), y0.min(p.1), x1.max(p.0), y1.max(p.1));
+        }
+    }
+    let inner: Vec<String> = konnect_sexp::layers::copper(&konnect_sexp::layers::layers(tree)).into_iter().map(|l| l.name.clone()).filter(|l| is_inner(l)).collect();
+    let pts = format!("(pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))");
+    let mut zones = Vec::new();
+    let mut parts = Vec::new();
+    for (net, n) in role {
+        let layers: Vec<String> = if !n.plane_layers.is_empty() {
+            n.plane_layers.clone()
+        } else if !intent.plane_layers.is_empty() {
+            intent.plane_layers.clone()
+        } else {
+            inner.clone()
+        };
+        let layers: Vec<String> = layers.into_iter().filter(|l| inner.contains(l)).collect();
+        if layers.is_empty() {
+            continue;
+        }
+        for layer in &layers {
+            let text = format!("(zone (net \"{}\") (layers \"{layer}\") (polygon {pts}) (filled_polygon (layer \"{layer}\") {pts}))", net.replace('"', "\\\""));
+            zones.push(konnect_sexp::parse_sexp(&text).ok()?);
+        }
+        parts.push(format!("{net} on {}", layers.join(", ")));
+    }
+    (!zones.is_empty()).then(|| (zones, format!("no plane pours yet: the intent's role plane nets, each as a plane over the board outline ({}); pour the planes and re-run to check against the real fill", parts.join("; "))))
 }
 
 fn footprint_reference(node: &SexpNode) -> Option<&str> {

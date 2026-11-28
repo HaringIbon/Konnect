@@ -6238,9 +6238,9 @@ async fn handle_plan_tie_placement(args: &Value, ctx: &ToolContext) -> anyhow::R
         "detail": plans,
         "notes": notes,
         "via_room": match (&room, starving.is_empty()) {
-            (None, _) => json!({"checked": false, "why": if args["via_room"].as_bool() == Some(false) { "via_room: false" } else { "no plane nets on the board" }}),
-            (Some(_), true) => json!({"checked": true, "ok": true, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
-            (Some(_), false) => json!({"checked": true, "ok": false, "starving": starving, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
+            (None, _) => json!({"checked": false, "why": if args["via_room"].as_bool() == Some(false) { "via_room: false" } else { "no plane nets: no plane pour on the board and no intent net with the role plane (set_design_intent nets {NET: {role: plane}})" }}),
+            (Some(r), true) => json!({"checked": true, "ok": true, "planes": r.planes_note, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
+            (Some(r), false) => json!({"checked": true, "ok": false, "planes": r.planes_note, "starving": starving, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
         },
         "next_step": "set_component_placements with `placements`, then check_design_intent, then fanout_to_plane",
     })))
