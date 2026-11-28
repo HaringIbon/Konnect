@@ -47,6 +47,7 @@ pub(crate) mod route_quality;
 mod tier2_chain_tests;
 #[cfg(test)]
 mod pass31_tests;
+#[cfg(test)]
 mod pass32_tests;
 #[cfg(test)]
 mod pass34_tests;

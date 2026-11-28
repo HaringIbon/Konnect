@@ -288,3 +288,101 @@ fn ties_planned_before_the_pours_keep_the_fanouts_room_after_them() {
     let no_site: Vec<&String> = plan.pads.iter().filter(|d| d.action == "no_site").map(|d| &d.pad).collect();
     assert!(no_site.is_empty(), "{no_site:?}");
 }
+
+// ─── #5: reserved corridors (board-run N7) ──────────────────────────────────
+
+/// The module build's fixed +5V trunk paths (`build.py` `p5v_routes`, the
+/// paths that name no tie-planned part), from the board's pads, in
+/// route_path's routes shape.
+fn module_trunk(tree: &konnect_sexp::SexpNode) -> Value {
+    let pads = crate::tools::fanout::copper_pads(tree);
+    let at = |r: &str, n: &str| pads.iter().find(|p| p.reference == r && p.number == n).map(|p| p.center).unwrap();
+    let ((xj, yj), (xu, yu), (x4, y4)) = (at("J5", "1"), at("U3", "1"), at("U3", "4"));
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let yr = r3(y4 - 1.05);
+    let xm = r3((x4 + xu) / 2.0 - 0.12);
+    json!([{"net": "+5V", "width": 0.2, "paths": [
+        {"layer": "B.Cu", "points": [{"ref": "J5", "pad": "1"}, {"x": xj + 1.0, "y": yj}, {"x": r3(xj + 1.0 + (yr - yj)), "y": yr},
+            {"x": r3(xm - 0.48), "y": yr}, {"x": xm, "y": r3(yr + 0.48)}, {"x": xm, "y": r3(y4 + 0.27)}, {"x": r3(xm + 0.32), "y": r3(yu - 1.14)},
+            {"x": xu, "y": r3(yu - 1.14)}, {"ref": "U3", "pad": "1"}]},
+        {"layer": "B.Cu", "points": [{"ref": "U3", "pad": "1"}, {"ref": "C1", "pad": "1"}]},
+        {"layer": "B.Cu", "points": [{"ref": "U3", "pad": "1"}, {"ref": "C2", "pad": "1"}]}]}])
+}
+
+/// The closest a planned pad of another net comes to a corridor, minus the
+/// corridor's half width (pad edge to track edge).
+fn nearest_to_corridors(tree: &konnect_sexp::SexpNode, corridors: &[crate::tools::design_intent::Corridor], refs: &[&str]) -> f64 {
+    let pads = crate::tools::fanout::copper_pads(tree);
+    let mut best = f64::INFINITY;
+    for p in pads.iter().filter(|p| refs.contains(&p.reference.as_str())) {
+        for c in corridors.iter().filter(|c| c.layer == p.layer && p.net.as_deref() != Some(c.net.as_str())) {
+            best = best.min(crate::tools::fanout::polygon_distance(&[c.a, c.b], &p.outline) - c.half_width);
+        }
+    }
+    best
+}
+
+/// #5 unit (module): with C2, C3, C4, C9 and C10 parked, the planner keeps
+/// every planned pad of another net the clearance from the build's fixed
+/// +5V trunk when the trunk is reserved; the path naming C2 (a part this
+/// plan places) is skipped and reported.
+#[test]
+fn the_tie_planner_keeps_reserved_hand_route_corridors_clear() {
+    use crate::tools::design_intent::{plan_ties_reserved, reserved_corridors, tie_parts_to_place};
+    use crate::tools::fanout::tree_with_footprint_at;
+    let dir = tempfile::tempdir().unwrap();
+    let path = module(dir.path());
+    let (intent, _) = crate::tools::design_intent::intent_for_board(&path).unwrap();
+    let mut tree = konnect_sexp::parse_sexp(MODULE).unwrap();
+    for (k, r) in ["C2", "C3", "C4", "C9", "C10"].iter().enumerate() {
+        tree = tree_with_footprint_at(&tree, r, 135.0 + 3.0 * k as f64, 100.0, 0.0);
+    }
+    let moving = tie_parts_to_place(&tree, &intent);
+    assert!(["C2", "C3", "C4"].iter().all(|r| moving.contains(*r)), "{moving:?}");
+    let (corridors, skipped) = reserved_corridors(&module_trunk(&tree), &tree, &moving).unwrap();
+    assert_eq!(skipped.len(), 1, "the U3.1 → C2.1 path follows C2: {skipped:?}");
+    assert!(skipped[0]["why"].as_str().unwrap().contains("C2.1"));
+    let place = |reserved: &[crate::tools::design_intent::Corridor]| {
+        let mut t = tree.clone();
+        for _ in 0..2 {
+            let (plans, _) = plan_ties_reserved(&t, &intent, 0.2, None, reserved);
+            if plans.is_empty() {
+                break;
+            }
+            for p in &plans {
+                t = tree_with_footprint_at(&t, &p.reference, p.x, p.y, p.rotation);
+            }
+        }
+        t
+    };
+    let refs = ["C2", "C3", "C4", "C9", "C10"];
+    let with = place(&corridors);
+    let gap = nearest_to_corridors(&with, &corridors, &refs);
+    assert!(gap >= 0.2 - 1e-6, "a planned pad is {gap:.3} mm from the reserved trunk");
+    let without = place(&[]);
+    let gap0 = nearest_to_corridors(&without, &corridors, &refs);
+    assert!(gap0 < 0.2, "without the reservation the planner crowds the trunk (board-run N7); gap {gap0:.3}");
+}
+
+/// #5 served: `reserved_routes` passes the schema, a bad entry is refused,
+/// and the reply reports the corridors and the skipped paths.
+#[tokio::test]
+async fn plan_tie_placement_takes_reserved_routes_through_the_served_tool() {
+    use crate::tools::fanout::tree_with_footprint_at;
+    let dir = tempfile::tempdir().unwrap();
+    let path = module(dir.path());
+    let mut tree = konnect_sexp::parse_sexp(MODULE).unwrap();
+    for (k, r) in ["C2", "C3", "C4"].iter().enumerate() {
+        tree = tree_with_footprint_at(&tree, r, 135.0 + 3.0 * k as f64, 100.0, 0.0);
+    }
+    std::fs::write(&path, crate::tools::pass32_tests::sexp_text(&tree)).unwrap();
+    let h = handler().await;
+    let pro = path.with_extension("kicad_pro");
+    let r = call(&h, 1, "plan_tie_placement", json!({"project": pro, "via_size": 0.45, "reserved_routes": module_trunk(&tree)})).await;
+    assert!(r["reserved"]["segments"].as_u64().unwrap() >= 9, "{}", r["reserved"]);
+    assert_eq!(r["reserved"]["skipped"].as_array().unwrap().len(), 1, "{}", r["reserved"]);
+    let bad = raw(&h, 2, "plan_tie_placement", json!({"project": pro, "reserved_routes": [{"net": "+5V", "paths": [{"layer": "B.Cu", "points": [{"ref": "Q99", "pad": "1"}, {"x": 1, "y": 1}]}]}]})).await;
+    assert_eq!(bad["isError"], true, "{bad}");
+    let wrong = raw(&h, 3, "plan_tie_placement", json!({"project": pro, "reserved_routes": "trunk"})).await;
+    assert_eq!(wrong["isError"], true, "{wrong}");
+}

@@ -5311,7 +5311,108 @@ const ROOM_CHECKS: usize = 12;
 /// candidate keeps the room, the best is proposed and flagged (`via_room.ok:
 /// false`, the pads it starves).
 pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: f64, room: Option<&crate::tools::fanout::ViaRoom>) -> (Vec<TiePlacement>, Vec<Value>) {
+    plan_ties_reserved(tree, intent, clearance, room, &[])
+}
+
+/// Pass 34 (board-run N7): a stretch of copper the planner keeps clear: a
+/// reserved hand-route corridor or a track already on the board.
+#[derive(Debug, Clone)]
+pub(crate) struct Corridor {
+    pub net: String,
+    pub layer: String,
+    pub a: (f64, f64),
+    pub b: (f64, f64),
+    pub half_width: f64,
+}
+
+/// The tie parts this plan moves: those whose tie the board fails now.
+pub(crate) fn tie_parts_to_place(tree: &SexpNode, intent: &DesignIntent) -> BTreeSet<String> {
+    let (layers, planes, _) = stack_and_planes(intent, Some(tree));
+    let pads = copper_pads(tree);
+    intent
+        .ties
+        .iter()
+        .filter(|tie| {
+            let Some(max_mm) = tie_limits(tie, &layers, &planes).max_mm else { return false };
+            let target: Vec<&CopperPad> = pads.iter().filter(|p| p.reference == tie.to && tie.pin.as_deref().is_none_or(|pin| p.number == pin)).collect();
+            let part: Vec<&CopperPad> = pads.iter().filter(|p| p.reference == tie.part).collect();
+            let nets: BTreeSet<&str> = target.iter().filter_map(|p| p.net.as_deref()).collect();
+            let on: Vec<&&CopperPad> = part.iter().filter(|p| p.net.as_deref().is_some_and(|n| nets.contains(n))).collect();
+            let job: Vec<&&CopperPad> = if on.is_empty() { part.iter().collect() } else { on };
+            let d = job.iter().flat_map(|a| target.iter().map(move |b| polygon_distance(&a.outline, &b.outline))).fold(f64::INFINITY, f64::min);
+            !target.is_empty() && !part.is_empty() && d > max_mm
+        })
+        .map(|t| t.part.clone())
+        .collect()
+}
+
+/// Pass 34 (N7): `reserved_routes` (route_path's `routes` shape) as
+/// corridors on the board as it stands. A path that names a pad of a part
+/// in `moving` is skipped (its geometry follows that part); each skip is
+/// reported. `Err` names a malformed entry.
+pub(crate) fn reserved_corridors(routes: &Value, tree: &SexpNode, moving: &BTreeSet<String>) -> Result<(Vec<Corridor>, Vec<Value>), String> {
+    let Some(list) = routes.as_array() else { return Err("must be an array of routes (route_path's routes shape)".into()) };
+    let pads = copper_pads(tree);
+    let mut out = Vec::new();
+    let mut skipped = Vec::new();
+    for (ri, r) in list.iter().enumerate() {
+        let net = r["net"].as_str().ok_or_else(|| format!("routes[{ri}].net is missing"))?.to_string();
+        let width = r["width"].as_f64().unwrap_or(0.2);
+        if width <= 0.0 {
+            return Err(format!("routes[{ri}].width must be > 0"));
+        }
+        let paths = r["paths"].as_array().ok_or_else(|| format!("routes[{ri}].paths must be an array"))?;
+        for (pi, path) in paths.iter().enumerate() {
+            let layer = path["layer"].as_str().ok_or_else(|| format!("routes[{ri}].paths[{pi}].layer is missing"))?.to_string();
+            let points = path["points"].as_array().ok_or_else(|| format!("routes[{ri}].paths[{pi}].points must be an array"))?;
+            let mut pts = Vec::new();
+            let mut skip_why: Option<String> = None;
+            for (k, q) in points.iter().enumerate() {
+                if let (Some(x), Some(y)) = (q["x"].as_f64(), q["y"].as_f64()) {
+                    pts.push((x, y));
+                } else if let (Some(rf), Some(pad)) = (q["ref"].as_str(), q["pad"].as_str()) {
+                    if moving.contains(rf) {
+                        skip_why.get_or_insert(format!("it names {rf}.{pad}, a part this plan places: its geometry follows that part"));
+                        continue;
+                    }
+                    match pads.iter().find(|p| p.reference == rf && p.number == pad) {
+                        Some(p) => pts.push(p.center),
+                        None => return Err(format!("routes[{ri}].paths[{pi}].points[{k}]: pad {rf}.{pad} is not on the board")),
+                    }
+                } else {
+                    return Err(format!("routes[{ri}].paths[{pi}].points[{k}] must be {{x, y}} or {{ref, pad}}"));
+                }
+            }
+            if let Some(why) = skip_why {
+                skipped.push(json!({"net": net, "route": ri, "path": pi, "layer": layer, "why": why}));
+                continue;
+            }
+            for w in pts.windows(2) {
+                out.push(Corridor { net: net.clone(), layer: layer.clone(), a: w[0], b: w[1], half_width: width / 2.0 });
+            }
+        }
+    }
+    Ok((out, skipped))
+}
+
+fn seg_poly_distance(a: (f64, f64), b: (f64, f64), poly: &[(f64, f64)]) -> f64 {
+    let seg = [a, b];
+    polygon_distance(&seg, poly).min(if crate::tools::fanout::point_in_polygon(a, poly) { 0.0 } else { f64::INFINITY })
+}
+
+/// [`plan_ties_with`] with `reserved` corridors (Pass 34, board-run N7):
+/// a planned pad of another net keeps `clearance` from every reserved
+/// corridor and from the copper already on the board (tracks and vias) on
+/// its layer. At f4068cc the planner put C3.2 on the module's +5V trunk path
+/// (`route_path` refused: solder_mask_bridge at (107.75, 122.363)).
+pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearance: f64, room: Option<&crate::tools::fanout::ViaRoom>, reserved: &[Corridor]) -> (Vec<TiePlacement>, Vec<Value>) {
     let mut board_now = tree.clone();
+    // Existing copper as corridors too, and its vias.
+    let mut copper: Vec<Corridor> = reserved.to_vec();
+    for t in konnect_sexp::board::tracks(tree).items {
+        copper.push(Corridor { net: t.net.clone().unwrap_or_default(), layer: t.layer.clone(), a: (t.x1, t.y1), b: (t.x2, t.y2), half_width: t.width / 2.0 });
+    }
+    let vias: Vec<((f64, f64), f64, String)> = konnect_sexp::board::vias(tree).items.into_iter().map(|v| ((v.x, v.y), v.size / 2.0, v.net.unwrap_or_default())).collect();
     let outline = BoardOutline::read(tree);
     let mut courtyards: Vec<Courtyard> = konnect_sexp::board::footprint_courtyards(tree)
         .items
@@ -5372,6 +5473,8 @@ pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: 
         let others: Vec<Rect> = courtyards.iter().enumerate().filter(|(i, c)| *i != me && c.2 == back).map(|(_, c)| c.1).collect();
         let other_pads: Vec<&CopperPad> = pads.iter().filter(|p| p.reference != tie.part).collect();
         let mut found: Vec<(f64, (f64, f64), f64)> = Vec::new();
+        let part_layer = part[0].layer.to_string();
+        let mut corridor_refused = 0usize;
         for rotation in [0.0, 90.0, 180.0, 270.0] {
             let offset = to_board(work_center, (0.0, 0.0), rotation);
             let mut s = 0.0;
@@ -5394,12 +5497,26 @@ pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: 
                     if clash {
                         continue;
                     }
+                    // Pass 34 (N7): clear of reserved corridors and existing
+                    // copper of other nets on the part's layer.
+                    let on_copper = placed.iter().any(|(n, c)| {
+                        let net = n.as_deref().unwrap_or("");
+                        copper.iter().any(|k| k.layer == part_layer && k.net != net && seg_poly_distance(k.a, k.b, c) < k.half_width + clearance - 1e-9)
+                            || vias.iter().any(|(at, r, vn)| vn != net && (polygon_distance(&[*at], c) < r + clearance - 1e-9 || crate::tools::fanout::point_in_polygon(*at, c)))
+                    });
+                    if on_copper {
+                        corridor_refused += 1;
+                        continue;
+                    }
                     let work: Vec<(f64, f64)> = work_shape.iter().map(|p| to_board(*p, origin, rotation)).collect();
                     let d = target.iter().map(|b| polygon_distance(&work, &b.outline)).fold(f64::INFINITY, f64::min);
                     let score = d + 0.02 * (t - 0.25).abs();
                     found.push((score, origin, rotation));
                 }
             }
+        }
+        if corridor_refused > 0 {
+            notes.push(json!({"tie": label, "status": "places_refused_for_copper", "count": corridor_refused, "reason": "places whose pads come within the clearance of a reserved corridor (reserved_routes) or of other nets' copper on the part's layer"}));
         }
         // Best first; ties broken by position so the order is stable.
         found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1 .0.total_cmp(&b.1 .0)).then(a.1 .1.total_cmp(&b.1 .1)).then(a.2.total_cmp(&b.2)));
@@ -5794,6 +5911,18 @@ pub fn tools() -> Vec<ToolDef> {
                     "via_room": { "type": "boolean", "default": true, "description": "Keep a via site for every plane pad near each placed part (the fan-out planner as the constraint)" },
                     "via_size": { "type": "number", "description": "Fan-out via diameter for the via-room check, mm (default: each net's class)" },
                     "via_drill": { "type": "number", "description": "Fan-out via drill for the via-room check, mm (default: each net's class)" },
+                    "reserved_routes": { "type": "array", "description": "Hand-route corridors to keep clear (Pass 34): route_path's own routes shape, e.g. the build's hand-route table before it is routed. Each segment is kept `clearance` from planned pads of other nets on its layer. A path that names a pad of a part this plan places is skipped (reported in reserved.skipped): its geometry follows that part. Copper already on the board is always kept clear", "items": {
+                        "type": "object",
+                        "properties": {
+                            "net": { "type": "string" },
+                            "width": { "type": "number", "description": "Track width, mm (default 0.2)" },
+                            "paths": { "type": "array", "items": { "type": "object", "properties": {
+                                "layer": { "type": "string" },
+                                "points": { "type": "array", "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "ref": { "type": "string" }, "pad": { "type": "string" } } } }
+                            }, "required": ["layer", "points"] } }
+                        },
+                        "required": ["net", "paths"]
+                    } },
                     "board_source": board_source::board_source_schema()
                 },
                 "required": ["project"]
@@ -6229,7 +6358,17 @@ async fn handle_plan_tie_placement(args: &Value, ctx: &ToolContext) -> anyhow::R
     if let Some(r) = room.as_mut() {
         r.li.pad_hole_gap = crate::tools::fanout::hole_rules_for_board(&board);
     }
-    let (plans, notes) = plan_ties_with(&tree, &intent, clearance, room.as_ref());
+    // Pass 34 (N7): the hand-route corridors the build will route later.
+    let moving = tie_parts_to_place(&tree, &intent);
+    let (corridors, skipped) = if args["reserved_routes"].is_null() {
+        (Vec::new(), Vec::new())
+    } else {
+        match reserved_corridors(&args["reserved_routes"], &tree, &moving) {
+            Ok(v) => v,
+            Err(e) => return Ok(invalid("reserved_routes", &e)),
+        }
+    };
+    let (plans, notes) = plan_ties_reserved(&tree, &intent, clearance, room.as_ref(), &corridors);
     let starving: Vec<&String> = plans.iter().filter(|p| p.via_room.as_ref().is_some_and(|v| v["ok"] == false)).map(|p| &p.reference).collect();
     Ok(CallToolResult::json(&json!({
         "board": board,
@@ -6242,6 +6381,7 @@ async fn handle_plan_tie_placement(args: &Value, ctx: &ToolContext) -> anyhow::R
             (Some(r), true) => json!({"checked": true, "ok": true, "planes": r.planes_note, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
             (Some(r), false) => json!({"checked": true, "ok": false, "planes": r.planes_note, "starving": starving, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
         },
+        "reserved": {"segments": corridors.len(), "skipped": skipped, "existing_copper": "tracks and vias already on the board are kept clear too"},
         "next_step": "set_component_placements with `placements`, then check_design_intent, then fanout_to_plane",
     })))
 }
