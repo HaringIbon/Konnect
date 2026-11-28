@@ -3079,3 +3079,18 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 **`export_specctra_dsn`:** the DSN's placement, library, network and wiring sections are listed in a canonical order (layers unchanged). The text differs from KiCad's own export; the manifest's `dsn_sha256` is that of the canonical text. A DSN and manifest written by an earlier version are not recognised as "own job" for replacement (their recorded hash used the old hash form): remove them or choose a new output path.
 
 **Internal:** `board_history::restore_for_recovery` returns `Recovery {restored, summary}`; `pcb_routing::saved_file_held_refusal` takes a `SavedFileHold`; `RouteTrial` is `Clone`; `route_quality::chain_defects`, `optimise_chain`, `net_scores`, `board_defects` are new.
+
+### Pass 33 review fixes
+
+- **`tidy_routes`:**
+  - new request field `any_angle` (boolean, default `true`);
+  - edit rows gain `shape` (`{form, segments, length_mm, angle_deg, max_off_octilinear_deg}`);
+  - on a score tie the plan now takes the clean octilinear run, not the direct segment (fewer any-angle edits);
+  - nets the previous call on the same board state could not improve are skipped (a `skipped` row says "refused by the last tidy_routes call on this same board"); a second call on an unchanged board plans nothing it already failed on;
+  - nets with a re-layable defect but no edit get a `skipped` row;
+  - new response key `retrial_after_net_check`; `rejected` can hold edits dropped by the per-net check before the DRC trial.
+- **`check_design_intent` `routing_quality`:** `needs_action` is built from every flagged net and lists only re-layable, unlocked, non-pair nets not refused on this board; when nothing is advised but defects remain, `note` says they are reported only. `nets` (ten rows) lists unlocked nets first; each row gains `defect_score`.
+- **Route-quality metric:** fewer `layer_hops` (only with a clear link or the T-stub shape; never a pad's own via) and fewer `off_centre_vias` (no via inside the pad, offsets of 0.3 mm or more are not counted).
+- **`route_path` `independent`:** refusals now follow DRC errors and per-net unconnected counts; a refused route's pair partner and its net's other routes are refused with it, listed as `"<net> (with its pair or net, refused together)"`.
+- **`restore_checkpoint`:** a reload that differs returns an error body with `difference`, `board_state {now, verified, kicad_board_before_restore_checkpoint, board_file_before_restore_checkpoint}`, `retry: false` and `needs_action [{action: "restore_with_kicad_closed"}]`; an item without a KIID in the checkpoint no longer counts as a difference.
+- **New local state:** `.konnect/route-log/<stem>.tidy.json` (ignored by the directory's own `.gitignore`).
