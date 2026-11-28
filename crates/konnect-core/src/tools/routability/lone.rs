@@ -312,9 +312,8 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
 /// The lone-net actions' grouped pass, in the shape of Pass 31's structured
 /// `tiebreak` field (`{nets, export_args, route_args, import_args, note}`),
 /// so both name one group (coordinator, 2026-11-26). `None` when no
-/// `route_with_neighbours` fired. MERGE HOOK: when this is `Some`, it takes
-/// the place of Pass 31's `tiebreak` in the response (the lone actions take
-/// precedence in the recommendation only when they fire).
+/// `route_with_neighbours` fired. Pass 34: on a tight verdict it is the
+/// response's `tiebreak` (kind `neighbours`), with the rip-up as data.
 pub(crate) fn tiebreak_group(actions: &[Value]) -> Option<Value> {
     let rwn: Vec<&Value> = actions.iter().filter(|a| a["action"] == "route_with_neighbours").collect();
     let nets: BTreeSet<String> = rwn.iter().flat_map(|a| a["then_route_group"].as_array().cloned().unwrap_or_default()).filter_map(|n| n.as_str().map(str::to_string)).collect();

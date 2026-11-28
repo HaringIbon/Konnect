@@ -5945,7 +5945,11 @@ pub fn tools() -> Vec<ToolDef> {
              via_room (default true): a place is taken only if fanout_to_plane's own planner still \
              finds a via site for every plane pad near it (best candidates first). When no place \
              meets the tie and keeps the room, the room wins: the nearest place that keeps it, with \
-             the tie reported stretched (meets false, stretched). Each placement reports via_room.",
+             the tie reported stretched (meets false, stretched); a tie no place meets is \
+             not_met with crowded_by. Before the pours exist the intent's role plane nets \
+             give the via room its planes (via_room.planes). reserved_routes (route_path's \
+             routes shape) and the copper on the board are kept clear of planned pads of other \
+             nets. Each placement reports via_room.",
             json!({
                 "type": "object",
                 "properties": {

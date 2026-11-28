@@ -664,3 +664,63 @@ fn a_pad_with_no_site_either_way_does_not_refuse_a_place() {
     let starved: Vec<String> = room.no_site(&placed, (0.0, 0.0, 30.0, 30.0)).into_iter().filter(|p| p != "U9.1").collect();
     assert!(starved.is_empty(), "{starved:?}");
 }
+
+/// The cross-tool chain (Pass 34): module, planes not poured, C2/C3/C4/C9/
+/// C10 parked, the build's fixed +5V trunk reserved. Tie planner (via room
+/// from the intent roles, trunk kept clear) → pour (the fixture's zones) →
+/// fan-out with the board's hole-to-hole rule → pre-check. Every tie is met,
+/// no planned pad touches the trunk, every plane pad gets a via that keeps
+/// the hole gap, and the pre-check sees no open plane pad and the same
+/// plane nets as the via room and the fan-out.
+#[test]
+fn tie_planner_reserved_trunk_fanout_and_precheck_agree_on_the_module() {
+    use crate::tools::design_intent::{check_board_json, plan_ties_reserved, reserved_corridors, tie_parts_to_place};
+    use crate::tools::fanout::{board_with_plan, hole_rules_for_board, plan_with_judge, tree_with_footprint_at, FanoutOptions, LowInductance, ViaRoom};
+    use crate::tools::routability::{analyse, mst_airwires, BoardModel, NetRules, Options, DEFAULT_LAYOUT_EFFICIENCY};
+    let dir = tempfile::tempdir().unwrap();
+    let path = module(dir.path());
+    let (intent, _) = crate::tools::design_intent::intent_for_board(&path).unwrap();
+    let mut poured = konnect_sexp::parse_sexp(MODULE).unwrap();
+    for (k, r) in ["C2", "C3", "C4", "C9", "C10"].iter().enumerate() {
+        poured = tree_with_footprint_at(&poured, r, 135.0 + 3.0 * k as f64, 100.0, 0.0);
+    }
+    let mut bare = without_zones(&poured, &["GND", "+3V3"]);
+    let classes = crate::tools::pcb_routing::netclass_fanout_options_for_tests(&path);
+    let options = move |net: &str| FanoutOptions { via_size_mm: 0.45, via_drill_mm: 0.3, ..classes(net) };
+    let mut room = ViaRoom::new(&bare, &intent, &options).unwrap();
+    room.li.pad_hole_gap = hole_rules_for_board(&path);
+    let moving = tie_parts_to_place(&bare, &intent);
+    let (corridors, _) = reserved_corridors(&module_trunk(&bare), &bare, &moving).unwrap();
+    for _ in 0..2 {
+        let (plans, _) = plan_ties_reserved(&bare, &intent, 0.2, Some(&room), &corridors);
+        if plans.is_empty() {
+            break;
+        }
+        for p in &plans {
+            bare = tree_with_footprint_at(&bare, &p.reference, p.x, p.y, p.rotation);
+            poured = tree_with_footprint_at(&poured, &p.reference, p.x, p.y, p.rotation);
+        }
+    }
+    let text = crate::tools::pass32_tests::sexp_text(&poured);
+    let tree = konnect_sexp::parse_sexp(&text).unwrap();
+    let ties: Vec<Value> = check_board_json(&tree, &intent).into_iter().filter(|c| c["kind"] == "tie").collect();
+    assert!(ties.iter().all(|c| c["status"] == "pass"), "{:?}", ties.iter().filter(|c| c["status"] != "pass").collect::<Vec<_>>());
+    assert!(nearest_to_corridors(&tree, &corridors, &["C2", "C3", "C4", "C9", "C10"]) >= 0.2 - 1e-6);
+    let nets = crate::tools::plane_status::PlaneNets::read(&tree, &intent).fanout_nets();
+    let li = LowInductance { pad_hole_gap: hole_rules_for_board(&path), ..LowInductance::default() };
+    let (plan, _) = plan_with_judge(&tree, &nets, &options, false, &li, &intent);
+    let no_site: Vec<&String> = plan.pads.iter().filter(|d| d.action == "no_site").map(|d| &d.pad).collect();
+    assert!(no_site.is_empty(), "{no_site:?}");
+    let fanned = konnect_sexp::parse_sexp(&board_with_plan(&text, &plan)).unwrap();
+    let model = BoardModel::read_with_intent(&crate::tools::canonical::canonical_board(&fanned), &intent);
+    let rules = NetRules::for_board(&path).unwrap();
+    let opts = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None, power_nets: Default::default(), imported_nets: Default::default() };
+    let pre: Value = analyse(&model, &rules, &mst_airwires(&model), None, &opts).unwrap();
+    let actions: Vec<&str> = pre["needs_action"].as_array().unwrap().iter().filter_map(|a| a["action"].as_str()).collect();
+    assert!(!actions.contains(&"fan_out_plane_pads"), "{actions:?}");
+    let mut a = room.nets.clone();
+    a.sort();
+    let mut b = crate::tools::plane_status::PlaneNets::read(&fanned, &intent).fanout_nets();
+    b.sort();
+    assert_eq!(a, b, "via room, fan-out and pre-check share the plane nets");
+}

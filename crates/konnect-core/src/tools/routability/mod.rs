@@ -124,8 +124,13 @@ pub fn tools() -> Vec<ToolDef> {
          export_specctra_dsn share); plane nets the export keeps in the job are. Rules per net: \
          net class (assignments, patterns) with .kicad_dru width minimums. 'nets' / \
          'net_classes' pre-check one routing group (same meaning as export_specctra_dsn). A \
-         'tight' verdict recommends a short grouped Freerouting pass of the worst nets as the \
-         tiebreaker.",
+         'tight' verdict recommends a short grouped Freerouting pass as the tiebreaker \
+         (tiebreak: kind 'plain', or 'neighbours' with its rip_up first); a tiebreak an \
+         import left open is never offered again, and when none is left tiebreak is null \
+         with tiebreak_exhausted. Every net a reroute left open gets one action \
+         (route_with_neighbours, lane_fenced_by_plane_vias, route_power_by_hand with \
+         width_mm, or route_by_hand with its why). The board is read in a canonical order: \
+         the advice depends on geometry, not on KiCad's item order or KIIDs.",
         json!({
             "type": "object",
             "properties": {
@@ -2438,9 +2443,8 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         lone::actions(model, rules, &open, &layers, &ctx)
     };
     needs_action.extend(lone_actions.iter().cloned());
-    // MERGE HOOK (Pass 31 `tiebreak`): the lone actions' group in the same
-    // structured shape; at the merge it replaces `tiebreak` when Some, so a
-    // script following `tiebreak` routes the group the advice names.
+    // The lone actions' group in Pass 31's `tiebreak` shape (wired below,
+    // Pass 34: it is the tiebreak on a tight verdict, rip-up first).
     let lone_tiebreak: Option<Value> = lone::tiebreak_group(&lone_actions);
     let actions_first = |rest: String| -> String {
         let mut first = Vec::new();
