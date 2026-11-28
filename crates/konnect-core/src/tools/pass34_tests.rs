@@ -575,3 +575,67 @@ async fn the_neighbours_tiebreak_carries_its_rip_up_first() {
     assert_eq!(t["nets"], t["export_args"]["nets"]);
     assert!(p["recommendation"].as_str().unwrap().contains("rip up /P, /P2 first"), "{}", p["recommendation"]);
 }
+
+// ─── #7: Pass 32 final-check items ──────────────────────────────────────────
+
+/// N1: a tie no scanned place can meet (limit 0.05 mm: every place within
+/// it overlaps U1's courtyard) is reported `not_met` with what crowds it,
+/// never `stretched` "the via room wins" (eth C40 at f4068cc).
+#[test]
+fn a_tie_no_place_can_meet_is_not_met_not_stretched() {
+    use crate::tools::design_intent::plan_ties_with;
+    use crate::tools::fanout::{FanoutOptions, ViaRoom};
+    let tree = konnect_sexp::parse_sexp(&crate::tools::pass32_tests::via_room_board()).unwrap();
+    let mut intent = crate::tools::pass32_tests::via_room_intent();
+    intent.ties[0].max_mm = Some(0.05);
+    let options = |_: &str| FanoutOptions::default();
+    let room = ViaRoom::new(&tree, &intent, &options).unwrap();
+    let (with, _) = plan_ties_with(&tree, &intent, 0.2, Some(&room));
+    let q = &with[0];
+    assert!(!q.meets, "{q:?}");
+    assert!(q.stretched.is_none(), "no tie-meeting place was refused for room, so the via room did not win: {q:?}");
+    let nm = q.not_met.as_ref().unwrap_or_else(|| panic!("{q:?}"));
+    assert!(nm["why"].as_str().unwrap().contains("no place within the limit"), "{nm}");
+    assert!(nm["crowded_by"].is_array());
+    assert_eq!(q.via_room.as_ref().unwrap()["meeting_places_refused"], 0, "{q:?}");
+    // Without the via room the same: not met, not stretched.
+    let (plain, _) = crate::tools::design_intent::plan_ties(&tree, &intent, 0.2);
+    assert!(plain[0].stretched.is_none() && plain[0].not_met.is_some(), "{:?}", plain[0]);
+}
+
+/// N1 (the 12-place cap): with every tie-meeting place over U1.2's only
+/// via site, the via room wins and the tie is stretched; the note says how
+/// many tie-meeting places were checked, of how many there are.
+#[test]
+fn the_via_room_note_counts_the_places_it_refused() {
+    use crate::tools::design_intent::plan_ties_with;
+    use crate::tools::fanout::{FanoutOptions, ViaRoom};
+    let tree = konnect_sexp::parse_sexp(&d3_board()).unwrap();
+    let mut intent = crate::tools::pass32_tests::via_room_intent();
+    intent.ties[0].max_mm = Some(1.0);
+    let options = |_: &str| FanoutOptions::default();
+    let room = ViaRoom::new(&tree, &intent, &options).unwrap();
+    let (with, _) = plan_ties_with(&tree, &intent, 0.2, Some(&room));
+    let q = &with[0];
+    let n = q.via_room.as_ref().unwrap()["meeting_places_refused"].as_u64().unwrap();
+    assert!(n == 12 && q.stretched.is_some() && q.not_met.is_none(), "{q:?}");
+    let note = q.via_room.as_ref().unwrap()["note"].as_str().unwrap();
+    assert!(note.contains("none of the 12 best of") && !note.contains("none of the 12 best of 12 "), "the cap is named, with the larger total: {note}");
+    // At 0.45 mm no place meets the tie (the blockers crowd U1.2; the
+    // nearest is 0.59 mm): not_met names them, nothing is "stretched".
+    intent.ties[0].max_mm = Some(0.45);
+    let room = ViaRoom::new(&tree, &intent, &options).unwrap();
+    let (tight, _) = plan_ties_with(&tree, &intent, 0.2, Some(&room));
+    assert!(tight[0].stretched.is_none(), "{:?}", tight[0]);
+    assert_eq!(tight[0].not_met.as_ref().unwrap()["crowded_by"], json!(["B1", "B2"]), "{:?}", tight[0]);
+}
+
+/// The window board with two pad-less blocker parts north and south of
+/// U1.2, so every place that meets a tight tie covers window E (U1.2's only
+/// via site): the via room must win there (user decision D3).
+pub(crate) fn d3_board() -> String {
+    let b = crate::tools::pass32_tests::via_room_board();
+    let blocker = |r: &str, y0: f64, y1: f64| format!("(footprint \"B\" (layer \"F.Cu\") (at 16 15) (property \"Reference\" \"{r}\") (fp_rect (start -0.7 {y0}) (end 0.7 {y1}) (layer \"F.CrtYd\") (width 0.05)))");
+    let cut = b.rfind(')').unwrap();
+    format!("{} {} {})", &b[..cut], blocker("B1", -2.5, -0.45), blocker("B2", 0.45, 3.0))
+}

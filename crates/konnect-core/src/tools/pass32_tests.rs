@@ -100,9 +100,12 @@ pub(crate) fn via_room_intent() -> crate::tools::design_intent::DesignIntent {
 fn when_no_place_keeps_both_the_via_room_wins_and_the_tie_is_stretched() {
     use crate::tools::design_intent::plan_ties_with;
     use crate::tools::fanout::{tree_with_footprint_at, FanoutOptions, ViaRoom};
-    let tree = konnect_sexp::parse_sexp(&via_room_board()).unwrap();
+    // Pass 34 (final check N1): at 0.38 mm no place meets this tie at all
+    // (the nearest is 0.39 mm), so it was the mislabelled case itself; the
+    // blockers north and south of U1.2 leave only places over its via site.
+    let tree = konnect_sexp::parse_sexp(&crate::tools::pass34_tests::d3_board()).unwrap();
     let mut intent = via_room_intent();
-    intent.ties[0].max_mm = Some(0.38);
+    intent.ties[0].max_mm = Some(0.6);
     let options = |_: &str| FanoutOptions::default();
     let room = ViaRoom::new(&tree, &intent, &options).unwrap();
     let (with, _) = plan_ties_with(&tree, &intent, 0.2, Some(&room));
@@ -110,7 +113,7 @@ fn when_no_place_keeps_both_the_via_room_wins_and_the_tie_is_stretched() {
     assert!(!q.meets, "{q:?}");
     assert_eq!(q.via_room.as_ref().unwrap()["ok"], true, "{q:?}");
     let st = q.stretched.as_ref().unwrap_or_else(|| panic!("{q:?}"));
-    assert!(st["by_mm"].as_f64().unwrap() > 0.0 && st["max_mm"] == 0.38, "{st}");
+    assert!(st["by_mm"].as_f64().unwrap() > 0.0 && st["max_mm"] == 0.6, "{st}");
     let placed = tree_with_footprint_at(&tree, "C1", q.x, q.y, q.rotation);
     assert!(!room.no_site(&placed, (0.0, 0.0, 30.0, 30.0)).contains("U1.2"), "{q:?}");
 }

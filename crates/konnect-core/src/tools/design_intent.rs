@@ -5260,6 +5260,10 @@ pub(crate) struct TiePlacement {
     /// room won (`{distance_mm, max_mm, by_mm, why}`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stretched: Option<Value>,
+    /// Pass 34 (Pass 32 final check N1): the tie is missed because no
+    /// place meets it (crowding), not because the via room won.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_met: Option<Value>,
 }
 
 type Rect = (f64, f64, f64, f64);
@@ -5537,6 +5541,18 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
             let mut seen: Vec<((f64, f64), f64)> = Vec::new();
             let mut first_fail: Option<Vec<String>> = None;
             let mut accepted: Option<(f64, (f64, f64), f64)> = None;
+            // Pass 34 (Pass 32 final check N1): tie-meeting places checked
+            // and refused for room, and how many exist.
+            let meeting_total = {
+                let mut d: Vec<((f64, f64), f64)> = Vec::new();
+                for &(_, o, r) in found.iter().filter(|(_, o, r)| tie_d(*o, *r) <= max_mm + 1e-9) {
+                    if !d.iter().any(|(q, rr)| *rr == r && (q.0 - o.0).hypot(q.1 - o.1) < 0.2) {
+                        d.push((o, r));
+                    }
+                }
+                d.len()
+            };
+            let mut meeting_refused = 0usize;
             // User decision D3 (2026-11-26): the via room wins. First the
             // places that meet the tie; if none keeps the room, the places
             // past the tie limit, nearest first: the part goes where the room
@@ -5567,14 +5583,19 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
                     let starved: Vec<String> = if with.is_empty() { Vec::new() } else { with.difference(&room.no_site(&away, near)).cloned().collect() };
                     if starved.is_empty() {
                         accepted = Some((score, origin, rotation));
-                        room_note = Some(json!({"ok": true, "checked": checked, "note": if !meets_tie {
-                            "no place that meets the tie keeps a via site for every plane pad near it: the via room wins (user decision D3), this is the nearest place that keeps it, and the tie is stretched (meets false)".to_string()
+                        room_note = Some(json!({"ok": true, "checked": checked, "meeting_places_refused": meeting_refused, "note": if !meets_tie && meeting_refused > 0 {
+                            format!("none of the {meeting_refused} best of {meeting_total} tie-meeting places checked keeps a via site for every plane pad near it: the via room wins (user decision D3), this is the nearest place that keeps it, and the tie is stretched (meets false)")
+                        } else if !meets_tie {
+                            "no place scanned meets the tie (none within the limit clears the other courtyards, pads and copper): this is the nearest place, and it keeps the via room; see not_met".to_string()
                         } else if checked > 1 {
                             format!("{} better-scored place(s) refused: they leave a plane pad near them without a via site", checked - 1)
                         } else {
                             "the fan-out keeps a via site for every plane pad near it".to_string()
                         }}));
                         break 'passes;
+                    }
+                    if meets_tie {
+                        meeting_refused += 1;
                     }
                     first_fail.get_or_insert(starved);
                 }
@@ -5585,6 +5606,7 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
                     room_note = Some(json!({
                         "ok": false,
                         "checked": checked,
+                        "meeting_places_refused": meeting_refused,
                         "starves": first_fail.unwrap_or_default(),
                         "note": "no place checked (meeting the tie or past it) keeps a via site for every plane pad near it: this one is the best for the tie; move another part, or use fanout_to_plane's site_advice after placing",
                     }));
@@ -5610,8 +5632,29 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
                     tie: label,
                     distance_mm: r3(d),
                     max_mm,
-                    meets: d <= max_mm,
-                    stretched: (d > max_mm + 1e-9 && room_note.as_ref().is_some_and(|v| v["ok"] == true)).then(|| json!({"distance_mm": r3(d), "max_mm": max_mm, "by_mm": r3(d - max_mm), "why": "the via room wins (user decision D3): no place that meets the tie keeps every nearby plane pad a via site"})),
+                    // Pass 34: the same tolerance the via-room passes use.
+                    meets: d <= max_mm + 1e-9,
+                    // Pass 34 (final check N1): stretched only when tie-meeting
+                    // places were checked and the via room refused them all.
+                    stretched: (d > max_mm + 1e-9 && room_note.as_ref().is_some_and(|v| v["ok"] == true && v["meeting_places_refused"].as_u64().unwrap_or(0) > 0)).then(|| {
+                        let n = room_note.as_ref().and_then(|v| v["meeting_places_refused"].as_u64()).unwrap_or(0);
+                        json!({"distance_mm": r3(d), "max_mm": max_mm, "by_mm": r3(d - max_mm), "why": format!("the via room wins (user decision D3): none of the {n} best tie-meeting places checked keeps every nearby plane pad a via site")})
+                    }),
+                    not_met: (d > max_mm + 1e-9 && !room_note.as_ref().is_some_and(|v| v["meeting_places_refused"].as_u64().unwrap_or(0) > 0)).then(|| {
+                        let reach = max_mm + (my_rect.2 - my_rect.0).hypot(my_rect.3 - my_rect.1);
+                        let crowded: Vec<&String> = courtyards
+                            .iter()
+                            .filter(|c| c.0 != tie.part && c.0 != tie.to && c.2 == back)
+                            .filter(|c| {
+                                let r = c.1;
+                                let dx = (r.0 - pin_center.0).max(pin_center.0 - r.2).max(0.0);
+                                let dy = (r.1 - pin_center.1).max(pin_center.1 - r.3).max(0.0);
+                                dx.hypot(dy) <= reach
+                            })
+                            .map(|c| &c.0)
+                            .collect();
+                        json!({"distance_mm": r3(d), "max_mm": max_mm, "by_mm": r3(d - max_mm), "crowded_by": crowded, "why": "no place within the limit clears the other courtyards, pads and copper on this side: move one of crowded_by (or the pin's part), or widen the tie with its source; this is the nearest place found"})
+                    }),
                     via_room: room_note,
                 });
             }
@@ -6378,7 +6421,7 @@ async fn handle_plan_tie_placement(args: &Value, ctx: &ToolContext) -> anyhow::R
         "notes": notes,
         "via_room": match (&room, starving.is_empty()) {
             (None, _) => json!({"checked": false, "why": if args["via_room"].as_bool() == Some(false) { "via_room: false" } else { "no plane nets: no plane pour on the board and no intent net with the role plane (set_design_intent nets {NET: {role: plane}})" }}),
-            (Some(r), true) => json!({"checked": true, "ok": true, "planes": r.planes_note, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
+            (Some(r), true) => json!({"checked": true, "ok": true, "planes": r.planes_note, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>(), "ties_not_met": plans.iter().filter(|p| p.not_met.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
             (Some(r), false) => json!({"checked": true, "ok": false, "planes": r.planes_note, "starving": starving, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
         },
         "reserved": {"segments": corridors.len(), "skipped": skipped, "existing_copper": "tracks and vias already on the board are kept clear too"},
