@@ -22,6 +22,34 @@ use konnect_sexp::SexpNode;
 
 /// Segments shorter than this between two turns are jogs.
 pub(crate) const JOG_MM: f64 = 0.5;
+/// Pass 33: a segment from JOG_MM up to this between two turns of opposite
+/// hand, each at least STAIR_TURN_DEG, is a stair-step (module /NRF_SWDIO
+/// on the 2026-11-27 autorouted board: pad → E 0.60 → S 0.66 → 45°).
+pub(crate) const STAIR_MM: f64 = 1.0;
+const STAIR_TURN_DEG: f64 = 30.0;
+/// Pass 33: a segment shorter than this, not wholly inside a pad of its net
+/// (the router's pad snap, N8), is a tiny step (module /NRF_RESET's R10
+/// branch joins its via with 0.038 and 0.072 mm steps).
+pub(crate) const TINY_MM: f64 = 0.1;
+/// Pass 33: a chain end at a via whose last segment is shorter than this and
+/// bends 20–90° to reach a via under KINK_OFFSET_MM off the previous
+/// segment's line is an off-centre via kink.
+const KINK_MM: f64 = 0.5;
+const KINK_OFFSET_MM: f64 = 0.3;
+/// Pass 33: a via-to-pad stub shorter than this whose entry segment misses
+/// the pad's centre by more than STUB_OFFSET_MM is an off-centre stub
+/// (/NRF_RESET at J7.3: 0.133 mm).
+const STUB_MM: f64 = 2.0;
+const STUB_OFFSET_MM: f64 = 0.05;
+/// Pass 33: clearance assumed for a via's nearest legal site beside a pad,
+/// and for a layer-hop link (the boards' net-class clearance).
+pub(crate) const ASSUMED_CLEARANCE_MM: f64 = 0.2;
+/// A via return is flagged as an overshoot when its via sits this much
+/// beyond the nearest legal site past the pad.
+const OVERSHOOT_EXCESS_MM: f64 = 0.15;
+/// Pass 33: two vias of a net joined on one layer closer than this are a
+/// layer hop even when a straight link on the other layer is not clear.
+const HOP_MM: f64 = 3.0;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Seg {
@@ -224,30 +252,111 @@ pub(crate) struct ChainDefects {
     pub short_jogs: Vec<(f64, f64)>,
     pub acute: Vec<(f64, f64, f64)>,
     pub back_tracks: Vec<(f64, f64)>,
+    /// Pass 33: 0.5–1 mm steps between opposite turns.
+    pub stair_steps: Vec<(f64, f64)>,
+    /// Pass 33: segments under TINY_MM (not inside a pad), with length.
+    pub tiny_steps: Vec<(f64, f64, f64)>,
+    /// Pass 33: off-centre via kinks and stubs: place, offset, kind.
+    pub off_centre: Vec<(f64, f64, f64, &'static str)>,
+    /// Pass 33: via returns past a pad beyond the nearest legal site:
+    /// place, excess over that site.
+    pub overshoots: Vec<(f64, f64, f64)>,
+    /// Pass 33: two vias where one would do: midpoint.
+    pub layer_hops: Vec<(f64, f64)>,
+    /// Pass 33, information only: via returns to a pad at the nearest legal
+    /// site (a pad that may carry no via and is boxed in on its layer, as
+    /// the module's J7.3): place, gap beyond that site.
+    pub returns_at_site: Vec<(f64, f64, f64)>,
 }
 
+impl ChainDefects {
+    fn extend(&mut self, x: ChainDefects) {
+        self.short_jogs.extend(x.short_jogs);
+        self.acute.extend(x.acute);
+        self.back_tracks.extend(x.back_tracks);
+        self.stair_steps.extend(x.stair_steps);
+        self.tiny_steps.extend(x.tiny_steps);
+        self.off_centre.extend(x.off_centre);
+        self.overshoots.extend(x.overshoots);
+        self.layer_hops.extend(x.layer_hops);
+        self.returns_at_site.extend(x.returns_at_site);
+    }
+
+    /// The per-net score: one per small defect, two per joint or extra via.
+    pub(crate) fn score(&self) -> usize {
+        self.short_jogs.len() + self.stair_steps.len() + self.tiny_steps.len() + self.off_centre.len() + 2 * (self.acute.len() + self.back_tracks.len() + self.overshoots.len() + self.layer_hops.len())
+    }
+}
+
+/// Pass 33 (N8): the tolerance under 90° before a joint counts as acute: 1°,
+/// or the angle 2 µm of coordinate rounding makes on the shorter segment.
+fn acute_tolerance(a: f64, b: f64) -> f64 {
+    let shorter = a.min(b).max(1e-6);
+    (0.002f64 / shorter).atan().to_degrees().max(1.0)
+}
+
+/// Whether the turn a → b → c is an acute joint (interior under 90° less
+/// the rounding tolerance).
+fn is_acute(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> bool {
+    let t = turn(a, b, c);
+    t <= 150.0 && 180.0 - t < 90.0 - acute_tolerance(len(a, b), len(b, c))
+}
+
+/// Defects inside one chain, without board context (tests, tidy windows).
 pub(crate) fn defects(c: &Chain) -> ChainDefects {
+    defects_in(c, &c.points, &[])
+}
+
+/// Defects of a chain whose points may carry virtual pad-exit points at its
+/// ends (`p`: the points to measure; segments wholly inside a same-net pad
+/// in `in_pad` are not tiny steps).
+fn defects_in(c: &Chain, p: &[(f64, f64)], in_pad: &[bool]) -> ChainDefects {
+    let _ = c;
     let mut d = ChainDefects::default();
-    let p = &c.points;
-    let turns: Vec<f64> = (1..p.len().saturating_sub(1)).map(|i| turn(p[i - 1], p[i], p[i + 1])).collect();
-    for i in 1..p.len().saturating_sub(1) {
-        let t = turns[i - 1];
+    let n = p.len();
+    for i in 1..n.saturating_sub(1) {
+        let t = turn(p[i - 1], p[i], p[i + 1]);
         if t > 150.0 {
             d.back_tracks.push(p[i]);
-        } else if t > 90.0 + 1e-6 {
+        } else if is_acute(p[i - 1], p[i], p[i + 1]) {
             d.acute.push((p[i].0, p[i].1, r3(180.0 - t)));
         }
     }
     // A short segment with turns of opposite hand at its two ends: a zig-zag
     // or a staircase step (review M2). Two turns of the same hand are a
     // chamfered corner (two 45° bends, TI SCAA082A §2.5), not a jog; a pad
-    // escape at a chain end is not one either.
-    for i in 0..p.len().saturating_sub(1) {
+    // escape at a chain end is not one either (unless the pad's own exit
+    // direction makes it one, Pass 33).
+    for i in 0..n.saturating_sub(1) {
+        let l = len(p[i], p[i + 1]);
+        let mid = ((p[i].0 + p[i + 1].0) / 2.0, (p[i].1 + p[i + 1].1) / 2.0);
+        if l < TINY_MM {
+            if !in_pad.get(i).copied().unwrap_or(false) && l > 1e-6 {
+                d.tiny_steps.push((mid.0, mid.1, r3(l)));
+            }
+            continue;
+        }
         if is_jog(p, i) {
-            d.short_jogs.push(((p[i].0 + p[i + 1].0) / 2.0, (p[i].1 + p[i + 1].1) / 2.0));
+            d.short_jogs.push(mid);
+        } else if is_stair(p, i) {
+            d.stair_steps.push(mid);
         }
     }
     d
+}
+
+/// Segment `i` is a stair-step (Pass 33): JOG_MM up to STAIR_MM long,
+/// between two turns of opposite hand of at least STAIR_TURN_DEG.
+pub(crate) fn is_stair(p: &[(f64, f64)], i: usize) -> bool {
+    if i == 0 || i + 2 >= p.len() {
+        return false;
+    }
+    let l = len(p[i], p[i + 1]);
+    if !(JOG_MM..STAIR_MM).contains(&l) {
+        return false;
+    }
+    let (before, after) = (signed_turn(p[i - 1], p[i], p[i + 1]), signed_turn(p[i], p[i + 1], p[i + 2]));
+    before.abs() >= STAIR_TURN_DEG && after.abs() >= STAIR_TURN_DEG && before.signum() != after.signum()
 }
 
 /// The signed turn at `b` (positive left, negative right), degrees.
@@ -260,7 +369,7 @@ fn signed_turn(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
 /// Segment `i` (points i → i+1) is a jog: shorter than JOG_MM, between two
 /// interior turns of opposite hand.
 pub(crate) fn is_jog(p: &[(f64, f64)], i: usize) -> bool {
-    if i == 0 || i + 2 >= p.len() || len(p[i], p[i + 1]) >= JOG_MM {
+    if i == 0 || i + 2 >= p.len() || len(p[i], p[i + 1]) >= JOG_MM || len(p[i], p[i + 1]) < TINY_MM {
         return false;
     }
     let (before, after) = (signed_turn(p[i - 1], p[i], p[i + 1]), signed_turn(p[i], p[i + 1], p[i + 2]));
@@ -281,6 +390,7 @@ fn pinned_turns(tree: &SexpNode) -> BTreeMap<String, ChainDefects> {
         at.entry((s.net.clone(), key(&s.layer, s.b))).or_default().push((i, 1));
     }
     let pinned = pinned_nodes(tree, &segs);
+    let pads = crate::tools::fanout::copper_pads(tree);
     let mut out: BTreeMap<String, ChainDefects> = BTreeMap::new();
     for ((net, node), list) in &at {
         if list.len() != 2 || !pinned.contains(node) || list[0].0 == list[1].0 {
@@ -289,34 +399,287 @@ fn pinned_turns(tree: &SexpNode) -> BTreeMap<String, ChainDefects> {
         let far = |(i, e): (usize, usize)| if e == 0 { segs[i].b } else { segs[i].a };
         let here = |(i, e): (usize, usize)| if e == 0 { segs[i].a } else { segs[i].b };
         let (a, b, c) = (far(list[0]), here(list[0]), far(list[1]));
+        // Pass 33 (N8): a joint inside a pad of its net is in the pad's
+        // copper: the router's snap to the pad centre (eth /PHY_XI's 0.05 mm
+        // step at C42.1) or two tracks leaving one pad, not a track corner.
+        let layer = &segs[list[0].0].layer;
+        if pad_at(&pads, net, layer, b).is_some() {
+            continue;
+        }
         let t = turn(a, b, c);
         let d = out.entry(net.clone()).or_default();
         if t > 150.0 {
             d.back_tracks.push(b);
-        } else if t > 90.0 + 1e-6 {
+        } else if is_acute(a, b, c) {
             d.acute.push((b.0, b.1, r3(180.0 - t)));
         }
     }
     out
 }
 
+/// A via: net, centre, diameter.
+type Via = (String, (f64, f64), f64);
+
+fn board_vias(tree: &SexpNode) -> Vec<Via> {
+    tree.children()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|n| n.head() == Some("via"))
+        .filter_map(|v| Some((child(v, "net").and_then(|n| atom(n, 1)).unwrap_or("").to_string(), point(v, "at")?, child(v, "size").and_then(|n| atom(n, 1))?.parse().ok()?)))
+        .collect()
+}
+
+/// Nets that carry a copper pour (planes): their many vias are the fan-out's.
+fn zone_nets(tree: &SexpNode) -> BTreeSet<String> {
+    tree.children()
+        .unwrap_or(&[])
+        .iter()
+        .filter(|n| n.head() == Some("zone"))
+        .filter_map(|z| child(z, "net_name").or_else(|| child(z, "net")).and_then(|n| atom(n, 1)).map(str::to_string))
+        .filter(|n| !n.is_empty())
+        .collect()
+}
+
+fn near(a: (f64, f64), b: (f64, f64)) -> bool {
+    len(a, b) < 1e-3
+}
+
+/// Distance from `q` to the infinite line through `a` and `b`.
+fn line_distance(q: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let u = dir(a, b);
+    ((q.0 - a.0) * u.1 - (q.1 - a.1) * u.0).abs()
+}
+
+/// The SMD pad of `net` on `layer` containing `p`.
+fn pad_at<'a>(pads: &'a [crate::tools::fanout::CopperPad], net: &str, layer: &str, p: (f64, f64)) -> Option<&'a crate::tools::fanout::CopperPad> {
+    pads.iter().find(|pad| pad.net.as_deref() == Some(net) && (!pad.smd || pad.layer == layer) && crate::tools::fanout::point_in_polygon(p, &pad.outline))
+}
+
+/// Pass 33: an elongated SMD pad's exit direction: its long axis, pointing
+/// away from its footprint's centre (KiCad's angle: counter-clockwise on a
+/// y-down board). `None` for round or square pads, or a pad at the centre.
+fn pad_exit(pad: &crate::tools::fanout::CopperPad) -> Option<(f64, f64)> {
+    let (w, h) = pad.size;
+    if !pad.smd || w.max(h) < 1.2 * w.min(h) {
+        return None;
+    }
+    let a = pad.angle.to_radians();
+    let axis = if w >= h { (a.cos(), -a.sin()) } else { (a.sin(), a.cos()) };
+    let out = (pad.center.0 - pad.footprint_center.0, pad.center.1 - pad.footprint_center.1);
+    let along = out.0 * axis.0 + out.1 * axis.1;
+    if along.abs() < 1e-3 {
+        return None;
+    }
+    Some(if along > 0.0 { axis } else { (-axis.0, -axis.1) })
+}
+
+/// Pass 33: the chain's points with a virtual first (last) point along its
+/// pad's exit direction when the chain leaves (enters) an elongated SMD pad
+/// 30–90° off that direction: a sideways exit is then a turn, so a step
+/// after it is a jog or a stair.
+fn with_pad_exits(c: &Chain, pads: &[crate::tools::fanout::CopperPad]) -> (Vec<(f64, f64)>, usize) {
+    let p = &c.points;
+    let mut out = p.clone();
+    let mut offset = 0;
+    if p.len() < 2 {
+        return (out, 0);
+    }
+    let angle = |u: (f64, f64), v: (f64, f64)| (u.0 * v.0 + u.1 * v.1).clamp(-1.0, 1.0).acos().to_degrees();
+    if let Some(exit) = pad_at(pads, &c.net, &c.layer, p[0]).and_then(pad_exit) {
+        let a = angle(exit, dir(p[0], p[1]));
+        if (30.0..=90.0 + 1e-6).contains(&a) {
+            out.insert(0, (p[0].0 - exit.0 * 0.5, p[0].1 - exit.1 * 0.5));
+            offset = 1;
+        }
+    }
+    let k = p.len() - 1;
+    if let Some(exit) = pad_at(pads, &c.net, &c.layer, p[k]).and_then(pad_exit) {
+        let a = angle((-exit.0, -exit.1), dir(p[k - 1], p[k]));
+        if (30.0..=90.0 + 1e-6).contains(&a) {
+            out.push((p[k].0 - exit.0 * 0.5, p[k].1 - exit.1 * 0.5));
+        }
+    }
+    (out, offset)
+}
+
+/// Pass 33: the defects that need the board: pad exits, in-pad tiny steps,
+/// off-centre via kinks and stubs, via overshoots past a pad, layer hops.
+/// Per net, merged with each chain's own defects.
+pub(crate) fn board_defects(tree: &SexpNode) -> BTreeMap<String, ChainDefects> {
+    let all = chains(tree);
+    let pads = crate::tools::fanout::copper_pads(tree);
+    let vias = board_vias(tree);
+    let segs = segments(tree);
+    let mut out: BTreeMap<String, ChainDefects> = BTreeMap::new();
+    let via_at = |net: &str, q: (f64, f64)| vias.iter().find(|v| v.0 == net && near(v.1, q));
+    for c in &all {
+        let (pts, offset) = with_pad_exits(c, &pads);
+        let in_pad: Vec<bool> = pts
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| {
+                // Virtual segments are never tiny steps.
+                if i < offset || i >= offset + c.points.len() - 1 {
+                    return true;
+                }
+                pads.iter().any(|pad| pad.net.as_deref() == Some(c.net.as_str()) && (!pad.smd || pad.layer == c.layer) && crate::tools::fanout::point_in_polygon(w[0], &pad.outline) && crate::tools::fanout::point_in_polygon(w[1], &pad.outline))
+            })
+            .collect();
+        let mut d = defects_in(c, &pts, &in_pad);
+        let p = &c.points;
+        let n = p.len();
+        // (a) A bend just before a via to reach it off the track's line.
+        for end in [0usize, 1] {
+            let (v, last, prev) = if end == 0 { (p[0], p.get(1), p.get(2)) } else { (p[n - 1], n.checked_sub(2).map(|i| &p[i]), n.checked_sub(3).map(|i| &p[i])) };
+            let (Some(&last), Some(&prev)) = (last, prev) else { continue };
+            if via_at(&c.net, v).is_none() {
+                continue;
+            }
+            let l = len(last, v);
+            let t = turn(prev, last, v);
+            let offset = line_distance(v, prev, last);
+            if (TINY_MM..KINK_MM).contains(&l) && (20.0..=90.0 + 1e-6).contains(&t) && offset < KINK_OFFSET_MM {
+                d.off_centre.push((v.0, v.1, r3(offset), "kink_into_via"));
+            }
+        }
+        // (b) A short via-to-pad stub entering the pad off its centre line.
+        let length: f64 = p.windows(2).map(|w| len(w[0], w[1])).sum();
+        if n >= 2 && length < STUB_MM {
+            for (v, e, entry_from) in [(p[0], p[n - 1], p[n - 2]), (p[n - 1], p[0], p[1])] {
+                if via_at(&c.net, v).is_none() {
+                    continue;
+                }
+                if let Some(pad) = pad_at(&pads, &c.net, &c.layer, e) {
+                    let offset = line_distance(pad.center, entry_from, e);
+                    if offset > STUB_OFFSET_MM && len(pad.center, e) > 1e-3 {
+                        d.off_centre.push((v.0, v.1, r3(offset), "via_stub_off_pad_centre"));
+                    }
+                }
+            }
+        }
+        out.entry(c.net.clone()).or_default().extend(d);
+    }
+    // Via returns: one segment per layer at a via, reversing (> 150°), and
+    // the returning leg's chain ends in a pad.
+    for (net, at, size) in &vias {
+        let touching: Vec<&Seg> = segs.iter().filter(|s| &s.net == net && (near(s.a, *at) || near(s.b, *at))).collect();
+        if touching.len() != 2 || touching[0].layer == touching[1].layer {
+            continue;
+        }
+        let far = |s: &Seg| if near(s.a, *at) { s.b } else { s.a };
+        let (f0, f1) = (far(touching[0]), far(touching[1]));
+        if turn(f0, *at, f1) <= 150.0 {
+            continue;
+        }
+        for (arrive, leave) in [(touching[0], touching[1]), (touching[1], touching[0])] {
+            let Some(chain) = all.iter().find(|c| c.uuids.contains(&leave.uuid)) else { continue };
+            // The return is a short stub back to the pad (a long leg to a
+            // far pad is the route itself, not a return past it).
+            if chain.points.windows(2).map(|w| len(w[0], w[1])).sum::<f64>() >= STUB_MM {
+                continue;
+            }
+            let end = if near(chain.points[0], *at) { *chain.points.last().unwrap() } else { chain.points[0] };
+            let Some(pad) = pad_at(&pads, net, &leave.layer, end) else { continue };
+            let arrival = dir(far(arrive), *at);
+            let past = (at.0 - pad.center.0) * arrival.0 + (at.1 - pad.center.1) * arrival.1;
+            if past <= 0.0 {
+                continue;
+            }
+            let m = pad.outline.len();
+            let gap = (0..m).map(|i| seg_point_distance(*at, pad.outline[i], pad.outline[(i + 1) % m])).fold(f64::INFINITY, f64::min) - size / 2.0;
+            let excess = gap - ASSUMED_CLEARANCE_MM;
+            if excess > OVERSHOOT_EXCESS_MM {
+                out.entry(net.clone()).or_default().overshoots.push((at.0, at.1, r3(excess)));
+            } else {
+                out.entry(net.clone()).or_default().returns_at_site.push((at.0, at.1, r3(excess.max(0.0))));
+            }
+        }
+    }
+    // Layer hops: two vias of a pour-less net joined on one layer, both
+    // with copper on another, where a straight link on that other layer
+    // keeps the clearance: one via could serve both branches.
+    let planes = zone_nets(tree);
+    let mut by_net: BTreeMap<&str, Vec<&Via>> = BTreeMap::new();
+    for v in &vias {
+        if !v.0.is_empty() && !planes.contains(&v.0) {
+            by_net.entry(v.0.as_str()).or_default().push(v);
+        }
+    }
+    for (net, vs) in by_net {
+        if vs.len() < 2 || vs.len() > 12 {
+            continue;
+        }
+        let layers_at = |q: (f64, f64)| -> BTreeSet<&str> { segs.iter().filter(|s| s.net == net && (near(s.a, q) || near(s.b, q))).map(|s| s.layer.as_str()).collect() };
+        for i in 0..vs.len() {
+            for j in i + 1..vs.len() {
+                let (a, b) = (vs[i].1, vs[j].1);
+                let (la, lb) = (layers_at(a), layers_at(b));
+                let common: Vec<&str> = la.intersection(&lb).copied().collect();
+                if common.len() < 2 {
+                    continue;
+                }
+                let joined: Vec<&str> = common.iter().copied().filter(|l| joined_on(&segs, &pads, &vias, net, l, a, b)).collect();
+                let Some(&on) = joined.first() else { continue };
+                let width = segs.iter().filter(|s| s.net == net).map(|s| s.width).fold(0.0f64, f64::max).max(0.1);
+                let clear = common.iter().filter(|l| **l != on && !joined.contains(l)).any(|l| {
+                    pad_clearance(&[a, b], width, l, net, &pads, &segs, &vias) >= ASSUMED_CLEARANCE_MM - 1e-6
+                });
+                // Two layer changes this close on one branch: one change at
+                // the branch point serves both (module /NRF_RESET on the
+                // 2026-11-27 autorouted board: 2.4 mm apart, a T-junction
+                // stub to the second via), even where a straight link is not
+                // clear and the branch would have to move.
+                if clear || len(a, b) < HOP_MM {
+                    out.entry(net.to_string()).or_default().layer_hops.push(((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether two vias of `net` are joined by its copper on `layer` without
+/// passing a pad or another via.
+fn joined_on(segs: &[Seg], pads: &[crate::tools::fanout::CopperPad], vias: &[Via], net: &str, layer: &str, a: (f64, f64), b: (f64, f64)) -> bool {
+    let on: Vec<&Seg> = segs.iter().filter(|s| s.net == net && s.layer == layer).collect();
+    let stop = |q: (f64, f64)| vias.iter().any(|v| v.0 == net && near(v.1, q) && !near(q, a)) || pad_at(pads, net, layer, q).is_some();
+    let mut seen: Vec<(f64, f64)> = vec![a];
+    let mut queue = vec![a];
+    while let Some(q) = queue.pop() {
+        for s in &on {
+            let next = if near(s.a, q) { s.b } else if near(s.b, q) { s.a } else { continue };
+            if near(next, b) {
+                return true;
+            }
+            if seen.iter().any(|x| near(*x, next)) || stop(next) {
+                continue;
+            }
+            seen.push(next);
+            queue.push(next);
+        }
+        if seen.len() > 400 {
+            break;
+        }
+    }
+    false
+}
+
 pub(crate) fn route_quality(tree: &SexpNode, limit: usize) -> Value {
     let all = chains(tree);
     let mut pinned = pinned_turns(tree);
+    let mut board = board_defects(tree);
     let mut by_net: BTreeMap<String, Vec<&Chain>> = BTreeMap::new();
     for c in &all {
         by_net.entry(c.net.clone()).or_default().push(c);
     }
     let mut rows = Vec::new();
     let (mut jogs, mut acute, mut backs) = (0, 0, 0);
+    let mut total = ChainDefects::default();
     for (net, cs) in &by_net {
         let mut d = pinned.remove(net).unwrap_or_default();
+        d.extend(board.remove(net).unwrap_or_default());
         let (mut segs, mut length, mut detour, mut locked) = (0usize, 0.0f64, 1.0f64, true);
         for c in cs {
-            let x = defects(c);
-            d.short_jogs.extend(x.short_jogs);
-            d.acute.extend(x.acute);
-            d.back_tracks.extend(x.back_tracks);
             segs += c.points.len() - 1;
             let l: f64 = c.points.windows(2).map(|w| len(w[0], w[1])).sum();
             length += l;
@@ -329,33 +692,53 @@ pub(crate) fn route_quality(tree: &SexpNode, limit: usize) -> Value {
         jogs += d.short_jogs.len();
         acute += d.acute.len();
         backs += d.back_tracks.len();
-        let score = d.short_jogs.len() + 2 * d.acute.len() + 2 * d.back_tracks.len();
+        let score = d.score();
+        let xy = |v: &Vec<(f64, f64)>| v.iter().take(6).map(|p| json!([r3(p.0), r3(p.1)])).collect::<Vec<_>>();
         rows.push((score, json!({
             "net": net,
             "segments": segs,
             "length_mm": r3(length),
             "short_jogs": d.short_jogs.len(),
+            "stair_steps": d.stair_steps.len(),
+            "tiny_steps": d.tiny_steps.len(),
             "acute_joints": d.acute.len(),
             "back_tracks": d.back_tracks.len(),
+            "off_centre_vias": d.off_centre.len(),
+            "via_overshoots": d.overshoots.len(),
+            "layer_hops": d.layer_hops.len(),
             "worst_detour_ratio": r3(detour),
             "locked": locked,
             "at": {
-                "short_jogs": d.short_jogs.iter().take(6).map(|p| json!([r3(p.0), r3(p.1)])).collect::<Vec<_>>(),
+                "short_jogs": xy(&d.short_jogs),
+                "stair_steps": xy(&d.stair_steps),
+                "tiny_steps": d.tiny_steps.iter().take(6).map(|p| json!({"x": r3(p.0), "y": r3(p.1), "length_mm": p.2})).collect::<Vec<_>>(),
                 "acute_joints": d.acute.iter().take(6).map(|p| json!({"x": r3(p.0), "y": r3(p.1), "interior_deg": p.2})).collect::<Vec<_>>(),
-                "back_tracks": d.back_tracks.iter().take(6).map(|p| json!([r3(p.0), r3(p.1)])).collect::<Vec<_>>(),
+                "back_tracks": xy(&d.back_tracks),
+                "off_centre_vias": d.off_centre.iter().take(6).map(|p| json!({"x": r3(p.0), "y": r3(p.1), "offset_mm": p.2, "kind": p.3})).collect::<Vec<_>>(),
+                "via_overshoots": d.overshoots.iter().take(6).map(|p| json!({"x": r3(p.0), "y": r3(p.1), "beyond_nearest_site_mm": p.2})).collect::<Vec<_>>(),
+                "layer_hops": xy(&d.layer_hops),
+                "via_returns_at_nearest_site": d.returns_at_site.iter().take(6).map(|p| json!({"x": r3(p.0), "y": r3(p.1), "beyond_nearest_site_mm": p.2})).collect::<Vec<_>>(),
             }
         })));
+        total.extend(d);
     }
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1["net"].as_str().cmp(&b.1["net"].as_str())));
     let flagged: Vec<Value> = rows.iter().filter(|r| r.0 > 0).take(limit).map(|r| r.1.clone()).collect();
     json!({
         "segments": all.iter().map(|c| c.points.len() - 1).sum::<usize>(),
         "short_jogs": jogs,
+        "stair_steps": total.stair_steps.len(),
+        "tiny_steps": total.tiny_steps.len(),
         "acute_joints": acute,
         "back_tracks": backs,
+        "off_centre_vias": total.off_centre.len(),
+        "via_overshoots": total.overshoots.len(),
+        "layer_hops": total.layer_hops.len(),
+        "via_returns_at_nearest_site": total.returns_at_site.len(),
+        "defect_score": rows.iter().map(|r| r.0).sum::<usize>(),
         "nets_flagged": rows.iter().filter(|r| r.0 > 0).count(),
         "nets": flagged,
-        "definitions": format!("short jog: a segment under {JOG_MM} mm between two turns of opposite hand (a zig-zag or staircase step; a chamfered corner, two turns the same way, is not one; a pin escape at a chain end is not one); acute joint: interior angle under 90°; back-track: a turn over 150°; detour ratio: chain length over its end-to-end distance"),
+        "definitions": format!("short jog: a segment {TINY_MM}–{JOG_MM} mm between two turns of opposite hand (a zig-zag or staircase step; a chamfered corner, two turns the same way, is not one); stair-step: the same at {JOG_MM}–{STAIR_MM} mm with both turns at least {STAIR_TURN_DEG}°; a chain leaving or entering an elongated SMD pad 30–90° off the pad's exit direction (its long axis, away from the part) counts that direction as a segment, so a sideways pad exit followed by a step is a jog or stair; tiny step: a segment under {TINY_MM} mm not wholly inside a pad of its net; acute joint: interior under 90° less max(1°, the angle 2 µm makes on the shorter segment); a joint inside a pad of its net (the router's pad snap, or two tracks leaving one pad) is not a track corner and not counted; back-track: a turn over 150°; off-centre via: a bend under {KINK_MM} mm before a via to reach it under {KINK_OFFSET_MM} mm off the track's line, or a via-to-pad stub under {STUB_MM} mm entering the pad over {STUB_OFFSET_MM} mm off its centre; via overshoot: a via where the route reverses to return to a pad it passed, sited over {OVERSHOOT_EXCESS_MM} mm beyond the nearest legal site (pad edge + {ASSUMED_CLEARANCE_MM} mm + via radius); layer hop: two vias of a net without a pour, joined on one layer without passing a pad, both with copper on another layer, closer than {HOP_MM} mm or with a straight link between them on that other layer that keeps {ASSUMED_CLEARANCE_MM} mm clearance (one via could serve both); detour ratio: chain length over its end-to-end distance; defect_score: jogs + stairs + tiny + off-centre + 2 × (acute + back-tracks + overshoots + hops)"),
     })
 }
 
@@ -1319,5 +1702,135 @@ mod gate_tests {
         assert!(!gate_failed(&json!({"new_drc_errors": 0, "unconnected_before": 2, "unconnected_after": 2})));
         assert!(gate_failed(&json!({"new_drc_errors": 1, "unconnected_before": 2, "unconnected_after": 2})));
         assert!(gate_failed(&json!({"new_drc_errors": 0, "unconnected_before": 2, "unconnected_after": 3})));
+    }
+}
+
+#[cfg(test)]
+mod pass33_metric_tests {
+    use super::*;
+
+    fn quality(fixture: &str) -> Value {
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(fixture)).unwrap();
+        route_quality(&konnect_sexp::parse_sexp(&text).unwrap(), 50)
+    }
+
+    fn net<'a>(q: &'a Value, name: &str) -> Option<&'a Value> {
+        q["nets"].as_array().unwrap().iter().find(|n| n["net"] == name)
+    }
+
+    fn has(row: &Value, key: &str, x: f64, y: f64) -> bool {
+        row["at"][key].as_array().unwrap().iter().any(|p| {
+            let (px, py) = if p.is_array() { (p[0].as_f64().unwrap(), p[1].as_f64().unwrap()) } else { (p["x"].as_f64().unwrap(), p["y"].as_f64().unwrap()) };
+            (px - x).abs() < 0.01 && (py - y).abs() < 0.01
+        })
+    }
+
+    /// The module's J7 cases on the 2026-11-27 autorouted board (41ca058):
+    /// every one is flagged at its place.
+    #[test]
+    fn the_autorouted_j7_shapes_are_all_flagged() {
+        let q = quality("pass33_module_j7_41ca058.kicad_pcb");
+        let swdio = net(&q, "/NRF_SWDIO").expect("SWDIO flagged");
+        assert!(has(swdio, "stair_steps", 115.752, 106.978), "pad → E 0.60 → S 0.66 → 45°: {swdio}");
+        let reset = net(&q, "/NRF_RESET").expect("RESET flagged");
+        let off = reset["at"]["off_centre_vias"].as_array().unwrap();
+        assert!(off.iter().any(|o| o["kind"] == "kink_into_via" && (o["offset_mm"].as_f64().unwrap() - 0.164).abs() < 0.002), "{reset}");
+        assert!(off.iter().any(|o| o["kind"] == "via_stub_off_pad_centre" && (o["offset_mm"].as_f64().unwrap() - 0.133).abs() < 0.002), "J7.3's via 0.133 mm off centre: {reset}");
+        assert!(has(reset, "layer_hops", 112.925, 110.222), "two vias 2.4 mm apart on one T: {reset}");
+        // J7.3's via sits at the nearest legal site past the pad: reported,
+        // not a defect (the hand route keeps the same site).
+        assert!(reset["at"]["via_returns_at_nearest_site"].as_array().unwrap().iter().any(|v| (v["x"].as_f64().unwrap() - 119.888).abs() < 0.01), "{reset}");
+    }
+
+    /// The 2026-11-25 board (0df8f84): the SWDCLK staircase by U4.53, the
+    /// SWDIO stair and the RESET via kinks at both of its vias.
+    #[test]
+    fn the_board_run_j7_shapes_are_flagged() {
+        let q = quality("pass33_module_j7_0df8f84.kicad_pcb");
+        assert!(net(&q, "/NRF_SWDCLK").unwrap()["short_jogs"].as_u64() >= Some(1));
+        assert!(has(net(&q, "/NRF_SWDIO").unwrap(), "stair_steps", 115.752, 106.978));
+        let reset = net(&q, "/NRF_RESET").unwrap();
+        let kinks: Vec<&Value> = reset["at"]["off_centre_vias"].as_array().unwrap().iter().filter(|o| o["kind"] == "kink_into_via").collect();
+        assert!(kinks.iter().any(|k| (k["x"].as_f64().unwrap() - 119.917).abs() < 0.01) && kinks.iter().any(|k| (k["x"].as_f64().unwrap() - 113.235).abs() < 0.01), "{reset}");
+    }
+
+    /// The current board (575c5f7): the three locked SWD hand routes get no
+    /// flag; the autorouted R10 branch of /NRF_RESET is flagged for its
+    /// 0.038 and 0.072 mm steps.
+    #[test]
+    fn the_hand_routes_are_clean_and_the_r10_branch_is_not() {
+        let q = quality("pass33_module_j7_575c5f7.kicad_pcb");
+        assert!(net(&q, "/NRF_SWDIO").is_none() && net(&q, "/NRF_SWDCLK").is_none(), "{}", q["nets"]);
+        let reset = net(&q, "/NRF_RESET").unwrap();
+        let tiny: Vec<f64> = reset["at"]["tiny_steps"].as_array().unwrap().iter().map(|t| t["length_mm"].as_f64().unwrap()).collect();
+        assert!(tiny.contains(&0.038) && tiny.contains(&0.072), "{reset}");
+        // No flag on the hand-routed copper: the trunk from U4.40, the B.Cu
+        // run on J7.3's centre line, the via east of J7.3 and its stub.
+        let mut flagged = reset["at"].clone();
+        flagged.as_object_mut().unwrap().remove("via_returns_at_nearest_site");
+        let text = flagged.to_string();
+        for place in ["113.161", "119.9,", "118.985", "114.311", "113.648"] {
+            assert!(!text.contains(place), "hand route flagged at {place}: {text}");
+        }
+        assert_eq!(reset["via_overshoots"], 0);
+        // The via east of J7.3 is reported at the nearest legal site.
+        assert!(reset["at"]["via_returns_at_nearest_site"].to_string().contains("119.9"), "{reset}");
+    }
+
+    /// N8: a 90.0° joint is not acute (rounding), a joint inside a pad's
+    /// copper is not a joint, a real 45° joint still is.
+    #[test]
+    fn right_angles_and_in_pad_joints_are_not_acute() {
+        // 90° within rounding: (0,0) → (1,0) → (1.00001, 1).
+        let c = Chain { net: "N".into(), layer: "F.Cu".into(), width: 0.2, points: vec![(0.0, 0.0), (1.0, 0.0), (0.99998, 1.0)], uuids: vec![], locked: false };
+        assert!(turn(c.points[0], c.points[1], c.points[2]) > 90.0 + 1e-6, "the old test called it acute");
+        assert!(defects(&c).acute.is_empty());
+        let sharp = Chain { points: vec![(0.0, 0.0), (1.0, 0.0), (0.4, 0.6)], ..c.clone() };
+        assert_eq!(defects(&sharp).acute.len(), 1);
+        // A short step to a pad centre, inside the pad: no joint.
+        let board = "(kicad_pcb (footprint \"C\" (layer \"F.Cu\") (uuid \"f\") (at 10 10) (property \"Reference\" \"C42\" (at 0 0)) (pad \"1\" smd rect (at 0 0) (size 0.9 0.95) (layers \"F.Cu\") (net \"X\") (uuid \"p\"))) (segment (start 5 10.03) (end 10.04 10.03) (width 0.2) (layer \"F.Cu\") (net \"X\") (uuid \"s1\")) (segment (start 10.04 10.03) (end 10 10) (width 0.2) (layer \"F.Cu\") (net \"X\") (uuid \"s2\")))";
+        let q = route_quality(&konnect_sexp::parse_sexp(board).unwrap(), 10);
+        assert_eq!((q["acute_joints"].as_u64(), q["tiny_steps"].as_u64()), (Some(0), Some(0)), "{q}");
+    }
+
+    /// A pad left sideways and stepped back to its exit direction is a jog;
+    /// a pad left along its exit direction is not.
+    #[test]
+    fn a_sideways_pad_exit_makes_the_first_step_a_jog() {
+        // A footprint centred at (0, 0) with an SMD pad at (5, 0) whose long
+        // axis is x: its exit is +x.
+        let fp = "(footprint \"U\" (layer \"F.Cu\") (uuid \"f\") (at 0 0) (property \"Reference\" \"U1\" (at 0 0)) (pad \"1\" smd rect (at 5 0) (size 0.6 0.3) (layers \"F.Cu\") (net \"X\") (uuid \"p\")))";
+        let seg = |a: (f64, f64), b: (f64, f64), id: &str| format!("(segment (start {} {}) (end {} {}) (width 0.2) (layer \"F.Cu\") (net \"X\") (uuid \"{id}\"))", a.0, a.1, b.0, b.1);
+        // Sideways: up 0.3, then along +x again.
+        let board = format!("(kicad_pcb {fp} {} {})", seg((5.0, 0.0), (5.0, -0.3), "a"), seg((5.0, -0.3), (8.0, -0.3), "b"));
+        let q = route_quality(&konnect_sexp::parse_sexp(&board).unwrap(), 10);
+        assert_eq!(q["short_jogs"], 1, "{q}");
+        // Along the exit, then a corner: nothing.
+        let board = format!("(kicad_pcb {fp} {} {})", seg((5.0, 0.0), (5.6, 0.0), "a"), seg((5.6, 0.0), (5.6, 3.0), "b"));
+        let q = route_quality(&konnect_sexp::parse_sexp(&board).unwrap(), 10);
+        assert_eq!(q["defect_score"], 0, "{q}");
+    }
+
+    /// Prints the quality rows of the whole boards (PASS33_BOARDS), the
+    /// evidence in reviews/pass33-artefacts/out/metric-*.txt.
+    #[test]
+    #[ignore = "needs PASS33_BOARDS"]
+    fn print_module_quality() {
+        let dir = std::path::PathBuf::from(std::env::var("PASS33_BOARDS").unwrap());
+        for name in ["module-0df8f84", "module-41ca058", "module-575c5f7", "eth-current"] {
+            let Ok(text) = std::fs::read_to_string(dir.join(format!("{name}.kicad_pcb"))) else { continue };
+            let tree = konnect_sexp::parse_sexp(&text).unwrap();
+            let q = route_quality(&tree, 200);
+            println!("=== {name}: {}", json!({"jogs": q["short_jogs"], "stairs": q["stair_steps"], "tiny": q["tiny_steps"], "acute": q["acute_joints"], "back": q["back_tracks"], "offc": q["off_centre_vias"], "over": q["via_overshoots"], "hops": q["layer_hops"], "score": q["defect_score"]}));
+            for n in q["nets"].as_array().unwrap() {
+                let mut at = n["at"].clone();
+                for k in ["short_jogs", "stair_steps", "tiny_steps", "acute_joints", "back_tracks", "off_centre_vias", "via_overshoots", "layer_hops"] {
+                    if at[k].as_array().is_some_and(|a| a.is_empty()) {
+                        at.as_object_mut().unwrap().remove(k);
+                    }
+                }
+                println!("{} locked={} {}", n["net"], n["locked"], at);
+            }
+        }
     }
 }

@@ -1477,8 +1477,13 @@ mod pass31_settings_tests {
     /// The module's real job (board run): VBUS/+5V necked to 0.1124 mm.
     #[test]
     fn the_module_board_runs_session_shows_its_necks() {
-        let dir = std::path::Path::new("/home/ubuntu/Projects/kicad/boards/stm32_nrf_module/route/all");
-        let (Ok(dsn), Ok(ses)) = (std::fs::read_to_string(dir.join("job.dsn")), std::fs::read_to_string(dir.join("job.ses"))) else { return };
+        // The 2026-11-25 job (boards repo 0df8f84, boards/stm32_nrf_module/
+        // route/all), kept as a fixture: the board's own route/ files are
+        // rewritten by every rebuild (Pass 33: the 2026-11-27 rebuild has no
+        // necks, so the old path-based test failed).
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let dsn = std::fs::read_to_string(dir.join("module_20261125_job.dsn")).unwrap();
+        let ses = std::fs::read_to_string(dir.join("module_20261125_job.ses")).unwrap();
         let necked = necked_wires(&dsn, &ses).unwrap();
         // The f443ecc run: six wires at 0.15 mm in 0.2 mm classes (3/4).
         assert!(necked.iter().any(|w| w.net == "/NRF_SWDCLK" && (w.width_mm / w.class_width_mm - 0.75).abs() < 1e-3), "{necked:?}");

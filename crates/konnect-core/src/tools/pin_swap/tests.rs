@@ -586,12 +586,37 @@ fn kicad_holding(board: &Path, live: std::sync::Arc<std::sync::Mutex<String>>, c
                 Some(pack(&kiapi::common::commands::UpdateItemsResponse { header: None, status: kiapi::common::types::ItemRequestStatus::IrsOk as i32, updated_items: vec![ok; n] }, "kiapi.common.commands.UpdateItemsResponse"))
             }
             "RevertDocument" => {
-                *live.lock().unwrap() = std::fs::read_to_string(&file).unwrap();
+                // As KiCad 10's loader: the nets are renumbered, so tracks
+                // come back in another order (Pass 33, P32 N2 / board run N1).
+                *live.lock().unwrap() = reversed_segments(&std::fs::read_to_string(&file).unwrap());
                 None
             }
             other => panic!("unexpected IPC command {other}"),
         }
     })
+}
+
+/// The board text with its top-level segments listed in reverse order.
+fn reversed_segments(text: &str) -> String {
+    let blocks: Vec<(usize, usize)> = konnect_sexp::writer::find_block_starts(text, "segment").into_iter().filter_map(|s| konnect_sexp::writer::find_balanced_block(text, s)).collect();
+    if blocks.len() < 2 {
+        return text.to_string();
+    }
+    let mut out = text[..blocks[0].0].to_string();
+    let mut copied = blocks[0].0;
+    for (a, b) in &blocks {
+        out.push_str(&text[copied..*a]);
+        copied = *b;
+    }
+    let rest = &text[copied..];
+    let close = rest.rfind(')').unwrap();
+    out.push_str(&rest[..close]);
+    for (a, b) in blocks.iter().rev() {
+        out.push(' ');
+        out.push_str(&text[*a..*b]);
+    }
+    out.push_str(&rest[close..]);
+    out
 }
 
 #[tokio::test]
@@ -629,7 +654,11 @@ async fn live_the_board_side_is_one_kicad_commit_read_back_from_kicad() {
     assert_ne!(std::fs::read_to_string(&sch).unwrap(), schematic_text([Some("C"), Some("B"), Some("A"), None]));
     let restored = call(&h, 3, "restore_checkpoint", json!({"board": board, "checkpoint": applied["checkpoint_before"]})).await;
     assert!(restored["method"].as_str().unwrap().contains("RevertDocument"), "{restored}");
-    assert_eq!(*live.lock().unwrap(), saved, "KiCad holds the board as before the swap");
+    let reloaded = live.lock().unwrap().clone();
+    assert_ne!(reloaded, saved, "the mock's reload lists the tracks in another order");
+    assert_eq!(crate::tools::board_history::same_board_difference(&reloaded, &saved), None, "KiCad holds the board as before the swap");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), saved, "the file holds the checkpoint");
+    assert_ne!(restored["schematic_sync"]["in_sync"], false, "{restored}");
     assert_eq!(std::fs::read_to_string(&sch).unwrap(), schematic_text([Some("C"), Some("B"), Some("A"), None]), "the schematic is back too");
     assert!(restored["files"].to_string().contains("t.kicad_sch") && restored["not_restored"] == json!([]), "{restored}");
 }
