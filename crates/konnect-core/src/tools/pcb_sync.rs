@@ -7918,7 +7918,7 @@ mod tests {
         assert!(planes.contains("+3V3_MCU") && planes.contains("GND"), "{planes:?}");
         assert!(!planes.contains("+3V3"), "{planes:?}");
         let model = BoardModel::read_with_intent(&tree, &intent);
-        let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None };
+        let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None, power_nets: Default::default(), imported_nets: Default::default() };
         let check = analyse(&model, &NetRules::for_board(&path).unwrap(), &mst_airwires(&model), None, &options).unwrap();
         assert!(check["verdict"].is_string(), "{check:#}");
         // The pre-check's open plane pads follow the rename pad for pad: the

@@ -102,6 +102,13 @@ pub(crate) struct Event {
     /// of the window, so the pin-swap advice remembers every applied swap.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub left: BTreeMap<String, Vec<String>>,
+    /// `precheck` (Pass 34, board-run N4): the grouped passes it offered,
+    /// `plain:<net>` (the tight tiebreak) or `neighbours:<net>` (a lone
+    /// group), and those already tried and left open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups_offered: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups_tried: Vec<String>,
 }
 
 /// Applied pin swaps kept beyond the window, at most.
@@ -512,6 +519,10 @@ fn forward_state(events: &[Event], last: usize, board_sha256: &str) -> Value {
         "then_route_group": routed,
         "rerouted": rerouted,
         "import_open": import_open,
+        // Pass 34 (N4): carried only on a forward step (a rewind or a stale
+        // log starts the tiebreak ladder afresh).
+        "groups_offered": p.groups_offered,
+        "groups_tried": p.groups_tried,
         "calls_since": calls(after),
         "tried": [],
         "board_unchanged_since_last_precheck": unchanged,

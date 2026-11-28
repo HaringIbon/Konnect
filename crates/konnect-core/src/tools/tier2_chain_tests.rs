@@ -98,7 +98,7 @@ fn ripped_board_fanout_precheck_and_export_agree_on_planes_open_pads_and_demand(
     let rules = NetRules::for_board(&path).unwrap();
     assert_eq!(rules.rule("VBUS").0, 0.15);
     let model = BoardModel::read_with_intent(&fanned, &intent);
-    let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None };
+    let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None, power_nets: Default::default(), imported_nets: Default::default() };
     let airwires = mst_airwires(&model);
     let pre = analyse(&model, &rules, &airwires, None, &options).unwrap();
     let pre_planes: BTreeSet<String> = pre["airwires"]["plane_nets"].as_object().unwrap().keys().cloned().collect();
@@ -218,7 +218,7 @@ async fn scenario_b() {
     let model = BoardModel::read_with_intent(&fanned, &intent);
     let (report, _) = crate::tools::pcb_routing::drc_with_project_rules("kicad-cli", &path, &fanned_text, true).await.unwrap();
     let airwires = crate::tools::routability::airwires_from_drc(report.unconnected_items.as_deref().unwrap_or(&[]), &model);
-    let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false, previous: None };
+    let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false, previous: None, power_nets: Default::default(), imported_nets: Default::default() };
     let pre = analyse(&model, &rules, &airwires, None, &options).unwrap();
     std::fs::write(dir.join("precheck.json"), serde_json::to_string_pretty(&pre).unwrap()).unwrap();
     let group = crate::specctra::native::RoutingGroup { nets: BTreeSet::new(), classes: set(["Default"]) };
@@ -287,7 +287,7 @@ fn fanned_fixture() -> (tempfile::TempDir, std::path::PathBuf, crate::tools::des
 fn precheck(path: &std::path::Path, tree: &konnect_sexp::SexpNode, intent: &crate::tools::design_intent::DesignIntent) -> Value {
     let rules = NetRules::for_board(path).unwrap();
     let model = BoardModel::read_with_intent(tree, intent);
-    let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None };
+    let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None, power_nets: Default::default(), imported_nets: Default::default() };
     analyse(&model, &rules, &mst_airwires(&model), None, &options).unwrap()
 }
 
@@ -312,7 +312,7 @@ fn a_split_plane_is_an_action_in_fanout_precheck_and_export() {
     let model = BoardModel::read_with_intent(&split, &intent);
     let airwires = crate::tools::routability::airwires_from_drc(report.unconnected_items.as_deref().unwrap(), &model);
     assert_eq!(airwires.len(), 6);
-    let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false, previous: None };
+    let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false, previous: None, power_nets: Default::default(), imported_nets: Default::default() };
     let pre = analyse(&model, &NetRules::for_board(&path).unwrap(), &airwires, None, &options).unwrap();
     let join = pre["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "join_plane_pieces").expect("join_plane_pieces");
     assert_eq!(join["net"], "GND");
@@ -591,7 +591,7 @@ fn an_excepted_pad_stays_open_until_its_copper_reaches_the_plane() {
         b: AirwireEnd { at: (via.x, via.y), layers: EndLayers::All, pad: None },
     }];
     let model = BoardModel::read_with_intent(&island, &intent);
-    let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false, previous: None };
+    let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false, previous: None, power_nets: Default::default(), imported_nets: Default::default() };
     let pre_kicad = analyse(&model, &NetRules::for_board(&path).unwrap(), &kicad, None, &options).unwrap();
     assert_eq!(island_action(&pre_kicad), excepted, "KiCad airwires");
     assert_eq!(pre_kicad["planes"]["unexplained_airwires"], 0, "{}", pre_kicad["planes"]);

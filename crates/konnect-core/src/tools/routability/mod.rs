@@ -314,6 +314,8 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
         kicad_airwires: airwire_source == "kicad_drc",
         verbose,
         previous,
+        power_nets: intent.nets.iter().filter(|(_, n)| n.role == "power").map(|(k, _)| k.clone()).collect(),
+        imported_nets: crate::tools::route_log::read(&board_path).iter().filter(|e| e.kind == "import").flat_map(|e| e.nets.iter().cloned()).collect(),
     };
     let mut report = match analyse(&model, &rules, &airwires, group.as_ref(), &options) {
         Ok(r) => r,
@@ -375,6 +377,8 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
             if tried.is_empty() { BTreeMap::new() } else { tried_basis(&model, &tried, &set("open_nets"), &set("blocked_nets")) }
         },
         round: state["round"].as_u64().unwrap_or(1),
+        groups_offered: strings(&state["groups_offered"]),
+        groups_tried: strings(&state["groups_tried"]),
         ..Default::default()
     };
     if let Err(error) = crate::tools::route_log::append(&board_path, event) {
@@ -501,6 +505,8 @@ fn previous_state_schema() -> Value {
                         "tried": { "type": "array", "items": { "type": "string" } },
                         "tried_swaps": { "type": "array", "items": { "type": "string" } },
                         "ripped_since": { "type": "array", "items": { "type": "string" } },
+                        "groups_offered": { "type": "array", "items": { "type": "string" } },
+                        "groups_tried": { "type": "array", "items": { "type": "string" } },
                         "scope": { "type": "string" },
                         "log": { "type": "string" },
                         "calls_since": { "type": "array", "items": { "type": "object", "properties": { "call": { "type": "string" }, "undo_entries": { "type": ["integer", "null"] }, "last_entry": { "type": ["string", "null"] }, "checkpoint": { "type": ["string", "null"] } } } }
@@ -1230,6 +1236,12 @@ pub(crate) struct Options {
     /// The `rip_up_state` the previous call returned (Pass 27, N1): what the
     /// last round advised and what was open, so the advice converges.
     pub previous: Option<Value>,
+    /// Pass 34 (N6): nets the intent gives the role `power` (supply nets
+    /// with a name `supply_like` does not catch, e.g. /VDDA_PHY).
+    pub power_nets: BTreeSet<String>,
+    /// Pass 34 (L-b): nets an import routed, from the route log (their
+    /// locked copper came from lock_routing, not a hand route).
+    pub imported_nets: BTreeSet<String>,
 }
 
 /// Pads listed per `needs_action` entry unless `verbosity: "full"`.
@@ -2396,6 +2408,20 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // and left open (the route log's `import_open`), not every open net, and
     // there is no cap on how many are open; the first few are shown.
     let import_open = prev_list("import_open");
+    // Pass 34 (N4): grouped passes offered by the last pre-check (the tight
+    // tiebreak, `plain:<net>`; a lone group, `neighbours:<net>`) that an
+    // import since had in its job and left open are tried; they are carried
+    // while the log moves forward (a rewind or a stale log has no such
+    // field, so it starts afresh) and are never offered again.
+    let mut groups_tried: BTreeSet<String> = prev_list("groups_tried");
+    if rerouted {
+        for key in prev_list("groups_offered") {
+            if key.split_once(':').is_some_and(|(_, n)| import_open.contains(n) && open_now.contains(n)) {
+                groups_tried.insert(key);
+            }
+        }
+    }
+    groups_tried.retain(|k| k.split_once(':').is_some_and(|(_, n)| open_now.contains(n)));
     let lone_open: BTreeSet<String> = if rerouted && !stalled && !worse && verdict != "doomed" {
         open_now.intersection(&import_open).filter(|n| !blocked_nets.contains(*n)).cloned().collect()
     } else {
@@ -2406,14 +2432,16 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     } else {
         let shown: BTreeSet<&String> = lone_open.iter().take(6).collect();
         let open: Vec<&Airwire> = demand.iter().filter(|w| shown.contains(&w.net)).take(8).collect();
-        lone::actions(model, rules, &open, &layers, &protected)
+        let pair = |n: &str| pair_nets.contains(n) || n.to_ascii_uppercase().contains("USB");
+        let supply_net = |n: &str| (supply(n) || options.power_nets.contains(n)) && !model.plane.nets.is_plane(n);
+        let ctx = lone::LoneContext { pair: &pair, locked: &locked, supply: &supply_net, imported: &options.imported_nets, tried: &groups_tried };
+        lone::actions(model, rules, &open, &layers, &ctx)
     };
     needs_action.extend(lone_actions.iter().cloned());
     // MERGE HOOK (Pass 31 `tiebreak`): the lone actions' group in the same
     // structured shape; at the merge it replaces `tiebreak` when Some, so a
     // script following `tiebreak` routes the group the advice names.
     let lone_tiebreak: Option<Value> = lone::tiebreak_group(&lone_actions);
-    let _ = &lone_tiebreak;
     let actions_first = |rest: String| -> String {
         let mut first = Vec::new();
         if !open_plane_pads.is_empty() {
@@ -2477,18 +2505,68 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // Pass 31 (board run #11): the tiebreak group as data, so a script does
     // not parse the sentence; set exactly when the recommendation below is
     // the tight tiebreak.
-    let tiebreak = (verdict == "tight"
-        && !reasons.iter().all(|r| r.metric == "planes")
-        && !(stalled || worse || (grouped_failed && !rip_up_candidates.is_empty())))
-    .then(|| {
-        json!({
-            "nets": tiebreak_group,
-            "export_args": { "nets": tiebreak_group },
+    // Pass 34 (merge hook, Pass 32 review L-e; board-run N4): the tiebreak
+    // is set only on `tight` (never on `fine`). Its ladder, by the route log:
+    // the lone group (rip-up first, `kind: neighbours`) when one fires, else
+    // the plain group less the nets a plain pass already left open, else
+    // none, with `tiebreak_exhausted` saying why and what is next.
+    let tiebreak_applies = verdict == "tight" && !reasons.iter().all(|r| r.metric == "planes") && !(stalled || worse || (grouped_failed && !rip_up_candidates.is_empty()));
+    let plain_left: BTreeSet<String> = tiebreak_group.iter().filter(|n| !groups_tried.contains(&format!("plain:{n}"))).cloned().collect();
+    let tiebreak: Option<Value> = if !tiebreak_applies {
+        None
+    } else if let Some(group) = lone_tiebreak.clone() {
+        Some(group)
+    } else if !plain_left.is_empty() {
+        Some(json!({
+            "kind": "plain",
+            "nets": plain_left,
+            "export_args": { "nets": plain_left },
             "route_args": { "max_passes": 15 },
             "import_args": { "accept": "per_net" },
             "note": "a short time-boxed Freerouting pass of these nets: export_specctra_dsn with export_args, route_specctra_dsn with route_args, apply_specctra_ses with import_args",
+        }))
+    } else {
+        None
+    };
+    let tried_open: Vec<String> = groups_tried.iter().filter_map(|k| k.split_once(':').map(|(_, n)| n.to_string())).collect::<BTreeSet<_>>().into_iter().collect();
+    let tiebreak_exhausted: Option<Value> = (tiebreak_applies && tiebreak.is_none() && !tried_open.is_empty()).then(|| {
+        json!({
+            "nets": tried_open,
+            "tried": groups_tried,
+            "why": "every grouped pass the pre-check can offer for these nets was run and left them open (route log); the same job gives the same result (Freerouting is deterministic for one DSN, board-run 2026-11-27 N2), so no tiebreak is offered again",
+            "next": "route them by hand with route_path (needs_action route_by_hand), apply a verified pin swap (its pin_swap field), or move a part; a restore_checkpoint to before these passes resets this memory",
         })
     });
+    // Those nets get a hand-route action when nothing else names them.
+    if tiebreak_exhausted.is_some() {
+        let named: BTreeSet<String> = needs_action.iter().flat_map(|a| {
+            let mut v: Vec<String> = a["net"].as_str().map(str::to_string).into_iter().collect();
+            v.extend(a["airwires"].as_array().into_iter().flatten().filter_map(|w| w["net"].as_str().map(str::to_string)));
+            v
+        }).collect();
+        let rows: Vec<Value> = demand.iter().filter(|w| tried_open.contains(&w.net) && !named.contains(&w.net)).take(shown).map(|w| {
+            let mut row = airwire_json(w);
+            row["why"] = json!("tiebreak_exhausted");
+            row
+        }).collect();
+        if !rows.is_empty() {
+            needs_action.push(json!({
+                "action": "route_by_hand",
+                "tool": "route_path",
+                "airwires": rows,
+                "why": "every grouped pass offered for these nets left them open (tiebreak_exhausted): route them by hand with route_path, swap a pin, or move a part",
+            }));
+        }
+    }
+    // What this pre-check offers, for the next one to judge.
+    let mut groups_offered: BTreeSet<String> = BTreeSet::new();
+    if let Some(t) = &tiebreak {
+        let kind = t["kind"].as_str().unwrap_or("plain");
+        groups_offered.extend(t["nets"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(|n| format!("{kind}:{n}")));
+    }
+    for a in lone_actions.iter().filter(|a| a["action"] == "route_with_neighbours") {
+        groups_offered.extend(a["then_route_group"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(|n| format!("neighbours:{n}")));
+    }
     let recommendation: String = match verdict {
         "doomed" => format!(
             "Do not autoroute yet: a doomed reason is a proof (a full-board cut or a pin escape that cannot fit, with existing copper kept), so no router can finish. Act on the named place first ({}), then check again.",
@@ -2502,9 +2580,19 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             },
         ),
         "tight" if stalled || worse || (grouped_failed && !rip_up_candidates.is_empty()) => actions_first(String::new()),
+        "tight" if tiebreak.is_none() => actions_first(format!(
+            "Tight, and the tiebreak is exhausted: every grouped pass offered for {} was run and left them open (tiebreak_exhausted); route them by hand or act on the reasons ({}).",
+            tried_open.join(", "),
+            reasons.iter().map(|r| r.metric).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")
+        )),
+        "tight" if tiebreak.as_ref().is_some_and(|t| t["kind"] == "neighbours") => actions_first(format!(
+            "Tight, not proven either way; the tiebreak is the lone group: rip up {} first (tiebreak.rip_up), then one grouped Freerouting pass of {} (tiebreak.export_args, route_args, import_args). If it leaves them open, the next check says what is next.",
+            tiebreak.as_ref().map(|t| t["rip_up"]["args"]["nets"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+            tiebreak.as_ref().map(|t| t["nets"].to_string()).unwrap_or_default()
+        )),
         "tight" => actions_first(format!(
             "Tight, not proven either way: estimators miss what a real router sees (kim-iccad11-simplr), so the tiebreaker is a short time-boxed Freerouting pass of these nets first: export_specctra_dsn with nets {}, route_specctra_dsn with about 10-20 passes, apply_specctra_ses accept 'per_net'. If they route, route the rest; if not, act on the reasons ({}). Tight is the usual verdict for a real board; it does not predict how many nets stay open (calibrated in-sample on 5 designs, FORK_CHANGES Pass 23/26).",
-            serde_json::to_string(&tiebreak_group).unwrap_or_default(),
+            serde_json::to_string(&plain_left).unwrap_or_default(),
             reasons.iter().map(|r| r.metric).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")
         )),
         _ if group_note.is_some() => format!("Fine: nothing left to route in this group ({} net(s) already connected).", group.map_or(0, |g| g.nets.len())),
@@ -2522,13 +2610,14 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         // A "fine … autoroute" tail would repeat the step that just failed.
         let tail = if verdict == "fine" { "The metrics are fine, so another plain autoroute of these nets is not the next step.".to_string() } else { recommendation };
         format!(
-            "{} stayed open after the last reroute and no rip-up round names it: {} (needs_action). {tail}",
+            "{} stayed open after the last reroute and no rip-up round names it; each has its own action in needs_action: {}. {tail}",
             lone_open.iter().take(6).cloned().collect::<Vec<_>>().join(", ") + if lone_open.len() > 6 { ", …" } else { "" },
             lone_actions.iter().filter_map(|a| a["action"].as_str()).collect::<BTreeSet<_>>().into_iter().map(|a| match a {
                 "route_with_neighbours" => "rip up the nets that share its parts and route them together with it (route_with_neighbours)",
-                "route_by_hand" => "route the pair or locked nets by hand with route_path (route_by_hand)",
+                "route_by_hand" => "route them by hand with route_path, each for the reason its row gives (route_by_hand)",
+                "route_power_by_hand" => "route the supply nets by hand as trunks at their required width (route_power_by_hand)",
                 _ => "delete the plane vias that fence its only lane, route it, then fan out again (lane_fenced_by_plane_vias)",
-            }).collect::<Vec<_>>().join("; or ")
+            }).collect::<Vec<_>>().join("; ")
         )
     };
     let group_json = group.map(|g| {
@@ -2562,6 +2651,10 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         // Nets tried from this board state (F1), kept while what decides
         // their outcome is unchanged (M3; tried_note says when it moved).
         "tried": tried,
+        // Pass 34 (N4): grouped passes offered here and those already
+        // tried and left open (`kind:net`), for the next pre-check.
+        "groups_offered": groups_offered,
+        "groups_tried": groups_tried,
     });
     let mut rip_up_state = rip_up_state;
     // Review M3: why `tried` was kept across an edit, or released.
@@ -2583,6 +2676,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         "verdict": verdict,
         "recommendation": recommendation,
         "tiebreak": tiebreak,
+        "tiebreak_exhausted": tiebreak_exhausted,
         "needs_action": needs_action,
         "reasons": reasons.iter().map(Reason::json).collect::<Vec<_>>(),
         "rip_up_state": rip_up_state,

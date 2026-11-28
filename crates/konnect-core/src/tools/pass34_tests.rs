@@ -386,3 +386,192 @@ async fn plan_tie_placement_takes_reserved_routes_through_the_served_tool() {
     let wrong = raw(&h, 3, "plan_tie_placement", json!({"project": pro, "reserved_routes": "trunk"})).await;
     assert_eq!(wrong["isError"], true, "{wrong}");
 }
+
+// ─── #2 and #3: tiebreak ladder and lone-net advice (N4, N6, L-b, L-e) ──────
+
+const HEAD2: &str = "(kicad_pcb (version 20260206) (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (gr_rect (start 0 0) (end 30 40) (layer \"Edge.Cuts\"))";
+
+fn part2(r: &str, x: f64, y: f64, nets: &[&str]) -> String {
+    let pads: String = nets.iter().enumerate().map(|(i, n)| format!("(pad \"{}\" smd rect (at 0 {}) (size 0.8 0.8) (layers \"F.Cu\") (net \"{n}\"))", i + 1, 2 * i)).collect::<Vec<_>>().join(" ");
+    format!("(footprint \"P\" (layer \"F.Cu\") (at {x} {y}) (property \"Reference\" \"{r}\") {pads})")
+}
+
+fn seg2(id: u32, (x1, y1): (f64, f64), (x2, y2): (f64, f64), net: &str, locked: bool, width: f64) -> String {
+    format!("(segment (start {x1} {y1}) (end {x2} {y2}) (width {width}) {}(layer \"F.Cu\") (net \"{net}\") (uuid \"00000000-0000-4000-8000-{id:012}\"))", if locked { "(locked yes) " } else { "" })
+}
+
+/// Board L: five open nets, one per advice category. +5V (supply, open);
+/// VBUS (supply; a locked stub of autorouted copper); /S (a locked stub
+/// that an import routed: lock_routing's, with neighbour /S2 on R5/R6);
+/// /H (a locked hand-route stub, never imported); /L (nothing at all).
+fn board_l(extra: &str) -> String {
+    [
+        HEAD2.to_string(),
+        part2("R1", 5.0, 3.0, &["+5V"]),
+        part2("R2", 25.0, 3.0, &["+5V"]),
+        part2("R3", 5.0, 9.0, &["VBUS"]),
+        part2("R4", 25.0, 9.0, &["VBUS"]),
+        part2("R5", 5.0, 15.0, &["/S", "/S2"]),
+        part2("R6", 25.0, 15.0, &["/S", "/S2"]),
+        part2("R7", 5.0, 23.0, &["/H"]),
+        part2("R8", 25.0, 23.0, &["/H"]),
+        part2("R9", 5.0, 30.0, &["/L"]),
+        part2("R10", 25.0, 30.0, &["/L"]),
+        seg2(1, (5.0, 9.0), (10.0, 9.0), "VBUS", true, 0.25),
+        seg2(2, (5.0, 15.0), (10.0, 15.0), "/S", true, 0.25),
+        seg2(3, (5.0, 17.0), (25.0, 17.0), "/S2", false, 0.25),
+        seg2(4, (5.0, 23.0), (10.0, 23.0), "/H", true, 0.25),
+        extra.to_string(),
+    ]
+    .join(" ")
+        + ")"
+}
+
+/// Log an import (as apply_specctra_ses does) that left this board.
+fn log_import(board: &Path, nets: &[&str], open: &[&str]) {
+    use crate::tools::route_log::{append, sha256_hex, Event};
+    let sha = sha256_hex(&std::fs::read_to_string(board).unwrap());
+    append(board, Event { kind: "import".into(), nets: nets.iter().map(|s| s.to_string()).collect(), open_nets: open.iter().map(|s| s.to_string()).collect(), board_sha256: Some(sha), ..Event::default() }).unwrap();
+}
+
+fn action<'a>(p: &'a Value, name: &str) -> Option<&'a Value> {
+    p["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == name)
+}
+
+fn hand_rows(p: &Value) -> Vec<(String, String)> {
+    p["needs_action"].as_array().unwrap().iter().filter(|a| a["action"] == "route_by_hand").flat_map(|a| a["airwires"].as_array().unwrap().iter().map(|w| (w["net"].as_str().unwrap().to_string(), w["why"].as_str().unwrap_or("").to_string()))).collect()
+}
+
+/// #3 served: every net an import left open gets exactly one decision,
+/// by category; supply nets are not "fine, no action" (eth +5V, /VDDA) nor
+/// "pair, USB or locked" (eth +5V, module VBUS); locked copper an import
+/// routed is lock_routing's and gets ripped with its neighbours; a fine
+/// verdict carries no tiebreak.
+#[tokio::test]
+async fn every_net_an_import_left_open_gets_its_own_action_through_the_served_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("L.kicad_pcb");
+    std::fs::write(&board, board_l("")).unwrap();
+    std::fs::write(dir.path().join("L.intent.json"), r#"{"schema": 1}"#).unwrap();
+    let h = handler().await;
+    let args = json!({"board": board, "airwires": "mst"});
+    let p0 = call(&h, 1, "check_routability", args.clone()).await;
+    assert_eq!(p0["verdict"], "fine");
+    log_import(&board, &["VBUS", "/S", "/S2"], &["+5V", "VBUS", "/S", "/H", "/L"]);
+    let p1 = call(&h, 2, "check_routability", args.clone()).await;
+    assert!(p1["tiebreak"].is_null(), "no tiebreak on a fine verdict (review L-e): {}", p1["tiebreak"]);
+    let power = action(&p1, "route_power_by_hand").unwrap_or_else(|| panic!("{}", p1["needs_action"]));
+    let pn: Vec<&str> = power["airwires"].as_array().unwrap().iter().map(|w| w["net"].as_str().unwrap()).collect();
+    assert_eq!(pn, ["+5V", "VBUS"], "{power}");
+    assert!(power["airwires"].as_array().unwrap().iter().all(|w| w["width_mm"].as_f64().is_some_and(|v| v > 0.0)), "{power}");
+    let rwn = action(&p1, "route_with_neighbours").unwrap_or_else(|| panic!("{}", p1["needs_action"]));
+    assert_eq!(rwn["net"], "/S");
+    assert_eq!(rwn["rip_up_args"]["include_locked"], true, "{rwn}");
+    assert_eq!(rwn["rip_up_args"]["nets"], json!(["/S2", "/S"]), "{rwn}");
+    let hand = hand_rows(&p1);
+    assert_eq!(hand, vec![("/H".to_string(), "hand_route_locked".to_string()), ("/L".to_string(), "no_neighbour_no_fence".to_string())], "{}", p1["needs_action"]);
+    // Every open net named exactly once.
+    let mut named: Vec<String> = hand.iter().map(|(n, _)| n.clone()).collect();
+    named.extend(pn.iter().map(|s| s.to_string()));
+    named.push("/S".into());
+    named.sort();
+    assert_eq!(named, ["+5V", "/H", "/L", "/S", "VBUS"]);
+    assert!(!p1["recommendation"].as_str().unwrap().contains("pair, USB or locked"));
+}
+
+/// #3 chained: follow route_power_by_hand (a track at width_mm between the
+/// airwire's ends, as route_path would lay it) and route_by_hand; the open
+/// set shrinks by exactly those nets, and the next pre-check names nothing
+/// for them.
+#[tokio::test]
+async fn following_the_lone_advice_closes_those_nets() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("L.kicad_pcb");
+    std::fs::write(&board, board_l("")).unwrap();
+    std::fs::write(dir.path().join("L.intent.json"), r#"{"schema": 1}"#).unwrap();
+    let h = handler().await;
+    let args = json!({"board": board, "airwires": "mst"});
+    call(&h, 1, "check_routability", args.clone()).await;
+    log_import(&board, &["VBUS", "/S", "/S2"], &["+5V", "VBUS", "/S", "/H", "/L"]);
+    let p1 = call(&h, 2, "check_routability", args.clone()).await;
+    let open1: Vec<String> = p1["rip_up_state"]["open_nets"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    let mut tracks = String::new();
+    let mut id = 100;
+    let mut follow = |rows: &Value, width: Option<f64>| {
+        for w in rows.as_array().unwrap() {
+            let a = (w["from"]["at"][0].as_f64().unwrap(), w["from"]["at"][1].as_f64().unwrap());
+            let b = (w["to"]["at"][0].as_f64().unwrap(), w["to"]["at"][1].as_f64().unwrap());
+            tracks += &seg2(id, a, b, w["net"].as_str().unwrap(), true, width.or(w["width_mm"].as_f64()).unwrap_or(0.25));
+            id += 1;
+        }
+    };
+    follow(&action(&p1, "route_power_by_hand").unwrap()["airwires"], None);
+    follow(&action(&p1, "route_by_hand").unwrap()["airwires"], Some(0.25));
+    std::fs::write(&board, board_l(&tracks)).unwrap();
+    let p2 = call(&h, 3, "check_routability", args).await;
+    let open2: Vec<String> = p2["rip_up_state"]["open_nets"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert!(open2.len() < open1.len(), "the open set shrinks: {open1:?} → {open2:?}");
+    assert_eq!(open2, ["/S"], "only the net whose advice was a grouped pass is left: {open2:?}");
+}
+
+/// Board X: /P and /P2 share R1/R2 and both cross /Q (K/E 0.67: tight).
+fn board_x() -> String {
+    [HEAD2.to_string(), part2("R1", 5.0, 5.0, &["/P", "/P2"]), part2("R2", 25.0, 25.0, &["/P", "/P2"]), part2("R3", 5.0, 27.0, &["/Q"]), part2("R4", 25.0, 3.0, &["/Q"])].join(" ") + ")"
+}
+
+/// #2 served and chained (board-run N4): the tiebreak is followed through
+/// imports that route nothing. It escalates (plain, then the lone group
+/// with its rip-up first) and then stops with tiebreak_exhausted and a
+/// hand-route action; the same tiebreak is never offered twice. At f4068cc
+/// the plain group came back unchanged every time.
+#[tokio::test]
+async fn the_tiebreak_escalates_and_then_stops_through_the_served_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("X.kicad_pcb");
+    std::fs::write(&board, board_x()).unwrap();
+    std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    let h = handler().await;
+    let args = json!({"board": board, "airwires": "mst"});
+    let mut seen: Vec<Value> = Vec::new();
+    let mut last = Value::Null;
+    for round in 0..4 {
+        let p = call(&h, 10 + round, "check_routability", args.clone()).await;
+        assert_eq!(p["verdict"], "tight", "{}", p["reasons"]);
+        if !p["tiebreak"].is_null() {
+            let key = json!({"kind": p["tiebreak"]["kind"], "nets": p["tiebreak"]["nets"]});
+            assert!(!seen.contains(&key), "round {round}: the same tiebreak again: {key}");
+            seen.push(key);
+        }
+        last = p;
+        // Follow it: a grouped pass that routes nothing.
+        log_import(&board, &[], &["/P", "/P2", "/Q"]);
+    }
+    assert_eq!(seen[0]["kind"], "plain", "{seen:?}");
+    assert_eq!(seen[1]["kind"], "neighbours", "{seen:?}");
+    assert_eq!(seen.len(), 2, "then it stops: {seen:?}");
+    assert!(last["tiebreak"].is_null() && last["tiebreak_exhausted"]["nets"] == json!(["/P", "/P2", "/Q"]), "{}", last["tiebreak_exhausted"]);
+    let hand: Vec<String> = hand_rows(&last).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(hand, ["/P", "/P2", "/Q"], "{}", last["needs_action"]);
+    assert!(action(&last, "route_with_neighbours").is_none(), "the tried group is not re-offered in needs_action either");
+}
+
+/// #2 unit (L-e): the lone group as a tiebreak carries its rip-up as data.
+#[tokio::test]
+async fn the_neighbours_tiebreak_carries_its_rip_up_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("X.kicad_pcb");
+    std::fs::write(&board, board_x()).unwrap();
+    std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    let h = handler().await;
+    let args = json!({"board": board, "airwires": "mst"});
+    call(&h, 1, "check_routability", args.clone()).await;
+    log_import(&board, &[], &["/P", "/P2", "/Q"]);
+    let p = call(&h, 2, "check_routability", args).await;
+    let t = &p["tiebreak"];
+    assert_eq!(t["kind"], "neighbours", "{t}");
+    assert_eq!(t["rip_up"]["tool"], "rip_up_nets");
+    assert_eq!(t["rip_up"]["args"]["nets"], json!(["/P", "/P2"]));
+    assert_eq!(t["steps"][0].as_str().unwrap().split(' ').next(), Some("rip_up_nets"));
+    assert_eq!(t["nets"], t["export_args"]["nets"]);
+    assert!(p["recommendation"].as_str().unwrap().contains("rip up /P, /P2 first"), "{}", p["recommendation"]);
+}
