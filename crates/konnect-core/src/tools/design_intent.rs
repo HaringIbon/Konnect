@@ -5640,7 +5640,7 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
                         let n = room_note.as_ref().and_then(|v| v["meeting_places_refused"].as_u64()).unwrap_or(0);
                         json!({"distance_mm": r3(d), "max_mm": max_mm, "by_mm": r3(d - max_mm), "why": format!("the via room wins (user decision D3): none of the {n} best tie-meeting places checked keeps every nearby plane pad a via site")})
                     }),
-                    not_met: (d > max_mm + 1e-9 && !room_note.as_ref().is_some_and(|v| v["meeting_places_refused"].as_u64().unwrap_or(0) > 0)).then(|| {
+                    not_met: (d > max_mm + 1e-9 && room_note.as_ref().is_none_or(|v| v["meeting_places_refused"].as_u64().unwrap_or(0) == 0)).then(|| {
                         let reach = max_mm + (my_rect.2 - my_rect.0).hypot(my_rect.3 - my_rect.1);
                         let crowded: Vec<&String> = courtyards
                             .iter()
