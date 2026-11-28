@@ -1063,7 +1063,11 @@ async fn handle_apply(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToo
         let board_restored = match &outcome.checkpoint {
             Some(id) => {
                 let r = crate::tools::board_history::restore_for_recovery(ctx, &board, id).await;
-                format!("{state}; restore_checkpoint '{id}' (board and schematic): {r}")
+                if r.restored {
+                    format!("{state}; restore_checkpoint '{id}' (board and schematic): {}", r.summary)
+                } else {
+                    format!("{state}; restoring checkpoint '{id}' failed ({}): call restore_checkpoint '{id}' once KiCad answers, before anything else", r.summary)
+                }
             }
             None => format!("{state} and no checkpoint was taken: check it with check_routability"),
         };

@@ -3781,6 +3781,9 @@ struct ApplyEvidence {
     groups: Vec<serde_json::Value>,
     /// The board's hash after the import, for the route log (re-review R2).
     board_after_sha256: Option<String>,
+    /// Pass 33 (P32 L-a): the board's hash before the import, so a restore
+    /// to it reads as the pre-import stage again.
+    board_before_sha256: Option<String>,
     /// Pass 31 (#18): jogs, acute joints and back-tracks of the imported nets.
     routing_quality: serde_json::Value,
     /// The checkpoint of the board before the import, when it changed it.
@@ -5067,6 +5070,7 @@ async fn handle_apply_specctra_ses(
             undo: verdict::undo_plan(decision.accepted.len(), with_routes.len()),
             groups: groups_used,
             board_after_sha256: after_text.as_ref().map(|t| crate::tools::route_log::sha256_hex(t)),
+            board_before_sha256: Some(crate::tools::route_log::sha256_hex(&before)),
             routing_quality: after_text.as_deref().and_then(|t| konnect_sexp::parse_sexp(t).ok()).map(|tree| {
                 let mut q = crate::tools::route_quality::route_quality(&tree, 1000);
                 let imported: BTreeSet<&String> = decision.accepted.iter().collect();
@@ -5139,6 +5143,7 @@ async fn handle_apply_specctra_ses(
                     nets: imported,
                     open_nets: still_open,
                     board_sha256: evidence.board_after_sha256.clone(),
+                    before_sha256: evidence.board_before_sha256.clone(),
                     undo_entries: Some(evidence.undo.entries_added),
                     undo_last_entry: Some(evidence.undo.last_entry.clone()),
                     checkpoint: evidence.checkpoint.clone(),

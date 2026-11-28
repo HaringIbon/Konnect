@@ -1143,16 +1143,8 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
             if worse {
                 // Review M1: no copper that fails the gate stays on KiCad's
                 // board; the checkpoint taken before the commit goes back.
-                let restored = crate::tools::board_history::restore_for_recovery(ctx, &board, &checkpoint).await;
-                let message = format!(
-                    "tidy_routes rolled back: KiCad's board after the commit failed the DRC gate the offline trial passed ({}); checkpoint '{checkpoint}' was restored: {restored}",
-                    body["drc_gate"]
-                );
-                body["rolled_back"] = json!(true);
-                body["restore"] = json!(restored);
-                body["message"] = json!(message.clone());
-                body["error"] = json!(ToolErrorKind::HandlerError { reason: message });
-                return Ok(CallToolResult::error(body.to_string()));
+                let recovery = crate::tools::board_history::restore_for_recovery(ctx, &board, &checkpoint).await;
+                return Ok(CallToolResult::error(gate_failure_body(body, &checkpoint, &recovery).to_string()));
             }
             Ok(CallToolResult::json(&body))
         }
@@ -1160,9 +1152,51 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
     }
 }
 
+/// The response after KiCad's board failed the live gate (review M1), from
+/// what the recovery restore really did (Pass 31 final check N1): rolled
+/// back only when the restore succeeded; otherwise the failing copper is
+/// still on KiCad's board and the checkpoint is the remedy.
+pub(crate) fn gate_failure_body(mut body: Value, checkpoint: &str, recovery: &crate::tools::board_history::Recovery) -> Value {
+    use crate::mcp::error::ToolErrorKind;
+    let message = if recovery.restored {
+        format!(
+            "tidy_routes rolled back: KiCad's board after the commit failed the DRC gate the offline trial passed ({}); checkpoint '{checkpoint}' was restored: {}",
+            body["drc_gate"], recovery.summary
+        )
+    } else {
+        format!(
+            "tidy_routes NOT rolled back: KiCad's board after the commit failed the DRC gate the offline trial passed ({}), and restoring checkpoint '{checkpoint}' failed ({}). The failing copper is still on KiCad's board: call restore_checkpoint '{checkpoint}' (or Ctrl-Z once in KiCad, 'Tidy routes') before anything else",
+            body["drc_gate"], recovery.summary
+        )
+    };
+    body["rolled_back"] = json!(recovery.restored);
+    body["restore"] = json!(recovery.summary);
+    if !recovery.restored {
+        body["needs_action"] = json!([{"action": "restore_checkpoint", "tool": "restore_checkpoint", "args": {"checkpoint": checkpoint}, "why": "the tidy commit failed the live DRC gate and its automatic rollback failed"}]);
+    }
+    body["message"] = json!(message.clone());
+    body["error"] = json!(ToolErrorKind::HandlerError { reason: message });
+    body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pass 31 final check N1/N6: `rolled_back` follows the restore.
+    #[test]
+    fn a_failed_gate_is_rolled_back_only_when_the_restore_worked() {
+        let gate = json!({"new_drc_errors": 2, "unconnected_before": 0, "unconnected_after": 0});
+        assert!(gate_failed(&gate));
+        let body = json!({"drc_gate": gate});
+        let ok = gate_failure_body(body.clone(), "cp1", &crate::tools::board_history::Recovery { restored: true, summary: "{\"restored\":\"cp1\"}".into() });
+        assert_eq!(ok["rolled_back"], true);
+        assert!(ok.get("needs_action").is_none());
+        let failed = gate_failure_body(body, "cp1", &crate::tools::board_history::Recovery { restored: false, summary: "failed: KiCad is busy".into() });
+        assert_eq!(failed["rolled_back"], false, "{failed}");
+        assert_eq!(failed["needs_action"][0]["args"]["checkpoint"], "cp1");
+        assert!(failed["message"].as_str().unwrap().contains("NOT rolled back"));
+    }
 
     fn chain(points: &[(f64, f64)]) -> Chain {
         Chain { net: "N".into(), layer: "F.Cu".into(), width: 0.2, points: points.to_vec(), uuids: vec![], locked: false }
