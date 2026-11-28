@@ -50,6 +50,8 @@ const OVERSHOOT_EXCESS_MM: f64 = 0.15;
 /// Pass 33: two vias of a net joined on one layer closer than this are a
 /// layer hop even when a straight link on the other layer is not clear.
 const HOP_MM: f64 = 3.0;
+/// Review M3: a T-stub to a second via is shorter than this.
+const T_STUB_MM: f64 = 1.0;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Seg {
@@ -537,16 +539,19 @@ pub(crate) fn chain_defects(c: &Chain, pads: &[crate::tools::fanout::CopperPad],
             d.off_centre.push((v.0, v.1, r3(offset), "kink_into_via"));
         }
     }
-    // (b) A short via-to-pad stub entering the pad off its centre line.
+    // (b) A short via-to-pad stub entering the pad slightly off its centre
+    // line (a sloppy via, as J7.3's 0.133 mm). Review M3: not a via inside a
+    // pad (an exposed pad's via grid links its own vias), and not a large
+    // offset (a fan-out dog-leg turns on purpose: eth U1.74 0.448 mm).
     let length: f64 = p.windows(2).map(|w| len(w[0], w[1])).sum();
     if n >= 2 && length < STUB_MM {
         for (v, e, entry_from) in [(p[0], p[n - 1], p[n - 2]), (p[n - 1], p[0], p[1])] {
-            if via_at(&c.net, v).is_none() {
+            if via_at(&c.net, v).is_none() || pad_at(pads, &c.net, &c.layer, v).is_some() {
                 continue;
             }
             if let Some(pad) = pad_at(pads, &c.net, &c.layer, e) {
                 let offset = line_distance(pad.center, entry_from, e);
-                if offset > STUB_OFFSET_MM && len(pad.center, e) > 1e-3 {
+                if offset > STUB_OFFSET_MM && offset < KINK_OFFSET_MM && len(pad.center, e) > 1e-3 {
                     d.off_centre.push((v.0, v.1, r3(offset), "via_stub_off_pad_centre"));
                 }
             }
@@ -630,15 +635,33 @@ pub(crate) fn board_defects(tree: &SexpNode) -> BTreeMap<String, ChainDefects> {
                 let joined: Vec<&str> = common.iter().copied().filter(|l| joined_on(&segs, &pads, &vias, net, l, a, b)).collect();
                 let Some(&on) = joined.first() else { continue };
                 let width = segs.iter().filter(|s| s.net == net).map(|s| s.width).fold(0.0f64, f64::max).max(0.1);
+                // Review M3: a via that is a pad's own (inside the pad, or
+                // a short stub to it on the other layer) is needed: one via
+                // per pad (eth /RP_1V1, one per decoupling cap).
+                let own_pad_via = |q: (f64, f64)| pads.iter().any(|p| p.net.as_deref() == Some(net) && crate::tools::fanout::point_in_polygon(q, &p.outline))
+                    || all.iter().any(|c| c.net == net && c.layer != on && (near(c.points[0], q) || near(*c.points.last().unwrap(), q)) && c.points.windows(2).map(|w| len(w[0], w[1])).sum::<f64>() < STUB_MM && [c.points[0], *c.points.last().unwrap()].iter().any(|e| pad_at(&pads, net, &c.layer, *e).is_some()));
+                if own_pad_via(a) || own_pad_via(b) {
+                    continue;
+                }
                 let clear = common.iter().filter(|l| **l != on && !joined.contains(l)).any(|l| {
                     pad_clearance(&[a, b], width, l, net, &pads, &segs, &vias) >= ASSUMED_CLEARANCE_MM - 1e-6
                 });
-                // Two layer changes this close on one branch: one change at
-                // the branch point serves both (module /NRF_RESET on the
-                // 2026-11-27 autorouted board: 2.4 mm apart, a T-junction
-                // stub to the second via), even where a straight link is not
-                // clear and the branch would have to move.
-                if clear || len(a, b) < HOP_MM {
+                // A second via hung off a T on the joining layer by a short
+                // stub, this close to the first: one layer change at the
+                // branch point serves both (module /NRF_RESET on the
+                // 2026-11-27 autorouted board: 2.4 mm apart, a 0.64 mm
+                // T-stub), even where a straight link is not clear. Review
+                // M3: vias that a bridge joins over or under another net's
+                // copper (no T, no clear link) are needed, not flagged.
+                let t_stub = |q: (f64, f64)| {
+                    let at_q: Vec<&Seg> = segs.iter().filter(|s| s.net == net && s.layer == on && (near(s.a, q) || near(s.b, q))).collect();
+                    at_q.len() == 1 && {
+                        let s = at_q[0];
+                        let t = if near(s.a, q) { s.b } else { s.a };
+                        len(s.a, s.b) < T_STUB_MM && segs.iter().filter(|x| x.net == net && x.layer == on && (near(x.a, t) || near(x.b, t))).count() >= 3
+                    }
+                };
+                if clear || (len(a, b) < HOP_MM && (t_stub(a) || t_stub(b))) {
                     out.entry(net.to_string()).or_default().layer_hops.push(((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0));
                 }
             }
@@ -747,7 +770,7 @@ pub(crate) fn route_quality(tree: &SexpNode, limit: usize) -> Value {
         "defect_score": rows.iter().map(|r| r.0).sum::<usize>(),
         "nets_flagged": rows.iter().filter(|r| r.0 > 0).count(),
         "nets": flagged,
-        "definitions": format!("short jog: a segment {TINY_MM}–{JOG_MM} mm between two turns of opposite hand (a zig-zag or staircase step; a chamfered corner, two turns the same way, is not one); stair-step: the same at {JOG_MM}–{STAIR_MM} mm with both turns at least {STAIR_TURN_DEG}°; a chain leaving or entering an elongated SMD pad 30–90° off the pad's exit direction (its long axis, away from the part) counts that direction as a segment, so a sideways pad exit followed by a step is a jog or stair; tiny step: a segment under {TINY_MM} mm not wholly inside a pad of its net; acute joint: interior under 90° less max(1°, the angle 2 µm makes on the shorter segment); a joint inside a pad of its net (the router's pad snap, or two tracks leaving one pad) is not a track corner and not counted; back-track: a turn over 150°; off-centre via: a bend under {KINK_MM} mm before a via to reach it under {KINK_OFFSET_MM} mm off the track's line, or a via-to-pad stub under {STUB_MM} mm entering the pad over {STUB_OFFSET_MM} mm off its centre; via overshoot: a via where the route reverses to return to a pad it passed, sited over {OVERSHOOT_EXCESS_MM} mm beyond the nearest legal site (pad edge + {ASSUMED_CLEARANCE_MM} mm + via radius); layer hop: two vias of a net without a pour, joined on one layer without passing a pad, both with copper on another layer, closer than {HOP_MM} mm or with a straight link between them on that other layer that keeps {ASSUMED_CLEARANCE_MM} mm clearance (one via could serve both); detour ratio: chain length over its end-to-end distance; defect_score: jogs + stairs + tiny + off-centre + 2 × (acute + back-tracks + overshoots + hops)"),
+        "definitions": format!("short jog: a segment {TINY_MM}–{JOG_MM} mm between two turns of opposite hand (a zig-zag or staircase step; a chamfered corner, two turns the same way, is not one); stair-step: the same at {JOG_MM}–{STAIR_MM} mm with both turns at least {STAIR_TURN_DEG}°; a chain leaving or entering an elongated SMD pad 30–90° off the pad's exit direction (its long axis, away from the part) counts that direction as a segment, so a sideways pad exit followed by a step is a jog or stair; tiny step: a segment under {TINY_MM} mm not wholly inside a pad of its net; acute joint: interior under 90° less max(1°, the angle 2 µm makes on the shorter segment); a joint inside a pad of its net (the router's pad snap, or two tracks leaving one pad) is not a track corner and not counted; back-track: a turn over 150°; off-centre via: a bend under {KINK_MM} mm before a via to reach it under {KINK_OFFSET_MM} mm off the track's line, or a via-to-pad stub under {STUB_MM} mm entering the pad {STUB_OFFSET_MM}–{KINK_OFFSET_MM} mm off its centre (a via inside the pad and a larger, deliberate dog-leg are not); via overshoot: a via where the route reverses to return to a pad it passed, sited over {OVERSHOOT_EXCESS_MM} mm beyond the nearest legal site (pad edge + {ASSUMED_CLEARANCE_MM} mm + via radius); layer hop: two vias of a net without a pour, neither a pad's own via (inside the pad, or a stub to it), joined on one layer without passing a pad, both with copper on another layer, where a straight link between them on that other layer keeps {ASSUMED_CLEARANCE_MM} mm clearance, or where one hangs off a T on the joining layer by a stub under {T_STUB_MM} mm within {HOP_MM} mm of the other (one via could serve both); detour ratio: chain length over its end-to-end distance; defect_score: jogs + stairs + tiny + off-centre + 2 × (acute + back-tracks + overshoots + hops)"),
     })
 }
 
@@ -2128,6 +2151,30 @@ mod pass33_metric_tests {
         let (accepted, rejected, _) = accept(&cli, &board, &text, vec![edit], None).await.unwrap();
         assert!(accepted.is_empty(), "{accepted:?}");
         assert_eq!(rejected.len(), 1);
+    }
+
+    /// Review M3: needed vias are not layer hops. Module 575c5f7: /SWCLK's
+    /// F.Cu bridge passes over /NRF_RESET on B.Cu, /LDO_EN's over +5V,
+    /// /NRF_IRQ's under /NRST; eth /RP_1V1 has one via per decoupling cap
+    /// (via in pad). None has a clear straight link or the J7 T-stub shape.
+    #[test]
+    fn needed_crossing_and_per_cap_vias_are_not_layer_hops() {
+        let q = quality("pass33_module_hops_575c5f7.kicad_pcb");
+        for name in ["/SWCLK", "/LDO_EN", "/NRF_IRQ"] {
+            assert!(net(&q, name).is_none_or(|r| r["layer_hops"] == 0), "{name}: {:?}", net(&q, name));
+        }
+        let e = quality("pass33_eth_falsepos.kicad_pcb");
+        assert!(net(&e, "/RP_1V1").is_none_or(|r| r["layer_hops"] == 0), "{:?}", net(&e, "/RP_1V1"));
+    }
+
+    /// Review M3: a plane fan-out dog-leg (eth U1.74) and a link between two
+    /// vias of an exposed pad's via grid (eth U6.25) are not off-centre stubs.
+    #[test]
+    fn fanout_dog_legs_and_via_grid_links_are_not_off_centre_stubs() {
+        let e = quality("pass33_eth_falsepos.kicad_pcb");
+        let gnd = net(&e, "GND");
+        let stubs = gnd.map(|r| r["at"]["off_centre_vias"].as_array().unwrap().iter().filter(|o| o["kind"] == "via_stub_off_pad_centre").count()).unwrap_or(0);
+        assert_eq!(stubs, 0, "{gnd:?}");
     }
 
     /// N8: a 90.0° joint is not acute (rounding), a joint inside a pad's
