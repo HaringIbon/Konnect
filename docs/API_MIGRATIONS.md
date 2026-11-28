@@ -3093,3 +3093,35 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`recommendation`:** the lone-net sentence now reads "…; each has its own action in needs_action: …".
 
 **Route log, `precheck` events:** new `groups_offered` and `groups_tried`.
+
+### Pass 34 review fixes
+
+**`check_routability`:**
+- **`rip_up_state.ladder`:** `{tried: [{kind, nets, rip}], offered_not_run: [{kind, nets, rip, in_progress}], released: [why]}`. It replaces `groups_offered` and `groups_tried`.
+- **`tiebreak`:** gains `in_progress`. A `neighbours` tiebreak also gains `steps_remaining`. It can now be a neighbours rung offered earlier and not yet run.
+- **`tiebreak_exhausted.tried`:** now lists the rungs (`{kind, nets, rip}`), not `plain:<net>` keys.
+- **`lone_not_shown`:** new, the open nets past the lone advice's cap.
+- **`route_with_neighbours`:**
+  - one row per group;
+  - new `nets` (the open nets the row covers);
+  - `rip_up_args.include_locked` comes from every rip net.
+
+  A net whose locked copper cannot be shown to be import-created is now `route_by_hand` (`hand_route_locked`), not ripped.
+- **`route_power_by_hand` rows:** `neck_down` gains `possible` and `governing_min` (`{min_mm, from}`), and `remedies` when `possible` is false.
+- **`previous_state`:** accepts `ladder`.
+
+**Route log:** `precheck` events carry `rungs_offered` (`[{kind, nets, rip, basis, rip_needed}]`) and `rung_bases`. `groups_offered` and `groups_tried` are gone.
+
+**`plan_tie_placement`:**
+- **`reserved_routes`:** also takes `{width, routes}`. Widths resolve as in route_path.
+- **`reserved.skipped`:** now lists legs (`leg: [from, to]`), not whole paths.
+- **New `reserved.clearance` and `reserved.check`.**
+- **`notes[].blocking`:** counts per `"<net> (<kind>)"` for `places_refused_for_copper`.
+- **`via_room.planes`:** may name a partial pour plus virtual planes.
+- **`via_room.why`:** when `checked` is false, it gives the actual reason.
+
+**`fanout_to_plane`:**
+- **`settings.pad_hole_to_hole_mm.from`:** names the rule KiCad applies (the last matching one).
+- **Gap value:** it can be lower than the Board Setup `min_hole_to_hole` when a rule says so.
+
+**`apply_fab_rules`:** new `board_setup_minimums` (`[{setting, board_setup_mm, by_pair: [{pair, governed_by, min_mm, note}]}]`).
