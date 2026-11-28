@@ -1758,6 +1758,32 @@ mod round_trip_tests {
         (dir, path)
     }
 
+    /// Review L6 (MUT-F): the export's lowering applies the canonical
+    /// order: KiCad's DSN and the same DSN with its nets and components
+    /// listed in reverse lower to one text, which is canonical.
+    #[test]
+    fn the_lowered_dsn_is_canonical_whatever_kicads_order() {
+        let (_dir, path) = board();
+        let reversed = {
+            let mut text = DSN.to_string();
+            for section in ["(network", "(placement"] {
+                let open = text.find(section).unwrap();
+                let (spans, _) = super::child_spans(&text, open);
+                let first = spans.first().unwrap().0;
+                let last = spans.last().unwrap().1;
+                let sep = &text[spans[0].1..spans[1].0];
+                let items: Vec<&str> = spans.iter().rev().map(|(a, e)| &text[*a..*e]).collect();
+                text = format!("{}{}{}", &text[..first], items.join(sep), &text[last..]);
+            }
+            text
+        };
+        assert_ne!(reversed, DSN);
+        let a = super::lower(&path, BOARD, DSN).unwrap().bundle.dsn;
+        let b = super::lower(&path, BOARD, &reversed).unwrap().bundle.dsn;
+        assert_eq!(a, b, "one board, one job text");
+        assert_eq!(super::canonical_dsn(&a), a, "the job text is canonical");
+    }
+
     #[test]
     fn kicad_dsn_lowers_to_a_four_layer_manifest_without_planes() {
         let (_dir, path) = board();
