@@ -632,6 +632,9 @@ pub(crate) async fn refuse_if_board_open_in_kicad(
             // cases had names, not decided. These two gates disagree about what
             // it permits, and that disagreement is #577's to settle.
             LiveBoard::NotOpen { error, .. } if kicad_still_loading(&error) => Some(still_loading_refusal(what)),
+            // Pass 33: KiCad answering without a board for us while a KiCad
+            // process for this board is starting is the startup race.
+            LiveBoard::Unserved { .. } | LiveBoard::NotOpen { .. } if kicad_process_for(board_path).is_some() => kicad_starting_refusal(board_path, what),
             LiveBoard::Rejected(_) | LiveBoard::Unserved { .. } | LiveBoard::NotOpen { .. } => None,
             LiveBoard::Uncertain(message) => Some(crate::tools::ipc_uncertain_result(&message)),
             LiveBoard::Recovered(message) => Some(crate::tools::ipc_recovered_result(&message)),
@@ -725,6 +728,7 @@ pub(crate) async fn saved_file_hold(ctx: &ToolContext, board_path: &std::path::P
             None => kicad_starting_refusal(board_path, what).map(SavedFileHold::Other),
         },
         LiveBoard::NotOpen { error, .. } if kicad_still_loading(&error) => Some(SavedFileHold::Other(still_loading_refusal(what))),
+        LiveBoard::Unserved { .. } | LiveBoard::NotOpen { .. } if kicad_process_for(board_path).is_some() => kicad_starting_refusal(board_path, what).map(SavedFileHold::Other),
         LiveBoard::Rejected(_) | LiveBoard::Unserved { .. } | LiveBoard::NotOpen { .. } => None,
         _ => refuse_if_board_open_in_kicad(ctx, board_path, what).await?.map(SavedFileHold::Other),
     })

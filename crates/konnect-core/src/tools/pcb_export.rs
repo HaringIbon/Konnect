@@ -1229,7 +1229,7 @@ async fn export_specctra_dsn_impl(
             // the board: export the saved file with KiCad's own exporter.
             let probe = crate::tools::with_bound_board_ipc_classified(ctx, &board_path, |_, _| Ok(())).await?;
             let closed = match probe {
-                Err(konnect_ipc::IpcFailure::Unreachable(_)) if crate::tools::pcb_board::kicad_process_for(&board_path).is_some() => {
+                Ok(crate::tools::BoardBinding::Unserved { .. }) | Err(konnect_ipc::IpcFailure::Unreachable(_)) if crate::tools::pcb_board::kicad_process_for(&board_path).is_some() => {
                     return Ok(crate::tools::pcb_board::kicad_starting_refusal(&board_path, "Specctra export").expect("a KiCad process for the board"));
                 }
                 Ok(crate::tools::BoardBinding::Unserved { .. }) | Err(konnect_ipc::IpcFailure::Unreachable(_)) => true,
