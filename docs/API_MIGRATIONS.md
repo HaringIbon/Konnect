@@ -3042,3 +3042,54 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
   - never proposes a side with no parts;
   - when that is the only working move, `move_search.only_working_move_adds_a_side` holds it and `text` says so.
 - **Route log `import` events:** `open_nets` now holds every job net (from the DSN manifest) that is still unconnected after the import, including rejected nets and nets with no route. Before, it held only imported nets that were still incomplete.
+
+## Unreleased (fork): placement, fan-out and pre-check advice (Pass 34)
+
+**All advice tools** (`fanout_to_plane`, `plan_tie_placement`, `check_routability`, `suggest_pin_swaps`, and the pre-check that `apply_pin_swaps` returns):
+- **Order:** the board is read in a canonical order: geometry and names, not KiCad's item order or KIIDs.
+- **Results:** they can differ from Pass 32's where two choices were equal, and are now the same on every rebuild of one design.
+- **Airwire lists:** `check_routability`'s airwire lists (examples, `needs_action[].airwires`) are sorted by net and ends.
+
+**`fanout_to_plane`:**
+- **New `settings.pad_hole_to_hole_mm`:** `{min_mm, from}` or null.
+- **Hole gap:** vias keep that hole-to-hole gap from every drilled pad, plated or NPTH. A site Pass 32 took near a connector peg may move.
+- **`site_advice` `move_part_to.rip_up_args`:**
+  - `args.board` is set;
+  - `then` (`delete_vias`) is null when `rip_up_nets`' footprint walk takes the vias, and `then_note` says so;
+  - otherwise `then.args` has `board` and only the vias the walk leaves.
+
+**`apply_fab_rules` (JLCPCB):**
+- **Renamed rules:** `fab: jlcpcb hole to hole, different nets` and `fab: jlcpcb hole to hole, same net` are replaced by `fab: jlcpcb pad hole to pad hole` (0.45 mm) and `fab: jlcpcb via hole to pad hole` (0.45 mm). Re-running `apply_fab_rules` removes the old names.
+- **Scripts:** scripts that look for the old rule names must use the new ones.
+
+**`plan_tie_placement`:**
+- **New argument `reserved_routes`:** route_path's `routes` shape. A malformed entry or an unknown pad is refused (`invalid_argument`).
+- **New top-level `reserved`:** `{segments, skipped: [{net, route, path, layer, why}], existing_copper}`.
+- **Existing copper:** tracks and vias already on the board are now kept clear of planned pads of other nets. A place on other copper is no longer proposed.
+- **`via_room`:**
+  - `checked: true` also before the pours (from the intent's role `plane` nets), with the new `planes`;
+  - the new `ties_not_met`;
+  - when `checked: false`, `why` now names the missing intent role.
+- **`detail[]`:**
+  - new `not_met` (`{distance_mm, max_mm, by_mm, crowded_by, why}`) when no place meets the tie;
+  - `stretched` only when tie-meeting places were refused for room;
+  - `via_room.meeting_places_refused`, and the D3 note counts the places;
+  - `meets` uses a 1e-9 mm tolerance.
+- **`notes`:** may hold `places_refused_for_copper` (`{tie, count, reason}`).
+
+**`check_routability`:**
+- **`tiebreak`:**
+  - now has `kind` (`plain` | `neighbours`);
+  - a `neighbours` tiebreak has `rip_up` (`{tool: rip_up_nets, args: {nets, include_locked, dry_run}}`) and `steps`: rip first;
+  - null on `fine`, and null once every group was tried.
+- **New `tiebreak_exhausted`:** `{nets, tried, why, next}` or null.
+- **`rip_up_state`:** new `groups_offered` and `groups_tried`. Both are also accepted in `previous_state`.
+- **`needs_action`:**
+  - new `route_power_by_hand`: `{tool: route_path, airwires: [{…, width_mm, neck_down?}], why}`;
+  - `route_by_hand` rows carry `why` (`pair`, `hand_route_locked`, `neighbours_tried`, `no_neighbour_no_fence`, `tiebreak_exhausted`), and the action has `reasons`;
+  - `route_with_neighbours` gains `rip_up_args` (`{nets, include_locked, dry_run}`).
+- **Supply nets:** a supply net left open is no longer silent (`fine` with no action) and no longer called "pair, USB or locked".
+- **Locked autorouted copper:** a net whose locked copper came from `lock_routing` is ripped with its neighbours.
+- **`recommendation`:** the lone-net sentence now reads "…; each has its own action in needs_action: …".
+
+**Route log, `precheck` events:** new `groups_offered` and `groups_tried`.
