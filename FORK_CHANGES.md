@@ -2600,3 +2600,18 @@ New: `board_history` reorder and misload mocks; the pin-swap mock reload reorder
 | Q6 | **User decision.** On equal score a clean octilinear run (every leg ≥ 0.5 mm) wins, then the direct segment, then an octilinear run with a short leg; the direct segment is allowed for a whole chain between two pads or vias (via ends: yes). Each edit carries `shape {form: direct | octilinear | stub+45, segments, length_mm, angle_deg, max_off_octilinear_deg}`. `any_angle: false` (schema-validated) turns the direct segment off | `a_clean_octilinear_run_wins_a_tie_over_the_direct_segment`, `a_via_link_with_only_a_short_dog_leg_goes_direct`, `any_angle_false_plans_octilinear_runs_only`, `tidy_routes_any_angle_is_schema_validated` |
 
 Not done here: L3 (the `build.py` restore work-around), at the board rebuild.
+
+### Pass 33: the startup race (coordinator decision after the review-fix live run)
+
+**Problem (seen live):** a saved-file write made while pcbnew was starting went to the file pcbnew was loading. In the first seconds pcbnew serves no IPC and has not written its editor lock, so nothing said "KiCad holds this board". Later it answers `AS_NOT_READY` until the board is loaded (about 90 s on the module), and a KiCad with nothing open lists no document.
+
+**Change (shared write gates `attempt_ipc_write`, `refuse_if_board_open_in_kicad`, `saved_file_hold`, and the offline export; so `route_path`, `tidy_routes`, restore with KiCad closed, the pin-swap file path and every other file writer behind them):** a saved-file write refuses as busy (`editor_not_ready`, retry in about 15 s, never "KiCad closed") when:
+- KiCad answers IPC but lists no board document (`NoOpenDocuments`);
+- KiCad is reachable but refuses (`AS_NOT_READY`; `saved_file_hold`);
+- a `pcbnew` or `kicad` process whose command line names this board or its project is running (Linux, `/proc/*/cmdline`), whatever IPC says.
+
+A board KiCad proves it does not hold (another board open) still allows the file path. Reads (dry runs, pre-checks) are unchanged.
+
+**Tests:** `saved_file_writes_refuse_while_kicad_lists_no_document` (mock IPC with an empty document list: `route_path`, `tidy_routes` and `restore_checkpoint` refuse, the file is untouched; fails with the check removed), `saved_file_writes_refuse_while_a_pcbnew_for_the_board_is_starting` (a stand-in process named pcbnew); the two upstream tests that encoded "an empty document list edits the file" now expect the busy refusal.
+
+**Live** (`reviews/pass33-artefacts/live/out-race/summary.json`): `tidy_routes` apply called every second from pcbnew's start: 1 "starting" refusal, 60 `AS_NOT_READY` refusals, then live; the saved file was never written. Before the fix the first call wrote it.
