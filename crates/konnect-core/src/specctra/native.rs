@@ -1604,6 +1604,26 @@ mod tests {
         assert_eq!(canonical_dsn(&ca), ca, "idempotent");
     }
 
+    /// Board run N2 evidence (reviews/pass33-artefacts/fr): KiCad's DSN of
+    /// the module and four permutations of its net and placement order (what
+    /// another net-code history gives) are one canonical text.
+    #[test]
+    #[ignore = "needs PASS33_FR"]
+    fn permuted_module_dsns_are_one_canonical_text() {
+        let dir = std::path::PathBuf::from(std::env::var("PASS33_FR").unwrap());
+        let body = |t: &str| t.split_once('\n').map(|(_, rest)| rest.to_string()).unwrap_or_default();
+        let base = canonical_dsn(&std::fs::read_to_string(dir.join("base-a/job.dsn")).unwrap());
+        for k in 1..=4 {
+            let raw = std::fs::read_to_string(dir.join(format!("perm{k}/job.dsn"))).unwrap();
+            assert_ne!(body(&raw), body(&std::fs::read_to_string(dir.join("base-a/job.dsn")).unwrap()));
+            let c = canonical_dsn(&raw);
+            assert_eq!(body(&c), body(&base), "perm{k}");
+            let out = dir.join(format!("canon{k}"));
+            std::fs::create_dir_all(&out).unwrap();
+            std::fs::write(out.join("job.dsn"), c).unwrap();
+        }
+    }
+
     /// The module's real DSN (2026-11-27 run) keeps every token and parses.
     #[test]
     fn a_real_dsn_stays_whole_when_made_canonical() {
