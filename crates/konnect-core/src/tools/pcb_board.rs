@@ -304,6 +304,7 @@ where
                  board open, so editing the file directly could be silently overwritten."
                 )))
             }
+            LiveBoard::NotOpen { error, .. } if kicad_still_loading(&error) => BoardWrite::Refused(still_loading_refusal(what)),
             LiveBoard::NotOpen { message, .. } => BoardWrite::File(NoLiveBoard::NotOpen(message)),
             LiveBoard::Unresolved(error) => {
                 BoardWrite::Refused(crate::tools::ipc_target_error_result(&error))
@@ -630,6 +631,7 @@ pub(crate) async fn refuse_if_board_open_in_kicad(
             // it does in `attempt_ipc_write`: preserved as it was before those
             // cases had names, not decided. These two gates disagree about what
             // it permits, and that disagreement is #577's to settle.
+            LiveBoard::NotOpen { error, .. } if kicad_still_loading(&error) => Some(still_loading_refusal(what)),
             LiveBoard::Rejected(_) | LiveBoard::Unserved { .. } | LiveBoard::NotOpen { .. } => None,
             LiveBoard::Uncertain(message) => Some(crate::tools::ipc_uncertain_result(&message)),
             LiveBoard::Recovered(message) => Some(crate::tools::ipc_recovered_result(&message)),
@@ -641,6 +643,24 @@ pub(crate) async fn refuse_if_board_open_in_kicad(
             } => Some(lost_board_refusal(board_path, situation, ipc_unreachable)),
         },
     )
+}
+
+/// Pass 33 (review follow-up, the startup race): KiCad answers over IPC but
+/// lists no board document at all. That is pcbnew starting or loading a board
+/// (its editor lock may not be written yet), not "KiCad closed": a write to
+/// the saved file then races the load. Every saved-file write refuses it as
+/// busy; a board KiCad proves it does not hold (another board is open) still
+/// allows the file path.
+pub(crate) fn kicad_still_loading(error: &konnect_ipc::BoardTargetError) -> bool {
+    matches!(error, konnect_ipc::BoardTargetError::NoOpenDocuments { .. })
+}
+
+/// The busy refusal for a saved-file write while KiCad lists no document.
+pub(crate) fn still_loading_refusal(what: &str) -> CallToolResult {
+    let message = format!(
+        "KiCad is running but lists no board document yet (starting or loading a board): the {what} was not written to the saved file, which KiCad may be reading. Nothing changed; retry in about 15 s (once KiCad has the board open the call works on KiCad's board live; if this board is not to be opened in KiCad, close KiCad first)"
+    );
+    CallToolResult::error_kind(ToolErrorKind::EditorNotReady { retry_after_s: 15, original_kind: "no_open_documents".into(), reason: message.clone() }, message)
 }
 
 /// Pass 33 (P31 final check N2): why a saved-file write is refused, so the
@@ -660,6 +680,7 @@ pub(crate) async fn saved_file_hold(ctx: &ToolContext, board_path: &std::path::P
     Ok(match live_board::observe(ctx, board_path, |_, _| Ok(())).await? {
         LiveBoard::Answered(()) => Some(SavedFileHold::KiCad),
         LiveBoard::NeverReached(_) => board_lock_refusal(board_path).map(|_| SavedFileHold::LockOnly),
+        LiveBoard::NotOpen { error, .. } if kicad_still_loading(&error) => Some(SavedFileHold::Other(still_loading_refusal(what))),
         LiveBoard::Rejected(_) | LiveBoard::Unserved { .. } | LiveBoard::NotOpen { .. } => None,
         _ => refuse_if_board_open_in_kicad(ctx, board_path, what).await?.map(SavedFileHold::Other),
     })
@@ -3734,16 +3755,18 @@ mod open_document_ambiguity_tests {
         assert!(entered);
     }
 
-    /// The empty list is its own answer and always was: KiCad is running with
-    /// nothing open, which is what a freshly launched editor looks like.
+    /// The empty list is its own answer: KiCad is running with nothing open,
+    /// which is also what pcbnew looks like while it loads the board. Pass 33
+    /// (coordinator decision after the live startup race): a file write then
+    /// races the load, so it is refused as busy, never taken as "closed".
     #[tokio::test]
-    async fn an_empty_open_document_list_edits_the_file() {
+    async fn an_empty_open_document_list_refuses_the_file_write_as_busy() {
         let dir = tempfile::tempdir().unwrap();
         let board = super::mounting_hole_tests::blank_board(dir.path());
 
         let (outcome, entered) = write_against(&board, vec![]).await;
 
-        assert!(matches!(outcome, BoardWrite::File(NoLiveBoard::NotOpen(_))));
+        assert!(matches!(&outcome, BoardWrite::Refused(r) if r.content.iter().any(|c| matches!(c, crate::mcp::protocol::ToolContent::Text { text } if text.contains("lists no board document yet")))));
         assert!(!entered, "there was no board to address over IPC");
     }
 
@@ -4404,10 +4427,11 @@ mod board_session_safety_tests {
         );
     }
 
-    /// The other half: KiCad running with nothing open, which is what a user
-    /// who has just launched it has.
+    /// The other half: KiCad running with nothing open (just launched, or
+    /// pcbnew still loading the board). Pass 33: refused as busy, with a retry
+    /// hint, because the file write would race the load.
     #[tokio::test]
-    async fn a_kicad_with_no_board_open_edits_the_board_file() {
+    async fn a_kicad_with_no_board_open_refuses_the_board_file_write_as_busy() {
         let dir = tempfile::tempdir().unwrap();
         let board = super::mounting_hole_tests::blank_board(dir.path());
         let server = super::board_mock::spawn_kicad_holding_boards(&[], |_| None);
@@ -4418,8 +4442,8 @@ mod board_session_safety_tests {
             .unwrap();
 
         assert!(
-            matches!(write, BoardWrite::File(_)),
-            "an empty document list is not a refusal"
+            matches!(write, BoardWrite::Refused(_)),
+            "an empty document list is KiCad loading, not KiCad closed"
         );
     }
 

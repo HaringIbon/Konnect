@@ -241,3 +241,46 @@ async fn a_good_partial_route_is_kept_when_another_in_the_batch_fails() {
         assert_eq!(r["would_commit"], true, "{r}");
     }
 }
+
+/// The startup race (review follow-up): KiCad answers IPC but lists no board
+/// document (pcbnew still loading). Every saved-file write refuses as busy
+/// (`editor_not_ready`, retry hint) and leaves the file unchanged; a dry run
+/// still reads the saved file.
+#[tokio::test]
+async fn saved_file_writes_refuse_while_kicad_lists_no_document() {
+    use konnect_ipc::gen::kiapi;
+    use prost::Message;
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    let text = crate::tools::pass31_tests::two_part_board();
+    std::fs::write(&board, &text).unwrap();
+    let id = crate::tools::board_history::write_checkpoint(&board, &text, "start", "saved file").unwrap();
+    std::fs::write(&board, text.replace("(gr_rect", "(gr_line (start 1 1) (end 2 2) (layer \"F.SilkS\") (uuid \"77770000-0000-4000-8000-000000000001\"))\n\t(gr_rect")).unwrap();
+    let before = std::fs::read_to_string(&board).unwrap();
+    let server = crate::test_support::MockIpcServer::spawn("loading", move |request| {
+        let command = request.message.unwrap();
+        let name = command.type_url.rsplit('/').next().unwrap().to_string();
+        let ok = |message: Option<prost_types::Any>| kiapi::common::ApiResponse { status: Some(kiapi::common::ApiResponseStatus { status: kiapi::common::ApiStatusCode::AsOk as i32, error_message: String::new() }), header: None, message };
+        match name.as_str() {
+            "kiapi.common.commands.GetOpenDocuments" => ok(Some(prost_types::Any { type_url: "type.googleapis.com/kiapi.common.commands.GetOpenDocumentsResponse".into(), value: kiapi::common::commands::GetOpenDocumentsResponse { documents: vec![] }.encode_to_vec() })),
+            other => ok(Some(prost_types::Any { type_url: format!("type.googleapis.com/{other}Response"), value: vec![] })),
+        }
+    });
+    let handler = handler_with("kicad-cli", server.address()).await;
+    let route = json!({"board": board, "net": "A", "width": 0.2, "paths": [{"layer": "F.Cu", "points": [{"x": 9.2, "y": 10.0}, {"x": 9.2, "y": 12.0}]}]});
+    let (err, refused) = call(&handler, "route_path", route.clone()).await;
+    assert!(err && refused.to_string().contains("lists no board document yet"), "{refused}");
+    assert!(refused.to_string().contains("editor_not_ready"), "{refused}");
+    // tidy_routes on a board with edits (the J7 fixture): its trial runs on
+    // the saved text, then the write refuses.
+    let j7 = dir.path().join("j7");
+    std::fs::create_dir_all(&j7).unwrap();
+    let j7_board = board_from(&j7, "pass33_module_j7_41ca058.kicad_pcb");
+    let j7_before = std::fs::read_to_string(&j7_board).unwrap();
+    let (err, refused) = call(&handler, "tidy_routes", json!({"board": j7_board, "dry_run": false})).await;
+    assert!(err && refused.to_string().contains("lists no board document yet"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&j7_board).unwrap(), j7_before);
+    let (err, refused) = call(&handler, "restore_checkpoint", json!({"board": board, "checkpoint": id})).await;
+    assert!(err && refused.to_string().contains("lists no board document yet"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), before, "the saved file is untouched");
+}
