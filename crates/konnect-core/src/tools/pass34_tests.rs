@@ -867,3 +867,25 @@ fn imports_undone_by_a_restore_are_not_in_effect() {
     let same = vec![ev("precheck", "A"), ev("import", "A")];
     assert_eq!(imports_in_effect(&same, "A"), vec![1]);
 }
+
+/// Review M4: where the governing minimum allows it (the class width 0.2 mm,
+/// no width rule, the board minimum below the pad), the neck goes to the
+/// pad's width and says it is possible.
+#[tokio::test]
+async fn a_neck_the_rules_allow_is_advised_at_the_pads_width() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("N.kicad_pcb");
+    let narrow = |r: &str, x: f64| format!("(footprint \"P\" (layer \"F.Cu\") (at {x} 10) (property \"Reference\" \"{r}\") (pad \"1\" smd rect (at 0 0) (size 0.15 1.0) (layers \"F.Cu\") (net \"+5V\")))");
+    std::fs::write(&board, format!("{HEAD2} {} {})", narrow("U1", 5.0), narrow("U2", 25.0))).unwrap();
+    std::fs::write(dir.path().join("N.intent.json"), r#"{"schema": 1}"#).unwrap();
+    std::fs::write(board.with_extension("kicad_pro"), r#"{"board": {"design_settings": {"rules": {"min_track_width": 0.1}}}}"#).unwrap();
+    let h = handler().await;
+    let args = json!({"board": board, "airwires": "mst"});
+    call(&h, 1, "check_routability", args.clone()).await;
+    log_kind(&board, "import", &[], &["+5V"], None);
+    let p = call(&h, 2, "check_routability", args).await;
+    let row = &action(&p, "route_power_by_hand").unwrap()["airwires"][0];
+    let nd = &row["neck_down"];
+    assert_eq!((nd["possible"].as_bool(), nd["to_mm"].as_f64()), (Some(true), Some(0.15)), "{row}");
+    assert!(nd["governing_min"]["min_mm"].as_f64().unwrap() <= 0.15 + 1e-9, "{row}");
+}

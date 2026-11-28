@@ -222,6 +222,34 @@ async fn r6_a_restore_after_the_neighbours_rung_does_not_bring_back_the_plain_pa
     assert_ne!(p2["tiebreak"]["kind"], "plain", "the plain pass tried from this state is offered again: {}", p2["tiebreak"]);
 }
 
+/// R7. route_power_by_hand's neck_down: the width comes from the
+/// .kicad_dru minimum (max of class and dru), so a neck to the pad's width
+/// is under the board's own track_width minimum: route_path's DRC gate
+/// refuses it (track_width error), unless a custom neck rule exists.
+#[tokio::test]
+async fn r7_the_neck_down_hint_stays_within_the_boards_width_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("N.kicad_pcb");
+    let narrow = |r: &str, x: f64| format!("(footprint \"P\" (layer \"F.Cu\") (at {x} 10) (property \"Reference\" \"{r}\") (pad \"1\" smd rect (at 0 0) (size 0.3 1.0) (layers \"F.Cu\") (net \"+5V\")))");
+    std::fs::write(&board, format!("{HEAD2} {} {})", narrow("U1", 5.0), narrow("U2", 25.0))).unwrap();
+    std::fs::write(dir.path().join("N.kicad_dru"), "(version 1)\n(rule \"intent: width +5V\"\n  (condition \"A.NetName == '+5V'\")\n  (constraint track_width (min 0.5mm)))\n").unwrap();
+    std::fs::write(dir.path().join("N.intent.json"), r#"{"schema": 1}"#).unwrap();
+    let h = handler().await;
+    let args = json!({"board": board, "airwires": "mst"});
+    call(&h, 1, "check_routability", args.clone()).await;
+    log_event(&board, "import", &[], &["+5V"], None);
+    let p = call(&h, 2, "check_routability", args).await;
+    let power = action(&p, "route_power_by_hand").unwrap_or_else(|| panic!("{}", p["needs_action"]));
+    let row = &power["airwires"][0];
+    eprintln!("R7 row {row}");
+    let neck = row["neck_down"]["to_mm"].as_f64().unwrap();
+    assert!(neck >= 0.5 - 1e-9, "neck to {neck} mm is under the board's 0.5 mm track_width rule for +5V: {row}");
+    // Agreed row 5: no legal neck here; the row says so and names both remedies.
+    assert_eq!(row["neck_down"]["possible"], false, "{row}");
+    assert_eq!(row["neck_down"]["remedies"].as_array().map(|a| a.len()), Some(2), "{row}");
+    assert!(row["neck_down"]["governing_min"]["from"].as_str().unwrap().contains("intent: width +5V"), "{row}");
+}
+
 // ── Fable's tests from the decision consult 2026-11-28 ──
 
 /// D1. After the ladder is exhausted, the advice says "move a part". The

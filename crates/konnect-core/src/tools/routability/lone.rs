@@ -287,7 +287,30 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
                 let mut row = super::airwire_json(w);
                 row["width_mm"] = json!(super::round3(width));
                 if let Some((pad, size)) = narrow.filter(|(_, s)| *s + 1e-9 < width) {
-                    row["neck_down"] = json!({"at_pad": pad, "pad_width_mm": super::round3(size), "to_mm": super::round3(size), "why": "the required width is wider than this pad: neck the first segment down to the pad's width at the pad (route_path takes one width per route: route the neck as its own short route, or start the trunk at a waypoint just outside the pad)"});
+                    // Review M4 (agreed row 5): never below the governing
+                    // minimum, the net's .kicad_dru width rule or the board's
+                    // track minimum, whichever is larger; route_path's DRC gate
+                    // refuses anything narrower.
+                    let (min, from) = match rules.dru_width(&w.net) {
+                        Some((d, name)) if d >= rules.fab_w => (d, format!("rule '{name}'")),
+                        _ => (rules.fab_w, "the board's minimum track width".to_string()),
+                    };
+                    row["neck_down"] = if size + 1e-9 >= min {
+                        json!({"at_pad": pad, "pad_width_mm": super::round3(size), "to_mm": super::round3(size), "possible": true, "governing_min": {"min_mm": super::round3(min), "from": from}, "why": "the required width is wider than this pad: neck the first segment down to the pad's width at the pad, which the governing minimum allows (route_path takes one width per route: route the neck as its own short route, or start the trunk at a waypoint just outside the pad)"})
+                    } else {
+                        json!({
+                            "at_pad": pad,
+                            "pad_width_mm": super::round3(size),
+                            "to_mm": super::round3(min),
+                            "possible": false,
+                            "governing_min": {"min_mm": super::round3(min), "from": from},
+                            "why": format!("the pad ({:.3} mm) is narrower than the governing minimum {:.3} mm ({from}), so no legal neck exists: a track at the minimum overhangs the pad", size, min),
+                            "remedies": [
+                                format!("state the pin's real current in the intent with its source (set_design_intent nets {{\"{}\": {{current_a, source}}}}, as eth did for /RP_1V1), so the generated width rule allows the narrower neck", w.net),
+                                "or add a cited custom neck rule: a .kicad_dru rule with the lower track_width min, conditioned on the net and the pin's area, with its source (apply_fab_rules custom rules)",
+                            ],
+                        })
+                    };
                 }
                 row
             })
