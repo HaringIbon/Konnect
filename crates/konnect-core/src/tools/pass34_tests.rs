@@ -216,7 +216,7 @@ fn the_via_room_is_checked_before_the_pours_from_the_intent_roles() {
     let options = |_: &str| FanoutOptions::default();
     // f4068cc: no pour, no check ("no plane nets on the board").
     let room = ViaRoom::new(&bare, &intent, &options).expect("the intent's plane roles make the via room checkable");
-    assert!(room.planes_note.contains("no plane pours yet") && room.planes_note.contains("GND on In1.Cu"), "{}", room.planes_note);
+    assert!(room.planes_note.contains("no plane pour yet") && room.planes_note.contains("GND on In1.Cu"), "{}", room.planes_note);
     let real = ViaRoom::new(&poured, &intent, &options).unwrap();
     let (a, _) = plan_ties_with(&bare, &intent, 0.2, Some(&room));
     let (b, _) = plan_ties_with(&poured, &intent, 0.2, Some(&real));
@@ -241,7 +241,7 @@ async fn plan_tie_placement_checks_the_via_room_before_the_pours_through_the_ser
     let h = handler().await;
     let r = call(&h, 1, "plan_tie_placement", json!({"project": board.with_extension("kicad_pro")})).await;
     assert_eq!(r["via_room"]["checked"], true, "{}", r["via_room"]);
-    assert!(r["via_room"]["planes"].as_str().unwrap().contains("no plane pours yet"), "{}", r["via_room"]);
+    assert!(r["via_room"]["planes"].as_str().unwrap().contains("no plane pour yet"), "{}", r["via_room"]);
     assert_eq!(r["detail"][0]["via_room"]["ok"], true, "{}", r["detail"]);
 }
 
@@ -939,4 +939,36 @@ async fn plan_tie_placement_names_what_blocks_and_the_check() {
     // The {width, routes} form passes the served schema too.
     let o = call(&h, 2, "plan_tie_placement", json!({"project": path.with_extension("kicad_pro"), "via_size": 0.45, "reserved_routes": {"width": 0.2, "routes": module_trunk(&tree)}})).await;
     assert_eq!(o["reserved"]["segments"], r["reserved"]["segments"], "{}", o["reserved"]);
+}
+
+/// Review L3: each role plane net gets a virtual plane only on its own
+/// layers (stated, else one free plane layer each, said to be assumed);
+/// a partial pour gets a virtual plane for the missing net; a 2-layer board
+/// is "no inner layer", not "no plane role".
+#[test]
+fn virtual_planes_are_per_net_cover_partial_pours_and_give_the_right_reason() {
+    use crate::tools::fanout::{virtual_plane_zones, FanoutOptions, ViaRoom};
+    // The module: no per-net plane_layers, intent plane_layers [In1, In2].
+    let dir = tempfile::tempdir().unwrap();
+    let path = module(dir.path());
+    let (intent, _) = crate::tools::design_intent::intent_for_board(&path).unwrap();
+    let bare = without_zones(&konnect_sexp::parse_sexp(MODULE).unwrap(), &["GND", "+3V3"]);
+    let (zones, note, nets) = virtual_plane_zones(&bare, &intent).unwrap();
+    assert_eq!(zones.len(), 2, "one layer each, not both nets on both layers: {note}");
+    assert_eq!(nets, ["GND", "+3V3"]);
+    assert!(note.contains("GND on In1.Cu; +3V3 on In2.Cu") && note.contains("assumption"), "{note}");
+    // A partial pour: GND poured, +3V3 not.
+    let partial = without_zones(&konnect_sexp::parse_sexp(MODULE).unwrap(), &["+3V3"]);
+    let (_, note, nets) = virtual_plane_zones(&partial, &intent).unwrap();
+    assert_eq!(nets, ["+3V3"], "{note}");
+    let options = |_: &str| FanoutOptions::default();
+    let room = ViaRoom::new(&partial, &intent, &options).unwrap();
+    assert!(room.nets.contains(&"GND".to_string()) && room.nets.contains(&"+3V3".to_string()), "{:?}", room.nets);
+    assert!(room.planes_note.contains("the board's plane pours (GND)") && room.planes_note.contains("+3V3"), "{}", room.planes_note);
+    // A 2-layer board with a role plane GND: the reason is the layers.
+    let two = konnect_sexp::parse_sexp(&format!("{HEAD2} {} {})", part2("R1", 5.0, 5.0, &["GND", "/A"]), part2("R2", 9.0, 5.0, &["GND", "/A"]))).unwrap();
+    let mut gi = crate::tools::design_intent::DesignIntent { schema: 1, ..Default::default() };
+    gi.nets.insert("GND".into(), serde_json::from_value(json!({"role": "plane", "plane_layers": ["B.Cu"]})).unwrap());
+    assert!(ViaRoom::new(&two, &gi, &options).is_none());
+    assert!(ViaRoom::why_none(&two, &gi).contains("no inner copper layer"), "{}", ViaRoom::why_none(&two, &gi));
 }
