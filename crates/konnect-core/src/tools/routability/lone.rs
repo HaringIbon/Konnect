@@ -212,9 +212,7 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
                     all.extend(rip);
                     row["nets"] = json!(nets);
                     row["rip_up_args"] = json!({"nets": all, "include_locked": all.iter().any(|n| (ctx.locked)(n)), "dry_run": true});
-                    acted = true;
-                    continue;
-                }
+                } else {
                 // Review M3a: include_locked from every net of the rip set (a
                 // locked neighbour that an import routed is ripped too).
                 let include_locked = rip.iter().any(|n| (ctx.locked)(n));
@@ -236,6 +234,7 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
                         if include_locked { ". Locked copper in the rip set came from an import (lock_routing locked it; no hand route is ripped)".to_string() } else { String::new() }
                     ),
                 }));
+                }
                 acted = true;
             }
         }

@@ -972,3 +972,34 @@ fn virtual_planes_are_per_net_cover_partial_pours_and_give_the_right_reason() {
     assert!(ViaRoom::new(&two, &gi, &options).is_none());
     assert!(ViaRoom::why_none(&two, &gi).contains("no inner copper layer"), "{}", ViaRoom::why_none(&two, &gi));
 }
+
+/// Review L5: the hole-gap reader follows KiCad's order (the last matching
+/// rule governs; Board Setup only where no rule matches, measured with
+/// kicad-cli), and `from` names the governing rule.
+#[test]
+fn the_hole_gap_is_the_governing_rule_in_kicads_order() {
+    use crate::tools::fanout::{condition_decided, hole_rules_for_board};
+    assert_eq!(condition_decided("A.Type == 'via' && B.Type == 'pad'", "via", "pad"), Some(true));
+    assert_eq!(condition_decided("A.Type == 'via' && B.Type == 'via'", "via", "pad"), Some(false));
+    assert_eq!(condition_decided("A.Type == 'via' && A.NetName == 'GND'", "via", "pad"), None);
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("b.kicad_pcb");
+    std::fs::write(board.with_extension("kicad_pro"), r#"{"board": {"design_settings": {"rules": {"min_hole_to_hole": 0.25}}}}"#).unwrap();
+    let rule = |name: &str, cond: &str, min: f64| format!("(rule \"{name}\"\n  (condition \"{cond}\")\n  (constraint hole_to_hole (min {min}mm)))\n");
+    // A via/pad rule below the board minimum governs (KiCad: the custom rule wins).
+    std::fs::write(board.with_extension("kicad_dru"), format!("(version 1)\n{}", rule("vp", "A.Type == 'via' && B.Type == 'pad'", 0.2))).unwrap();
+    let (v, from) = hole_rules_for_board(&board).unwrap();
+    assert!((v - 0.2).abs() < 1e-9 && from.contains("'vp'"), "{v} {from}");
+    // A later general rule overrides an earlier specific one: the last wins.
+    std::fs::write(board.with_extension("kicad_dru"), format!("(version 1)\n{}{}", rule("vp", "A.Type == 'via' && B.Type == 'pad'", 0.45), rule("any", "", 0.3))).unwrap();
+    let (v, from) = hole_rules_for_board(&board).unwrap();
+    assert!((v - 0.3).abs() < 1e-9 && from.contains("'any'"), "{v} {from}");
+    // A later conditional rule may govern some pads: the larger, said so.
+    std::fs::write(board.with_extension("kicad_dru"), format!("(version 1)\n{}{}", rule("vp", "A.Type == 'via' && B.Type == 'pad'", 0.45), rule("gnd", "A.Type == 'via' && A.NetName == 'GND'", 0.6))).unwrap();
+    let (v, from) = hole_rules_for_board(&board).unwrap();
+    assert!((v - 0.6).abs() < 1e-9 && from.contains("'gnd'") && from.contains("'vp' governs the rest"), "{v} {from}");
+    // No rule matches: the Board Setup minimum.
+    std::fs::write(board.with_extension("kicad_dru"), format!("(version 1)\n{}", rule("vv", "A.Type == 'via' && B.Type == 'via'", 0.2))).unwrap();
+    let (v, from) = hole_rules_for_board(&board).unwrap();
+    assert!((v - 0.25).abs() < 1e-9 && from.contains("min_hole_to_hole"), "{v} {from}");
+}

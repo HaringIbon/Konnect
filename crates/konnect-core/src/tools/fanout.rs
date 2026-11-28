@@ -670,36 +670,55 @@ fn pad_drill(pad: &SexpNode, center: Point, angle: f64) -> Option<(Point, Point,
     Some((to_board(ea), to_board(eb), w.min(h) / 2.0))
 }
 
-/// Pass 34 (board-run N9): the hole-to-hole minimum the board's rules hold a
-/// via to next to a pad's hole, hole edge to hole edge: the largest `min` of
-/// every `.kicad_dru` rule with a `hole_to_hole` constraint whose condition
-/// can match a via and a pad (any severity: KiCad DRC warns, and a warning
-/// left by the fan-out is still a fab-rule breach), and the project's
-/// `min_hole_to_hole`. A rule's condition is read term by term: `A.Type` /
-/// `B.Type` comparisons are decided for the pair (via, pad) both ways round,
-/// every other term is taken as possibly true. Module rebuild 1 of the
-/// 2026-11-27 board run had a fan-out via 0.356 mm from J1's NPTH peg under
-/// a 0.45 mm rule the fan-out never read.
+/// Pass 34 (board-run N9; review L5): the hole-to-hole minimum KiCad holds a
+/// via to next to a pad's hole, hole edge to hole edge, and the rule that
+/// governs it. KiCad evaluates custom rules in reverse file order and the
+/// first rule that matches governs ("the last rule in the file is checked
+/// first", `kicad-10-doc-pcbnew-advanced`); the Board Setup minimum
+/// (`min_hole_to_hole`) applies only where no rule matches: with a 0.2 mm
+/// via/via rule KiCad passes two vias 0.22 mm apart under a 0.25 mm board
+/// minimum (`reviews/pass34-artefacts/fix/l5-kicad-precedence.txt`).
+/// Conditions are read term by term (`condition_decided`): a rule whose
+/// condition depends on more than the item types (nets, layers) may govern
+/// only some pairs; the gap then takes the larger of it and the rule below
+/// it, and `from` says so. Any severity counts: a warning left by the
+/// fan-out is still a fab-rule breach. Module rebuild 1 of the 2026-11-27
+/// board run had a fan-out via 0.356 mm from J1's NPTH peg under a 0.45 mm
+/// rule the fan-out never read.
 pub(crate) fn hole_rules_for_board(board: &std::path::Path) -> Option<(f64, String)> {
-    let mut best: Option<(f64, String)> = None;
-    let mut take = |v: f64, from: String| {
-        if v > 0.0 && best.as_ref().is_none_or(|(b, _)| v > *b + 1e-9) {
-            best = Some((v, from));
-        }
-    };
-    if let Some(project) = std::fs::read_to_string(board.with_extension("kicad_pro")).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()) {
-        if let Some(v) = project["board"]["design_settings"]["rules"]["min_hole_to_hole"].as_f64() {
-            take(v, "the project's min_hole_to_hole".to_string());
-        }
-    }
-    if let Ok(dru) = std::fs::read_to_string(board.with_extension("kicad_dru")) {
-        for (name, condition, min) in hole_to_hole_rules(&dru) {
-            if condition_can_match(condition.as_deref().unwrap_or(""), "via", "pad") || condition_can_match(condition.as_deref().unwrap_or(""), "pad", "via") {
-                take(min, format!("rule '{name}'"));
+    let project_min = std::fs::read_to_string(board.with_extension("kicad_pro"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|p| p["board"]["design_settings"]["rules"]["min_hole_to_hole"].as_f64())
+        .filter(|v| *v > 0.0);
+    let rules = std::fs::read_to_string(board.with_extension("kicad_dru")).map(|d| hole_to_hole_rules(&d)).unwrap_or_default();
+    let mut maybe: Vec<(f64, String)> = Vec::new();
+    for (name, condition, min) in rules.iter().rev() {
+        let c = condition.as_deref().unwrap_or("");
+        let d = [condition_decided(c, "via", "pad"), condition_decided(c, "pad", "via")];
+        if d.contains(&Some(true)) {
+            let mut v = *min;
+            let mut from = format!("rule '{name}' (KiCad's governing rule for a via next to a pad hole: the last matching one in the .kicad_dru)");
+            if let Some((m, n)) = maybe.iter().filter(|(m, _)| *m > v).max_by(|a, b| a.0.total_cmp(&b.0)) {
+                v = *m;
+                from = format!("rule '{n}' ({m} mm, later in the file, with a condition that may hold for some pads; '{name}' governs the rest at {min} mm)");
             }
+            return Some((v, from));
+        }
+        if d.contains(&None) {
+            maybe.push((*min, name.clone()));
         }
     }
-    best
+    // No rule matches every via/pad pair: the Board Setup minimum governs
+    // those pairs; a conditional rule may raise it for some.
+    let base = project_min.map(|v| (v, "the project's min_hole_to_hole (Board Setup: no .kicad_dru rule matches a via next to a pad hole)".to_string()));
+    let top = maybe.into_iter().max_by(|a, b| a.0.total_cmp(&b.0));
+    match (base, top) {
+        (Some((b, bf)), Some((m, n))) if m > b => Some((m, format!("rule '{n}' ({m} mm, with a condition that may hold for some pads; {bf} at {b} mm for the rest)"))),
+        (Some(b), _) => Some(b),
+        (None, Some((m, n))) => Some((m, format!("rule '{n}' (with a condition that may hold for some pads)"))),
+        (None, None) => None,
+    }
 }
 
 /// `(name, condition, min mm)` of every `.kicad_dru` rule with a
@@ -731,9 +750,51 @@ pub(crate) fn hole_to_hole_rules(dru: &str) -> Vec<(String, Option<String>, f64)
     out
 }
 
+/// Whether a DRC condition holds for an item of type `a` (as `A`) and one
+/// of type `b` (as `B`): `Some(true)` when some `&&` group is decided true by
+/// its type terms alone, `Some(false)` when none can hold, `None` when it
+/// depends on other terms (nets, layers). `||` of `&&` terms, parentheses
+/// ignored.
+pub(crate) fn condition_decided(condition: &str, a: &str, b: &str) -> Option<bool> {
+    let text = condition.replace(['(', ')'], " ");
+    if text.trim().is_empty() {
+        return Some(true);
+    }
+    let mut any_maybe = false;
+    for conj in text.split("||") {
+        let mut all_true = true;
+        let mut dead = false;
+        for term in conj.split("&&") {
+            let t = term.trim();
+            let mut decided: Option<bool> = None;
+            for (side, ty) in [("A", a), ("B", b)] {
+                for (op, eq) in [("==", true), ("!=", false)] {
+                    if let Some(rest) = t.strip_prefix(&format!("{side}.Type {op} '")) {
+                        decided = Some(rest.trim_end_matches('\'').trim().eq_ignore_ascii_case(ty) == eq);
+                    }
+                }
+            }
+            match decided {
+                Some(false) => dead = true,
+                Some(true) => {}
+                None => all_true = false,
+            }
+        }
+        if dead {
+            continue;
+        }
+        if all_true {
+            return Some(true);
+        }
+        any_maybe = true;
+    }
+    if any_maybe { None } else { Some(false) }
+}
+
 /// Whether a DRC condition can hold for an item of type `a` (as `A`) and
 /// one of type `b` (as `B`): `X.Type == 't'` / `!=` terms are decided, any
 /// other term may hold. `||` of `&&` terms, parentheses ignored.
+#[cfg(test)]
 pub(crate) fn condition_can_match(condition: &str, a: &str, b: &str) -> bool {
     let text = condition.replace(['(', ')'], " ");
     if text.trim().is_empty() {
