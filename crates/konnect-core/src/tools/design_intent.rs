@@ -5221,6 +5221,35 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
         return Ok(invalid("custom_rules", message));
     }
     let mut warnings: Vec<String> = Vec::new();
+    // Agreed 2026-11-28 row 1 (note): say where the project's Board Setup
+    // hole minimums govern instead of the fab rules. KiCad applies a Board
+    // Setup minimum only to pairs no custom rule matches; a matching rule
+    // wins, looser or stricter (kicad-cli, reviews/pass34-artefacts/fix/l5-kicad-precedence.txt).
+    let project = std::fs::read_to_string(stem.with_extension("kicad_pro")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let board_min = |key: &str| project.as_ref().and_then(|p| p["board"]["design_settings"]["rules"][key].as_f64());
+    let mut setup = Vec::new();
+    for (key, constraint, pairs) in [
+        ("min_hole_to_hole", "hole_to_hole", vec![("pad", "pad"), ("via", "pad"), ("via", "via")]),
+        ("min_hole_clearance", "hole_clearance", vec![("pad", "track"), ("via", "track"), ("pad", "pad"), ("via", "via"), ("pad", "via")]),
+    ] {
+        let Some(v) = board_min(key) else { continue };
+        let rules_here = crate::tools::fanout::constraint_rules(&merged, constraint);
+        let mut rows = Vec::new();
+        for (a, b) in pairs {
+            let gov = rules_here.iter().rev().find(|(_, c, _)| {
+                let c = c.as_deref().unwrap_or("");
+                crate::tools::fanout::condition_decided(c, a, b) == Some(true) || crate::tools::fanout::condition_decided(c, b, a) == Some(true)
+            });
+            rows.push(match gov {
+                Some((name, _, min)) => json!({"pair": format!("{a}/{b}"), "governed_by": name, "min_mm": min, "board_setup_mm": v, "note": if *min < v - 1e-9 { format!("the rule's {min} mm is enforced, not the Board Setup {v} mm") } else { String::new() }}),
+                None => json!({"pair": format!("{a}/{b}"), "governed_by": format!("Board Setup {key}"), "min_mm": v, "note": "no fab rule matches every such pair, so the project's own minimum governs (other-net and same-net alike, where no conditional rule applies)"}),
+            });
+        }
+        setup.push(json!({"setting": key, "board_setup_mm": v, "by_pair": rows}));
+    }
+    if !setup.is_empty() {
+        plan["board_setup_minimums"] = json!(setup);
+    }
     if !broad.is_empty() {
         warnings.push(format!("{} custom rule(s) have no net, class, part or area condition and override the fab and intent rules they share a constraint with in every DRC gate (broad_custom_rules); for a board-wide minimum use board_minimums", broad.len()));
     }

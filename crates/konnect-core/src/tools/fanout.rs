@@ -724,6 +724,12 @@ pub(crate) fn hole_rules_for_board(board: &std::path::Path) -> Option<(f64, Stri
 /// `(name, condition, min mm)` of every `.kicad_dru` rule with a
 /// `hole_to_hole` minimum.
 pub(crate) fn hole_to_hole_rules(dru: &str) -> Vec<(String, Option<String>, f64)> {
+    constraint_rules(dru, "hole_to_hole")
+}
+
+/// `(name, condition, min mm)` of every `.kicad_dru` rule with a `min` for
+/// `constraint`, in file order.
+pub(crate) fn constraint_rules(dru: &str, constraint: &str) -> Vec<(String, Option<String>, f64)> {
     let Ok(tree) = konnect_sexp::parse_sexp(&format!("(dru\n{dru}\n)")) else { return Vec::new() };
     let mm = |atom: &str| -> Option<f64> {
         let atom = atom.trim();
@@ -740,7 +746,7 @@ pub(crate) fn hole_to_hole_rules(dru: &str) -> Vec<(String, Option<String>, f64)
         let name = rule.get(1).and_then(SexpNode::as_str).unwrap_or("").to_string();
         let condition = rule.find("condition").and_then(|c| c.get(1)).and_then(SexpNode::as_str).map(str::to_string);
         for c in rule.find_all("constraint") {
-            if c.get(1).and_then(SexpNode::as_str) == Some("hole_to_hole") {
+            if c.get(1).and_then(SexpNode::as_str) == Some(constraint) {
                 if let Some(min) = c.find("min").and_then(|m| m.get(1)).and_then(SexpNode::as_str).and_then(mm) {
                     out.push((name.clone(), condition.clone(), min));
                 }

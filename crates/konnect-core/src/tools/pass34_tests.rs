@@ -1003,3 +1003,27 @@ fn the_hole_gap_is_the_governing_rule_in_kicads_order() {
     let (v, from) = hole_rules_for_board(&board).unwrap();
     assert!((v - 0.25).abs() < 1e-9 && from.contains("min_hole_to_hole"), "{v} {from}");
 }
+
+/// Agreed row 1 (note): apply_fab_rules says where the project's Board Setup
+/// hole minimums govern instead of the fab rules (KiCad: a matching custom
+/// rule wins over Board Setup; Board Setup governs only unmatched pairs).
+#[tokio::test]
+async fn apply_fab_rules_says_where_the_board_setup_hole_minimums_govern() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module(dir.path());
+    let pro = board.with_extension("kicad_pro");
+    let mut p: Value = serde_json::from_str(&std::fs::read_to_string(&pro).unwrap()).unwrap();
+    p["board"]["design_settings"]["rules"]["min_hole_to_hole"] = json!(0.25);
+    p["board"]["design_settings"]["rules"]["min_hole_clearance"] = json!(0.25);
+    std::fs::write(&pro, p.to_string()).unwrap();
+    let h = handler().await;
+    let r = call(&h, 1, "apply_fab_rules", json!({"project": pro, "dry_run": true})).await;
+    let setup = r["board_setup_minimums"].as_array().unwrap_or_else(|| panic!("{r}"));
+    let h2h = setup.iter().find(|s| s["setting"] == "min_hole_to_hole").unwrap();
+    let vv = h2h["by_pair"].as_array().unwrap().iter().find(|x| x["pair"] == "via/via").unwrap();
+    // The fixture still has the 2026-11-25 build's own rule after the fab set: it governs.
+    assert!(vv["governed_by"].as_str().unwrap().contains("via hole to via hole"), "{vv}");
+    assert!(vv["note"].as_str().unwrap().contains("0.2 mm is enforced"), "{vv}");
+    let hc = setup.iter().find(|s| s["setting"] == "min_hole_clearance").unwrap();
+    assert!(hc["by_pair"].as_array().unwrap().iter().any(|x| x["governed_by"] == "Board Setup min_hole_clearance"), "{hc}");
+}
