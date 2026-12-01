@@ -128,9 +128,10 @@ pub fn tools() -> Vec<ToolDef> {
          'tight' verdict recommends a short grouped Freerouting pass as the tiebreaker \
          (tiebreak: kind 'plain', or 'neighbours' with its rip_up first; in_progress once \
          its rip-up is done). Each rung (kind, group, rip set) runs once per basis (the \
-         copper and pad places of its nets): it is remembered through restores and \
-         unrelated edits and released, with the reason (rip_up_state.ladder), when that \
-         basis changes. tiebreak_exhausted only when every applicable rung was run and left \
+         copper and pad places of its nets, recorded where it started and by the import \
+         where it ended; zone refills do not change it): it is remembered through restores, \
+         unrelated edits and the ladder's own later rungs, and released, with the reason \
+         (rip_up_state.ladder), when that basis changes otherwise. tiebreak_exhausted only when every applicable rung was run and left \
          them open. Every net a reroute left open gets one action (route_with_neighbours, \
          lane_fenced_by_plane_vias, route_power_by_hand with width_mm, or route_by_hand with \
          its why), for the first 6 such nets and 8 airwires per check; the rest are named in \

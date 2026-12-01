@@ -110,6 +110,15 @@ pub(crate) struct Event {
     /// (key → basis), so a tried rung's end basis is the one its import left.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rung_bases: BTreeMap<String, String>,
+    /// `import` (Pass 34 final check N1): per rung offered since the
+    /// previous import (key → basis), its basis on the board this import
+    /// left (`ladder::import_end_bases`). The end basis is known here and
+    /// nowhere later: a refill, a save or a pre-check that never sees this
+    /// exact board hash must not lose it. Empty when the board after the
+    /// import could not be read (then the first pre-check that saw the
+    /// import's hash gives it, as before).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rung_end_bases: BTreeMap<String, String>,
 }
 
 /// One tiebreak rung as a pre-check offered it (Pass 34 review M1/M2): its

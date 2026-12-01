@@ -10,14 +10,22 @@
 //! What decides a rung's outcome is its **basis**: the copper and pad
 //! places of the group's nets (and, for `neighbours`, of the rip set's
 //! nets). Other nets' copper is left out on purpose, as for the rip-up
-//! memory (`routability::tried_basis`, Pass 28 M3). The basis is recorded
-//! where the rung started (the offering pre-check) and where its import
-//! left the board (the first pre-check that sees the import's board), and
-//! the tried record holds while the board matches either: the end basis
-//! going forward, the start basis after a restore. So the record survives
-//! repeated pre-checks, unrelated edits (logged or not) and restores; it is
-//! released, with the reason, when the basis changes by anything else (a
-//! moved part of those nets, a pin swap, a hand route on them).
+//! memory (`routability::tried_basis`, Pass 28 M3). The basis is the copper
+//! the router places and removes (tracks, arcs, vias) and the pads' places;
+//! zone fills are not in it, so `refill_zones` between an import and the
+//! next pre-check (build.py's flow) does not change it. The basis is
+//! recorded where the rung started (the first pre-check that offered it for
+//! that run; a re-offer half way, after its rip-up, does not replace it:
+//! final check N2) and where its import left the board (recorded by
+//! `apply_specctra_ses` in the import event itself, `import_end_bases`:
+//! final check N1, the first pre-check after the import may see another
+//! board hash, or the rip-up and import may have changed the basis). The
+//! tried record holds while the board matches any basis of any run of the
+//! rung: the end basis going forward, the start basis after a restore. So
+//! the record survives repeated pre-checks, unrelated edits (logged or not)
+//! and restores; it is released, with the reason, when the basis changes by
+//! anything else (a moved part of those nets, a pin swap, a route or a
+//! rip-up on them).
 //!
 //! The memory is derived from the whole route log at every pre-check, not
 //! carried in the rip-up state, so a rewind or a stale log does not lose it
@@ -71,8 +79,10 @@ pub(crate) fn record(model: &BoardModel, kind: &str, nets: &[String], rip: &[Str
 /// A tried rung and whether its record holds on this board.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Tried {
+    /// The rung as first offered.
     pub rung: RungRecord,
-    pub end_basis: Option<String>,
+    /// Every basis the record holds on: each run's start and end basis.
+    pub bases: BTreeSet<String>,
     pub held: bool,
 }
 
@@ -126,37 +136,75 @@ fn ran_and_left_open(r: &RungRecord, imp: &Event) -> bool {
 /// The ladder memory from the whole route log, judged on `model`.
 pub(crate) fn memory(events: &[Event], model: &BoardModel) -> Memory {
     let mut tried: BTreeMap<String, Tried> = BTreeMap::new();
-    for (i, e) in events.iter().enumerate() {
-        if e.kind != "precheck" {
+    // Each import ends a window: the events since the previous import. An
+    // offer in the window is a run of that rung when the import ran its job
+    // (the first import after the offer is the job that ran).
+    let mut window = 0usize;
+    for (ki, imp) in events.iter().enumerate() {
+        if imp.kind != "import" {
             continue;
         }
-        for r in &e.rungs_offered {
-            let k = key(&r.kind, &r.nets, &r.rip);
-            // The first import after the offer is the job that ran.
-            let Some(ki) = events[i + 1..].iter().position(|x| x.kind == "import").map(|p| i + 1 + p) else { continue };
-            let imp = &events[ki];
-            if !ran_and_left_open(r, imp) {
-                continue;
+        let earlier: Vec<String> = tried.keys().cloned().collect();
+        for i in window..ki {
+            for r in events[i].rungs_offered.iter().filter(|_| events[i].kind == "precheck") {
+                if !ran_and_left_open(r, imp) {
+                    continue;
+                }
+                // Review M3: a rip set with copper must have been ripped first.
+                if r.rip_needed && !events[i + 1..ki].iter().any(|x| x.kind == "rip_up" && x.nets.iter().any(|n| r.rip.contains(n))) {
+                    continue;
+                }
+                let k = key(&r.kind, &r.nets, &r.rip);
+                // Final check N1: the end basis as the import recorded it on
+                // the board it left. An import logged without it (before
+                // this fix, or the board after it could not be read): the
+                // first pre-check that saw the import's exact board.
+                let end_basis = imp.rung_end_bases.get(&k).cloned().or_else(|| {
+                    events[ki + 1..]
+                        .iter()
+                        .find(|x| x.kind == "precheck" && x.board_sha256.is_some() && x.board_sha256 == imp.board_sha256)
+                        .and_then(|x| x.rung_bases.get(&k).cloned())
+                });
+                // Final check N2: every offer of every run adds its basis;
+                // none replaces another (a re-offer half way, after the
+                // rip-up, saw the ripped board; the run's start must stay).
+                let t = tried.entry(k).or_insert_with(|| Tried { rung: r.clone(), bases: BTreeSet::new(), held: false });
+                t.bases.insert(r.basis.clone());
+                t.bases.extend(end_basis);
             }
-            // Review M3: a rip set with copper must have been ripped first.
-            if r.rip_needed && !events[i + 1..ki].iter().any(|x| x.kind == "rip_up" && x.nets.iter().any(|n| r.rip.contains(n))) {
-                continue;
-            }
-            // The end basis: the first pre-check that saw the import's board.
-            let end_basis = events[ki + 1..]
-                .iter()
-                .find(|x| x.kind == "precheck" && x.board_sha256.is_some() && x.board_sha256 == imp.board_sha256)
-                .and_then(|x| x.rung_bases.get(&k).cloned());
-            tried.insert(k, Tried { rung: r.clone(), end_basis, held: false });
         }
+        // Final check N1 (chain f6): a later rung's own run (its rip-up and
+        // import) changes the copper of nets an earlier tried rung shares.
+        // That is the ladder's own step, not "a moved part, a pin swap or a
+        // hand route" (agreed 2026-11-28 row 2 point 4): a record that held
+        // where the step started keeps holding on the board it left.
+        // Otherwise two rungs sharing nets release each other in turn, and
+        // with a router whose result varies per run the ladder never stops.
+        if let Some(p) = (window..ki).find(|&p| events[p].kind == "precheck" && !events[p].rungs_offered.is_empty()) {
+            for k in &earlier {
+                let (Some(t), Some(end)) = (tried.get_mut(k), imp.rung_end_bases.get(k)) else { continue };
+                if events[p].rung_bases.get(k).is_some_and(|b| t.bases.contains(b)) {
+                    t.bases.insert(end.clone());
+                }
+            }
+        }
+        window = ki + 1;
     }
+    // A ladder step half way (a rung offered since the last import, its
+    // rip-up done, its import not): the same rule, before the import. A
+    // record that held where the step started is not released by the
+    // step's own rip-up (final check N2: no false "changed" reason).
+    let step_start = (window..events.len()).find(|&p| events[p].kind == "precheck" && !events[p].rungs_offered.is_empty()).filter(|&p| {
+        let rips: BTreeSet<&String> = events[p..].iter().filter(|e| e.kind == "precheck").flat_map(|e| e.rungs_offered.iter()).flat_map(|r| r.rip.iter()).collect();
+        events[p + 1..].iter().any(|x| x.kind == "rip_up" && x.nets.iter().any(|n| rips.contains(n)))
+    });
     let mut released = Vec::new();
-    for t in tried.values_mut() {
+    for (k, t) in tried.iter_mut() {
         let now = basis(model, &basis_nets(&t.rung.kind, &t.rung.nets, &t.rung.rip));
-        t.held = now == t.rung.basis || t.end_basis.as_deref() == Some(now.as_str());
+        t.held = t.bases.contains(&now) || step_start.is_some_and(|p| events[p].rung_bases.get(k).is_some_and(|b| t.bases.contains(b)));
         if !t.held {
             released.push(format!(
-                "the {} pass of {}{} was run and left them open, but the copper or pad places of {} changed since (a moved part, a pin swap or a hand route on them): the job is another one, so it may run again",
+                "the {} pass of {}{} was run and left them open, but the copper or pad places of {} changed since (a moved part, a pin swap, a route or a rip-up on them): the job is another one, so it may run again",
                 t.rung.kind,
                 t.rung.nets.join(", "),
                 if t.rung.rip.is_empty() { String::new() } else { format!(" (rip {})", t.rung.rip.join(", ")) },
@@ -169,11 +217,17 @@ pub(crate) fn memory(events: &[Event], model: &BoardModel) -> Memory {
     if let Some(li) = events.iter().rposition(|e| e.kind == "precheck" && !e.rungs_offered.is_empty()) {
         let after = &events[li + 1..];
         let imported_since = after.iter().any(|x| x.kind == "import");
+        // The run's window: since the last import before that pre-check.
+        let window = events[..li].iter().rposition(|x| x.kind == "import").map_or(0, |p| p + 1);
         for r in &events[li].rungs_offered {
-            if tried.get(&key(&r.kind, &r.nets, &r.rip)).is_some_and(|t| t.held) {
+            let k = key(&r.kind, &r.nets, &r.rip);
+            if tried.get(&k).is_some_and(|t| t.held) {
                 continue;
             }
-            let in_progress = !imported_since && after.iter().any(|x| x.kind == "rip_up" && x.nets.iter().any(|n| r.rip.contains(n)));
+            // Half way: its rip-up ran after the run's first offer (a
+            // repeated pre-check after the rip-up keeps it in progress).
+            let first = (window..=li).find(|&j| events[j].kind == "precheck" && events[j].rungs_offered.iter().any(|x| key(&x.kind, &x.nets, &x.rip) == k)).unwrap_or(li);
+            let in_progress = !imported_since && events[first + 1..].iter().any(|x| x.kind == "rip_up" && x.nets.iter().any(|n| r.rip.contains(n)));
             let now = basis(model, &basis_nets(&r.kind, &r.nets, &r.rip));
             if in_progress || (!imported_since && now == r.basis) {
                 offered.push(Offered { rung: r.clone(), in_progress });
@@ -181,6 +235,23 @@ pub(crate) fn memory(events: &[Event], model: &BoardModel) -> Memory {
         }
     }
     Memory { tried: tried.into_values().collect(), offered, released }
+}
+
+/// Final check N1: for the import event, every rung the log knows (each
+/// one a pre-check offered; key → basis) on `board_after`, the board the
+/// import left. `apply_specctra_ses` records it; only there is the end
+/// basis known for sure. The rungs of earlier runs are in it too, so a
+/// record can follow the ladder's own later steps (`memory`).
+pub(crate) fn import_end_bases(events: &[Event], board_after: &str) -> BTreeMap<String, String> {
+    let rungs: Vec<&RungRecord> = events.iter().filter(|e| e.kind == "precheck").flat_map(|e| e.rungs_offered.iter()).collect();
+    if rungs.is_empty() {
+        return BTreeMap::new();
+    }
+    let Ok(tree) = konnect_sexp::parse_sexp(board_after) else { return BTreeMap::new() };
+    // Tracks, vias and pads do not depend on the design intent (it decides
+    // plane exceptions only).
+    let model = BoardModel::read_with_intent(&tree, &Default::default());
+    rungs.into_iter().map(|r| (key(&r.kind, &r.nets, &r.rip), basis(&model, &basis_nets(&r.kind, &r.nets, &r.rip)))).collect()
 }
 
 /// The nets whose locked copper an import in effect created (review M3b):
