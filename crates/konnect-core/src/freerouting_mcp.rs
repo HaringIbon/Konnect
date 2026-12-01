@@ -1474,13 +1474,23 @@ mod pass31_settings_tests {
         assert_eq!(necked, vec![NeckedWire { net: "VBUS".into(), layer: "F.Cu".into(), width_mm: 0.1124, class_width_mm: 0.15, at: (110.5, 140.6) }]);
     }
 
-    /// The module's real job (board run): VBUS/+5V necked to 0.1124 mm.
+    /// The module's real job (board run on f443ecc, neck-downs still on):
+    /// a fixture copy (`tests/fixtures/stm32_nrf_module_necked_job.*`, from
+    /// the kicad repository at 05500b3), so the test no longer reads
+    /// `boards/`, which later runs rewrote with neck-downs off (Pass 34
+    /// final check: it failed there although nothing was wrong).
     #[test]
     fn the_module_board_runs_session_shows_its_necks() {
-        let dir = std::path::Path::new("/home/ubuntu/Projects/kicad/boards/stm32_nrf_module/route/all");
-        let (Ok(dsn), Ok(ses)) = (std::fs::read_to_string(dir.join("job.dsn")), std::fs::read_to_string(dir.join("job.ses"))) else { return };
-        let necked = necked_wires(&dsn, &ses).unwrap();
-        // The f443ecc run: six wires at 0.15 mm in 0.2 mm classes (3/4).
+        let dsn = include_str!("../tests/fixtures/stm32_nrf_module_necked_job.dsn");
+        let ses = include_str!("../tests/fixtures/stm32_nrf_module_necked_job.ses");
+        let necked = necked_wires(dsn, ses).unwrap();
+        // The f443ecc run: wires at 0.15 mm in 0.2 mm classes (3/4).
         assert!(necked.iter().any(|w| w.net == "/NRF_SWDCLK" && (w.width_mm / w.class_width_mm - 0.75).abs() < 1e-3), "{necked:?}");
+        assert!(necked.iter().all(|w| w.width_mm < w.class_width_mm - 1e-9), "every wire found is under its class width: {necked:?}");
+        // The same job with every wire at its class width (what a run with
+        // neck-downs off gives): nothing is necked.
+        let unnecked = ses.replace("(path F.Cu 1500\n", "(path F.Cu 2000\n").replace("(path B.Cu 1500\n", "(path B.Cu 2000\n");
+        let left: Vec<NeckedWire> = necked_wires(dsn, &unnecked).unwrap().into_iter().filter(|w| (w.class_width_mm - 0.2).abs() < 1e-9).collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }
