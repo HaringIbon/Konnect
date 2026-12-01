@@ -3094,3 +3094,17 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`route_path` `independent`:** refusals now follow DRC errors and per-net unconnected counts; a refused route's pair partner and its net's other routes are refused with it, listed as `"<net> (with its pair or net, refused together)"`.
 - **`restore_checkpoint`:** a reload that differs returns an error body with `difference`, `board_state {now, verified, kicad_board_before_restore_checkpoint, board_file_before_restore_checkpoint}`, `retry: false` and `needs_action [{action: "restore_with_kicad_closed"}]`; an item without a KIID in the checkpoint no longer counts as a difference.
 - **New local state:** `.konnect/route-log/<stem>.tidy.json` (ignored by the directory's own `.gitignore`).
+
+### Pass 33 final-check fixes
+
+- **`tidy_routes`:** a refusal is remembered per edit. The `skipped` row for an edit refused on the same board state now reads "this edit was refused by a tidy_routes call on this same board"; the other edits of that net are planned (before, the whole net was skipped). `.konnect/route-log/<stem>.tidy.json` states hold `settled` and `refused_edits` (the old `refused` key is no longer read).
+- **`tidy_routes` `any_angle: false`:** no edit adds an off-octilinear segment; some chains that used to get a skewed end segment are planned with their ends where they are, or not at all.
+- **Saved-file writes (`route_path`, `tidy_routes`, `restore_checkpoint` with KiCad closed, the pin-swap file path, placement and the other file writers, the offline Specctra export):**
+  - `editor_not_ready` refusals from the startup-race guard carry `retry_after_s` of at most 15 and never beyond the end of a 60 s start-up window; `original_kind` is `kicad_starting`, `no_open_documents` or `rejected`.
+  - New final refusal (no `retry_after_s`): kind `unsafe_file_fallback` with reason `kicad_lists_no_document` (KiCad has listed no board for over 60 s) or `kicad_refused` (KiCad refuses requests for over 60 s); the body has `retry: false` and `needs_action [{action: "ask_user", options: […]}]`.
+  - A KiCad project manager open without the PCB editor (it answers `AS_UNHANDLED` for itself) no longer blocks writes; a `pcbnew`/`kicad` process naming the board blocks them only during its first 60 s.
+  - When KiCad lists another board, writes go to the file whatever a command line names, unless the IPC endpoint is known to be another process.
+- **`route_path`:** a write can also be refused by the saved-file hold right before the write (after the DRC trial).
+- **`route_path` `independent`:** a batch that fails with nobody blamed (e.g. a route cuts another net's pour) now names the culprit in `refused_routes` and commits the rest, instead of refusing every route as `"A + B"`.
+- **`apply_pin_swaps`:** a refused board write returns the gate's own error kind (e.g. `editor_not_ready` with `retry_after_s`), its message extended by "schematic restored: …", instead of a plain `handler_error`.
+- **`restore_checkpoint`:** the mismatch's `needs_action[restore_with_kicad_closed].when` is now "after the user has quit KiCad (PCB editor and project manager)".
