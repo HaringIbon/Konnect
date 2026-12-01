@@ -400,6 +400,7 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
         round: state["round"].as_u64().unwrap_or(1),
         rungs_offered: serde_json::from_value(state["rungs_offered"].clone()).unwrap_or_default(),
         rung_bases: serde_json::from_value(state["rung_bases"].clone()).unwrap_or_default(),
+        rung_kept_bases: serde_json::from_value(state["rung_kept_bases"].clone()).unwrap_or_default(),
         ..Default::default()
     };
     if let Err(error) = crate::tools::route_log::append(&board_path, event) {
@@ -408,6 +409,7 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
     if let Value::Object(m) = &mut report["rip_up_state"] {
         m.remove("rungs_offered");
         m.remove("rung_bases");
+        m.remove("rung_kept_bases");
     }
     if let Some(note) = intent_note {
         report["intent_note"] = json!(note);
@@ -2655,6 +2657,17 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         let k = ladder::key(&r.kind, &r.nets, &r.rip);
         rung_bases.insert(k, ladder::basis(model, &ladder::basis_nets(&r.kind, &r.nets, &r.rip)));
     }
+    // Re-check RN1: the same rungs without the copper of the rip sets this
+    // pre-check offers, for the "ladder's own step" check at the import.
+    let offered_rips = ladder::rips_of(&rungs_offered);
+    let rung_kept_bases: BTreeMap<String, String> = ladder_mem
+        .tried
+        .iter()
+        .map(|t| &t.rung)
+        .chain(ladder_mem.offered.iter().map(|o| &o.rung))
+        .chain(rungs_offered.iter())
+        .map(|r| (ladder::key(&r.kind, &r.nets, &r.rip), ladder::kept_basis(model, &ladder::basis_nets(&r.kind, &r.nets, &r.rip), &offered_rips)))
+        .collect();
     let recommendation: String = match verdict {
         "doomed" => format!(
             "Do not autoroute yet: a doomed reason is a proof (a full-board cut or a pin escape that cannot fit, with existing copper kept), so no router can finish. Act on the named place first ({}), then check again.",
@@ -2756,6 +2769,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         // Internal (recorded in the route log, removed from the reply).
         "rungs_offered": rungs_offered,
         "rung_bases": rung_bases,
+        "rung_kept_bases": rung_kept_bases,
     });
     let mut rip_up_state = rip_up_state;
     // Review M3: why `tried` was kept across an edit, or released.

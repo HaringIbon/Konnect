@@ -69,6 +69,32 @@ pub(crate) fn basis(model: &BoardModel, nets: &BTreeSet<String>) -> String {
     digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
 }
 
+/// Re-check RN1: the basis of `nets` without the copper of the nets in
+/// `rip` (their pads' places are kept). A step's own rip-up changes only
+/// that copper; a hand route, a moved part or a pin swap changes the rest.
+pub(crate) fn kept_basis(model: &BoardModel, nets: &BTreeSet<String>, rip: &BTreeSet<String>) -> String {
+    use sha2::{Digest, Sha256};
+    let none = BTreeSet::new();
+    let map = super::tried_basis(model, nets, &none, &none);
+    let text: Vec<String> = map
+        .into_iter()
+        .filter(|(k, _)| k != "open" && k != "blocked" && !k.strip_prefix("copper:").is_some_and(|n| rip.contains(n)))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    let digest = Sha256::digest(text.join("\n").as_bytes());
+    digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The rip sets a pre-check offers, as one set.
+pub(crate) fn rips_of(offered: &[RungRecord]) -> BTreeSet<String> {
+    offered.iter().flat_map(|r| r.rip.iter().cloned()).collect()
+}
+
+/// Tools that may run inside a ladder step without ending its claim to be
+/// "the ladder's own step": they do not touch tracks, vias or pads (the
+/// before-import basis check below verifies that anyway).
+const STEP_NEUTRAL_TOOLS: [&str; 3] = ["refill_zones", "save_project", "checkpoint_board"];
+
 /// A rung the pre-check can offer now, with its record.
 pub(crate) fn record(model: &BoardModel, kind: &str, nets: &[String], rip: &[String]) -> RungRecord {
     let bn = basis_nets(kind, nets, rip);
@@ -195,10 +221,26 @@ pub(crate) fn memory(events: &[Event], model: &BoardModel, previous: Option<&Val
         // where the step started keeps holding on the board it left.
         // Otherwise two rungs sharing nets release each other in turn, and
         // with a router whose result varies per run the ladder never stops.
+        // Re-check RN1: only for the step's own changes. Between the offer
+        // and the import every logged event must be a pre-check, the step's
+        // own rip-up (of its offered rip sets) or a tool that leaves tracks,
+        // vias and pads alone; and on the board just before the import the
+        // rung's basis, less the rip sets' copper, must equal its value at
+        // the offer (an unlogged hand edit shows there). A hand route, a
+        // moved part or a pin swap made while the step runs releases the
+        // record as it would after the import.
         if let Some(p) = (window..ki).find(|&p| events[p].kind == "precheck" && !events[p].rungs_offered.is_empty()) {
-            for k in &earlier {
+            let rips = rips_of(&events[p].rungs_offered);
+            let own_step = events[p + 1..ki].iter().all(|x| match x.kind.as_str() {
+                "precheck" => true,
+                "rip_up" => x.nets.iter().all(|n| rips.contains(n)),
+                "tool" => x.tool.as_deref().is_some_and(|t| STEP_NEUTRAL_TOOLS.contains(&t)),
+                _ => false,
+            });
+            for k in earlier.iter().filter(|_| own_step) {
                 let (Some(t), Some(end)) = (tried.get_mut(k), imp.rung_end_bases.get(k)) else { continue };
-                if events[p].rung_bases.get(k).is_some_and(|b| t.bases.contains(b)) {
+                let untouched = matches!((events[p].rung_kept_bases.get(k), imp.rung_before_bases.get(k)), (Some(a), Some(b)) if a == b);
+                if untouched && events[p].rung_bases.get(k).is_some_and(|b| t.bases.contains(b)) {
                     t.bases.insert(end.clone());
                 }
             }
@@ -315,6 +357,21 @@ pub(crate) fn import_end_bases(events: &[Event], board_after: &str) -> BTreeMap<
     // plane exceptions only).
     let model = BoardModel::read_with_intent(&tree, &Default::default());
     rungs.into_iter().map(|r| (key(&r.kind, &r.nets, &r.rip), basis(&model, &basis_nets(&r.kind, &r.nets, &r.rip)))).collect()
+}
+
+/// Re-check RN1: for the import event, every rung the log knows, its
+/// [`kept_basis`] on `board_before` (the board just before the import, as
+/// its before-import checkpoint holds it) with the rip sets of the step's
+/// offering pre-check (the first one since the previous import that
+/// offered rungs). Empty when there is no such pre-check.
+pub(crate) fn import_before_bases(events: &[Event], board_before: &str) -> BTreeMap<String, String> {
+    let window = events.iter().rposition(|e| e.kind == "import").map_or(0, |i| i + 1);
+    let Some(p) = events[window..].iter().find(|e| e.kind == "precheck" && !e.rungs_offered.is_empty()) else { return BTreeMap::new() };
+    let rips = rips_of(&p.rungs_offered);
+    let rungs: Vec<&RungRecord> = events.iter().filter(|e| e.kind == "precheck").flat_map(|e| e.rungs_offered.iter()).collect();
+    let Ok(tree) = konnect_sexp::parse_sexp(board_before) else { return BTreeMap::new() };
+    let model = BoardModel::read_with_intent(&tree, &Default::default());
+    rungs.into_iter().map(|r| (key(&r.kind, &r.nets, &r.rip), kept_basis(&model, &basis_nets(&r.kind, &r.nets, &r.rip), &rips))).collect()
 }
 
 /// The nets whose locked copper an import in effect created (review M3b):

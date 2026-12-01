@@ -85,10 +85,19 @@ impl Board {
 /// `apply_specctra_ses` records since the fix for N1: each offered rung's
 /// basis on the board it left (`ladder::import_end_bases`).
 fn log(board: &Path, kind: &str, tool: Option<&str>, nets: &[String], open: &[String]) {
-    use crate::tools::route_log::{append, read, sha256_hex, Event};
     let text = std::fs::read_to_string(board).unwrap();
-    let rung_end_bases = if kind == "import" { crate::tools::routability::ladder::import_end_bases(&read(board), &text) } else { Default::default() };
-    append(board, Event { kind: kind.into(), tool: tool.map(str::to_string), nets: nets.to_vec(), open_nets: open.to_vec(), board_sha256: Some(sha256_hex(&text)), rung_end_bases, ..Event::default() }).unwrap();
+    log_with_before(board, kind, tool, nets, open, &text);
+}
+
+/// As `log`; an import also records what `apply_specctra_ses` records on
+/// the board before it (`before`: the file before the import's edit;
+/// re-check RN1, `ladder::import_before_bases`).
+fn log_with_before(board: &Path, kind: &str, tool: Option<&str>, nets: &[String], open: &[String], before: &str) {
+    use crate::tools::route_log::{append, read, sha256_hex, Event};
+    use crate::tools::routability::ladder;
+    let text = std::fs::read_to_string(board).unwrap();
+    let (rung_end_bases, rung_before_bases) = if kind == "import" { (ladder::import_end_bases(&read(board), &text), ladder::import_before_bases(&read(board), before)) } else { Default::default() };
+    append(board, Event { kind: kind.into(), tool: tool.map(str::to_string), nets: nets.to_vec(), open_nets: open.to_vec(), board_sha256: Some(sha256_hex(&text)), rung_end_bases, rung_before_bases, ..Event::default() }).unwrap();
 }
 
 fn basis_now(board: &Path, kind: &str, nets: &[String], rip: &[String]) -> String {
@@ -191,6 +200,7 @@ async fn follow_v(refill_between: bool, undo_recipe: bool, import_stub: bool, va
         // export / route / apply_specctra_ses of the group: it leaves every
         // net open; with `import_stub` it routes a stub of the first net.
         let mut imported = Vec::new();
+        let before_import = std::fs::read_to_string(&path).unwrap();
         if import_stub {
             let net = r.1[0].clone();
             let (a, b) = match net.as_str() {
@@ -204,7 +214,7 @@ async fn follow_v(refill_between: bool, undo_recipe: bool, import_stub: bool, va
             imported.push(net);
         }
         board.write(&path);
-        log(&path, "import", None, &imported, &r.1);
+        log_with_before(&path, "import", None, &imported, &r.1, &before_import);
         let end = basis_now(&path, &r.0, &r.1, &r.2);
         tried.entry(r.clone()).or_default().extend([start, end]);
         if refill_between {

@@ -3891,6 +3891,9 @@ struct ApplyEvidence {
     /// Pass 34 final check N1: per rung offered since the previous import,
     /// its basis on the board the import left (`ladder::import_end_bases`).
     rung_end_bases: BTreeMap<String, String>,
+    /// Re-check RN1: per known rung, its basis less the step's rip-set
+    /// copper on the board before the import (`ladder::import_before_bases`).
+    rung_before_bases: BTreeMap<String, String>,
 }
 
 /// DRC of `source` with the project's own rules: KiCad reads the
@@ -5185,6 +5188,8 @@ async fn handle_apply_specctra_ses(
             // Pass 34 final check N1: each offered rung's basis on the board
             // this import left, for the ladder's end basis.
             rung_end_bases: after_text.as_deref().map(|t| crate::tools::routability::ladder::import_end_bases(&crate::tools::route_log::read(&board_for_ipc), t)).unwrap_or_default(),
+            // Re-check RN1: the same rungs on the board before the import.
+            rung_before_bases: crate::tools::routability::ladder::import_before_bases(&crate::tools::route_log::read(&board_for_ipc), &before),
         })
     })
     .await?;
@@ -5243,6 +5248,7 @@ async fn handle_apply_specctra_ses(
                     checkpoint: evidence.checkpoint.clone(),
                     // Pass 34 final check N1.
                     rung_end_bases: evidence.rung_end_bases.clone(),
+                    rung_before_bases: evidence.rung_before_bases.clone(),
                     ..Default::default()
                 },
             )
