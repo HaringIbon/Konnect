@@ -2636,4 +2636,6 @@ The checker's ladder chains f1–f6 are kept in `tools/final34_tests.rs`, with t
 **Re-check fixes (re-check `reviews/pass34-opus-review.md` § Re-check 2026-12-01; tests in `tools/recheck34_tests.rs`):**
 - **RN1:** an earlier tried record is carried through a later rung's run only for the step's own changes. Every logged event between the offer and the import must be a pre-check, the step's own rip-up of its offered rip sets, or `refill_zones` / `save_project` / `checkpoint_board`. In addition, on the board just before the import, the rung's basis without the rip sets' copper (pads of every net kept) must equal its value at the offer (new `precheck.rung_kept_bases`, `import.rung_before_bases`). A hand route, a moved part or a pin swap made while the step runs, logged or not, releases the record.
 - **RN2:** without a route log, `previous_state.ladder.offered` counts as run only with `rerouted: true`. An unchanged echo means nothing ran.
+- **RN3 (re-check 2):** inside a step, the rip nets' copper may only shrink. On the board before the import, each rip net's copper items must be a subset of those at the offer (`rip_copper` on pre-check and import events), so a hand edit on a rip net no longer passes.
+- **RN4 (re-check 2):** `run_drc`, `lock_routing` and the rules and intent writers are step-neutral; the before-board guard checks geometry.
 
