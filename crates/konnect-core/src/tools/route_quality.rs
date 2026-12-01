@@ -2650,6 +2650,19 @@ mod pass33_metric_tests {
         assert!(!good.is_empty() && nets_not_improved(&text, &good.iter().collect::<Vec<_>>()).is_empty(), "{good:?}");
     }
 
+    /// Final check N5 (MUT_M3C): a link between two vias inside one exposed
+    /// pad (a thermal via grid) is not an off-centre via stub, even with an
+    /// offset under the 0.3 mm cap (0.2 mm here); the same link from a via
+    /// outside the pad still is.
+    #[test]
+    fn a_via_grid_link_inside_an_exposed_pad_is_not_an_off_centre_stub() {
+        let board = |x0: f64| format!("(kicad_pcb (footprint \"U\" (layer \"F.Cu\") (uuid \"f\") (at 10 10) (property \"Reference\" \"U1\" (at 0 0)) (pad \"9\" smd rect (at 0 0) (size 2 2) (layers \"F.Cu\") (net \"GND\") (uuid \"p\"))) (via (at {x0} 10.2) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"GND\") (uuid \"v1\")) (via (at 10.6 10.2) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"GND\") (uuid \"v2\")) (segment (start {x0} 10.2) (end 10.6 10.2) (width 0.25) (layer \"F.Cu\") (net \"GND\") (uuid \"s\")))");
+        let inside = route_quality(&konnect_sexp::parse_sexp(&board(9.4)).unwrap(), 10);
+        assert_eq!(inside["off_centre_vias"], 0, "{inside}");
+        let outside = route_quality(&konnect_sexp::parse_sexp(&board(8.8)).unwrap(), 10);
+        assert_eq!(outside["off_centre_vias"], 1, "a via outside the pad, stub into it 0.2 mm off centre: {outside}");
+    }
+
     /// Review L2: the live delete list names each KIID once.
     #[test]
     fn the_live_delete_list_has_no_repeats() {
@@ -2714,3 +2727,4 @@ mod pass33_metric_tests {
         }
     }
 }
+

@@ -719,3 +719,229 @@ async fn a_route_that_cuts_another_nets_pour_is_named_and_the_rest_is_kept() {
         assert_eq!(r["would_commit"], true, "{r}");
     }
 }
+
+/// Final check N5 (MUT_R3): saved_file_hold's Rejected arm. KiCad answers
+/// "no PCB editor" to route_path's probe and to its early hold check, then,
+/// at the hold check right before the write, refuses (AS_NOT_READY: KiCad
+/// starting up). The write is refused as not ready and the file untouched.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_kicad_that_refuses_at_the_write_check_blocks_the_saved_file_write() {
+    use konnect_ipc::gen::kiapi;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    std::fs::write(&board, crate::tools::pass31_tests::two_part_board()).unwrap();
+    let before = std::fs::read_to_string(&board).unwrap();
+    let seen = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = seen.clone();
+    let server = crate::test_support::MockIpcServer::spawn("unhandled-then-not-ready", move |request| {
+        let asked_documents = request.message.as_ref().is_some_and(|m| m.type_url.ends_with("GetOpenDocuments"));
+        let n = if asked_documents { count.fetch_add(1, Ordering::SeqCst) + 1 } else { count.load(Ordering::SeqCst) };
+        let (status, text) = if n <= 2 { (kiapi::common::ApiStatusCode::AsUnhandled, "no handler available for request of type kiapi.common.commands.GetOpenDocuments") } else { (kiapi::common::ApiStatusCode::AsNotReady, "KiCad is not ready to reply") };
+        kiapi::common::ApiResponse { status: Some(kiapi::common::ApiResponseStatus { status: status as i32, error_message: text.into() }), header: None, message: None }
+    });
+    let cli = fake_kicad_cli(dir.path(), "");
+    let handler = handler_with(cli.to_str().unwrap(), server.address()).await;
+    let route = json!({"board": board, "net": "A", "width": 0.2, "paths": [{"layer": "F.Cu", "points": [{"x": 9.2, "y": 10.0}, {"x": 9.2, "y": 12.0}]}]});
+    let (err, refused) = call(&handler, "route_path", route).await;
+    assert!(seen.load(Ordering::SeqCst) >= 3, "the write-time check asked KiCad: {refused}");
+    assert!(err && refused["error"]["kind"] == "editor_not_ready" && refused["error"]["original_kind"] == "rejected", "{refused}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), before, "the saved file is untouched");
+}
+
+/// Final check N5 (R1's sibling): the Specctra export's own probe treats an
+/// empty document list as loading, as every write gate does.
+#[tokio::test]
+async fn the_offline_export_refuses_while_kicad_lists_no_document() {
+    use konnect_ipc::gen::kiapi;
+    use prost::Message;
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    std::fs::write(&board, crate::tools::pass31_tests::two_part_board()).unwrap();
+    let server = crate::test_support::MockIpcServer::spawn("loading-export", move |request| {
+        let command = request.message.unwrap();
+        let ok = |message: Option<prost_types::Any>| kiapi::common::ApiResponse { status: Some(kiapi::common::ApiResponseStatus { status: kiapi::common::ApiStatusCode::AsOk as i32, error_message: String::new() }), header: None, message };
+        if command.type_url.ends_with("GetOpenDocuments") {
+            return ok(Some(prost_types::Any { type_url: "type.googleapis.com/kiapi.common.commands.GetOpenDocumentsResponse".into(), value: kiapi::common::commands::GetOpenDocumentsResponse { documents: vec![] }.encode_to_vec() }));
+        }
+        ok(None)
+    });
+    crate::tools::pcb_board::set_startup_window_for_test(&board, 1_000_000);
+    let handler = handler_with("kicad-cli", server.address()).await;
+    let (err, refused) = call(&handler, "export_specctra_dsn", json!({"board": board, "output": dir.path().join("job.dsn")})).await;
+    assert!(err && refused.to_string().contains("lists no board document yet") && refused["error"]["kind"] == "editor_not_ready", "{refused}");
+    assert!(!dir.path().join("job.dsn").exists());
+}
+
+/// Final check N5 (MUT_M2C, the checker's `indep_pair.py` case on the
+/// unrouted module with its intent and rules): a refused pair half takes its
+/// partner with it (a half-routed pair fails its own skew rule), and the
+/// good route in the batch is kept, in both orders.
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn a_refused_pair_half_takes_its_partner_and_the_good_route_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = board_from(dir.path(), "pass33_module_before_routing.kicad_pcb");
+    for (from, to) in [("pass33_module.intent.json", "m.intent.json"), ("pass33_module.kicad_pro", "m.kicad_pro"), ("pass33_module_before_routing.kicad_dru", "m.kicad_dru")] {
+        std::fs::write(dir.path().join(to), fixture(from)).unwrap();
+    }
+    let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass33.sock").await;
+    let g = json!({"net": "/NRST", "paths": [{"layer": "F.Cu", "points": [{"ref": "U1", "pad": "7"}, {"x": 110.25, "y": 118.6}, {"ref": "C12", "pad": "1"}]}]});
+    let p = json!({"net": "/USB_D_P", "paths": [{"layer": "B.Cu", "points": [{"ref": "U2", "pad": "6"}, {"x": 111.95, "y": 130.4}]}]});
+    let n = json!({"net": "/USB_D_N", "paths": [{"layer": "B.Cu", "points": [{"ref": "U2", "pad": "4"}, {"x": 111.2, "y": 131.3625}]}]});
+    // The D_P stub alone is fine; D_N alone runs onto U2.5. Their lengths
+    // (0.96 and 1.15 mm) keep the pair's skew rule (1.27 mm) quiet, so no
+    // violation names D_P: only the pair grouping refuses it.
+    let (err, alone) = call(&handler, "route_path", json!({"board": board, "dry_run": true, "routes": [p.clone()]})).await;
+    assert!(!err && alone["would_commit"] == true, "{alone}");
+    for routes in [json!([g, p, n]), json!([g, n, p])] {
+        let (err, r) = call(&handler, "route_path", json!({"board": board, "dry_run": true, "independent": true, "routes": routes})).await;
+        assert!(!err, "{r}");
+        let mut refused: Vec<String> = r["refused_routes"].as_array().unwrap().iter().map(|x| x["net"].as_str().unwrap().split(' ').next().unwrap().to_string()).collect();
+        refused.sort();
+        assert_eq!(refused, vec!["/USB_D_N".to_string(), "/USB_D_P".to_string()], "{r}");
+        let kept: Vec<&str> = r["routes"].as_array().unwrap().iter().map(|x| x["net"].as_str().unwrap()).collect();
+        assert_eq!(kept, vec!["/NRST"], "{r}");
+    }
+}
+
+/// Final check N5 (MUT_L1A, MUT_L1B): the per-net check runs before the DRC
+/// trial (L1A) and again after it (L1B). The eth board's /PROBE_LED_A (cut
+/// from the current board): its two edits at one via each lower their
+/// chain's score but together not the net's, so they are dropped before the
+/// trial and no retrial is needed.
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn edits_that_do_not_improve_their_net_are_dropped_before_the_drc_trial() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = board_from(dir.path(), "pass33_eth_probe_led_cut.kicad_pcb");
+    let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass33.sock").await;
+    let (err, dry) = call(&handler, "tidy_routes", json!({"board": board, "nets": ["/PROBE_LED_A"]})).await;
+    assert!(!err, "{dry}");
+    let rejected = dry["rejected"].as_array().unwrap();
+    assert_eq!(rejected.len(), 2, "{dry}");
+    assert!(rejected.iter().all(|r| r["why"].as_str().unwrap().contains("whole-board defect score would not fall")), "{dry}");
+    assert_eq!(dry["retrial_after_net_check"], false, "dropped before the trial, so no retrial: {dry}");
+    assert_eq!(dry["drc_trials"], 0, "nothing left to trial: {dry}");
+}
+
+/// A stand-in kicad-cli whose DRC reports one clearance error on any track
+/// from `a` to `b` (either way, to the micrometre) and is clean otherwise.
+#[cfg(target_os = "linux")]
+fn kicad_cli_refusing_segment(dir: &Path, a: (f64, f64), b: (f64, f64)) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-kicad-cli-refusing");
+    let body = format!(
+        r#"#!/usr/bin/env python3
+import sys, re, json
+args = sys.argv[1:]
+out = args[args.index('--output') + 1]
+text = open(args[-1]).read()
+A, B = {a:?}, {b:?}
+close = lambda p, q: abs(p[0] - q[0]) < 1e-3 and abs(p[1] - q[1]) < 1e-3
+violations = []
+for m in re.finditer(r'\(segment\s*\(start ([-\d.]+) ([-\d.]+)\)\s*\(end ([-\d.]+) ([-\d.]+)\)(.*?)\(uuid "([^"]+)"\)', text, re.S):
+    s, e = (float(m.group(1)), float(m.group(2))), (float(m.group(3)), float(m.group(4)))
+    if (close(s, A) and close(e, B)) or (close(s, B) and close(e, A)):
+        violations.append({{"severity": "error", "type": "clearance", "description": "Clearance violation (stand-in)", "items": [{{"description": "Track on F.Cu", "pos": {{"x": s[0], "y": s[1]}}, "uuid": m.group(6)}}]}})
+json.dump({{"violations": violations, "unconnected_items": [], "schematic_parity": []}}, open(out, 'w'))
+"#
+    );
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+/// Final check N5 (MUT_L1B): the per-net check runs again after the DRC
+/// rounds. On the module board, /PWR_LED's direct edit improves the net, but
+/// DRC (a stand-in refusing that one segment) sends it to its octilinear
+/// alternative, which does not: the check after the trial drops it, and the
+/// set is trialled again. Nothing is planned for writing on /PWR_LED.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_alternative_that_does_not_improve_its_net_is_dropped_after_the_drc_trial() {
+    let dir = tempfile::tempdir().unwrap();
+    let (board, _) = module_board(dir.path());
+    let cli = kicad_cli_refusing_segment(dir.path(), (117.6, 122.2125), (118.9739, 123.2635));
+    let handler = handler_with(cli.to_str().unwrap(), "ipc:///nonexistent/konnect-pass33.sock").await;
+    let (err, dry) = call(&handler, "tidy_routes", json!({"board": board, "nets": ["/PWR_LED"]})).await;
+    assert!(!err, "{dry}");
+    assert_eq!(dry["edits_planned"], 1, "{dry}");
+    assert!(dry["edits"].as_array().unwrap().is_empty(), "the alternative is not kept: {dry}");
+    assert!(dry["rejected"][0]["why"].as_str().unwrap().contains("whole-board defect score would not fall"), "{dry}");
+    assert_eq!(dry["retrial_after_net_check"], true, "{dry}");
+}
+
+/// Net N from Q1 and from Q2 into P, each with a jog, each ending inside P
+/// off its centre; a wider in-pad link joins the two ends inside P. Both
+/// tidied chains move their end to P's centre and take the in-pad link with
+/// them: two edits share one KIID.
+fn shared_tail_board() -> String {
+    let pad = |r: &str, x: f64, size: f64, u: u32| format!("(footprint \"T:P\" (layer \"F.Cu\") (uuid \"6666{u:04}-0000-4000-8000-000000000000\") (at {x} 10) (property \"Reference\" \"{r}\" (at 0 -1.5 0) (layer \"F.Fab\") (uuid \"6666{u:04}-0000-4000-8000-000000000001\") (effects (font (size 0.5 0.5) (thickness 0.1)))) (pad \"1\" smd rect (at 0 0) (size {size} {size}) (layers \"F.Cu\" \"F.Mask\") (net \"N\") (uuid \"6666{u:04}-0000-4000-8000-000000000002\")))\n");
+    let seg = |a: (f64, f64), b: (f64, f64), w: f64, u: u32| format!("(segment (start {} {}) (end {} {}) (width {w}) (layer \"F.Cu\") (net \"N\") (uuid \"6666{u:04}-0000-4000-8000-0000000000aa\"))\n", a.0, a.1, b.0, b.1);
+    let copper = [
+        seg((4.0, 10.0), (6.0, 10.0), 0.2, 11), seg((6.0, 10.0), (6.0, 10.3), 0.2, 12), seg((6.0, 10.3), (9.75, 10.3), 0.2, 13),
+        seg((16.0, 10.0), (14.0, 10.0), 0.2, 21), seg((14.0, 10.0), (14.0, 9.7), 0.2, 22), seg((14.0, 9.7), (10.25, 9.7), 0.2, 23),
+        seg((9.75, 10.3), (10.25, 9.7), 0.3, 31),
+    ]
+    .concat();
+    format!(
+        "(kicad_pcb\n(version 20260206)\n(generator \"pcbnew\")\n(generator_version \"10.0\")\n(general (thickness 1.6) (legacy_teardrops no))\n(paper \"A4\")\n(layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user) (1 \"F.Mask\" user) (3 \"B.Mask\" user) (13 \"F.Fab\" user))\n(setup (pad_to_mask_clearance 0))\n(gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type default)) (fill no) (layer \"Edge.Cuts\") (uuid \"66660000-0000-4000-8000-0000000000ee\"))\n{}{}{}{copper})\n",
+        pad("Q1", 4.0, 0.8, 1),
+        pad("P", 10.0, 1.2, 2),
+        pad("Q2", 16.0, 0.8, 3)
+    )
+}
+
+/// Final check N5 (MUT_L2): live, two accepted edits that share an in-pad
+/// tail delete it once (KiCad, and Konnect's client, refuse a delete naming
+/// one KIID twice). Through tools/call against a mock KiCad holding the board.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_live_tidy_whose_edits_share_a_tail_deletes_it_once() {
+    use konnect_ipc::gen::kiapi;
+    use prost::Message;
+    use std::sync::{Arc, Mutex};
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    let text = shared_tail_board();
+    std::fs::write(&board, &text).unwrap();
+    let tail = "66660031-0000-4000-8000-0000000000aa".to_string();
+    // The plan: two edits, both removing the tail.
+    let tree = konnect_sexp::parse_sexp(&text).unwrap();
+    let plan = crate::tools::route_quality::tidy_plan_with(&tree, None, &Default::default(), &Default::default()).0;
+    assert_eq!(plan.iter().filter(|e| e.remove.contains(&tail)).count(), 2, "{plan:?}");
+    let deleted: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = deleted.clone();
+    let live = text.clone();
+    let server = crate::tools::pcb_board::board_mock::spawn_kicad_holding_board(&board, move |command| {
+        use konnect_ipc::builders::pack_any as pack;
+        let name = command.type_url.rsplit('.').next().unwrap();
+        match name {
+            "SaveDocumentToString" => Some(pack(&kiapi::common::commands::SavedDocumentResponse { contents: live.clone(), document: None }, "kiapi.common.commands.SavedDocumentResponse")),
+            "GetNets" => Some(pack(&kiapi::board::commands::NetsResponse { nets: vec![konnect_ipc::builders::net("N", 1)] }, "kiapi.board.commands.NetsResponse")),
+            "BeginCommit" => Some(pack(&kiapi::common::commands::BeginCommitResponse { id: Some(kiapi::common::types::Kiid { value: "commit-1".into() }) }, "kiapi.common.commands.BeginCommitResponse")),
+            "EndCommit" => Some(pack(&kiapi::common::commands::EndCommitResponse {}, "kiapi.common.commands.EndCommitResponse")),
+            "DeleteItems" => {
+                let request = kiapi::common::commands::DeleteItems::decode(command.value.as_slice()).unwrap();
+                seen.lock().unwrap().extend(request.item_ids.into_iter().map(|k| k.value));
+                Some(pack(&kiapi::common::commands::DeleteItemsResponse { header: None, status: kiapi::common::types::ItemRequestStatus::IrsOk as i32, deleted_items: vec![] }, "kiapi.common.commands.DeleteItemsResponse"))
+            }
+            "CreateItems" => {
+                let request = kiapi::common::commands::CreateItems::decode(command.value.as_slice()).unwrap();
+                let created = request.items.into_iter().map(|item| kiapi::common::commands::ItemCreationResult { status: Some(kiapi::common::commands::ItemStatus { code: kiapi::common::commands::ItemStatusCode::IscOk as i32, error_message: String::new() }), item: Some(item) }).collect();
+                Some(pack(&kiapi::common::commands::CreateItemsResponse { header: None, status: kiapi::common::types::ItemRequestStatus::IrsOk as i32, created_items: created }, "kiapi.common.commands.CreateItemsResponse"))
+            }
+            _ => None,
+        }
+    });
+    let cli = fake_kicad_cli(dir.path(), "");
+    let handler = handler_with(cli.to_str().unwrap(), server.address()).await;
+    let (err, done) = call(&handler, "tidy_routes", json!({"board": board, "dry_run": false})).await;
+    assert!(!err, "{done}");
+    assert_eq!(done["basis"], "live", "{done}");
+    assert_eq!(done["edits"].as_array().unwrap().len(), 2, "{done}");
+    let ids = deleted.lock().unwrap().clone();
+    assert_eq!(ids.iter().filter(|k| **k == tail).count(), 1, "{ids:?}");
+}
