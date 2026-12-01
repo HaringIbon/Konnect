@@ -63,12 +63,13 @@ fn log(board: &Path, kind: &str, tool: Option<&str>, nets: &[&str], open: &[&str
     use crate::tools::route_log::{append, read, sha256_hex, Event};
     let text = std::fs::read_to_string(board).unwrap();
     // These imports route nothing: the board before them is the board now.
-    let (rung_end_bases, rung_before_bases) = if kind == "import" {
-        (crate::tools::routability::ladder::import_end_bases(&read(board), &text), crate::tools::routability::ladder::import_before_bases(&read(board), &text))
+    let (rung_end_bases, rung_before_bases, rip_copper) = if kind == "import" {
+        use crate::tools::routability::ladder;
+        (ladder::import_end_bases(&read(board), &text), ladder::import_before_bases(&read(board), &text), ladder::import_rip_copper(&read(board), &text))
     } else {
         Default::default()
     };
-    append(board, Event { kind: kind.into(), tool: tool.map(str::to_string), nets: nets.iter().map(|s| s.to_string()).collect(), open_nets: open.iter().map(|s| s.to_string()).collect(), board_sha256: Some(sha256_hex(&text)), rung_end_bases, rung_before_bases, ..Event::default() }).unwrap();
+    append(board, Event { kind: kind.into(), tool: tool.map(str::to_string), nets: nets.iter().map(|s| s.to_string()).collect(), open_nets: open.iter().map(|s| s.to_string()).collect(), board_sha256: Some(sha256_hex(&text)), rung_end_bases, rung_before_bases, rip_copper, ..Event::default() }).unwrap();
 }
 
 fn plain_held(p: &Value) -> bool {
@@ -289,4 +290,197 @@ async fn rc10_n4_echo_without_running_the_rung() {
     ran["rerouted"] = json!(true);
     let p3 = call(&h, 4, "check_routability", json!({"board": path, "airwires": "mst", "previous_state": ran})).await;
     assert!(p3["tiebreak"].is_null() && !p3["tiebreak_exhausted"].is_null(), "rerouted true: the plain rung counts as run: {} {}", p3["tiebreak"], p3["tiebreak_exhausted"]);
+}
+
+mod recheck2 {
+    //! Pass 34 re-check 2 (2026-12-01): the re-checker's attacks a0–a5 on the RN1
+    //! guards (`reviews/pass34-final-artefacts/recheck2/tree/.../recheck2_tests.rs`),
+    //! kept as regression tests for RN3 (a1, a1b) and RN4 (a4, a5), which failed at
+    //! 2cc2bc7. Only change: the simulated import also writes `rip_copper`, as
+    //! `apply_specctra_ses` now does.
+    //!
+    //! Flow as rc1: plain tried by a whole-board pass, the neighbours rung (rip
+    //! /P, /P2) offered, something happens during the step, the rip-up, an
+    //! import (which may route the rip net /P2 again), a refill, a pre-check.
+    //! The import records what apply_specctra_ses records: end bases on the
+    //! board it left, before bases on the board just before it.
+
+    use crate::tools::pass32_tests::{call, handler};
+    use serde_json::{json, Value};
+    use std::path::Path;
+
+    const HEAD2: &str = "(kicad_pcb (version 20260206) (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (gr_rect (start 0 0) (end 30 40) (layer \"Edge.Cuts\"))";
+
+    fn part(r: &str, x: f64, y: f64, nets: &[&str]) -> String {
+        let pads: String = nets.iter().enumerate().map(|(i, n)| format!("(pad \"{}\" smd rect (at 0 {}) (size 0.8 0.8) (layers \"F.Cu\") (net \"{n}\"))", i + 1, 2 * i)).collect::<Vec<_>>().join(" ");
+        format!("(footprint \"P\" (layer \"F.Cu\") (at {x} {y}) (property \"Reference\" \"{r}\") {pads})")
+    }
+
+    #[derive(Clone)]
+    struct B {
+        extra: Vec<String>,
+        p2_unlocked: bool,
+        r3: (f64, f64),
+        hole_x: f64,
+    }
+
+    impl B {
+        fn new() -> Self {
+            B { extra: Vec::new(), p2_unlocked: true, r3: (5.0, 27.0), hole_x: 2.0 }
+        }
+        fn text(&self) -> String {
+            let mut v = vec![
+                HEAD2.to_string(),
+                part("R1", 5.0, 5.0, &["/P", "/P2"]),
+                part("R2", 25.0, 25.0, &["/P", "/P2"]),
+                part("R3", self.r3.0, self.r3.1, &["/Q"]),
+                part("R4", 25.0, 3.0, &["/Q"]),
+                format!("(footprint \"H\" (layer \"F.Cu\") (at {} 38) (property \"Reference\" \"H1\") (pad \"\" np_thru_hole circle (at 0 0) (size 1 1) (drill 1) (layers \"*.Cu\")))", self.hole_x),
+            ];
+            if self.p2_unlocked {
+                v.push("(segment (start 5 7) (end 12 7) (width 0.25) (layer \"F.Cu\") (net \"/P2\") (uuid \"00000000-0000-4000-8000-000000000101\"))".into());
+            }
+            v.extend(self.extra.iter().cloned());
+            v.join(" ") + ")"
+        }
+        fn write(&self, p: &Path) {
+            std::fs::write(p, self.text()).unwrap();
+        }
+    }
+
+    fn ev(board: &Path, kind: &str, tool: Option<&str>, nets: &[&str], open: &[&str], before: Option<&str>) {
+        use crate::tools::route_log::{append, read, sha256_hex, Event};
+        let text = std::fs::read_to_string(board).unwrap();
+        let (end, bef, rip) = if kind == "import" {
+            let log = read(board);
+            use crate::tools::routability::ladder;
+            (ladder::import_end_bases(&log, &text), ladder::import_before_bases(&log, before.unwrap_or(&text)), ladder::import_rip_copper(&log, before.unwrap_or(&text)))
+        } else {
+            Default::default()
+        };
+        append(board, Event { kind: kind.into(), tool: tool.map(str::to_string), nets: nets.iter().map(|s| s.to_string()).collect(), open_nets: open.iter().map(|s| s.to_string()).collect(), board_sha256: Some(sha256_hex(&text)), rung_end_bases: end, rung_before_bases: bef, rip_copper: rip, ..Event::default() }).unwrap();
+    }
+
+    fn plain_held(p: &Value) -> bool {
+        p["rip_up_state"]["ladder"]["tried"].as_array().unwrap().iter().any(|t| t["kind"] == "plain")
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Mid {
+        /// nothing (control)
+        None,
+        /// an unlogged locked hand route on /P2 (a rip net and a plain net)
+        HandRouteRipNetUnlogged,
+        /// the same, then save_project logs the new hash (a neutral tool)
+        HandRouteRipNetThenSave,
+        /// an unlogged hand route on /Q, then save_project (neutral)
+        HandRouteQThenSave,
+        /// R3 (/Q) moved in the GUI, then refill_zones (neutral)
+        MoveR3ThenRefill,
+        /// run_drc with a refill between the rip-up and the import (legitimate)
+        RunDrc,
+        /// lock_routing before the group export (legitimate, changes no basis)
+        LockRouting,
+    }
+
+    /// `import_routes_rip`: the neighbours import routes /P2 again (new rip-net
+    /// copper on the board it leaves), as a real grouped pass would.
+    async fn run(mid: Mid, import_routes_rip: bool) -> Value {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("X.kicad_pcb");
+        std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+        let mut b = B::new();
+        b.write(&path);
+        let h = handler().await;
+        let args = json!({"board": path, "airwires": "mst"});
+        let p0 = call(&h, 1, "check_routability", args.clone()).await;
+        assert_eq!(p0["tiebreak"]["kind"], "plain");
+        ev(&path, "import", None, &[], &["/P", "/P2", "/Q"], None);
+        let p1 = call(&h, 2, "check_routability", args.clone()).await;
+        assert_eq!(p1["tiebreak"]["kind"], "neighbours", "{}", p1["tiebreak"]);
+        assert!(plain_held(&p1));
+        match mid {
+            Mid::HandRouteRipNetUnlogged | Mid::HandRouteRipNetThenSave => {
+                b.extra.push("(segment (start 5 5) (end 9 5) (width 0.25) (locked yes) (layer \"F.Cu\") (net \"/P2\") (uuid \"00000000-0000-4000-8000-000000000401\"))".into());
+                b.write(&path);
+                if mid == Mid::HandRouteRipNetThenSave {
+                    ev(&path, "tool", Some("save_project"), &[], &[], None);
+                }
+            }
+            Mid::HandRouteQThenSave => {
+                b.extra.push("(segment (start 5 27) (end 9 27) (width 0.25) (locked yes) (layer \"F.Cu\") (net \"/Q\") (uuid \"00000000-0000-4000-8000-000000000402\"))".into());
+                b.write(&path);
+                ev(&path, "tool", Some("save_project"), &[], &[], None);
+            }
+            Mid::MoveR3ThenRefill => {
+                b.r3 = (6.0, 27.0);
+                b.hole_x += 0.1;
+                b.write(&path);
+                ev(&path, "tool", Some("refill_zones"), &[], &[], None);
+            }
+            Mid::LockRouting => {
+                b.hole_x += 0.1; // the lock flag changes the hash; stand-in for it
+                b.write(&path);
+                ev(&path, "tool", Some("lock_routing"), &[], &[], None);
+            }
+            _ => {}
+        }
+        // The step's rip-up (unlocked rip-net copper only, as rip_up_args say).
+        b.p2_unlocked = false;
+        b.write(&path);
+        ev(&path, "rip_up", None, &["/P2"], &[], None);
+        if mid == Mid::RunDrc {
+            b.hole_x += 0.2;
+            b.write(&path);
+            ev(&path, "tool", Some("run_drc"), &[], &[], None);
+        }
+        let before = b.text();
+        if import_routes_rip {
+            b.extra.push("(segment (start 5 7) (end 14 7) (width 0.25) (layer \"F.Cu\") (net \"/P2\") (uuid \"00000000-0000-4000-8000-000000000403\"))".into());
+            b.write(&path);
+        }
+        ev(&path, "import", None, if import_routes_rip { &["/P2"] } else { &[] }, &["/P", "/P2"], Some(&before));
+        b.hole_x += 0.5;
+        b.write(&path);
+        ev(&path, "tool", Some("refill_zones"), &[], &[], None);
+        let p2 = call(&h, 3, "check_routability", args).await;
+        eprintln!("RC2 {mid:?} import_routes_rip={import_routes_rip}: plain held {} tiebreak {} released {}", plain_held(&p2), p2["tiebreak"]["kind"], p2["rip_up_state"]["ladder"]["released"]);
+        p2
+    }
+
+    #[tokio::test]
+    async fn a0_control_legitimate_step_with_rerouted_rip_net_keeps_plain() {
+        assert!(plain_held(&run(Mid::None, true).await));
+        assert!(plain_held(&run(Mid::None, false).await));
+    }
+
+    #[tokio::test]
+    async fn a1_unlogged_hand_route_on_a_rip_net_releases_plain() {
+        assert!(!plain_held(&run(Mid::HandRouteRipNetUnlogged, true).await));
+    }
+
+    #[tokio::test]
+    async fn a1b_hand_route_on_a_rip_net_then_save_releases_plain() {
+        assert!(!plain_held(&run(Mid::HandRouteRipNetThenSave, true).await));
+    }
+
+    #[tokio::test]
+    async fn a2_hand_route_on_q_then_save_releases_plain() {
+        assert!(!plain_held(&run(Mid::HandRouteQThenSave, true).await));
+    }
+
+    #[tokio::test]
+    async fn a3_moved_part_then_refill_releases_plain() {
+        assert!(!plain_held(&run(Mid::MoveR3ThenRefill, true).await));
+    }
+
+    #[tokio::test]
+    async fn a4_run_drc_inside_the_step_keeps_plain() {
+        assert!(plain_held(&run(Mid::RunDrc, true).await));
+    }
+
+    #[tokio::test]
+    async fn a5_lock_routing_inside_the_step_keeps_plain() {
+        assert!(plain_held(&run(Mid::LockRouting, true).await));
+    }
 }

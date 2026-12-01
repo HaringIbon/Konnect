@@ -401,6 +401,7 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
         rungs_offered: serde_json::from_value(state["rungs_offered"].clone()).unwrap_or_default(),
         rung_bases: serde_json::from_value(state["rung_bases"].clone()).unwrap_or_default(),
         rung_kept_bases: serde_json::from_value(state["rung_kept_bases"].clone()).unwrap_or_default(),
+        rip_copper: serde_json::from_value(state["rip_copper"].clone()).unwrap_or_default(),
         ..Default::default()
     };
     if let Err(error) = crate::tools::route_log::append(&board_path, event) {
@@ -410,6 +411,7 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
         m.remove("rungs_offered");
         m.remove("rung_bases");
         m.remove("rung_kept_bases");
+        m.remove("rip_copper");
     }
     if let Some(note) = intent_note {
         report["intent_note"] = json!(note);
@@ -2770,6 +2772,8 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         "rungs_offered": rungs_offered,
         "rung_bases": rung_bases,
         "rung_kept_bases": rung_kept_bases,
+        // Re-check 2 (RN3): the rip nets' copper at this offer.
+        "rip_copper": ladder::copper_items(model, &offered_rips),
     });
     let mut rip_up_state = rip_up_state;
     // Review M3: why `tried` was kept across an edit, or released.

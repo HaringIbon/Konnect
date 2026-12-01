@@ -85,6 +85,33 @@ pub(crate) fn kept_basis(model: &BoardModel, nets: &BTreeSet<String>, rip: &BTre
     digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
 }
 
+/// Re-check 2 (RN3): per net, its copper items (tracks with their ends in
+/// one order, layer and width; vias with place and size; as
+/// `routability::tried_basis` writes them), each as a short digest.
+pub(crate) fn copper_items(model: &BoardModel, nets: &BTreeSet<String>) -> BTreeMap<String, Vec<String>> {
+    use sha2::{Digest, Sha256};
+    let q = |v: f64| format!("{:.4}", v);
+    let short = |s: String| -> String { Sha256::digest(s.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect() };
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for net in nets {
+        let mut items: Vec<String> = model
+            .tracks
+            .iter()
+            .filter(|t| t.seg.net.as_deref() == Some(net.as_str()))
+            .map(|t| {
+                let (a, b) = ((q(t.seg.a.0), q(t.seg.a.1)), (q(t.seg.b.0), q(t.seg.b.1)));
+                let (a, b) = if a <= b { (a, b) } else { (b, a) };
+                short(format!("t {} {} {} {} {} {}", t.seg.layer, a.0, a.1, b.0, b.1, q(t.width)))
+            })
+            .chain(model.vias.iter().filter(|v| v.net.as_deref() == Some(net.as_str())).map(|v| short(format!("v {} {} {}", q(v.at.0), q(v.at.1), q(v.size)))))
+            .collect();
+        items.sort();
+        items.dedup();
+        out.insert(net.clone(), items);
+    }
+    out
+}
+
 /// The rip sets a pre-check offers, as one set.
 pub(crate) fn rips_of(offered: &[RungRecord]) -> BTreeSet<String> {
     offered.iter().flat_map(|r| r.rip.iter().cloned()).collect()
@@ -93,7 +120,10 @@ pub(crate) fn rips_of(offered: &[RungRecord]) -> BTreeSet<String> {
 /// Tools that may run inside a ladder step without ending its claim to be
 /// "the ladder's own step": they do not touch tracks, vias or pads (the
 /// before-import basis check below verifies that anyway).
-const STEP_NEUTRAL_TOOLS: [&str; 3] = ["refill_zones", "save_project", "checkpoint_board"];
+/// Re-check 2 (RN4): `run_drc` (it may refill zones) and `lock_routing`
+/// (lock flags only) belong here too, and the rules and intent writers
+/// (they write the project's rules, not board geometry).
+const STEP_NEUTRAL_TOOLS: [&str; 9] = ["refill_zones", "save_project", "checkpoint_board", "run_drc", "lock_routing", "apply_design_intent", "apply_fab_rules", "set_design_intent", "add_design_rule"];
 
 /// A rung the pre-check can offer now, with its record.
 pub(crate) fn record(model: &BoardModel, kind: &str, nets: &[String], rip: &[String]) -> RungRecord {
@@ -237,8 +267,26 @@ pub(crate) fn memory(events: &[Event], model: &BoardModel, previous: Option<&Val
                 "tool" => x.tool.as_deref().is_some_and(|t| STEP_NEUTRAL_TOOLS.contains(&t)),
                 _ => false,
             });
+            // Re-check 2 (RN3): a rip-up only removes copper, so on the board
+            // before the import each rip net's copper must be a subset of
+            // its copper at the offer. New copper there (a GUI hand route the
+            // rip-up kept) is a hand edit inside the step. Missing records
+            // (older logs) count as an edit.
+            let grown: BTreeSet<&String> = rips
+                .iter()
+                .filter(|n| {
+                    let at_offer: BTreeSet<&String> = events[p].rip_copper.get(*n).into_iter().flatten().collect();
+                    match imp.rip_copper.get(*n) {
+                        Some(before) => before.iter().any(|i| !at_offer.contains(i)),
+                        None => true,
+                    }
+                })
+                .collect();
             for k in earlier.iter().filter(|_| own_step) {
                 let (Some(t), Some(end)) = (tried.get_mut(k), imp.rung_end_bases.get(k)) else { continue };
+                if basis_nets(&t.rung.kind, &t.rung.nets, &t.rung.rip).iter().any(|n| grown.contains(n)) {
+                    continue;
+                }
                 let untouched = matches!((events[p].rung_kept_bases.get(k), imp.rung_before_bases.get(k)), (Some(a), Some(b)) if a == b);
                 if untouched && events[p].rung_bases.get(k).is_some_and(|b| t.bases.contains(b)) {
                     t.bases.insert(end.clone());
@@ -367,6 +415,16 @@ pub(crate) fn import_end_bases(events: &[Event], board_after: &str) -> BTreeMap<
 /// its before-import checkpoint holds it) with the rip sets of the step's
 /// offering pre-check (the first one since the previous import that
 /// offered rungs). Empty when there is no such pre-check.
+/// Re-check 2 (RN3): for the import event, the copper items of the step's
+/// rip nets (its offering pre-check's rip sets) on the board before it.
+pub(crate) fn import_rip_copper(events: &[Event], board_before: &str) -> BTreeMap<String, Vec<String>> {
+    let window = events.iter().rposition(|e| e.kind == "import").map_or(0, |i| i + 1);
+    let Some(p) = events[window..].iter().find(|e| e.kind == "precheck" && !e.rungs_offered.is_empty()) else { return BTreeMap::new() };
+    let rips = rips_of(&p.rungs_offered);
+    let Ok(tree) = konnect_sexp::parse_sexp(board_before) else { return BTreeMap::new() };
+    copper_items(&BoardModel::read_with_intent(&tree, &Default::default()), &rips)
+}
+
 pub(crate) fn import_before_bases(events: &[Event], board_before: &str) -> BTreeMap<String, String> {
     let window = events.iter().rposition(|e| e.kind == "import").map_or(0, |i| i + 1);
     let Some(p) = events[window..].iter().find(|e| e.kind == "precheck" && !e.rungs_offered.is_empty()) else { return BTreeMap::new() };

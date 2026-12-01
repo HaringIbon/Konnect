@@ -130,6 +130,13 @@ pub(crate) struct Event {
     /// nothing but the step's own rip-up touched the rung's nets.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rung_before_bases: BTreeMap<String, String>,
+    /// `precheck` (re-check 2, RN3): per net of the rip sets it offers, its
+    /// copper items (`ladder::copper_items`). `import`: the same nets (the
+    /// step's offering pre-check's rip sets) on the board just before it. A
+    /// rip-up only removes copper, so the second must be a subset of the
+    /// first; new copper on a rip net is a hand edit inside the step.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rip_copper: BTreeMap<String, Vec<String>>,
 }
 
 /// One tiebreak rung as a pre-check offered it (Pass 34 review M1/M2): its

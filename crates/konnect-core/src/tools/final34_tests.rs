@@ -96,8 +96,8 @@ fn log_with_before(board: &Path, kind: &str, tool: Option<&str>, nets: &[String]
     use crate::tools::route_log::{append, read, sha256_hex, Event};
     use crate::tools::routability::ladder;
     let text = std::fs::read_to_string(board).unwrap();
-    let (rung_end_bases, rung_before_bases) = if kind == "import" { (ladder::import_end_bases(&read(board), &text), ladder::import_before_bases(&read(board), before)) } else { Default::default() };
-    append(board, Event { kind: kind.into(), tool: tool.map(str::to_string), nets: nets.to_vec(), open_nets: open.to_vec(), board_sha256: Some(sha256_hex(&text)), rung_end_bases, rung_before_bases, ..Event::default() }).unwrap();
+    let (rung_end_bases, rung_before_bases, rip_copper) = if kind == "import" { (ladder::import_end_bases(&read(board), &text), ladder::import_before_bases(&read(board), before), ladder::import_rip_copper(&read(board), before)) } else { Default::default() };
+    append(board, Event { kind: kind.into(), tool: tool.map(str::to_string), nets: nets.to_vec(), open_nets: open.to_vec(), board_sha256: Some(sha256_hex(&text)), rung_end_bases, rung_before_bases, rip_copper, ..Event::default() }).unwrap();
 }
 
 fn basis_now(board: &Path, kind: &str, nets: &[String], rip: &[String]) -> String {
