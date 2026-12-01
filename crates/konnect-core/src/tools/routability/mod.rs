@@ -317,6 +317,13 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
     // Pass 34 (N3): KiCad reports them in its item order; the analysis caps
     // and examples take the first N, so put them in one order first.
     canonical_airwires(&mut airwires);
+    // Final check N4: without a route log, the caller's previous_state.
+    let ladder_memory = ladder::memory(
+        &crate::tools::route_log::read(&board_path),
+        &model,
+        previous.as_ref().filter(|p| p["source"] == "previous_state"),
+        &airwires.iter().map(|w| w.net.clone()).collect(),
+    );
     let options = Options {
         signal_layers,
         cell_mm,
@@ -329,7 +336,7 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
         // Review M3b: locks lock_routing put on import-created copper, by
         // the imports still in effect (not undone by a restore).
         lock_routing_nets: ladder::lock_routing_nets(&crate::tools::route_log::read(&board_path), &board_path, &board_sha),
-        ladder: ladder::memory(&crate::tools::route_log::read(&board_path), &model),
+        ladder: ladder_memory,
     };
     let mut report = match analyse(&model, &rules, &airwires, group.as_ref(), &options) {
         Ok(r) => r,
@@ -523,8 +530,9 @@ fn previous_state_schema() -> Value {
                         "tried": { "type": "array", "items": { "type": "string" } },
                         "tried_swaps": { "type": "array", "items": { "type": "string" } },
                         "ripped_since": { "type": "array", "items": { "type": "string" } },
-                        "ladder": { "type": "object", "properties": {
-                            "tried": { "type": "array", "items": { "type": "object", "properties": { "kind": { "type": "string" }, "nets": { "type": "array", "items": { "type": "string" } }, "rip": { "type": "array", "items": { "type": "string" } } } } },
+                        "ladder": { "type": "object", "description": "Read only when the board has no route log (it cannot be written): tried (with bases) is kept, and offered counts as run when its nets are still open (previous_state is passed after following the advice). offered_not_run and released are reported, not read.", "properties": {
+                            "tried": { "type": "array", "items": { "type": "object", "properties": { "kind": { "type": "string" }, "nets": { "type": "array", "items": { "type": "string" } }, "rip": { "type": "array", "items": { "type": "string" } }, "bases": { "type": "array", "items": { "type": "string" } } } } },
+                            "offered": { "type": "array", "items": { "type": "object", "properties": { "kind": { "type": "string" }, "nets": { "type": "array", "items": { "type": "string" } }, "rip": { "type": "array", "items": { "type": "string" } }, "basis": { "type": "string" } } } },
                             "offered_not_run": { "type": "array", "items": { "type": "object", "properties": { "kind": { "type": "string" }, "nets": { "type": "array", "items": { "type": "string" } }, "rip": { "type": "array", "items": { "type": "string" } }, "in_progress": { "type": "boolean" } } } },
                             "released": { "type": "array", "items": { "type": "string" } }
                         } },
@@ -2602,7 +2610,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         json!({
             "nets": nets,
             "tried": tried_rungs.iter().map(|t| json!({"kind": t.rung.kind, "nets": t.rung.nets, "rip": t.rung.rip})).collect::<Vec<_>>(),
-            "why": "every grouped pass that applies to these nets (each rung: kind, group and rip set) was run from a board with the same copper and pad places of its nets, and left them open (route log); the same job gives the same result (Freerouting is deterministic for one DSN, board-run 2026-11-27 N2), so no tiebreak is offered again",
+            "why": "every grouped pass that applies to these nets (each rung: kind, group and rip set) was run from a board with the same copper and pad places of its nets, and left them open (route log, or previous_state without one); the same job gives the same result (Freerouting is deterministic for one DSN, board-run 2026-11-27 N2), so no tiebreak is offered again",
             "next": "route them by hand with route_path (needs_action route_by_hand), apply a verified pin swap (its pin_swap field), or move a part of these nets: a change to their copper or pads makes another job, and the ladder offers it again",
         })
     });
@@ -2725,6 +2733,10 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // back, then the evidence.
     let next_group: BTreeSet<String> = if rip_up_candidates.is_empty() { BTreeSet::new() } else { group_nets.clone() };
     let proposed: Vec<String> = rip_up_candidates.iter().map(|(n, _)| n.clone()).collect();
+    let mut ladder_json = ladder_mem.json();
+    // Final check N4: the rungs this call offers, with their basis (read
+    // back from previous_state when there is no route log).
+    ladder_json["offered"] = json!(rungs_offered.iter().map(|r| json!({"kind": r.kind, "nets": r.nets, "rip": r.rip, "basis": r.basis})).collect::<Vec<_>>());
     let rip_up_state = json!({
         "source": state_source,
         // Once per reroute (re-review Low): the log gives the last round.
@@ -2740,7 +2752,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         "tried": tried,
         // Pass 34 review M1/M2: the ladder memory (tried rungs that hold,
         // rungs offered and not run, records released and why).
-        "ladder": ladder_mem.json(),
+        "ladder": ladder_json,
         // Internal (recorded in the route log, removed from the reply).
         "rungs_offered": rungs_offered,
         "rung_bases": rung_bases,

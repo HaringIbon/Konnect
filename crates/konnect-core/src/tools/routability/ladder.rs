@@ -120,7 +120,9 @@ impl Memory {
 
     pub(crate) fn json(&self) -> Value {
         json!({
-            "tried": self.tried.iter().filter(|t| t.held).map(|t| json!({"kind": t.rung.kind, "nets": t.rung.nets, "rip": t.rung.rip})).collect::<Vec<_>>(),
+            // Final check N4: with `bases`, so a caller without a route
+            // log keeps the memory by passing this back (`previous_state`).
+            "tried": self.tried.iter().filter(|t| t.held).map(|t| json!({"kind": t.rung.kind, "nets": t.rung.nets, "rip": t.rung.rip, "bases": t.bases})).collect::<Vec<_>>(),
             "offered_not_run": self.offered.iter().map(|o| json!({"kind": o.rung.kind, "nets": o.rung.nets, "rip": o.rung.rip, "in_progress": o.in_progress})).collect::<Vec<_>>(),
             "released": self.released,
         })
@@ -133,8 +135,11 @@ fn ran_and_left_open(r: &RungRecord, imp: &Event) -> bool {
     r.nets.iter().all(|n| job.contains(n)) && r.nets.iter().any(|n| imp.open_nets.contains(n))
 }
 
-/// The ladder memory from the whole route log, judged on `model`.
-pub(crate) fn memory(events: &[Event], model: &BoardModel) -> Memory {
+/// The ladder memory from the whole route log, judged on `model`. With no
+/// route log at all (it cannot be written beside the board), from the
+/// caller's `previous_state.ladder` instead ([`from_previous`], final check
+/// N4); `open` is the board's open nets.
+pub(crate) fn memory(events: &[Event], model: &BoardModel, previous: Option<&Value>, open: &BTreeSet<String>) -> Memory {
     let mut tried: BTreeMap<String, Tried> = BTreeMap::new();
     // Each import ends a window: the events since the previous import. An
     // offer in the window is a run of that rung when the import ran its job
@@ -190,6 +195,11 @@ pub(crate) fn memory(events: &[Event], model: &BoardModel) -> Memory {
         }
         window = ki + 1;
     }
+    if events.is_empty() {
+        if let Some(prev) = previous {
+            from_previous(&mut tried, model, prev, open);
+        }
+    }
     // A ladder step half way (a rung offered since the last import, its
     // rip-up done, its import not): the same rule, before the import. A
     // record that held where the step started is not released by the
@@ -201,7 +211,9 @@ pub(crate) fn memory(events: &[Event], model: &BoardModel) -> Memory {
     let mut released = Vec::new();
     for (k, t) in tried.iter_mut() {
         let now = basis(model, &basis_nets(&t.rung.kind, &t.rung.nets, &t.rung.rip));
-        t.held = t.bases.contains(&now) || step_start.is_some_and(|p| events[p].rung_bases.get(k).is_some_and(|b| t.bases.contains(b)));
+        // A caller's own record without a basis is taken as given (as
+        // `previous_state.tried` without `tried_basis`, Pass 28).
+        t.held = t.bases.is_empty() || t.bases.contains(&now) || step_start.is_some_and(|p| events[p].rung_bases.get(k).is_some_and(|b| t.bases.contains(b)));
         if !t.held {
             released.push(format!(
                 "the {} pass of {}{} was run and left them open, but the copper or pad places of {} changed since (a moved part, a pin swap, a route or a rip-up on them): the job is another one, so it may run again",
@@ -235,6 +247,47 @@ pub(crate) fn memory(events: &[Event], model: &BoardModel) -> Memory {
         }
     }
     Memory { tried: tried.into_values().collect(), offered, released }
+}
+
+/// Final check N4: a caller without a route log keeps the ladder memory by
+/// passing the last reply's `rip_up_state` back as `previous_state` (the
+/// log-note says so). Its `ladder.tried` (each with the `bases` the reply
+/// gave) is kept; its `ladder.offered`, the rungs that call offered with
+/// their basis, counts as run, since `previous_state` is passed after
+/// following the advice (as `rerouted`, taken as true when absent), when
+/// the rung's nets are still open: tried from its basis and ending on this
+/// board. Read only when the route log has no event: a log is the record.
+fn from_previous(tried: &mut BTreeMap<String, Tried>, model: &BoardModel, prev: &Value, open: &BTreeSet<String>) {
+    let strings = |v: &Value| -> Vec<String> {
+        let mut out: Vec<String> = v.as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
+        out.sort();
+        out.dedup();
+        out
+    };
+    let rung = |v: &Value| -> Option<RungRecord> {
+        let kind = v["kind"].as_str().filter(|k| matches!(*k, "plain" | "neighbours"))?.to_string();
+        let nets = strings(&v["nets"]);
+        (!nets.is_empty()).then(|| RungRecord { rip: strings(&v["rip"]), nets, kind, basis: v["basis"].as_str().unwrap_or("").to_string(), rip_needed: false })
+    };
+    let ladder = &prev["ladder"];
+    for v in ladder["tried"].as_array().into_iter().flatten() {
+        let Some(r) = rung(v) else { continue };
+        let t = tried.entry(key(&r.kind, &r.nets, &r.rip)).or_insert_with(|| Tried { rung: r.clone(), bases: BTreeSet::new(), held: false });
+        t.bases.extend(strings(&v["bases"]));
+    }
+    if prev["rerouted"].as_bool() == Some(false) {
+        return;
+    }
+    for v in ladder["offered"].as_array().into_iter().flatten() {
+        let Some(r) = rung(v) else { continue };
+        if r.basis.is_empty() || !r.nets.iter().any(|n| open.contains(n)) {
+            continue;
+        }
+        let now = basis(model, &basis_nets(&r.kind, &r.nets, &r.rip));
+        let t = tried.entry(key(&r.kind, &r.nets, &r.rip)).or_insert_with(|| Tried { rung: r.clone(), bases: BTreeSet::new(), held: false });
+        t.bases.insert(r.basis.clone());
+        t.bases.insert(now);
+    }
 }
 
 /// Final check N1: for the import event, every rung the log knows (each

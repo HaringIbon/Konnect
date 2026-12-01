@@ -366,3 +366,56 @@ fn n1_the_import_records_each_offered_rungs_end_basis_and_a_refill_does_not_chan
     // memory then falls back to the first pre-check with the import's hash).
     assert!(ladder::import_end_bases(&events, "(kicad_pcb").is_empty());
 }
+
+/// N4. A caller without a route log (it cannot be written beside the
+/// board) keeps the ladder memory through `previous_state`: the reply's
+/// `rip_up_state` passed back after following the tiebreak. Chained: the
+/// plain rung is followed (the router routes nothing), the pre-check says
+/// stop (`tiebreak_exhausted`) and keeps saying it on an echo; a moved part
+/// of those nets makes another job, offered once, then stop again. Before
+/// the fix `previous_state.ladder` was never read: the same plain pass was
+/// offered after every run.
+#[tokio::test]
+async fn n4_previous_state_keeps_the_ladder_without_a_route_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    // `.konnect` is a file: the route log cannot be written.
+    std::fs::write(dir.path().join(".konnect"), "not a directory").unwrap();
+    let board = Board::new();
+    board.write(&path);
+    let h = handler().await;
+    let check = |id: u64, prev: Option<&Value>| {
+        let mut args = json!({"board": path, "airwires": "mst"});
+        if let Some(p) = prev {
+            args["previous_state"] = p["rip_up_state"].clone();
+        }
+        let h = &h;
+        async move { call(h, id, "check_routability", args).await }
+    };
+    let p0 = check(1, None).await;
+    assert_eq!(p0["tiebreak"]["kind"], "plain", "{}", p0["tiebreak"]);
+    assert!(p0["rip_up_state"]["log_note"].as_str().is_some_and(|n| n.contains("pass previous_state")), "{}", p0["rip_up_state"]);
+    assert_eq!(ladder_of(&p0)["offered"][0]["kind"], "plain", "the reply carries the rung it offers, with its basis: {}", ladder_of(&p0));
+    // A previous_state that says nothing was rerouted: the rung is not run.
+    let mut not_run = p0.clone();
+    not_run["rip_up_state"]["rerouted"] = json!(false);
+    let pn = check(2, Some(&not_run)).await;
+    assert_eq!(pn["tiebreak"]["kind"], "plain", "rerouted false: not run, offered again: {}", pn["tiebreak"]);
+    // Followed: the plain pass ran and routed nothing.
+    let p1 = check(3, Some(&p0)).await;
+    assert!(p1["tiebreak"].is_null(), "the plain pass ran from this board: {}", p1["tiebreak"]);
+    assert_eq!(p1["tiebreak_exhausted"]["tried"][0]["kind"], "plain", "{}", p1["tiebreak_exhausted"]);
+    assert!(ladder_of(&p1)["tried"][0]["bases"].as_array().is_some_and(|b| !b.is_empty()), "the record carries its bases: {}", ladder_of(&p1));
+    // Echoed again, nothing changed: still stop.
+    let p2 = check(4, Some(&p1)).await;
+    assert!(p2["tiebreak"].is_null() && !p2["tiebreak_exhausted"].is_null(), "{} {}", p2["tiebreak"], p2["tiebreak_exhausted"]);
+    // A part of those nets moved (R2): another job, offered once.
+    std::fs::write(&path, board.text().replacen("(at 25 25)", "(at 24 25)", 1)).unwrap();
+    let p3 = check(5, Some(&p2)).await;
+    assert_eq!(p3["tiebreak"]["kind"], "plain", "a moved part releases the record: {}", p3["tiebreak"]);
+    assert_eq!(ladder_of(&p3)["released"].as_array().map(Vec::len), Some(1), "{}", ladder_of(&p3));
+    // Followed again: stop.
+    let p4 = check(6, Some(&p3)).await;
+    assert!(p4["tiebreak"].is_null() && !p4["tiebreak_exhausted"].is_null(), "{} {}", p4["tiebreak"], p4["tiebreak_exhausted"]);
+}
