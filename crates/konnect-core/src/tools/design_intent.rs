@@ -5236,14 +5236,26 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
         let rules_here = crate::tools::fanout::constraint_rules(&merged, constraint);
         let mut rows = Vec::new();
         for (a, b) in pairs {
-            let gov = rules_here.iter().rev().find(|(_, c, _)| {
+            // KiCad's grammar (final check N3: `||` binds tighter than `&&`),
+            // either item as A; the last matching rule governs.
+            let reading = |c: &Option<String>| {
                 let c = c.as_deref().unwrap_or("");
-                crate::tools::fanout::condition_decided(c, a, b) == Some(true) || crate::tools::fanout::condition_decided(c, b, a) == Some(true)
-            });
-            rows.push(match gov {
+                [crate::tools::fanout::condition_decided(c, a, b), crate::tools::fanout::condition_decided(c, b, a)]
+            };
+            let gi = rules_here.iter().rposition(|(_, c, _)| reading(c).contains(&Some(true)));
+            // Final check N3: a later rule whose condition Konnect cannot
+            // decide for this pair (nets, layers, or unread) may govern some
+            // pairs; it is named, not guessed away.
+            let undecided: Vec<&String> = rules_here[gi.map_or(0, |i| i + 1)..].iter().filter(|(_, c, _)| { let r = reading(c); !r.contains(&Some(true)) && r.contains(&None) }).map(|(n, _, _)| n).collect();
+            let mut row = match gi.map(|i| &rules_here[i]) {
                 Some((name, _, min)) => json!({"pair": format!("{a}/{b}"), "governed_by": name, "min_mm": min, "board_setup_mm": v, "note": if *min < v - 1e-9 { format!("the rule's {min} mm is enforced, not the Board Setup {v} mm") } else { String::new() }}),
                 None => json!({"pair": format!("{a}/{b}"), "governed_by": format!("Board Setup {key}"), "min_mm": v, "note": "no fab rule matches every such pair, so the project's own minimum governs (other-net and same-net alike, where no conditional rule applies)"}),
-            });
+            };
+            if !undecided.is_empty() {
+                row["undecided_rules"] = json!(undecided);
+                row["undecided_note"] = json!(format!("later in the file, with a condition that depends on more than the item types or that Konnect cannot read: where it matches, it governs instead ({})", undecided.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+            rows.push(row);
         }
         setup.push(json!({"setting": key, "board_setup_mm": v, "by_pair": rows}));
     }

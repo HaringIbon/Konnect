@@ -419,3 +419,167 @@ async fn n4_previous_state_keeps_the_ladder_without_a_route_log() {
     let p4 = check(6, Some(&p3)).await;
     assert!(p4["tiebreak"].is_null() && !p4["tiebreak_exhausted"].is_null(), "{} {}", p4["tiebreak"], p4["tiebreak_exhausted"]);
 }
+
+// ── N3: the DRC condition reader against KiCad's grammar and kicad-cli ──
+
+/// The final check's kicad-cli variants (`reviews/pass34-final-artefacts/
+/// scripts/l5_order.py`, verdicts in `offline/l5/kicad.json`): a via 0.35 mm
+/// (hole edge to hole edge) from an NPTH; the rules in file order and the
+/// Board Setup `min_hole_to_hole`. Per variant: whether KiCad 10.0.8 flags
+/// the via, and the minimum Konnect must read.
+fn l5_variants() -> Vec<(&'static str, Vec<String>, f64, bool, f64)> {
+    let gen = r#"(rule "general 0.45" (constraint hole_to_hole (min 0.45mm)))"#.to_string();
+    let vv = r#"(rule "via/via 0.2" (condition "A.Type == 'Via' && B.Type == 'Via'") (constraint hole_to_hole (min 0.2mm)))"#.to_string();
+    let vp = |v: f64| format!(r#"(rule "via/pad {v}" (condition "A.Type == 'Via' && B.Type == 'Pad' || A.Type == 'Pad' && B.Type == 'Via'") (constraint hole_to_hole (min {v}mm)))"#);
+    let va = |v: f64| format!(r#"(rule "va {v}" (condition "A.Type == 'Via' && B.Type == 'Pad'") (constraint hole_to_hole (min {v}mm)))"#);
+    let net = r#"(rule "GND 0.45" (condition "A.NetName == 'GND' || B.NetName == 'GND'") (constraint hole_to_hole (min 0.45mm)))"#.to_string();
+    vec![
+        // (variant, rules, Board Setup, KiCad flags it, Konnect's minimum)
+        ("v0_none_setup0.25", vec![], 0.25, false, 0.25),
+        ("v1_general0.45", vec![gen.clone()], 0.25, true, 0.45),
+        ("v2_general_then_viavia0.2", vec![gen.clone(), vv.clone()], 0.25, true, 0.45),
+        ("v3_viapad0.3_then_general0.45", vec![vp(0.3), gen.clone()], 0.25, true, 0.45),
+        // N3: the unparenthesised via/pad rule never matches a via/pad pair
+        // (`||` binds tighter), so "general" governs; 5d83c4e read 0.3.
+        ("v4_general0.45_then_viapad0.3", vec![gen.clone(), vp(0.3)], 0.25, true, 0.45),
+        ("v5_viapad0.3_then_GNDnet0.45", vec![vp(0.3), net.clone()], 0.25, true, 0.45),
+        // N3: Board Setup governs; 5d83c4e read the rule's 0.2.
+        ("v6_viapad0.2_setup0.4", vec![vp(0.2)], 0.4, true, 0.4),
+        ("v7_none_setup0.4", vec![], 0.4, true, 0.4),
+        // N3: the rule does not match; 5d83c4e read 0.4 (KiCad: no violation).
+        ("v8_viapad0.4_setup0.25", vec![vp(0.4)], 0.25, false, 0.25),
+        ("v9_viapad0.3_typesonly_A_Via", vec![r#"(rule "A via 0.4" (condition "A.Type == 'Via'") (constraint hole_to_hole (min 0.4mm)))"#.into()], 0.25, true, 0.4),
+        ("p1_A_via_B_pad_0.4", vec![va(0.4)], 0.25, true, 0.4),
+        ("p2_A_pad_B_via_0.4", vec![r#"(rule "av 0.4" (condition "A.Type == 'Pad' && B.Type == 'Via'") (constraint hole_to_hole (min 0.4mm)))"#.into()], 0.25, true, 0.4),
+        ("p3_parenthesised_both_0.4", vec![r#"(rule "both 0.4" (condition "(A.Type == 'Via' && B.Type == 'Pad') || (A.Type == 'Pad' && B.Type == 'Via')") (constraint hole_to_hole (min 0.4mm)))"#.into()], 0.25, true, 0.4),
+        ("p4_unparenthesised_both_0.4", vec![vp(0.4)], 0.25, false, 0.25),
+        ("p5_general0.45_then_A_via_B_pad_0.3", vec![gen.clone(), va(0.3)], 0.25, false, 0.3),
+        ("p6_A_via_B_pad_0.2_setup0.4", vec![va(0.2)], 0.4, false, 0.2),
+        ("p7_A_via_B_pad_0.3_then_GND0.45", vec![va(0.3), net], 0.25, true, 0.45),
+        // `A.Type == 'Via' || A.Type == 'Track' && B.Type == 'Track'` is
+        // `(… || …) && B.Type == 'Track'`: never a via/pad pair.
+        ("p8_true_or_false_and_false", vec![r#"(rule "prec 0.4" (condition "A.Type == 'Via' || A.Type == 'Track' && B.Type == 'Track'") (constraint hole_to_hole (min 0.4mm)))"#.into()], 0.25, false, 0.25),
+    ]
+}
+
+fn l5_project(dir: &Path, rules: &[String], setup: f64) -> std::path::PathBuf {
+    let board = dir.join("o.kicad_pcb");
+    std::fs::write(&board, concat!(
+        "(kicad_pcb (version 20260206) (generator \"t\") (general (thickness 1.6))\n",
+        " (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user))\n",
+        " (setup (pad_to_mask_clearance 0))\n",
+        " (net 0 \"\") (net 1 \"GND\")\n",
+        " (gr_rect (start 0 0) (end 20 20) (layer \"Edge.Cuts\") (stroke (width 0.1) (type default)))\n",
+        " (footprint \"H\" (layer \"F.Cu\") (at 10 10) (property \"Reference\" \"H1\") (pad \"\" np_thru_hole circle (at 0 0) (size 1 1) (drill 1) (layers \"*.Cu\" \"*.Mask\")))\n",
+        " (via (at 11.0 10) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net 1))\n",
+        ")\n"
+    ))
+    .unwrap();
+    std::fs::write(dir.join("o.kicad_pro"), json!({"board": {"design_settings": {"rules": {"min_hole_to_hole": setup, "min_hole_clearance": 0.0, "min_clearance": 0.0}}}, "meta": {"filename": "o.kicad_pro", "version": 3}}).to_string()).unwrap();
+    if !rules.is_empty() {
+        std::fs::write(dir.join("o.kicad_dru"), format!("(version 1)\n{}\n", rules.join("\n"))).unwrap();
+    }
+    board
+}
+
+/// N3. The fan-out's hole gap on every kicad-cli variant: Konnect's minimum
+/// is KiCad's governing one, so its via sites pass KiCad exactly when KiCad
+/// passes them (the via sits at 0.35 mm: KiCad flags it iff the minimum is
+/// above 0.35). At 5d83c4e (`&&` read tighter than `||`) v4, v6 and v8
+/// disagreed with KiCad.
+#[test]
+fn n3_the_hole_gap_reader_agrees_with_kicad_on_every_oracle_variant() {
+    for (name, rules, setup, flagged, want) in l5_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = l5_project(dir.path(), &rules, setup);
+        let (min, from) = crate::tools::fanout::hole_rules_for_board(&board).unwrap_or_else(|| panic!("{name}: no minimum"));
+        assert!((min - want).abs() < 1e-9, "{name}: Konnect reads {min} ({from}), KiCad's governing minimum is {want}");
+        assert_eq!(min > 0.35 + 1e-9, flagged, "{name}: KiCad {} the via at 0.35 mm; Konnect reads {min} ({from})", if flagged { "flags" } else { "passes" });
+    }
+}
+
+/// N3. `condition_decided` against KiCad 10.0.8's grammar
+/// (`kicad-10-0-8-libeval-grammar-lemon`): precedence, parentheses, `!`,
+/// non-associative comparisons, and what stays undecided.
+#[test]
+fn n3_conditions_are_read_with_kicads_precedence() {
+    use crate::tools::fanout::condition_decided as d;
+    // `||` binds tighter than `&&` (grammar.lemon: %left G_BOOL_AND before %left G_BOOL_OR).
+    let unparen = "A.Type == 'Via' && B.Type == 'Pad' || A.Type == 'Pad' && B.Type == 'Via'";
+    assert_eq!((d(unparen, "via", "pad"), d(unparen, "pad", "via")), (Some(false), Some(false)), "p4: never a via/pad pair");
+    let paren = "(A.Type == 'Via' && B.Type == 'Pad') || (A.Type == 'Pad' && B.Type == 'Via')";
+    assert_eq!((d(paren, "via", "pad"), d(paren, "pad", "via")), (Some(true), Some(true)), "p3");
+    assert_eq!(d("A.Type == 'Via' || A.Type == 'Track' && B.Type == 'Track'", "via", "pad"), Some(false), "p8");
+    assert_eq!(d("A.Type == 'Via' || (A.Type == 'Track' && B.Type == 'Track')", "via", "pad"), Some(true));
+    // Three-valued: a net term leaves it open unless the type terms decide.
+    assert_eq!(d("A.Type == 'Via' && A.NetName == 'GND'", "via", "pad"), None);
+    assert_eq!(d("A.Type == 'Pad' && A.NetName == 'GND'", "via", "pad"), Some(false));
+    assert_eq!(d("A.NetName == 'GND' || A.Type == 'Via'", "via", "pad"), Some(true));
+    assert_eq!(d("A.NetName == 'GND' || B.NetName == 'GND'", "via", "pad"), None);
+    // Case-insensitive (VALUE::EqualTo), either side of the comparison, != too.
+    assert_eq!(d("'VIA' == A.Type && B.Type != 'via'", "via", "pad"), Some(true));
+    // `!` binds tighter than `==`: `!A.Type == 'Via'` compares `!A.Type`; undecided.
+    assert_eq!(d("!A.Type == 'Via'", "via", "pad"), None);
+    assert_eq!(d("!(A.Type == 'Via')", "via", "pad"), Some(false));
+    // Functions, numbers with units, other properties: undecided terms.
+    assert_eq!(d("A.Type == 'Via' && A.isPlated()", "via", "pad"), None);
+    assert_eq!(d("A.Type == 'Via' && A.Hole_Size > 0.3mm", "via", "pad"), None);
+    assert_eq!(d("A.Type == 'Pad' && A.intersectsCourtyard('U1')", "via", "pad"), Some(false));
+    // A wildcard literal is undecided.
+    assert_eq!(d("A.Type == 'V*'", "via", "pad"), None);
+    // What cannot be read is undecided, never guessed: comparisons do not
+    // chain (%nonassoc), unbalanced parentheses, a character KiCad rejects.
+    assert_eq!(d("A.Type == 'Via' == 'Pad'", "via", "pad"), None);
+    assert_eq!(d("(A.Type == 'Via'", "via", "pad"), None);
+    assert_eq!(d("A.Type == 'Via' # x", "via", "pad"), None);
+    assert_eq!(d("A.Type == \"Via\"", "via", "pad"), None);
+    // No condition: every pair.
+    assert_eq!(d("  ", "via", "pad"), Some(true));
+}
+
+/// N3 with KiCad itself as the oracle: each variant through kicad-cli's DRC,
+/// KiCad's verdict against Konnect's reading. Needs kicad-cli (KICAD_CLI or
+/// PATH): `cargo test -p konnect-core --lib -- --ignored drc_oracle`.
+#[tokio::test]
+#[ignore]
+async fn drc_oracle_hole_gap_conditions_follow_kicads_precedence() {
+    let cli = std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".to_string());
+    for (name, rules, setup, flagged, _) in l5_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = l5_project(dir.path(), &rules, setup);
+        let text = std::fs::read_to_string(&board).unwrap();
+        let (report, _) = crate::tools::pcb_routing::drc_with_project_rules(&cli, &board, &text, false).await.unwrap();
+        let kicad = report.violations.iter().any(|v| v.rule == "hole_to_hole");
+        assert_eq!(kicad, flagged, "{name}: kicad-cli changed its verdict");
+        let (min, from) = crate::tools::fanout::hole_rules_for_board(&board).unwrap();
+        assert_eq!(min > 0.35 + 1e-9, kicad, "{name}: KiCad {} the via at 0.35 mm; Konnect reads {min} ({from})", if kicad { "flags" } else { "passes" });
+    }
+}
+
+/// N3 in `apply_fab_rules`' `board_setup_minimums`: a custom rule after the
+/// fab set whose condition depends on the net is named per pair as one that
+/// may govern some pairs (never silently skipped); and the unparenthesised
+/// via/pad rule, which KiCad never applies to a via/pad pair, governs none.
+#[tokio::test]
+async fn n3_board_setup_minimums_name_the_rules_konnect_cannot_decide() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = crate::tools::pass32_tests::module(dir.path());
+    let pro = board.with_extension("kicad_pro");
+    let mut p: Value = serde_json::from_str(&std::fs::read_to_string(&pro).unwrap()).unwrap();
+    p["board"]["design_settings"]["rules"]["min_hole_to_hole"] = json!(0.25);
+    std::fs::write(&pro, p.to_string()).unwrap();
+    let dru = board.with_extension("kicad_dru");
+    let mut text = std::fs::read_to_string(&dru).unwrap();
+    text.push_str("\n(rule \"GND holes\" (condition \"A.NetName == 'GND'\") (constraint hole_to_hole (min 0.5mm)))\n");
+    text.push_str("(rule \"via/pad loose\" (condition \"A.Type == 'Via' && B.Type == 'Pad' || A.Type == 'Pad' && B.Type == 'Via'\") (constraint hole_to_hole (min 0.2mm)))\n");
+    std::fs::write(&dru, text).unwrap();
+    let h = handler().await;
+    let r = call(&h, 1, "apply_fab_rules", json!({"project": pro, "dry_run": true})).await;
+    let h2h = r["board_setup_minimums"].as_array().unwrap().iter().find(|s| s["setting"] == "min_hole_to_hole").cloned().unwrap_or_else(|| panic!("{r}"));
+    let row = |pair: &str| h2h["by_pair"].as_array().unwrap().iter().find(|x| x["pair"] == pair).cloned().unwrap();
+    for pair in ["via/pad", "via/via", "pad/pad"] {
+        assert_eq!(row(pair)["undecided_rules"], json!(["GND holes"]), "{pair}: {}", row(pair));
+    }
+    let vp = row("via/pad");
+    assert_ne!(vp["governed_by"], "via/pad loose", "KiCad never applies the unparenthesised rule to a via/pad pair: {vp}");
+}

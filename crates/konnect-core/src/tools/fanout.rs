@@ -678,10 +678,11 @@ fn pad_drill(pad: &SexpNode, center: Point, angle: f64) -> Option<(Point, Point,
 /// (`min_hole_to_hole`) applies only where no rule matches: with a 0.2 mm
 /// via/via rule KiCad passes two vias 0.22 mm apart under a 0.25 mm board
 /// minimum (`reviews/pass34-artefacts/fix/l5-kicad-precedence.txt`).
-/// Conditions are read term by term (`condition_decided`): a rule whose
-/// condition depends on more than the item types (nets, layers) may govern
-/// only some pairs; the gap then takes the larger of it and the rule below
-/// it, and `from` says so. Any severity counts: a warning left by the
+/// Conditions are parsed with KiCad's grammar (`condition_decided`; final
+/// check N3: `||` binds tighter than `&&`): a rule whose condition depends
+/// on more than the item types (nets, layers), or that Konnect cannot read,
+/// may govern only some pairs; the gap then takes the larger of it and the
+/// rule below it, and `from` says so. Any severity counts: a warning left by the
 /// fan-out is still a fab-rule breach. Module rebuild 1 of the 2026-11-27
 /// board run had a fan-out via 0.356 mm from J1's NPTH peg under a 0.45 mm
 /// rule the fan-out never read.
@@ -701,7 +702,7 @@ pub(crate) fn hole_rules_for_board(board: &std::path::Path) -> Option<(f64, Stri
             let mut from = format!("rule '{name}' (KiCad's governing rule for a via next to a pad hole: the last matching one in the .kicad_dru)");
             if let Some((m, n)) = maybe.iter().filter(|(m, _)| *m > v).max_by(|a, b| a.0.total_cmp(&b.0)) {
                 v = *m;
-                from = format!("rule '{n}' ({m} mm, later in the file, with a condition that may hold for some pads; '{name}' governs the rest at {min} mm)");
+                from = format!("rule '{n}' ({m} mm, later in the file, with a condition that may hold for some pads or that Konnect cannot decide; '{name}' governs the rest at {min} mm)");
             }
             return Some((v, from));
         }
@@ -714,9 +715,9 @@ pub(crate) fn hole_rules_for_board(board: &std::path::Path) -> Option<(f64, Stri
     let base = project_min.map(|v| (v, "the project's min_hole_to_hole (Board Setup: no .kicad_dru rule matches a via next to a pad hole)".to_string()));
     let top = maybe.into_iter().max_by(|a, b| a.0.total_cmp(&b.0));
     match (base, top) {
-        (Some((b, bf)), Some((m, n))) if m > b => Some((m, format!("rule '{n}' ({m} mm, with a condition that may hold for some pads; {bf} at {b} mm for the rest)"))),
+        (Some((b, bf)), Some((m, n))) if m > b => Some((m, format!("rule '{n}' ({m} mm, with a condition that may hold for some pads or that Konnect cannot decide; {bf} at {b} mm for the rest)"))),
         (Some(b), _) => Some(b),
-        (None, Some((m, n))) => Some((m, format!("rule '{n}' (with a condition that may hold for some pads)"))),
+        (None, Some((m, n))) => Some((m, format!("rule '{n}' (with a condition that may hold for some pads or that Konnect cannot decide)"))),
         (None, None) => None,
     }
 }
@@ -757,70 +758,277 @@ pub(crate) fn constraint_rules(dru: &str, constraint: &str) -> Vec<(String, Opti
 }
 
 /// Whether a DRC condition holds for an item of type `a` (as `A`) and one
-/// of type `b` (as `B`): `Some(true)` when some `&&` group is decided true by
-/// its type terms alone, `Some(false)` when none can hold, `None` when it
-/// depends on other terms (nets, layers). `||` of `&&` terms, parentheses
-/// ignored.
+/// of type `b` (as `B`): `Some(true)` when it holds whatever the other
+/// terms are, `Some(false)` when it cannot hold, `None` when it depends on
+/// terms other than the item types (nets, layers, functions) or cannot be
+/// read: undecided, never guessed.
+///
+/// Pass 34 final check N3: the condition is parsed with KiCad 10.0.8's own
+/// grammar (`common/libeval_compiler/grammar.lemon`, docdb
+/// `kicad-10-0-8-libeval-grammar-lemon`). Lemon gives terminals in later
+/// precedence directives the higher precedence (`sqlite-lemon-parser-
+/// generator-doc`: "a AND b OR c" groups as "a AND (b OR c)"), and the
+/// file declares `G_BOOL_AND` before
+/// `G_BOOL_OR`: **`||` binds tighter than `&&`**, so
+/// `A.Type == 'Via' && B.Type == 'Pad' || A.Type == 'Pad' && B.Type == 'Via'`
+/// is `A.Type == 'Via' && (B.Type == 'Pad' || A.Type == 'Pad') && B.Type == 'Via'`,
+/// which no via/pad pair meets. Comparisons bind tighter than both; `!`
+/// tighter than a comparison (`!A.Type == 'Via'` is `(!A.Type) == 'Via'`);
+/// parentheses group. kicad-cli agrees (reviews/pass34-final-artefacts/
+/// offline/l5: p4 and p8 never fire, p3 does). String equality is
+/// case-insensitive (`VALUE::EqualTo`, `IsSameAs(…, false)`,
+/// `kicad-10-0-8-libeval-compiler-cpp`); a wildcard literal is undecided.
 pub(crate) fn condition_decided(condition: &str, a: &str, b: &str) -> Option<bool> {
-    let text = condition.replace(['(', ')'], " ");
-    if text.trim().is_empty() {
+    if condition.trim().is_empty() {
         return Some(true);
     }
-    let mut any_maybe = false;
-    for conj in text.split("||") {
-        let mut all_true = true;
-        let mut dead = false;
-        for term in conj.split("&&") {
-            let t = term.trim();
-            let mut decided: Option<bool> = None;
-            for (side, ty) in [("A", a), ("B", b)] {
-                for (op, eq) in [("==", true), ("!=", false)] {
-                    if let Some(rest) = t.strip_prefix(&format!("{side}.Type {op} '")) {
-                        decided = Some(rest.trim_end_matches('\'').trim().eq_ignore_ascii_case(ty) == eq);
-                    }
-                }
-            }
-            match decided {
-                Some(false) => dead = true,
-                Some(true) => {}
-                None => all_true = false,
-            }
-        }
-        if dead {
-            continue;
-        }
-        if all_true {
-            return Some(true);
-        }
-        any_maybe = true;
+    let tokens = drc_condition::tokens(condition)?;
+    let mut parser = drc_condition::Parser { tokens: &tokens, at: 0 };
+    let expr = parser.expr(0)?;
+    if parser.at != tokens.len() {
+        return None;
     }
-    if any_maybe { None } else { Some(false) }
+    drc_condition::truth(&drc_condition::eval(&expr, a, b))
 }
 
 /// Whether a DRC condition can hold for an item of type `a` (as `A`) and
-/// one of type `b` (as `B`): `X.Type == 't'` / `!=` terms are decided, any
-/// other term may hold. `||` of `&&` terms, parentheses ignored.
+/// one of type `b` (as `B`): unless it is decided false.
 #[cfg(test)]
 pub(crate) fn condition_can_match(condition: &str, a: &str, b: &str) -> bool {
-    let text = condition.replace(['(', ')'], " ");
-    if text.trim().is_empty() {
-        return true;
+    condition_decided(condition, a, b) != Some(false)
+}
+
+/// The KiCad DRC condition language, as far as deciding item-type terms
+/// needs it (N3): KiCad 10.0.8's tokens (`LIBEVAL::COMPILER::lexDefault`)
+/// and precedence (`grammar.lemon`), evaluated in three-valued logic.
+mod drc_condition {
+    #[derive(Debug, Clone, PartialEq)]
+    pub(super) enum Tok {
+        Str(String),
+        Num,
+        Ident(String),
+        Op(&'static str),
     }
-    text.split("||").any(|conj| {
-        conj.split("&&").all(|term| {
-            let t = term.trim();
-            for (side, ty) in [("A", a), ("B", b)] {
-                for (op, eq) in [("==", true), ("!=", false)] {
-                    let lhs = format!("{side}.Type {op} '");
-                    if let Some(rest) = t.strip_prefix(&lhs) {
-                        let value = rest.trim_end_matches('\'').trim();
-                        return (value.eq_ignore_ascii_case(ty)) == eq;
-                    }
+
+    /// `None` for a character KiCad's lexer rejects too, or an unclosed string.
+    pub(super) fn tokens(text: &str) -> Option<Vec<Tok>> {
+        let c: Vec<char> = text.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < c.len() {
+            let ch = c[i];
+            if ch.is_whitespace() {
+                i += 1;
+            } else if ch == '\'' {
+                let end = c[i + 1..].iter().position(|&x| x == '\'')? + i + 1;
+                out.push(Tok::Str(c[i + 1..end].iter().collect()));
+                i = end + 1;
+            } else if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(char::is_ascii_digit)) {
+                // A number, with its unit (`0.3mm`) as KiCad's G_UNIT.
+                while i < c.len() && (c[i].is_ascii_digit() || c[i] == '.') {
+                    i += 1;
+                }
+                while i < c.len() && c[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                out.push(Tok::Num);
+            } else if ch.is_ascii_alphabetic() || ch == '_' {
+                let start = i;
+                while i < c.len() && (c[i].is_ascii_alphanumeric() || c[i] == '_') {
+                    i += 1;
+                }
+                out.push(Tok::Ident(c[start..i].iter().collect()));
+            } else {
+                let two: String = c[i..(i + 2).min(c.len())].iter().collect();
+                let op = ["==", "!=", "<=", ">=", "&&", "||"].into_iter().find(|o| *o == two);
+                if let Some(op) = op {
+                    out.push(Tok::Op(op));
+                    i += 2;
+                } else {
+                    let op = ["!", "<", ">", "(", ")", ".", ",", "+", "-", "*", "/"].into_iter().find(|o| o.starts_with(ch))?;
+                    out.push(Tok::Op(op));
+                    i += 1;
                 }
             }
-            true
+        }
+        Some(out)
+    }
+
+    #[derive(Debug)]
+    pub(super) enum Expr {
+        Str(String),
+        /// `A.Type` / `B.Type`.
+        TypeOf(char),
+        /// Anything whose value Konnect does not know (a number, another
+        /// property, a function call, arithmetic).
+        Other,
+        Not(Box<Expr>),
+        And(Box<Expr>, Box<Expr>),
+        Or(Box<Expr>, Box<Expr>),
+        Cmp(&'static str, Box<Expr>, Box<Expr>),
+    }
+
+    /// Binding power (higher binds tighter), from `grammar.lemon`'s order:
+    /// `,` < `&&` < `||` < comparisons < `!` < `+ -` < `* /` < `.`.
+    fn infix(op: &str) -> Option<u8> {
+        Some(match op {
+            "&&" => 3,
+            "||" => 4,
+            "==" | "!=" | "<" | ">" | "<=" | ">=" => 6,
+            "+" | "-" => 8,
+            "*" | "/" => 9,
+            "." => 10,
+            _ => return None,
         })
-    })
+    }
+    const NOT: u8 = 7;
+
+    pub(super) struct Parser<'a> {
+        pub tokens: &'a [Tok],
+        pub at: usize,
+    }
+
+    impl Parser<'_> {
+        fn peek(&self) -> Option<&Tok> {
+            self.tokens.get(self.at)
+        }
+        fn eat(&mut self, op: &str) -> bool {
+            let hit = matches!(self.peek(), Some(Tok::Op(o)) if *o == op);
+            if hit {
+                self.at += 1;
+            }
+            hit
+        }
+
+        /// Precedence climbing; `None` on a syntax error.
+        pub(super) fn expr(&mut self, min: u8) -> Option<Expr> {
+            let mut lhs = match self.peek()?.clone() {
+                Tok::Str(s) => {
+                    self.at += 1;
+                    Expr::Str(s)
+                }
+                Tok::Num => {
+                    self.at += 1;
+                    Expr::Other
+                }
+                Tok::Ident(name) => {
+                    self.at += 1;
+                    if self.eat("(") {
+                        // A function call: its arguments are read, not judged.
+                        if !self.eat(")") {
+                            loop {
+                                self.expr(0)?;
+                                if self.eat(")") {
+                                    break;
+                                }
+                                if !self.eat(",") {
+                                    return None;
+                                }
+                            }
+                        }
+                        Expr::Other
+                    } else if (name == "A" || name == "B") && self.tokens.get(self.at) == Some(&Tok::Op(".")) && matches!(self.tokens.get(self.at + 1), Some(Tok::Ident(p)) if p == "Type") && self.tokens.get(self.at + 2) != Some(&Tok::Op("(")) {
+                        self.at += 2;
+                        Expr::TypeOf(name.chars().next().unwrap_or('A'))
+                    } else {
+                        Expr::Other
+                    }
+                }
+                Tok::Op("(") => {
+                    self.at += 1;
+                    let e = self.expr(0)?;
+                    if !self.eat(")") {
+                        return None;
+                    }
+                    e
+                }
+                Tok::Op("!") => {
+                    self.at += 1;
+                    Expr::Not(Box::new(self.expr(NOT)?))
+                }
+                Tok::Op("-") | Tok::Op("+") => {
+                    self.at += 1;
+                    self.expr(8)?;
+                    Expr::Other
+                }
+                _ => return None,
+            };
+            while let Some(Tok::Op(op)) = self.peek().cloned() {
+                let Some(bp) = infix(op) else { break };
+                // Comparisons are %nonassoc: `a == b == c` is an error.
+                if bp == 6 && min == 6 {
+                    return None;
+                }
+                if bp < min {
+                    break;
+                }
+                self.at += 1;
+                // Left associative: the right side binds one tighter.
+                let rhs = self.expr(if bp == 6 { 6 } else { bp + 1 })?;
+                lhs = match op {
+                    "&&" => Expr::And(Box::new(lhs), Box::new(rhs)),
+                    "||" => Expr::Or(Box::new(lhs), Box::new(rhs)),
+                    "==" | "!=" | "<" | ">" | "<=" | ">=" => Expr::Cmp(op, Box::new(lhs), Box::new(rhs)),
+                    _ => Expr::Other,
+                };
+            }
+            Some(lhs)
+        }
+    }
+
+    /// A value: a decided or undecided truth, a string, an item type, or
+    /// something unknown.
+    #[derive(Debug, Clone)]
+    pub(super) enum Val {
+        Bool(Option<bool>),
+        Str(String),
+        Type(String),
+        Unknown,
+    }
+
+    pub(super) fn truth(v: &Val) -> Option<bool> {
+        match v {
+            Val::Bool(b) => *b,
+            _ => None,
+        }
+    }
+
+    pub(super) fn eval(e: &Expr, a: &str, b: &str) -> Val {
+        match e {
+            Expr::Str(s) => Val::Str(s.clone()),
+            Expr::TypeOf(side) => Val::Type(if *side == 'A' { a } else { b }.to_string()),
+            Expr::Other => Val::Unknown,
+            Expr::Not(x) => match eval(x, a, b) {
+                Val::Bool(v) => Val::Bool(v.map(|v| !v)),
+                _ => Val::Bool(None),
+            },
+            // Kleene's three-valued AND and OR.
+            Expr::And(x, y) => match (truth(&eval(x, a, b)), truth(&eval(y, a, b))) {
+                (Some(false), _) | (_, Some(false)) => Val::Bool(Some(false)),
+                (Some(true), Some(true)) => Val::Bool(Some(true)),
+                _ => Val::Bool(None),
+            },
+            Expr::Or(x, y) => match (truth(&eval(x, a, b)), truth(&eval(y, a, b))) {
+                (Some(true), _) | (_, Some(true)) => Val::Bool(Some(true)),
+                (Some(false), Some(false)) => Val::Bool(Some(false)),
+                _ => Val::Bool(None),
+            },
+            Expr::Cmp(op, x, y) => {
+                let (l, r) = (eval(x, a, b), eval(y, a, b));
+                let typed = match (&l, &r) {
+                    (Val::Type(t), Val::Str(s)) | (Val::Str(s), Val::Type(t)) => Some((t.clone(), s.clone())),
+                    _ => None,
+                };
+                match (*op, typed) {
+                    // A wildcard literal ('*', '?') is undecided.
+                    (_, Some((_, s))) if s.contains(['*', '?']) => Val::Bool(None),
+                    ("==", Some((t, s))) => Val::Bool(Some(t.eq_ignore_ascii_case(s.trim()))),
+                    ("!=", Some((t, s))) => Val::Bool(Some(!t.eq_ignore_ascii_case(s.trim()))),
+                    _ => Val::Bool(None),
+                }
+            }
+        }
+    }
 }
 
 /// An obstacle of some net (`None`: no net, an obstacle for every net).
