@@ -3300,6 +3300,25 @@ pub(crate) async fn select_independent(cli_path: &str, board: &Path, before: &st
             }
         }
         if blamed.is_empty() {
+            // Final check N8: nothing is blamed yet (the batch raised the
+            // unconnected count of a net none of them routes, e.g. by
+            // cutting a pour, or a clash resolved nowhere): each route not
+            // already tried alone is trialled alone, and one that adds an
+            // error or raises any net's unconnected count on its own is the
+            // culprit.
+            for (k, route) in kept.iter().enumerate() {
+                if alone_ok.contains(&k) || alone_trials.contains_key(&k) {
+                    continue;
+                }
+                let (alone_text, ids) = insert_routes(before, std::slice::from_ref(route), lock)?;
+                let alone = route_trial(cli_path, board, before, &alone_text, &ids).await?;
+                if !alone.violations.is_empty() || !nets_with_more_unconnected(&alone.baseline, &alone.report).is_empty() {
+                    blamed.insert(k);
+                    alone_trials.insert(k, alone);
+                }
+            }
+        }
+        if blamed.is_empty() {
             // Only their combination fails: refuse them all, as one.
             let nets: Vec<String> = kept.iter().map(|r| r.net.clone()).collect();
             refused.push((nets.join(" + "), trial));

@@ -679,3 +679,43 @@ async fn route_path_checks_the_race_guard_right_before_its_write() {
     assert!(err && refused["error"]["kind"] == "editor_not_ready", "{refused}");
     assert_eq!(std::fs::read_to_string(&board).unwrap(), before, "the saved file is untouched");
 }
+
+/// A board where net A's two pads sit either side of a thin G pour that joins
+/// G's two pads, and net C's two pads stand apart: a route of A across the
+/// pour cuts it (G's unconnected count rises), a route of C is harmless.
+fn pour_cut_board() -> String {
+    let pad = |r: &str, x: f64, y: f64, net: &str, u: u32| {
+        format!("\t(footprint \"T:P\" (layer \"F.Cu\") (uuid \"5555{u:04}-0000-4000-8000-000000000000\") (at {x} {y}) (property \"Reference\" \"{r}\" (at 0 -1.5 0) (layer \"F.Fab\") (uuid \"5555{u:04}-0000-4000-8000-000000000001\") (effects (font (size 0.5 0.5) (thickness 0.1)))) (pad \"1\" smd rect (at 0 0) (size 0.8 0.8) (layers \"F.Cu\" \"F.Mask\") (net \"{net}\") (uuid \"5555{u:04}-0000-4000-8000-000000000002\")))\n")
+    };
+    let parts = [pad("P1", 12.0, 7.0, "A", 1), pad("P2", 12.0, 13.0, "A", 2), pad("P3", 8.0, 10.0, "G", 3), pad("P4", 22.0, 10.0, "G", 4), pad("P5", 25.0, 5.0, "C", 5), pad("P6", 27.0, 5.0, "C", 6)].concat();
+    let zone = "\t(zone (net \"G\") (layer \"F.Cu\") (uuid \"55550000-0000-4000-8000-0000000000ff\") (hatch edge 0.5) (connect_pads yes (clearance 0.2)) (min_thickness 0.2) (filled_areas_thickness no) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3) (island_removal_mode 1)) (polygon (pts (xy 7 9.4) (xy 23 9.4) (xy 23 10.6) (xy 7 10.6))))\n";
+    format!(
+        "(kicad_pcb\n\t(version 20260206)\n\t(generator \"pcbnew\")\n\t(generator_version \"10.0\")\n\t(general (thickness 1.6) (legacy_teardrops no))\n\t(paper \"A4\")\n\t(layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user) (1 \"F.Mask\" user) (3 \"B.Mask\" user) (5 \"F.SilkS\" user \"F.Silkscreen\") (13 \"F.Fab\" user))\n\t(setup (pad_to_mask_clearance 0))\n\t(gr_rect (start 0 0) (end 30 20) (stroke (width 0.1) (type default)) (fill no) (layer \"Edge.Cuts\") (uuid \"55550000-0000-4000-8000-0000000000ee\"))\n{parts}{zone})\n"
+    )
+}
+
+/// Final check N8: a batch route that raises another net's unconnected count
+/// (it cuts G's pour) is named alone, and the harmless route in the same
+/// batch is kept; before, the whole batch was refused as "A + C".
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn a_route_that_cuts_another_nets_pour_is_named_and_the_rest_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("m.kicad_pcb");
+    std::fs::write(&board, pour_cut_board()).unwrap();
+    let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass33.sock").await;
+    let a = json!({"net": "A", "paths": [{"layer": "F.Cu", "points": [{"ref": "P1", "pad": "1"}, {"ref": "P2", "pad": "1"}]}]});
+    let c = json!({"net": "C", "paths": [{"layer": "F.Cu", "points": [{"ref": "P5", "pad": "1"}, {"ref": "P6", "pad": "1"}]}]});
+    // A alone cuts the pour: its trial shows G's new unconnected item (the
+    // single-route gate counts, and A's own connection made up for it).
+    let (_, alone) = call(&handler, "route_path", json!({"board": board, "dry_run": true, "width": 0.2, "routes": [a.clone()]})).await;
+    assert!(alone["drc_trial"]["new_unconnected"].to_string().contains("Zone [G]"), "A alone must cut the pour: {alone}");
+    for routes in [json!([a, c]), json!([c, a])] {
+        let (err, r) = call(&handler, "route_path", json!({"board": board, "dry_run": true, "independent": true, "width": 0.2, "routes": routes})).await;
+        assert!(!err, "{r}");
+        let refused: Vec<&str> = r["refused_routes"].as_array().unwrap().iter().map(|x| x["net"].as_str().unwrap()).collect();
+        assert_eq!(refused, vec!["A"], "{r}");
+        assert!(r["refused_routes"][0].to_string().contains("Zone [G]") || r["refused_routes"][0].to_string().contains("unconnected"), "{r}");
+        assert_eq!(r["would_commit"], true, "{r}");
+    }
+}
