@@ -1026,3 +1026,96 @@ async fn a_single_route_that_cuts_another_nets_pour_is_refused() {
     let (err, r) = call(&handler, "route_path", json!({"board": board, "dry_run": true, "width": 0.2, "routes": [c]})).await;
     assert!(!err && r["would_commit"] == true, "{r}");
 }
+
+/// A stand-in kicad-cli for the gates on KiCad's board: one unconnected item
+/// on net A, or, on a board text holding `GATE_MARKER` (what the mock KiCad
+/// below serves after a commit), one on net G instead. The totals stay
+/// level; per net, G opens.
+#[cfg(target_os = "linux")]
+fn kicad_cli_opening_g_after_commit(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-kicad-cli-gate");
+    std::fs::write(&script, r#"#!/usr/bin/env python3
+import sys, json
+args = sys.argv[1:]
+out = args[args.index('--output') + 1]
+net = 'G' if 'GATE_MARKER' in open(args[-1]).read() else 'A'
+item = lambda: {"description": "Pad 1 [%s] of P on F.Cu" % net, "pos": {"x": 1.0, "y": 1.0}, "uuid": "u-" + net}
+json.dump({"violations": [], "unconnected_items": [{"type": "unconnected_items", "severity": "error", "description": "Missing connection between items", "items": [item(), item()]}], "schematic_parity": []}, open(out, 'w'))
+"#).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+/// A mock KiCad holding `board`: after a CreateItems commit it serves the
+/// board text with `GATE_MARKER` added; a DeleteItems puts the text back.
+#[cfg(target_os = "linux")]
+fn kicad_marking_commits(board: &Path, text: String, net_names: Vec<&'static str>) -> crate::test_support::MockIpcServer {
+    use konnect_ipc::builders::pack_any as pack;
+    use konnect_ipc::gen::kiapi;
+    use prost::Message;
+    let live = std::sync::Arc::new(std::sync::Mutex::new(text.clone()));
+    let marked = text.trim_end().trim_end_matches(')').to_string() + "\n(gr_text \"GATE_MARKER\" (at 1 1) (layer \"F.SilkS\") (uuid \"77770000-0000-4000-8000-0000000000cc\") (effects (font (size 1 1) (thickness 0.15)))))\n";
+    crate::tools::pcb_board::board_mock::spawn_kicad_holding_board(board, move |command| {
+        let name = command.type_url.rsplit('.').next().unwrap();
+        match name {
+            "SaveDocumentToString" => Some(pack(&kiapi::common::commands::SavedDocumentResponse { contents: live.lock().unwrap().clone(), document: None }, "kiapi.common.commands.SavedDocumentResponse")),
+            "GetNets" => Some(pack(&kiapi::board::commands::NetsResponse { nets: net_names.iter().enumerate().map(|(i, n)| konnect_ipc::builders::net(n, i as i32 + 1)).collect() }, "kiapi.board.commands.NetsResponse")),
+            "BeginCommit" => Some(pack(&kiapi::common::commands::BeginCommitResponse { id: Some(kiapi::common::types::Kiid { value: "commit-1".into() }) }, "kiapi.common.commands.BeginCommitResponse")),
+            "EndCommit" => Some(pack(&kiapi::common::commands::EndCommitResponse {}, "kiapi.common.commands.EndCommitResponse")),
+            "DeleteItems" => {
+                *live.lock().unwrap() = text.clone();
+                Some(pack(&kiapi::common::commands::DeleteItemsResponse { header: None, status: kiapi::common::types::ItemRequestStatus::IrsOk as i32, deleted_items: vec![] }, "kiapi.common.commands.DeleteItemsResponse"))
+            }
+            "CreateItems" => {
+                let request = kiapi::common::commands::CreateItems::decode(command.value.as_slice()).unwrap();
+                *live.lock().unwrap() = marked.clone();
+                let created = request.items.into_iter().enumerate().map(|(k, mut item)| {
+                    if let Ok(mut track) = kiapi::board::types::Track::decode(item.value.as_slice()) {
+                        track.id = Some(kiapi::common::types::Kiid { value: format!("77770000-0000-4000-8000-0000000001{k:02}") });
+                        item = pack(&track, "kiapi.board.types.Track");
+                    }
+                    kiapi::common::commands::ItemCreationResult { status: Some(kiapi::common::commands::ItemStatus { code: kiapi::common::commands::ItemStatusCode::IscOk as i32, error_message: String::new() }), item: Some(item) }
+                }).collect();
+                Some(pack(&kiapi::common::commands::CreateItemsResponse { header: None, status: kiapi::common::types::ItemRequestStatus::IrsOk as i32, created_items: created }, "kiapi.common.commands.CreateItemsResponse"))
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Per-net gate on KiCad's board, route_path's commit: KiCad's board after
+/// the commit closes A and opens G (totals level). The gate refuses, names G
+/// and takes the route back out.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn route_paths_live_gate_refuses_a_net_that_opens_while_another_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    let text = crate::tools::pass31_tests::two_part_board();
+    std::fs::write(&board, &text).unwrap();
+    let server = kicad_marking_commits(&board, text, vec!["A", "B", "C"]);
+    let cli = kicad_cli_opening_g_after_commit(dir.path());
+    let handler = handler_with(cli.to_str().unwrap(), server.address()).await;
+    let route = json!({"board": board, "net": "A", "width": 0.2, "paths": [{"layer": "F.Cu", "points": [{"x": 9.2, "y": 10.0}, {"x": 9.2, "y": 12.0}]}]});
+    let (err, r) = call(&handler, "route_path", route).await;
+    assert!(err, "the gate must refuse: {r}");
+    assert!(r.to_string().contains("more unconnected items on G 0 -> 1"), "{r}");
+}
+
+/// Per-net gate on KiCad's board, tidy_routes' live commit: the same.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tidy_routes_live_gate_refuses_a_net_that_opens_while_another_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    let text = shared_tail_board();
+    std::fs::write(&board, &text).unwrap();
+    let server = kicad_marking_commits(&board, text, vec!["N"]);
+    let cli = kicad_cli_opening_g_after_commit(dir.path());
+    let handler = handler_with(cli.to_str().unwrap(), server.address()).await;
+    let (err, r) = call(&handler, "tidy_routes", json!({"board": board, "dry_run": false})).await;
+    assert!(err, "the gate must refuse: {r}");
+    assert_eq!(r["drc_gate"]["nets_with_more_unconnected"], json!(["G"]), "{r}");
+    assert_eq!(r["drc_gate"]["unconnected_before"], r["drc_gate"]["unconnected_after"], "{r}");
+}

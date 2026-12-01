@@ -1668,7 +1668,7 @@ pub(crate) fn apply_edits(text: &str, edits: &[&TidyEdit]) -> anyhow::Result<(St
 /// Whether KiCad's board after a tidy commit fails the gate: a new DRC
 /// error, or more unconnected items.
 pub(crate) fn gate_failed(gate: &Value) -> bool {
-    gate["new_drc_errors"].as_u64().unwrap_or(0) > 0 || gate["unconnected_after"].as_u64() > gate["unconnected_before"].as_u64()
+    gate["new_drc_errors"].as_u64().unwrap_or(0) > 0 || gate["unconnected_after"].as_u64() > gate["unconnected_before"].as_u64() || gate["nets_with_more_unconnected"].as_array().is_some_and(|n| !n.is_empty())
 }
 
 /// What KiCad's DRC and the design intent say about a set of edits.
@@ -2117,7 +2117,8 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         let (report, _) = runtime.block_on(crate::tools::pcb_routing::drc_with_project_rules(&cli, &file_live, &after, refill))?;
         let added = crate::tools::pcb_routing::new_drc_errors(&baseline, &report).len();
         let count = |r: &crate::tools::cli::DrcReport| r.unconnected_items.as_ref().map(Vec::len);
-        Ok(json!({"new_drc_errors": added, "unconnected_before": count(&baseline), "unconnected_after": count(&report), "board_after_sha256": crate::tools::route_log::sha256_hex(&after)}))
+        let rose: Vec<String> = crate::tools::pcb_routing::nets_with_more_unconnected(&baseline, &report).into_iter().collect();
+        Ok(json!({"new_drc_errors": added, "unconnected_before": count(&baseline), "unconnected_after": count(&report), "nets_with_more_unconnected": rose, "board_after_sha256": crate::tools::route_log::sha256_hex(&after)}))
     })
     .await?;
     match committed {

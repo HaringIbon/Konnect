@@ -3191,6 +3191,24 @@ pub(crate) fn nets_with_more_unconnected(baseline: &cli::DrcReport, after: &cli:
     now.into_iter().filter(|(n, c)| *c > was.get(n).copied().unwrap_or(0)).map(|(n, _)| n).collect()
 }
 
+/// Why a gate refuses on connectivity: a net with more unconnected items
+/// than in the baseline (named), or more in all (items KiCad names no net
+/// in). Shared by every DRC gate on KiCad's board (route_path's commit, the
+/// fan-out, tidy_routes): by total alone one net closing hid another opening.
+pub(crate) fn unconnected_regression(baseline: &cli::DrcReport, report: &cli::DrcReport) -> Option<String> {
+    let rose = nets_with_more_unconnected(baseline, report);
+    let total = |r: &cli::DrcReport| r.unconnected_items.as_ref().map(Vec::len);
+    if !rose.is_empty() {
+        let (was, now) = (unconnected_by_net(baseline), unconnected_by_net(report));
+        let list: Vec<String> = rose.iter().map(|n| format!("{n} {} -> {}", was.get(n).copied().unwrap_or(0), now.get(n).copied().unwrap_or(0))).collect();
+        return Some(format!("the change leaves more unconnected items on {} (zones refilled)", list.join(", ")));
+    }
+    match (total(baseline), total(report)) {
+        (Some(was), Some(now)) if now > was => Some(format!("the change leaves {now} unconnected items where there were {was} (zones refilled)")),
+        _ => None,
+    }
+}
+
 /// Review M2: which routes a batch's violations blame: for each violation,
 /// the latest route whose created KIIDs it names (two routes that clash: the
 /// later one is refused, the earlier stays). Unconnected items are not blame
@@ -4410,10 +4428,7 @@ fn gated_fanout_commit(
         let after = client.save_document_to_string_in(document.clone())?;
         let (baseline, _) = runtime.block_on(drc_with_project_rules(cli_path, board, before, refill))?;
         let (report, _) = runtime.block_on(drc_with_project_rules(cli_path, board, &after, refill))?;
-        let worse = |r: &cli::DrcReport| match (unconnected(&baseline), unconnected(r)) {
-            (Some(was), Some(now)) if now > was => Some(format!("the change leaves {now} unconnected items where there were {was} (zones refilled)")),
-            _ => None,
-        };
+        let worse = |r: &cli::DrcReport| unconnected_regression(&baseline, r);
         let added = new_drc_errors(&baseline, &report);
         let mut rejected: BTreeMap<String, Vec<crate::tools::route_verdict::ErrorBrief>> = BTreeMap::new();
         let mut final_report = report.clone();
@@ -4539,13 +4554,11 @@ pub(crate) fn gated_commit_with_baseline(
         if !added.is_empty() {
             anyhow::bail!("the change adds DRC errors ({})", describe_new_errors(&added));
         }
-        // A via or track can cut a plane neck once zones refill; pairs change,
-        // so the count is what is compared.
-        let unconnected = |r: &cli::DrcReport| r.unconnected_items.as_ref().map(Vec::len);
-        if let (Some(was), Some(now)) = (unconnected(&baseline), unconnected(&report)) {
-            if now > was {
-                anyhow::bail!("the change leaves {now} unconnected items where there were {was} (zones refilled)");
-            }
+        // A via or track can cut a plane neck once zones refill; item pairs
+        // change, so counts are compared, per net (one net closing must not
+        // hide another opening) and in all.
+        if let Some(why) = unconnected_regression(&baseline, &report) {
+            anyhow::bail!("{why}");
         }
         let errors = |r: &cli::DrcReport| r.violations.iter().filter(|v| v.severity == "error").count();
         Ok(GateEvidence {
@@ -8278,6 +8291,18 @@ mod pass33_batch_tests {
         let after = report(&[&["A", "A"], &["B", "B"]]);
         assert_eq!(before.unconnected_items.as_ref().map(Vec::len), after.unconnected_items.as_ref().map(Vec::len), "the totals are level");
         assert_eq!(nets_with_more_unconnected(&before, &after), ["B".to_string()].into());
+        // The gates on KiCad's board (route_path's commit, the fan-out,
+        // tidy_routes) refuse it too, naming the net; a level, unchanged
+        // board passes; a rise in items naming no net is caught by total.
+        let why = unconnected_regression(&before, &after).expect("a net opened");
+        assert!(why.contains("B 0 -> 1"), "{why}");
+        assert_eq!(unconnected_regression(&before, &before), None);
+        assert_eq!(unconnected_regression(&before, &report(&[&["A", "A"]])), None, "fewer is fine");
+        let unnamed = cli::parse_drc_report(&json!({"violations": [], "unconnected_items": [
+            {"type": "unconnected_items", "severity": "error", "description": "x", "items": [{"description": "Pad 1 [A] of U1 on F.Cu", "pos": {"x": 0.0, "y": 0.0}, "uuid": "u"}]},
+            {"type": "unconnected_items", "severity": "error", "description": "x", "items": [{"description": "Pad 1 [A] of U1 on F.Cu", "pos": {"x": 0.0, "y": 0.0}, "uuid": "u"}]},
+            {"type": "unconnected_items", "severity": "error", "description": "x", "items": [{"description": "an item", "pos": {"x": 0.0, "y": 0.0}, "uuid": "u"}]}]})).unwrap();
+        assert!(unconnected_regression(&before, &unnamed).is_some_and(|w| w.contains("3 unconnected items where there were 2")));
     }
 
     #[test]
