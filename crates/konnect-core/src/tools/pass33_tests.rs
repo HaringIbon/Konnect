@@ -627,3 +627,55 @@ async fn the_three_saved_file_gates_agree() {
     assert_eq!(verdicts("", &board).await, [false, false, false]);
     drop(child);
 }
+
+/// A stand-in kicad-cli: before its DRC it runs `hook` (a shell line), then
+/// writes a clean report (no violation, nothing unconnected) where
+/// `--output` says. For gates whose DRC result does not matter.
+#[cfg(target_os = "linux")]
+fn fake_kicad_cli(dir: &Path, hook: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake-kicad-cli");
+    std::fs::write(&script, format!("#!/bin/sh\n{hook}\nout=\"\"; prev=\"\"\nfor a in \"$@\"; do [ \"$prev\" = \"--output\" ] && out=\"$a\"; prev=\"$a\"; done\nprintf '{{\"violations\":[],\"unconnected_items\":[],\"schematic_parity\":[]}}' > \"$out\"\n")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+/// Kills the process whose pid a file holds (a stand-in started by a script).
+#[cfg(target_os = "linux")]
+struct KillByPidFile(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl Drop for KillByPidFile {
+    fn drop(&mut self) {
+        if let Some(pid) = std::fs::read_to_string(&self.0).ok().and_then(|p| p.trim().parse::<i32>().ok()) {
+            let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+        }
+    }
+}
+
+/// Final check N6: route_path checks the startup-race guard again right
+/// before its write, not only before its DRC trial. Here a pcbnew naming the
+/// board starts during the trial (the stand-in kicad-cli starts it): the
+/// write is refused and the file is untouched.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn route_path_checks_the_race_guard_right_before_its_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    std::fs::write(&board, crate::tools::pass31_tests::two_part_board()).unwrap();
+    let before = std::fs::read_to_string(&board).unwrap();
+    let fake = dir.path().join("pcbnew");
+    std::os::unix::fs::symlink("/usr/bin/tail", &fake).unwrap();
+    let pid_file = dir.path().join("standin.pid");
+    let _kill = KillByPidFile(pid_file.clone());
+    // `timeout` ends the stand-in even if this test is killed.
+    let hook = format!("[ -f '{pid}' ] || {{ timeout 120 '{fake}' -f '{board}' >/dev/null 2>&1 & echo $! > '{pid}'; sleep 0.3; }}", pid = pid_file.display(), fake = fake.display(), board = board.display());
+    let cli = fake_kicad_cli(dir.path(), &hook);
+    crate::tools::pcb_board::set_startup_window_for_test(&board, 1_000_000);
+    let handler = handler_with(cli.to_str().unwrap(), "ipc:///nonexistent/konnect-pass33.sock").await;
+    let route = json!({"board": board, "net": "A", "width": 0.2, "paths": [{"layer": "F.Cu", "points": [{"x": 9.2, "y": 10.0}, {"x": 9.2, "y": 12.0}]}]});
+    let (err, refused) = call(&handler, "route_path", route).await;
+    assert!(pid_file.is_file(), "the trial ran: {refused}");
+    assert!(err && refused["error"]["kind"] == "editor_not_ready", "{refused}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), before, "the saved file is untouched");
+}

@@ -3542,6 +3542,8 @@ async fn route_path_offline(
             "route_path refused: drc_gate false is not allowed when writing the saved board file (KiCad does not hold it); omit drc_gate, or use dry_run",
         ));
     }
+    // A write KiCad already holds (or is starting with) is refused before
+    // the DRC trial, which can take tens of seconds.
     let held = if dry_run { None } else { crate::tools::pcb_board::saved_file_hold(ctx, file, "route").await? };
     if let Some(hold) = held {
         return Ok(saved_file_held_refusal("route_path", file, hold));
@@ -3600,6 +3602,12 @@ async fn route_path_offline(
     }
     if dry_run {
         return Ok(route_outcome_result(wrap(RouteOutcome::DryRun(summary, trial.expect("a dry run always runs the trial"))), lock, "saved_file"));
+    }
+    // Final check N6: the race guard again right before the write, as
+    // tidy_routes does: KiCad may have started with this board during the
+    // trial (the live check measured 16 s for one batch trial).
+    if let Some(hold) = crate::tools::pcb_board::saved_file_hold(ctx, file, "route").await? {
+        return Ok(saved_file_held_refusal("route_path", file, hold));
     }
     let checkpoint = crate::tools::board_history::write_checkpoint(board, &text, "before-route-path", "saved file")?;
     match konnect_sexp::writer::write_atomic_if_unchanged(file, &text, &candidate) {

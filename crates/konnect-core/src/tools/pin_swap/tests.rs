@@ -495,6 +495,34 @@ async fn a_refused_board_write_restores_the_schematic_and_an_unsynced_pin_writes
     assert_eq!(std::fs::read_to_string(&sch).unwrap(), before_sch, "nothing written");
 }
 
+/// Final check N6: a board write refused by the startup-race guard (a
+/// pcbnew naming the board is starting) keeps its kind (`editor_not_ready`,
+/// with its retry hint); the schematic is put back and the message says so.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_board_write_refused_as_not_ready_keeps_its_kind_and_restores_the_schematic() {
+    let (dir, board) = project(vec![connector_group()]);
+    let sch = dir.path().join("t.kicad_sch");
+    let before_sch = std::fs::read_to_string(&sch).unwrap();
+    let before_board = std::fs::read_to_string(&board).unwrap();
+    let h = handler().await;
+    let s = call(&h, 1, "suggest_pin_swaps", json!({"board": board})).await;
+    let args = s["best"]["apply_args"].clone();
+    let fake = dir.path().join("pcbnew");
+    std::os::unix::fs::symlink("/usr/bin/tail", &fake).unwrap();
+    let child = crate::tools::pass33_tests::StandIn::spawn(&fake, &board);
+    crate::tools::pcb_board::set_startup_window_for_test(&board, 1_000_000);
+    let r = raw(&h, 2, "apply_pin_swaps", args).await;
+    drop(child);
+    assert_eq!(r["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["error"]["kind"], "editor_not_ready", "{body}");
+    assert!(body["error"]["retry_after_s"].as_u64().is_some(), "{body}");
+    assert!(body["message"].as_str().unwrap().contains("schematic restored: Ok"), "{body}");
+    assert_eq!(std::fs::read_to_string(&sch).unwrap(), before_sch);
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), before_board);
+}
+
 #[tokio::test]
 async fn when_rip_up_stalls_the_precheck_names_the_verified_swap_and_following_it_frees_the_airwires() {
     // Pass 29, Fable: the missing alternative for N1. A stalled rip-up round
