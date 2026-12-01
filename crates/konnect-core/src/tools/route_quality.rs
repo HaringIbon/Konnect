@@ -1145,6 +1145,25 @@ fn merge_collinear(p: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
 /// segments wholly inside that pad then go (they connect nothing the pad
 /// does not).
 pub(crate) fn optimise_chain(c: &Chain, around: &Around, allow_direct: bool) -> Option<Optimised> {
+    let result = optimise_chain_with(c, around, allow_direct, true);
+    if allow_direct {
+        return result;
+    }
+    // Final check N4: `any_angle: false` plans no off-octilinear segment the
+    // chain did not already have. Moving an end inside a pad to its centre
+    // can skew the end segment (module /SWCLK 141.8°, /NRF_RESET −11.5°):
+    // then the chain is planned again with its ends where they are, and
+    // dropped if that still skews a segment.
+    let new_skew = |o: &Optimised| {
+        o.points.windows(2).any(|w| !octilinear(w[0], w[1]) && !c.points.windows(2).any(|v| (near(v[0], w[0]) && near(v[1], w[1])) || (near(v[0], w[1]) && near(v[1], w[0]))))
+    };
+    match result {
+        Some(o) if !new_skew(&o) => Some(o),
+        _ => optimise_chain_with(c, around, false, false).filter(|o| !new_skew(o)),
+    }
+}
+
+fn optimise_chain_with(c: &Chain, around: &Around, allow_direct: bool, move_ends: bool) -> Option<Optimised> {
     let score = |pts: &[(f64, f64)]| chain_defects(&Chain { points: pts.to_vec(), ..c.clone() }, around.pads, around.vias).score();
     let before = score(&c.points);
     if before == 0 || c.points.len() < 2 {
@@ -1155,7 +1174,7 @@ pub(crate) fn optimise_chain(c: &Chain, around: &Around, allow_direct: bool) -> 
     let mut extra = Vec::new();
     let mut moved = 0.0;
     // Ends inside a pad, off its centre: move them to the centre.
-    for end in [0usize, 1] {
+    for end in [0usize, 1].into_iter().filter(|_| move_ends) {
         let k = if end == 0 { 0 } else { p.len() - 1 };
         if let Some(pad) = pad_at(around.pads, &c.net, &c.layer, p[k]) {
             if len(pad.center, p[k]) > 1e-3 && pad.smd {
@@ -2562,6 +2581,26 @@ mod pass33_metric_tests {
         // its octilinear form ends in a 0.055 mm leg into J7.2.
         let e = &tidy_plan_with(&tree, None, &only, &PlanOptions::default()).0[0];
         assert_eq!(e.shape["form"], "direct", "{:?}", e.shape);
+    }
+
+    /// Final check N4: on the whole module board, any_angle false plans no
+    /// off-octilinear segment the board does not already have, also where an
+    /// end inside a pad moves to the pad's centre (the checker saw /SWCLK at
+    /// 141.8°, /NRF_RESET at −11.5° and /NRF_RST at 9.5°, labelled direct).
+    #[test]
+    fn any_angle_false_adds_no_skewed_segment_on_the_module_board() {
+        let tree = fixture_tree("pass33_module_board_575c5f7.kicad_pcb");
+        let existing = segments(&tree);
+        let options = PlanOptions { any_angle: false, ..PlanOptions::default() };
+        let (edits, _, _) = tidy_plan_with(&tree, None, &BTreeSet::new(), &options);
+        assert!(edits.len() >= 5, "{}", edits.len());
+        for e in &edits {
+            for (_, _, a, b) in e.add.iter().chain(e.alternatives.iter().flatten()) {
+                let kept = existing.iter().any(|s| (near(s.a, *a) && near(s.b, *b)) || (near(s.a, *b) && near(s.b, *a)));
+                assert!(octilinear(*a, *b) || kept, "{} plans a skewed segment {a:?} → {b:?}: {:?}", e.net, e.shape);
+            }
+            assert_ne!(e.shape["form"], "direct", "{}: {:?}", e.net, e.shape);
+        }
     }
 
     /// Review M1 / convergence, final check N1: an edit refused on this
