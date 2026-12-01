@@ -3141,3 +3141,7 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 
 **`apply_fab_rules`:** `board_setup_minimums[].by_pair[]` gains `undecided_rules` and `undecided_note` when a later rule's condition cannot be decided for that pair.
 
+**Re-check fixes:**
+- **Route log:** `precheck` events carry `rung_kept_bases` and `import` events carry `rung_before_bases` (rung key → basis without the step's rip-set copper).
+- **`check_routability` `previous_state.ladder.offered`:** counts as run only when `previous_state.rerouted` is `true`. Before, it counted unless `rerouted` was `false`.
+

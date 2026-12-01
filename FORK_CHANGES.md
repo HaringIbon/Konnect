@@ -2633,3 +2633,7 @@ The checker's ladder chains f1–f6 are kept in `tools/final34_tests.rs`, with t
 | **N5** (Low) | Tests for the six fixes no test caught: the end basis (the chains), "exhausted only on positive records" (now `ladder::Memory::exhausted`), one row per group, D-8 clearance (net rule and mask), D-8 pad layers (plated holes), `lone_not_shown` |
 | **Necks test** | `the_module_board_runs_session_shows_its_necks` reads a fixture copy of the f443ecc module job (`tests/fixtures/module_20261125_job.*`, from the kicad repository at 05500b3; byte-identical to the fixture Pass 33 adds under the same name), not `boards/` |
 
+**Re-check fixes (re-check `reviews/pass34-opus-review.md` § Re-check 2026-12-01; tests in `tools/recheck34_tests.rs`):**
+- **RN1:** an earlier tried record is carried through a later rung's run only for the step's own changes. Every logged event between the offer and the import must be a pre-check, the step's own rip-up of its offered rip sets, or `refill_zones` / `save_project` / `checkpoint_board`. In addition, on the board just before the import, the rung's basis without the rip sets' copper (pads of every net kept) must equal its value at the offer (new `precheck.rung_kept_bases`, `import.rung_before_bases`). A hand route, a moved part or a pin swap made while the step runs, logged or not, releases the record.
+- **RN2:** without a route log, `previous_state.ladder.offered` counts as run only with `rerouted: true`. An unchanged echo means nothing ran.
+
