@@ -112,6 +112,16 @@ impl Memory {
         })
     }
 
+    /// Review M2 / agreed row 2 point 6: the ladder is exhausted only on
+    /// positive records: there is a plain group and a held record of a
+    /// plain rung covering it, and, when the lone group fires, a held
+    /// neighbours record covering that rung too. Any other record (another
+    /// group's, or one released) does not end it.
+    pub(crate) fn exhausted(&self, plain_nets: &BTreeSet<String>, lone_rung: Option<&(BTreeSet<String>, BTreeSet<String>)>) -> bool {
+        let plain_tried = !plain_nets.is_empty() && self.tried_covering("plain", plain_nets, &BTreeSet::new()).is_some();
+        plain_tried && lone_rung.is_none_or(|(n, r)| self.tried_covering("neighbours", n, r).is_some())
+    }
+
     /// `neighbours:<net>` for every net of a held tried neighbours rung (the
     /// lone advice sends those nets to hand routing).
     pub(crate) fn tried_neighbour_nets(&self) -> BTreeSet<String> {

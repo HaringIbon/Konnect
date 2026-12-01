@@ -2602,7 +2602,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // Exhausted only on positive records: the plain rung is tried, and so is
     // every neighbours rung that applies (the lone group, when it fires).
     let tried_rungs: Vec<&ladder::Tried> = ladder_mem.tried.iter().filter(|t| t.held && t.rung.nets.iter().any(|n| plain_nets.contains(n) || lone_rung.as_ref().is_some_and(|(g, _)| g.contains(n)))).collect();
-    let tiebreak_exhausted: Option<Value> = (tiebreak_applies && tiebreak.is_none() && plain_tried.is_some() && (lone_rung.is_none() || lone_tried.is_some())).then(|| {
+    let tiebreak_exhausted: Option<Value> = (tiebreak_applies && tiebreak.is_none() && ladder_mem.exhausted(&plain_nets, lone_rung.as_ref())).then(|| {
         let mut nets: BTreeSet<String> = plain_nets.clone();
         if let Some((n, _)) = &lone_rung {
             nets.extend(n.iter().cloned());

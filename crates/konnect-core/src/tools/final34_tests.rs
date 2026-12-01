@@ -583,3 +583,157 @@ async fn n3_board_setup_minimums_name_the_rules_konnect_cannot_decide() {
     let vp = row("via/pad");
     assert_ne!(vp["governed_by"], "via/pad loose", "KiCad never applies the unparenthesised rule to a via/pad pair: {vp}");
 }
+
+/// N5 (agreed 2026-11-28 row 3, D-8): a tie part placed beside a reserved
+/// corridor on a synthetic board (U1's pin 1, C1 tied to it within 2 mm).
+/// `tht`: C1 has plated through-hole pads (copper on every layer).
+fn d8_board(tht: bool) -> konnect_sexp::SexpNode {
+    konnect_sexp::parse_sexp(&format!(
+        "(kicad_pcb (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))
+          (gr_rect (start 0 0) (end 60 40) (layer \"Edge.Cuts\"))
+          (footprint \"QFP\" (layer \"F.Cu\") (at 20 20) (property \"Reference\" \"U1\")
+            (fp_rect (start -4 -4) (end 4 4) (layer \"F.CrtYd\"))
+            (pad \"1\" smd rect (at -3.5 0) (size 1.0 0.3) (layers \"F.Cu\") (net \"VDD\"))
+            (pad \"2\" smd rect (at -3.5 0.5) (size 1.0 0.3) (layers \"F.Cu\") (net \"SIG\")))
+          (footprint \"C\" (layer \"F.Cu\") (at 50 30) (property \"Reference\" \"C1\")
+            (fp_rect (start -1.5 -0.75) (end 1.5 0.75) (layer \"F.CrtYd\"))
+            {}))",
+        if tht {
+            "(pad \"1\" thru_hole circle (at -0.8 0) (size 0.9 0.9) (drill 0.5) (layers \"*.Cu\") (net \"VDD\")) (pad \"2\" thru_hole circle (at 0.8 0) (size 0.9 0.9) (drill 0.5) (layers \"*.Cu\") (net \"GND\"))"
+        } else {
+            "(pad \"1\" smd rect (at -0.8 0) (size 0.9 0.95) (layers \"F.Cu\") (net \"VDD\")) (pad \"2\" smd rect (at 0.8 0) (size 0.9 0.95) (layers \"F.Cu\") (net \"GND\"))"
+        }
+    ))
+    .unwrap()
+}
+
+/// The planned C1's pads, edge to the corridor's edge (every pad: a plated
+/// hole has copper on the corridor's layer too).
+fn d8_gap(board: &konnect_sexp::SexpNode, corridor: &crate::tools::design_intent::Corridor, reserve: bool) -> (f64, (f64, f64)) {
+    use crate::tools::design_intent::{plan_ties_reserved, DesignIntent, Tie};
+    let mut intent = DesignIntent { schema: 1, ..Default::default() };
+    intent.ties.push(Tie { part: "C1".into(), to: "U1".into(), pin: Some("1".into()), max_mm: Some(2.0), ..Default::default() });
+    let (plans, notes) = plan_ties_reserved(board, &intent, 0.2, None, if reserve { std::slice::from_ref(corridor) } else { &[] }, &|_| 0.2);
+    let p = plans.first().unwrap_or_else(|| panic!("no placement: {notes:?}"));
+    let moved = crate::tools::fanout::tree_with_footprint_at(board, "C1", p.x, p.y, p.rotation);
+    let gap = crate::tools::fanout::copper_pads(&moved)
+        .iter()
+        .filter(|q| q.reference == "C1")
+        .map(|q| crate::tools::fanout::polygon_distance(&[corridor.a, corridor.b], &q.outline) - corridor.half_width)
+        .fold(f64::INFINITY, f64::min);
+    (gap, (p.x, p.y))
+}
+
+/// N5 (`MUT_D8C`): the corridor keeps max(planner clearance, the corridor
+/// net's own rule, the part's mask expansion). Here the reserved net's rule
+/// is 0.6 mm against the planner's 0.2: C1 lands at least 0.6 mm from it.
+/// Without the reservation C1 sits where the corridor runs (14.4–15.2 mm).
+#[test]
+fn n5_a_reserved_corridor_keeps_its_nets_own_clearance() {
+    use crate::tools::design_intent::Corridor;
+    let corridor = Corridor { net: "X".into(), layer: "F.Cu".into(), a: (14.4, 10.0), b: (14.4, 30.0), half_width: 0.1, clearance: 0.6, what: "reserved" };
+    assert!(d8_gap(&d8_board(false), &corridor, false).0 < 0.6, "unreserved, C1 would crowd the corridor");
+    let (gap, at) = d8_gap(&d8_board(false), &corridor, true);
+    assert!(gap >= 0.6 - 1e-6, "C1 at {at:?} is {gap:.3} mm from the reserved corridor, under its net's 0.6 mm rule");
+    // The part's mask expansion counts the same way.
+    let mut masked = d8_board(false);
+    let text = crate::tools::pass32_tests::sexp_text(&masked).replacen("(property \"Reference\" \"C1\")", "(property \"Reference\" \"C1\") (solder_mask_margin 0.7)", 1);
+    masked = konnect_sexp::parse_sexp(&text).unwrap();
+    let narrow = Corridor { clearance: 0.2, ..corridor };
+    let (gap, at) = d8_gap(&masked, &narrow, true);
+    assert!(gap >= 0.7 - 1e-6, "C1 at {at:?} is {gap:.3} mm from the corridor, under its 0.7 mm mask expansion");
+}
+
+/// N5 (`MUT_D8LAYER`): a part with plated holes has copper on every layer,
+/// so a corridor on B.Cu keeps it clear though its first pad's layer is F.Cu.
+#[test]
+fn n5_a_through_hole_part_keeps_clear_of_a_corridor_on_another_layer() {
+    use crate::tools::design_intent::Corridor;
+    let corridor = Corridor { net: "X".into(), layer: "B.Cu".into(), a: (13.6, 10.0), b: (13.6, 30.0), half_width: 0.1, clearance: 0.2, what: "reserved" };
+    assert!(d8_gap(&d8_board(true), &corridor, false).0 < 0.0, "unreserved, C1's pad sits on the corridor");
+    let (gap, at) = d8_gap(&d8_board(true), &corridor, true);
+    assert!(gap >= 0.2 - 1e-6, "C1 (plated holes) at {at:?} is {gap:.3} mm from the B.Cu corridor");
+}
+
+/// N5 (`MUT_EXH`): `tiebreak_exhausted` only on positive records
+/// (`ladder::Memory::exhausted`, agreed row 2 point 6). The pre-check sets it
+/// where no tiebreak is left, so a mutant "any tried record ends the ladder"
+/// differs there only for an empty plain group; the decision is tested on
+/// its own: a record of another group, a released one, or a plain record
+/// while the lone rung is untried does not end it.
+#[test]
+fn n5_the_ladder_is_exhausted_only_on_positive_records() {
+    use crate::tools::route_log::RungRecord;
+    use crate::tools::routability::ladder::{Memory, Tried};
+    let set = |v: &[&str]| -> BTreeSet<String> { v.iter().map(|s| s.to_string()).collect() };
+    let tried = |kind: &str, nets: &[&str], rip: &[&str], held: bool| Tried { rung: RungRecord { kind: kind.into(), nets: nets.iter().map(|s| s.to_string()).collect(), rip: rip.iter().map(|s| s.to_string()).collect(), basis: "b".into(), rip_needed: false }, bases: Default::default(), held };
+    let plain = set(&["/P", "/P2", "/Q"]);
+    let lone = (set(&["/P", "/P2"]), set(&["/P", "/P2"]));
+    let mem = |t: Vec<Tried>| Memory { tried: t, ..Default::default() };
+    // No record, or only another group's: not exhausted.
+    assert!(!mem(vec![]).exhausted(&plain, None));
+    assert!(!mem(vec![tried("plain", &["/X"], &[], true)]).exhausted(&plain, None), "another group's record");
+    assert!(!mem(vec![tried("neighbours", &["/P", "/P2"], &["/P", "/P2"], true)]).exhausted(&plain, None), "a neighbours record is not the plain rung");
+    // An empty plain group is never exhausted, whatever is recorded.
+    assert!(!mem(vec![tried("plain", &["/P"], &[], true)]).exhausted(&BTreeSet::new(), None));
+    // A released record does not count.
+    assert!(!mem(vec![tried("plain", &["/P", "/P2", "/Q"], &[], false)]).exhausted(&plain, None), "released");
+    // The plain rung tried: exhausted, unless the lone rung fires untried.
+    let p = tried("plain", &["/P", "/P2", "/Q"], &[], true);
+    assert!(mem(vec![p.clone()]).exhausted(&plain, None));
+    assert!(!mem(vec![p.clone()]).exhausted(&plain, Some(&lone)), "the lone rung is untried");
+    assert!(!mem(vec![p.clone(), tried("neighbours", &["/P", "/P2"], &["/P2"], true)]).exhausted(&plain, Some(&lone)), "a narrower rip set does not cover the rung");
+    assert!(mem(vec![p, tried("neighbours", &["/P", "/P2"], &["/P", "/P2"], true)]).exhausted(&plain, Some(&lone)));
+}
+
+/// N5 (`MUT_ONEROW`, review M3b): two open nets of one group (/P and /P2
+/// share R1 and R2) give one `route_with_neighbours` row with both nets and
+/// one rip-up of the group, not a row each (two rows would rip and route
+/// the same group twice).
+#[tokio::test]
+async fn n5_one_group_gives_one_neighbours_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    Board::new().write(&path);
+    let h = handler().await;
+    let args = json!({"board": path, "airwires": "mst"});
+    call(&h, 1, "check_routability", args.clone()).await;
+    log(&path, "import", None, &[], &["/P".into(), "/P2".into(), "/Q".into()]);
+    let p = call(&h, 2, "check_routability", args).await;
+    let rows: Vec<&Value> = p["needs_action"].as_array().unwrap().iter().filter(|a| a["action"] == "route_with_neighbours").collect();
+    assert_eq!(rows.len(), 1, "one row per group: {rows:?}");
+    assert_eq!(strs(&rows[0]["nets"]), ["/P", "/P2"], "{}", rows[0]);
+    assert_eq!(strs(&rows[0]["rip_up_args"]["nets"]), ["/P", "/P2"], "one rip-up of the whole group: {}", rows[0]);
+    assert_eq!(strs(&p["tiebreak"]["rip_up"]["args"]["nets"]), ["/P", "/P2"], "{}", p["tiebreak"]);
+}
+
+/// N5 (`MUT_L4`, review L4): the lone advice covers the first 6 nets and 8
+/// airwires; every other lone net is named in `lone_not_shown`, so none is
+/// dropped. Eight lone nets after an import: two are past the cap.
+#[tokio::test]
+async fn n5_lone_nets_past_the_cap_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Y.kicad_pcb");
+    std::fs::write(dir.path().join("Y.intent.json"), r#"{"schema": 1}"#).unwrap();
+    let mut parts = vec![HEAD2.to_string()];
+    let nets: Vec<String> = (0..8).map(|k| format!("/N{k}")).collect();
+    for (k, n) in nets.iter().enumerate() {
+        parts.push(part2(&format!("L{k}"), 3.0, 3.0 + 4.0 * k as f64, &[n]));
+        parts.push(part2(&format!("R{k}"), 27.0, 3.0 + 4.0 * k as f64, &[n]));
+    }
+    std::fs::write(&path, parts.join(" ") + ")").unwrap();
+    let h = handler().await;
+    let args = json!({"board": path, "airwires": "mst"});
+    call(&h, 1, "check_routability", args.clone()).await;
+    log(&path, "import", None, &[], &nets);
+    let p = call(&h, 2, "check_routability", args).await;
+    assert_eq!(strs(&p["lone_not_shown"]), ["/N6", "/N7"], "{}", p["lone_not_shown"]);
+    // Every lone net is either in an action or named past the cap.
+    let mut covered: BTreeSet<String> = strs(&p["lone_not_shown"]).into_iter().collect();
+    for a in p["needs_action"].as_array().unwrap() {
+        covered.extend(a["net"].as_str().map(str::to_string));
+        covered.extend(a["airwires"].as_array().into_iter().flatten().filter_map(|w| w["net"].as_str().map(str::to_string)));
+    }
+    assert_eq!(covered, nets.iter().cloned().collect::<BTreeSet<_>>(), "no lone net is dropped: {}", p["needs_action"]);
+}
