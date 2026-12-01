@@ -963,3 +963,39 @@ fn a_net_with_only_a_layer_hop_is_reported_not_advised() {
     assert_eq!(advice["needs_action"], json!([]), "{advice}");
     assert!(advice["note"].as_str().is_some_and(|n| n.contains("reported only")), "{advice}");
 }
+
+/// A net whose only defect is an acute joint at a via (two straight chains
+/// meeting there at about 11°): no chain re-lay changes it.
+fn acute_at_via_board() -> String {
+    let pad = |r: &str, x: f64, y: f64, u: u32| format!("(footprint \"T:P\" (layer \"F.Cu\") (uuid \"9999{u:04}-0000-4000-8000-000000000000\") (at {x} {y}) (property \"Reference\" \"{r}\" (at 0 -1.5 0)) (pad \"1\" smd rect (at 0 0) (size 0.5 0.5) (layers \"F.Cu\") (net \"X\") (uuid \"9999{u:04}-0000-4000-8000-000000000002\")))");
+    let seg = |a: (f64, f64), b: (f64, f64), u: u32| format!("(segment (start {} {}) (end {} {}) (width 0.2) (layer \"F.Cu\") (net \"X\") (uuid \"9999{u:04}-0000-4000-8000-0000000000aa\"))", a.0, a.1, b.0, b.1);
+    format!(
+        "(kicad_pcb (version 20260206) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user)) {} {} {} {} (via (at 6 10) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"X\") (uuid \"99990031-0000-4000-8000-0000000000bb\")))",
+        pad("A", 0.0, 10.0, 1),
+        pad("B", 0.0, 11.2, 2),
+        seg((0.0, 10.0), (6.0, 10.0), 11),
+        seg((6.0, 10.0), (0.0, 11.2), 12)
+    )
+}
+
+/// Final check N5 (MUT_M1D): a net with a re-layable defect class that no
+/// edit can reach (an acute joint at a via) is named by tidy_routes and
+/// remembered, so the advice followed once stops (served).
+#[tokio::test]
+async fn a_defect_no_edit_can_reach_is_named_and_the_advice_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    let text = acute_at_via_board();
+    std::fs::write(&board, &text).unwrap();
+    let tree = konnect_sexp::parse_sexp(&text).unwrap();
+    let sha = crate::tools::route_log::sha256_hex(&text);
+    let advice = crate::tools::design_intent::routing_quality_advice(&tree, &board, &sha, None);
+    assert_eq!(advice["needs_action"][0]["args"]["nets"], json!(["X"]), "{advice}");
+    let handler = handler_with("kicad-cli", "ipc:///nonexistent/konnect-pass33.sock").await;
+    let (err, done) = call(&handler, "tidy_routes", json!({"board": board, "nets": ["X"], "dry_run": false})).await;
+    assert!(!err, "{done}");
+    assert!(done["edits"].as_array().unwrap().is_empty(), "{done}");
+    assert!(done["skipped"].as_array().unwrap().iter().any(|s| s["net"] == "X" && s["why"].as_str().unwrap().contains("no edit for it")), "{done}");
+    let advice = crate::tools::design_intent::routing_quality_advice(&tree, &board, &sha, None);
+    assert_eq!(advice["needs_action"], json!([]), "the advice stops: {advice}");
+}
