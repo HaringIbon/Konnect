@@ -968,7 +968,7 @@ fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], s
             _ => unreachable!(),
         };
         let message = format!(
-            "Checkpoint '{id}' was not restored: KiCad's loader reads it differently from what it holds ({diff}). Calling restore_checkpoint again gives the same result. {state}. To restore the checkpoint exactly, close the board in KiCad and call restore_checkpoint again: with KiCad closed the files are written as they are, with no reload."
+            "Checkpoint '{id}' was not restored: KiCad's loader reads it differently from what it holds ({diff}). Calling restore_checkpoint again gives the same result. {state}. To restore the checkpoint exactly, ask the user to quit KiCad (the PCB editor and KiCad's project manager, which holds the project file the restore also writes), then call restore_checkpoint again: with KiCad not running the files are written as they are, with no reload."
         );
         let body = json!({
             "message": message,
@@ -981,7 +981,7 @@ fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], s
                 "board_file_before_restore_checkpoint": saved_before,
             },
             "retry": false,
-            "needs_action": [{"action": "restore_with_kicad_closed", "tool": "restore_checkpoint", "args": {"board": board, "checkpoint": id}, "when": "after the board is closed in KiCad", "why": "KiCad's loader reads this checkpoint differently; with KiCad closed the restore writes the files without a reload"}],
+            "needs_action": [{"action": "restore_with_kicad_closed", "tool": "restore_checkpoint", "args": {"board": board, "checkpoint": id}, "when": "after the user has quit KiCad (PCB editor and project manager)", "why": "KiCad's loader reads this checkpoint differently; with KiCad not running the restore writes the files without a reload (final check N3: closing only the board leaves pcbnew's untitled board or the project manager's project lock, and both still refuse the file restore)"}],
         });
         return CallToolResult::error(body.to_string());
     }
@@ -1777,7 +1777,7 @@ mod live_restore_tests {
         assert_eq!(body["board_state"]["verified"], true);
         assert_eq!(body["retry"], false);
         assert_eq!(body["needs_action"][0]["action"], "restore_with_kicad_closed");
-        assert!(message.contains("close the board in KiCad") && !message.contains("call restore_checkpoint again once"), "{message}");
+        assert!(message.contains("ask the user to quit KiCad") && message.contains("project manager") && !message.contains("close the board in KiCad") && !message.contains("call restore_checkpoint again once"), "{message}");
     }
 
     /// Review L4: an item without a KIID in the checkpoint, which KiCad's
@@ -1981,6 +1981,37 @@ mod live_restore_tests {
             .result
             .unwrap();
         assert_ne!(made["isError"], true, "checkpoint_board reads the saved file: {made}");
+        let result = restore(&handler, &board, &id).await;
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), BEFORE);
+    }
+
+    /// Final check N3: the way out the mismatch names is the real gate. With
+    /// only the board closed, KiCad's project manager still answers (no PCB
+    /// editor) and holds the project lock, and the file restore is refused;
+    /// with KiCad quit (no IPC, no lock) it restores.
+    #[tokio::test]
+    async fn the_offline_restore_needs_kicad_quit_not_only_the_board_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, BEFORE).unwrap();
+        std::fs::write(dir.path().join("b.kicad_pro"), "{}").unwrap();
+        let id = write_checkpoint(&board, BEFORE, "x", "saved file").unwrap();
+        std::fs::write(&board, AFTER).unwrap();
+        let lock = dir.path().join("~b.kicad_pro.lck");
+        std::fs::write(&lock, "{}").unwrap();
+        let server = MockIpcServer::spawn("project-manager-n3", |_| {
+            status(kiapi::common::ApiStatusCode::AsUnhandled, "no handler available for request of type kiapi.common.commands.GetOpenDocuments")
+        });
+        let handler = handler_at(server.address()).await;
+        let result = restore(&handler, &board, &id).await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(text(&result).contains("kicad_project_lock_present"), "{result}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), AFTER);
+        // KiCad quit: no endpoint, no lock.
+        drop(server);
+        std::fs::remove_file(&lock).unwrap();
+        let handler = handler_at("ipc:///nonexistent/konnect-n3.sock").await;
         let result = restore(&handler, &board, &id).await;
         assert_ne!(result["isError"], true, "{result}");
         assert_eq!(std::fs::read_to_string(&board).unwrap(), BEFORE);
