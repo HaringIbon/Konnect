@@ -333,21 +333,34 @@ async fn saved_file_writes_refuse_while_kicad_lists_no_document() {
         }
     });
     let handler = handler_with("kicad-cli", server.address()).await;
+    // The endpoint's process here is this test process: a large start-up
+    // window stands for a KiCad that has just started.
+    crate::tools::pcb_board::set_startup_window_for_test(&board, 1_000_000);
     let route = json!({"board": board, "net": "A", "width": 0.2, "paths": [{"layer": "F.Cu", "points": [{"x": 9.2, "y": 10.0}, {"x": 9.2, "y": 12.0}]}]});
     let (err, refused) = call(&handler, "route_path", route.clone()).await;
     assert!(err && refused.to_string().contains("lists no board document yet"), "{refused}");
     assert!(refused.to_string().contains("editor_not_ready"), "{refused}");
+    assert!(refused["error"]["retry_after_s"].as_u64().is_some_and(|s| (1..=15).contains(&s)), "{refused}");
     // tidy_routes on a board with edits (the J7 fixture): its trial runs on
     // the saved text, then the write refuses.
     let j7 = dir.path().join("j7");
     std::fs::create_dir_all(&j7).unwrap();
     let j7_board = board_from(&j7, "pass33_module_j7_41ca058.kicad_pcb");
+    crate::tools::pcb_board::set_startup_window_for_test(&j7_board, 1_000_000);
     let j7_before = std::fs::read_to_string(&j7_board).unwrap();
     let (err, refused) = call(&handler, "tidy_routes", json!({"board": j7_board, "dry_run": false})).await;
     assert!(err && refused.to_string().contains("lists no board document yet"), "{refused}");
     assert_eq!(std::fs::read_to_string(&j7_board).unwrap(), j7_before);
     let (err, refused) = call(&handler, "restore_checkpoint", json!({"board": board, "checkpoint": id})).await;
     assert!(err && refused.to_string().contains("lists no board document yet"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), before, "the saved file is untouched");
+    // Final check N2: a KiCad that has listed no document for longer than a
+    // start-up takes gets a final refusal: no retry hint, a person must act.
+    crate::tools::pcb_board::set_startup_window_for_test(&board, 0);
+    let (err, last) = call(&handler, "route_path", route).await;
+    assert!(err, "{last}");
+    assert!(last["error"]["retry_after_s"].is_null() && last["retry"] == false, "{last}");
+    assert!(last["message"].as_str().unwrap().contains("Ask the user") && last["needs_action"][0]["action"] == "ask_user", "{last}");
     assert_eq!(std::fs::read_to_string(&board).unwrap(), before, "the saved file is untouched");
 }
 
@@ -364,15 +377,253 @@ async fn saved_file_writes_refuse_while_a_pcbnew_for_the_board_is_starting() {
     // A stand-in pcbnew: `tail -f <board>` under the name pcbnew.
     let fake = dir.path().join("pcbnew");
     std::os::unix::fs::symlink("/usr/bin/tail", &fake).unwrap();
-    let mut child = std::process::Command::new(&fake).arg("-f").arg(&board).stdout(std::process::Stdio::null()).spawn().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    let child = StandIn::spawn(&fake, &board);
     assert_eq!(crate::tools::pcb_board::kicad_process_for(&board), Some(child.id()));
     let handler = handler_with("kicad-cli", "ipc:///nonexistent/konnect-pass33.sock").await;
     let route = json!({"board": board, "net": "A", "width": 0.2, "paths": [{"layer": "F.Cu", "points": [{"x": 9.2, "y": 10.0}, {"x": 9.2, "y": 12.0}]}]});
+    crate::tools::pcb_board::set_startup_window_for_test(&board, 1_000_000);
     let (err, refused) = call(&handler, "route_path", route.clone()).await;
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(err && refused.to_string().contains("does not answer yet") && refused.to_string().contains("editor_not_ready"), "{refused}");
+    assert!(err && refused.to_string().contains("may still be opening it") && refused.to_string().contains("editor_not_ready"), "{refused}");
+    assert!(refused["error"]["retry_after_s"].as_u64().is_some_and(|s| (1..=15).contains(&s)), "{refused}");
     assert_eq!(std::fs::read_to_string(&board).unwrap(), before, "the saved file is untouched");
+    // Final check N2: the diagnosis is bounded in time. The same process,
+    // older than the start-up window, no longer blocks the write (no lock,
+    // no IPC: nothing holds the board).
+    crate::tools::pcb_board::set_startup_window_for_test(&board, 0);
+    let (err, written) = call(&handler, "route_path", route).await;
+    assert!(!err && written["written"].is_string(), "{written}");
+    drop(child);
     assert_eq!(crate::tools::pcb_board::kicad_process_for(&board), None, "gone with the process");
+}
+
+/// Final check N9: a stand-in KiCad process (`tail -f <file>` under the name
+/// `pcbnew` or `kicad`) that is killed when it goes out of scope, so a
+/// failing assertion cannot leave a process that every owner check on this
+/// machine (`pgrep -x pcbnew`) takes for a running pcbnew.
+#[cfg(target_os = "linux")]
+pub(crate) struct StandIn(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl StandIn {
+    /// `exe` is a symlink to `tail` named like the KiCad program; `arg` the
+    /// file its command line names. Waits until the process is visible.
+    pub(crate) fn spawn(exe: &Path, arg: &Path) -> Self {
+        let child = std::process::Command::new(exe).arg("-f").arg(arg).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        Self(child)
+    }
+
+    pub(crate) fn id(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// N9: the stand-in is gone after a panic in the test that owns it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stand_in_kicad_process_ends_when_its_test_panics() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("t.kicad_pcb");
+    std::fs::write(&file, "(kicad_pcb)").unwrap();
+    let fake = dir.path().join("pcbnew");
+    std::os::unix::fs::symlink("/usr/bin/tail", &fake).unwrap();
+    let pid = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = pid.clone();
+    let (fake2, file2) = (fake.clone(), file.clone());
+    let outcome = std::thread::spawn(move || {
+        let child = StandIn::spawn(&fake2, &file2);
+        seen.store(child.id(), std::sync::atomic::Ordering::SeqCst);
+        panic!("an assertion fails while the stand-in runs");
+    })
+    .join();
+    assert!(outcome.is_err());
+    let pid = pid.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(pid > 0);
+    let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    assert!(state.is_empty() || state.split_whitespace().nth(2) == Some("Z"), "the stand-in still runs: {state}");
+    assert_eq!(crate::tools::pcb_board::kicad_process_for(&file), None);
+}
+
+// ─── Final check N2 and N7: the startup-race rule ──────────────────────────
+
+fn proc_(pid: u32, name: &str, age: u64) -> crate::tools::pcb_board::KiCadProcess {
+    crate::tools::pcb_board::KiCadProcess { pid, name: name.into(), age_s: Some(age) }
+}
+
+/// Each branch of the rule, from the evidence (window 60 s).
+#[test]
+fn the_startup_race_rule_ends_and_believes_the_endpoints_own_answer() {
+    use crate::tools::pcb_board::{startup_verdict, KiCadAnswer::*, StartupVerdict::*};
+    let pm = proc_(10, "kicad", 5);
+    let pcbnew = proc_(20, "pcbnew", 58);
+    // Nothing answers, a pcbnew naming the board started 58 s ago: starting,
+    // retry in the 2 s left; 60 s or older: the write may go on.
+    assert_eq!(startup_verdict(NoAnswer, &[pcbnew.clone()], None, None, 60), Starting { process: pcbnew.clone(), retry_after_s: 2 });
+    assert_eq!(startup_verdict(NoAnswer, &[proc_(20, "pcbnew", 60)], None, None, 60), Proceed);
+    assert_eq!(startup_verdict(NoAnswer, &[proc_(20, "pcbnew", 1)], None, None, 60), Starting { process: proc_(20, "pcbnew", 1), retry_after_s: 15 });
+    // N2: the project manager answers "no PCB editor" for itself: it is not
+    // loading the board, however young.
+    assert_eq!(startup_verdict(NoPcbEditor, &[pm.clone()], Some((10, Some(5))), None, 60), Proceed);
+    // ... but its answer says nothing about another KiCad process.
+    assert_eq!(startup_verdict(NoPcbEditor, &[pm.clone()], Some((99, Some(500))), None, 60), Starting { process: pm.clone(), retry_after_s: 15 });
+    assert_eq!(startup_verdict(NoPcbEditor, &[pm.clone()], None, None, 60), Starting { process: pm.clone(), retry_after_s: 15 });
+    assert_eq!(startup_verdict(NoPcbEditor, &[proc_(10, "kicad", 3600)], None, None, 60), Proceed);
+    // N7: another board listed wins over the command line of the endpoint's
+    // own process, and when the endpoint's process is unknown.
+    assert_eq!(startup_verdict(OtherBoards, &[proc_(20, "pcbnew", 5)], Some((20, Some(5))), None, 60), Proceed);
+    assert_eq!(startup_verdict(OtherBoards, &[proc_(20, "pcbnew", 5)], None, None, 60), Proceed);
+    assert_eq!(startup_verdict(OtherBoards, &[proc_(20, "pcbnew", 5)], Some((30, Some(900))), None, 60), Starting { process: proc_(20, "pcbnew", 5), retry_after_s: 15 });
+    // No board document listed: loading while young, then a person.
+    assert_eq!(startup_verdict(NoBoardDocument, &[], Some((30, Some(50))), None, 60), Loading { retry_after_s: 10 });
+    assert_eq!(startup_verdict(NoBoardDocument, &[], Some((30, Some(61))), None, 60), NeedsUser { owner_age_s: Some(61) });
+    assert_eq!(startup_verdict(NoBoardDocument, &[], None, Some(3), 60), Loading { retry_after_s: 15 });
+    assert_eq!(startup_verdict(NoBoardDocument, &[], None, Some(75), 60), NeedsUser { owner_age_s: None });
+    // An inconclusive answer (a rejection) counts every young process.
+    assert_eq!(startup_verdict(Inconclusive, &[pm.clone()], Some((10, Some(5))), None, 60), Starting { process: pm, retry_after_s: 15 });
+    assert_eq!(startup_verdict(Inconclusive, &[], Some((10, Some(5))), None, 60), Proceed);
+}
+
+/// The process that serves an endpoint is found (here: this test process
+/// binding a Unix socket), and its age is read.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_endpoints_own_process_is_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("api.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    assert_eq!(crate::tools::pcb_board::endpoint_owner(&format!("ipc://{}", path.display())), Some(std::process::id()));
+    assert_eq!(crate::tools::pcb_board::endpoint_owner(&format!("ipc://{}", dir.path().join("none.sock").display())), None);
+    // KiCad's second instance binds api-<pid>.sock.
+    let pid_sock = dir.path().join(format!("api-{}.sock", std::process::id()));
+    std::fs::write(&pid_sock, "").unwrap();
+    assert_eq!(crate::tools::pcb_board::endpoint_owner(&format!("ipc://{}", pid_sock.display())), Some(std::process::id()));
+    let age = crate::tools::pcb_board::process_age_s(std::process::id()).unwrap();
+    assert!(age < 24 * 3600, "{age}");
+}
+
+/// A mock KiCad answering every command AS_UNHANDLED: the project manager
+/// with no PCB editor open.
+fn project_manager_mock() -> crate::test_support::MockIpcServer {
+    use konnect_ipc::gen::kiapi;
+    crate::test_support::MockIpcServer::spawn("project-manager", |_| kiapi::common::ApiResponse {
+        status: Some(kiapi::common::ApiResponseStatus { status: kiapi::common::ApiStatusCode::AsUnhandled as i32, error_message: "no handler available for request of type kiapi.common.commands.GetOpenDocuments".into() }),
+        header: None,
+        message: None,
+    })
+}
+
+/// Final check N2 (live case, through tools/call): KiCad answers "no PCB
+/// editor" and a `kicad` process names the project. When that process is not
+/// the endpoint (here the endpoint is this test process), it may be starting
+/// the board: refused with a bounded retry hint that names the project
+/// manager; once it is older than the start-up window, the write goes to the
+/// file. With no process at all the write goes to the file at once (as at
+/// bbda7c0).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_project_manager_without_the_pcb_editor_blocks_writes_only_while_it_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    std::fs::write(&board, crate::tools::pass31_tests::two_part_board()).unwrap();
+    let project = dir.path().join("t.kicad_pro");
+    std::fs::write(&project, "{}").unwrap();
+    let server = project_manager_mock();
+    let handler = handler_with("kicad-cli", server.address()).await;
+    let route = |y: f64| json!({"board": board, "net": "A", "width": 0.2, "paths": [{"layer": "F.Cu", "points": [{"x": 9.2, "y": 10.0}, {"x": 9.2, "y": y}]}]});
+    // No KiCad process names the board: written.
+    let (err, written) = call(&handler, "route_path", route(12.0)).await;
+    assert!(!err && written["written"].is_string(), "{written}");
+    // A young `kicad` naming the project, not the endpoint: starting.
+    let fake = dir.path().join("kicad");
+    std::os::unix::fs::symlink("/usr/bin/tail", &fake).unwrap();
+    let child = StandIn::spawn(&fake, &project);
+    crate::tools::pcb_board::set_startup_window_for_test(&board, 1_000_000);
+    let before = std::fs::read_to_string(&board).unwrap();
+    let (err, refused) = call(&handler, "route_path", route(13.0)).await;
+    assert!(err && refused["error"]["kind"] == "editor_not_ready", "{refused}");
+    assert!(refused["message"].as_str().unwrap().contains("KiCad's project manager") && refused["message"].as_str().unwrap().contains(&child.id().to_string()), "{refused}");
+    assert!(refused["error"]["retry_after_s"].as_u64().is_some_and(|s| (1..=15).contains(&s)), "{refused}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), before);
+    // Older than the window: written.
+    crate::tools::pcb_board::set_startup_window_for_test(&board, 0);
+    let (err, written) = call(&handler, "route_path", route(13.0)).await;
+    assert!(!err && written["written"].is_string(), "{written}");
+    drop(child);
+}
+
+/// A mock KiCad holding `other` only, on an `ipc://` socket file (so its
+/// process, this test process, is known as the endpoint's owner).
+fn kicad_holding_other_at(socket: &Path, other: &Path) -> crate::test_support::MockIpcServer {
+    use konnect_ipc::gen::kiapi;
+    use prost::Message;
+    let document = kiapi::common::types::DocumentSpecifier {
+        r#type: kiapi::common::types::DocumentType::DoctypePcb as i32,
+        identifier: Some(kiapi::common::types::document_specifier::Identifier::BoardFilename(other.file_name().unwrap().to_string_lossy().to_string())),
+        project: Some(kiapi::common::types::ProjectSpecifier { name: "other".into(), path: other.parent().unwrap().display().to_string() }),
+    };
+    crate::test_support::MockIpcServer::spawn_at(format!("ipc://{}", socket.display()), move |request| {
+        let command = request.message.unwrap();
+        let ok = |message: Option<prost_types::Any>| kiapi::common::ApiResponse { status: Some(kiapi::common::ApiResponseStatus { status: kiapi::common::ApiStatusCode::AsOk as i32, error_message: String::new() }), header: None, message };
+        if command.type_url.ends_with("GetOpenDocuments") {
+            return ok(Some(prost_types::Any { type_url: "type.googleapis.com/kiapi.common.commands.GetOpenDocumentsResponse".into(), value: kiapi::common::commands::GetOpenDocumentsResponse { documents: vec![document.clone()] }.encode_to_vec() }));
+        }
+        ok(None)
+    })
+}
+
+/// Final check N7: the three saved-file gates (the shared write gate, the
+/// file-only guard and the saved-file hold) give one answer for each case.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_three_saved_file_gates_agree() {
+    use crate::tools::pcb_board::{attempt_ipc_write, board_mock, refuse_if_board_open_in_kicad, saved_file_hold, BoardWrite};
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    std::fs::write(&board, crate::tools::pass31_tests::two_part_board()).unwrap();
+    let other = dir.path().join("other.kicad_pcb");
+    std::fs::write(&other, "").unwrap();
+    // The endpoint's process unknown (an in-process endpoint has no file).
+    let holding_other = board_mock::spawn_kicad_holding_board(&other, |_| None);
+    // The endpoint's process known (this test process, not the stand-in).
+    let socket = dir.path().join("api.sock");
+    let holding_other_known = kicad_holding_other_at(&socket, &other);
+    let pm = project_manager_mock();
+    let fake = dir.path().join("pcbnew");
+    std::os::unix::fs::symlink("/usr/bin/tail", &fake).unwrap();
+    async fn verdicts(address: &str, board: &Path) -> [bool; 3] {
+        let ctx = board_mock::ctx_talking_to(address.to_string());
+        let shared = matches!(attempt_ipc_write(&ctx, board, "test", |_| Ok(())).await.unwrap(), BoardWrite::Refused(_));
+        let guard = refuse_if_board_open_in_kicad(&ctx, board, "test").await.unwrap().is_some();
+        let hold = saved_file_hold(&ctx, board, "test").await.unwrap().is_some();
+        [shared, guard, hold]
+    }
+    // No process: another board listed or no PCB editor → every gate lets the
+    // file write go on (the shared gate refuses AS_UNHANDLED as before, #577).
+    assert_eq!(verdicts(holding_other.address(), &board).await, [false, false, false]);
+    assert_eq!(verdicts(holding_other_known.address(), &board).await, [false, false, false]);
+    assert_eq!(verdicts(pm.address(), &board).await[1..], [false, false]);
+    // A young pcbnew names this board.
+    let child = StandIn::spawn(&fake, &board);
+    crate::tools::pcb_board::set_startup_window_for_test(&board, 1_000_000);
+    // The endpoint lists another board and is not that process (or is not
+    // known): N7, the list wins.
+    assert_eq!(verdicts(holding_other.address(), &board).await, [false, false, false]);
+    // The endpoint is known to be another process: that pcbnew may be
+    // starting with this board, every gate refuses.
+    assert_eq!(verdicts(holding_other_known.address(), &board).await, [true, true, true]);
+    // Nothing answering: every gate refuses.
+    assert_eq!(verdicts("", &board).await, [true, true, true]);
+    // Older than the window: every gate lets it go on.
+    crate::tools::pcb_board::set_startup_window_for_test(&board, 0);
+    assert_eq!(verdicts(holding_other_known.address(), &board).await, [false, false, false]);
+    assert_eq!(verdicts("", &board).await, [false, false, false]);
+    drop(child);
 }

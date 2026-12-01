@@ -1228,15 +1228,22 @@ async fn export_specctra_dsn_impl(
             // Pass 31 (board run #14): KiCad closed or holding no editor for
             // the board: export the saved file with KiCad's own exporter.
             let probe = crate::tools::with_bound_board_ipc_classified(ctx, &board_path, |_, _| Ok(())).await?;
+            // Pass 33 and final check N2: the startup-race rule every
+            // saved-file gate uses (bounded in time; a project manager that
+            // answers "no PCB editor" is not starting this board).
+            let answer = match &probe {
+                Ok(crate::tools::BoardBinding::Unserved { absence: crate::tools::BoardEditorAbsence::NoPcbEditor, .. }) => Some(crate::tools::pcb_board::KiCadAnswer::NoPcbEditor),
+                Ok(crate::tools::BoardBinding::Unserved { .. }) => Some(crate::tools::pcb_board::KiCadAnswer::Inconclusive),
+                Err(konnect_ipc::IpcFailure::Unreachable(_)) => Some(crate::tools::pcb_board::KiCadAnswer::NoAnswer),
+                Err(konnect_ipc::IpcFailure::Target { error, .. }) if crate::tools::pcb_board::kicad_still_loading(error) => Some(crate::tools::pcb_board::KiCadAnswer::NoBoardDocument),
+                Err(konnect_ipc::IpcFailure::Target { error, .. }) if error.proves_not_open() => Some(crate::tools::pcb_board::KiCadAnswer::OtherBoards),
+                _ => None,
+            };
+            if let Some(refusal) = answer.and_then(|a| crate::tools::pcb_board::startup_race_refusal(ctx, &board_path, "Specctra export", a)) {
+                return Ok(refusal);
+            }
             let closed = match probe {
-                Ok(crate::tools::BoardBinding::Unserved { .. }) | Err(konnect_ipc::IpcFailure::Unreachable(_)) if crate::tools::pcb_board::kicad_process_for(&board_path).is_some() => {
-                    return Ok(crate::tools::pcb_board::kicad_starting_refusal(&board_path, "Specctra export").expect("a KiCad process for the board"));
-                }
                 Ok(crate::tools::BoardBinding::Unserved { .. }) | Err(konnect_ipc::IpcFailure::Unreachable(_)) => true,
-                // Pass 33: KiCad listing no document is still loading, not closed.
-                Err(konnect_ipc::IpcFailure::Target { error, .. }) if crate::tools::pcb_board::kicad_still_loading(&error) => {
-                    return Ok(crate::tools::pcb_board::still_loading_refusal("Specctra export"));
-                }
                 Err(konnect_ipc::IpcFailure::Target { error, .. }) => error.proves_not_open(),
                 _ => false,
             };
