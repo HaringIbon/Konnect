@@ -395,38 +395,47 @@ async fn n4_previous_state_keeps_the_ladder_without_a_route_log() {
     let board = Board::new();
     board.write(&path);
     let h = handler().await;
-    let check = |id: u64, prev: Option<&Value>| {
+    // `ran`: the caller ran the tiebreak it was given (re-check RN2: it says
+    // so with rerouted: true; an unchanged echo means nothing ran).
+    let check = |id: u64, prev: Option<&Value>, ran: bool| {
         let mut args = json!({"board": path, "airwires": "mst"});
         if let Some(p) = prev {
             args["previous_state"] = p["rip_up_state"].clone();
+            if ran {
+                args["previous_state"]["rerouted"] = json!(true);
+            }
         }
         let h = &h;
         async move { call(h, id, "check_routability", args).await }
     };
-    let p0 = check(1, None).await;
+    let p0 = check(1, None, false).await;
     assert_eq!(p0["tiebreak"]["kind"], "plain", "{}", p0["tiebreak"]);
     assert!(p0["rip_up_state"]["log_note"].as_str().is_some_and(|n| n.contains("pass previous_state")), "{}", p0["rip_up_state"]);
     assert_eq!(ladder_of(&p0)["offered"][0]["kind"], "plain", "the reply carries the rung it offers, with its basis: {}", ladder_of(&p0));
     // A previous_state that says nothing was rerouted: the rung is not run.
     let mut not_run = p0.clone();
     not_run["rip_up_state"]["rerouted"] = json!(false);
-    let pn = check(2, Some(&not_run)).await;
+    let pn = check(2, Some(&not_run), false).await;
     assert_eq!(pn["tiebreak"]["kind"], "plain", "rerouted false: not run, offered again: {}", pn["tiebreak"]);
+    // RN2: the reply echoed unchanged (a plain re-check): not run either.
+    let pe = check(2, Some(&p0), false).await;
+    assert_eq!(pe["tiebreak"]["kind"], "plain", "an unchanged echo: not run, offered again: {}", pe["tiebreak"]);
+    assert!(pe["tiebreak_exhausted"].is_null(), "an unchanged echo must not exhaust a rung that never ran: {}", pe["tiebreak_exhausted"]);
     // Followed: the plain pass ran and routed nothing.
-    let p1 = check(3, Some(&p0)).await;
+    let p1 = check(3, Some(&p0), true).await;
     assert!(p1["tiebreak"].is_null(), "the plain pass ran from this board: {}", p1["tiebreak"]);
     assert_eq!(p1["tiebreak_exhausted"]["tried"][0]["kind"], "plain", "{}", p1["tiebreak_exhausted"]);
     assert!(ladder_of(&p1)["tried"][0]["bases"].as_array().is_some_and(|b| !b.is_empty()), "the record carries its bases: {}", ladder_of(&p1));
     // Echoed again, nothing changed: still stop.
-    let p2 = check(4, Some(&p1)).await;
+    let p2 = check(4, Some(&p1), false).await;
     assert!(p2["tiebreak"].is_null() && !p2["tiebreak_exhausted"].is_null(), "{} {}", p2["tiebreak"], p2["tiebreak_exhausted"]);
     // A part of those nets moved (R2): another job, offered once.
     std::fs::write(&path, board.text().replacen("(at 25 25)", "(at 24 25)", 1)).unwrap();
-    let p3 = check(5, Some(&p2)).await;
+    let p3 = check(5, Some(&p2), false).await;
     assert_eq!(p3["tiebreak"]["kind"], "plain", "a moved part releases the record: {}", p3["tiebreak"]);
     assert_eq!(ladder_of(&p3)["released"].as_array().map(Vec::len), Some(1), "{}", ladder_of(&p3));
     // Followed again: stop.
-    let p4 = check(6, Some(&p3)).await;
+    let p4 = check(6, Some(&p3), true).await;
     assert!(p4["tiebreak"].is_null() && !p4["tiebreak_exhausted"].is_null(), "{} {}", p4["tiebreak"], p4["tiebreak_exhausted"]);
 }
 

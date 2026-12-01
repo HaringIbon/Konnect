@@ -305,10 +305,13 @@ pub(crate) fn memory(events: &[Event], model: &BoardModel, previous: Option<&Val
 /// passing the last reply's `rip_up_state` back as `previous_state` (the
 /// log-note says so). Its `ladder.tried` (each with the `bases` the reply
 /// gave) is kept; its `ladder.offered`, the rungs that call offered with
-/// their basis, counts as run, since `previous_state` is passed after
-/// following the advice (as `rerouted`, taken as true when absent), when
-/// the rung's nets are still open: tried from its basis and ending on this
-/// board. Read only when the route log has no event: a log is the record.
+/// their basis, counts as run only when the caller says it ran it with
+/// `rerouted: true` (re-check RN2: the reply carries no `rerouted`, so an
+/// unchanged echo after a plain re-check must not mark a rung that never
+/// ran as tried; the safe error is one repeated offer, not a false
+/// `tiebreak_exhausted`), and when the rung's nets are still open: tried
+/// from its basis and ending on this board. Read only when the route log
+/// has no event: a log is the record.
 fn from_previous(tried: &mut BTreeMap<String, Tried>, model: &BoardModel, prev: &Value, open: &BTreeSet<String>) {
     let strings = |v: &Value| -> Vec<String> {
         let mut out: Vec<String> = v.as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
@@ -327,7 +330,7 @@ fn from_previous(tried: &mut BTreeMap<String, Tried>, model: &BoardModel, prev: 
         let t = tried.entry(key(&r.kind, &r.nets, &r.rip)).or_insert_with(|| Tried { rung: r.clone(), bases: BTreeSet::new(), held: false });
         t.bases.extend(strings(&v["bases"]));
     }
-    if prev["rerouted"].as_bool() == Some(false) {
+    if prev["rerouted"].as_bool() != Some(true) {
         return;
     }
     for v in ladder["offered"].as_array().into_iter().flatten() {

@@ -260,7 +260,7 @@ fn rc8_what_the_basis_sees() {
     eprintln!("RC8 a pour on a rung net (/Q) changes the basis: {}", basis_of(&pour.text(), &nets) != base);
 }
 
-/// N4 semantics probe: no route log (`.konnect` is a file). The caller
+/// N4 semantics (RN2; a probe in the re-check, asserted since the fix): no route log (`.konnect` is a file). The caller
 /// echoes the reply's `rip_up_state` unchanged as `previous_state` without
 /// running anything (a plain re-check). Reports whether the offered rung is
 /// then counted as run.
@@ -276,8 +276,17 @@ async fn rc10_n4_echo_without_running_the_rung() {
     eprintln!("RC10 p0 tiebreak {} rerouted {} log_note {}", p0["tiebreak"]["kind"], p0["rip_up_state"]["rerouted"], p0["rip_up_state"]["log_note"]);
     let p1 = call(&h, 2, "check_routability", json!({"board": path, "airwires": "mst", "previous_state": p0["rip_up_state"]})).await;
     eprintln!("RC10 p1 (echo, nothing run) tiebreak {} exhausted {} ladder {}", p1["tiebreak"]["kind"], !p1["tiebreak_exhausted"].is_null(), p1["rip_up_state"]["ladder"]);
+    // RN2 (fix round): an unchanged echo means nothing ran.
+    assert_eq!(p1["tiebreak"]["kind"], "plain", "the plain rung never ran: offered again");
+    assert!(p1["tiebreak_exhausted"].is_null(), "no false tiebreak_exhausted on an unchanged echo: {}", p1["tiebreak_exhausted"]);
     let mut st = p0["rip_up_state"].clone();
     st["rerouted"] = json!(false);
     let p2 = call(&h, 3, "check_routability", json!({"board": path, "airwires": "mst", "previous_state": st})).await;
     eprintln!("RC10 p2 (echo, rerouted false) tiebreak {} exhausted {}", p2["tiebreak"]["kind"], !p2["tiebreak_exhausted"].is_null());
+    assert_eq!(p2["tiebreak"]["kind"], "plain");
+    // The caller says it ran the rung (rerouted: true): now it counts.
+    let mut ran = p0["rip_up_state"].clone();
+    ran["rerouted"] = json!(true);
+    let p3 = call(&h, 4, "check_routability", json!({"board": path, "airwires": "mst", "previous_state": ran})).await;
+    assert!(p3["tiebreak"].is_null() && !p3["tiebreak_exhausted"].is_null(), "rerouted true: the plain rung counts as run: {} {}", p3["tiebreak"], p3["tiebreak_exhausted"]);
 }
