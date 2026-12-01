@@ -945,3 +945,21 @@ async fn a_live_tidy_whose_edits_share_a_tail_deletes_it_once() {
     let ids = deleted.lock().unwrap().clone();
     assert_eq!(ids.iter().filter(|k| **k == tail).count(), 1, "{ids:?}");
 }
+
+/// Final check N5 (MUT_M1B): the advice names tidy_routes only for nets
+/// with a defect class tidy re-lays. A net whose only defect is a layer hop
+/// (two vias joined on B.Cu where F.Cu could link them) is reported, not
+/// advised, even with no tidy memory at all.
+#[test]
+fn a_net_with_only_a_layer_hop_is_reported_not_advised() {
+    let pad = |r: &str, x: f64, u: u32| format!("(footprint \"T:P\" (layer \"F.Cu\") (uuid \"8888{u:04}-0000-4000-8000-000000000000\") (at {x} 10) (property \"Reference\" \"{r}\" (at 0 -1.5 0)) (pad \"1\" smd rect (at 0 0) (size 0.8 0.8) (layers \"F.Cu\") (net \"X\") (uuid \"8888{u:04}-0000-4000-8000-000000000002\")))");
+    let seg = |a: f64, b: f64, layer: &str, u: u32| format!("(segment (start {a} 10) (end {b} 10) (width 0.2) (layer \"{layer}\") (net \"X\") (uuid \"8888{u:04}-0000-4000-8000-0000000000aa\"))");
+    let via = |x: f64, u: u32| format!("(via (at {x} 10) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"X\") (uuid \"8888{u:04}-0000-4000-8000-0000000000bb\"))");
+    let board = format!("(kicad_pcb {} {} {} {} {} {} {} {})", pad("A", 0.0, 1), pad("B", 12.0, 2), seg(0.0, 5.0, "F.Cu", 11), via(5.0, 21), seg(5.0, 7.0, "B.Cu", 12), via(7.0, 22), seg(7.0, 12.0, "F.Cu", 13), "");
+    let tree = konnect_sexp::parse_sexp(&board).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let advice = crate::tools::design_intent::routing_quality_advice(&tree, &dir.path().join("t.kicad_pcb"), "sha", None);
+    assert_eq!(advice["layer_hops"], 1, "{advice}");
+    assert_eq!(advice["needs_action"], json!([]), "{advice}");
+    assert!(advice["note"].as_str().is_some_and(|n| n.contains("reported only")), "{advice}");
+}
