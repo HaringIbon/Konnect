@@ -999,3 +999,30 @@ async fn a_defect_no_edit_can_reach_is_named_and_the_advice_stops() {
     let advice = crate::tools::design_intent::routing_quality_advice(&tree, &board, &sha, None);
     assert_eq!(advice["needs_action"], json!([]), "the advice stops: {advice}");
 }
+
+/// The single-route gate compares unconnected items per net (as the batch
+/// does): a route that completes its own net (A: 1 → 0) while cutting
+/// another net's pour (G: 0 → 1) leaves the total level but is refused,
+/// in a dry run and in a write (the file stays as it was).
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn a_single_route_that_cuts_another_nets_pour_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("m.kicad_pcb");
+    std::fs::write(&board, pour_cut_board()).unwrap();
+    let before = std::fs::read_to_string(&board).unwrap();
+    let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass33.sock").await;
+    let a = json!({"net": "A", "paths": [{"layer": "F.Cu", "points": [{"ref": "P1", "pad": "1"}, {"ref": "P2", "pad": "1"}]}]});
+    for dry_run in [true, false] {
+        let (err, r) = call(&handler, "route_path", json!({"board": board, "dry_run": dry_run, "width": 0.2, "routes": [a.clone()]})).await;
+        assert!(err, "dry_run {dry_run}: a route that cuts G's pour must be refused: {r}");
+        assert_eq!(r["drc_trial"]["unconnected_before"], r["drc_trial"]["unconnected_after"], "the totals are level: {r}");
+        assert_eq!(r["drc_trial"]["nets_with_more_unconnected"], json!(["G"]), "{r}");
+        assert!(r["message"].as_str().unwrap().contains("G"), "{r}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), before, "nothing written");
+    }
+    // The harmless route still passes.
+    let c = json!({"net": "C", "paths": [{"layer": "F.Cu", "points": [{"ref": "P5", "pad": "1"}, {"ref": "P6", "pad": "1"}]}]});
+    let (err, r) = call(&handler, "route_path", json!({"board": board, "dry_run": true, "width": 0.2, "routes": [c]})).await;
+    assert!(!err && r["would_commit"] == true, "{r}");
+}

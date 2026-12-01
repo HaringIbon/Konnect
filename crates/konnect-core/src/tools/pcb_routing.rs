@@ -3122,8 +3122,18 @@ pub(crate) struct RouteTrial {
 }
 
 impl RouteTrial {
+    /// No new DRC error, and no net with more unconnected items than in the
+    /// baseline (a net that was complete counts as 0). The total is checked
+    /// too, for unconnected items KiCad names no net in. Final check
+    /// follow-up: by total alone, a route that completes its own net and
+    /// cuts another net's pour (one closes, one opens) passed.
     pub(crate) fn passes(&self) -> bool {
-        self.violations.is_empty() && !matches!((self.unconnected_before, self.unconnected_after), (Some(b), Some(a)) if a > b)
+        self.violations.is_empty() && self.nets_with_more_unconnected().is_empty() && !matches!((self.unconnected_before, self.unconnected_after), (Some(b), Some(a)) if a > b)
+    }
+
+    /// The nets whose unconnected count rose from the baseline.
+    pub(crate) fn nets_with_more_unconnected(&self) -> BTreeSet<String> {
+        nets_with_more_unconnected(&self.baseline, &self.report)
     }
 
     pub(crate) fn json(&self) -> serde_json::Value {
@@ -3133,6 +3143,7 @@ impl RouteTrial {
             "violations": self.violations,
             "unconnected_before": self.unconnected_before,
             "unconnected_after": self.unconnected_after,
+            "nets_with_more_unconnected": self.nets_with_more_unconnected(),
             "new_unconnected": self.new_unconnected,
             "method": "offline kicad-cli DRC of the board text with and without the routes (project .kicad_pro and .kicad_dru; zones refilled when the board has zones)",
         })
@@ -3175,7 +3186,7 @@ fn unconnected_by_net(report: &cli::DrcReport) -> BTreeMap<String, usize> {
 
 /// Review M2: the nets whose unconnected count rose from the trial's
 /// baseline to `after` (a total can hide one net closing and another opening).
-fn nets_with_more_unconnected(baseline: &cli::DrcReport, after: &cli::DrcReport) -> BTreeSet<String> {
+pub(crate) fn nets_with_more_unconnected(baseline: &cli::DrcReport, after: &cli::DrcReport) -> BTreeSet<String> {
     let (was, now) = (unconnected_by_net(baseline), unconnected_by_net(after));
     now.into_iter().filter(|(n, c)| *c > was.get(n).copied().unwrap_or(0)).map(|(n, _)| n).collect()
 }
@@ -3367,7 +3378,15 @@ fn trial_refusal(trial: &RouteTrial, basis: &str) -> CallToolResult {
             format!(" First: {} at ({}, {}) on {} between {}.", v["rule"].as_str().unwrap_or("?"), v["at"]["x"], v["at"]["y"], v["layer"].as_str().unwrap_or("?"), names.join(" and "))
         })
         .unwrap_or_default();
-    let message = if trial.violations.is_empty() {
+    let rose = trial.nets_with_more_unconnected();
+    let message = if trial.violations.is_empty() && !rose.is_empty() {
+        format!(
+            "route_path refused: the route leaves more unconnected items on {} than before (zones refilled; {} in all where there were {}).{where_} Nothing was committed (no undo entry).",
+            rose.iter().cloned().collect::<Vec<_>>().join(", "),
+            trial.unconnected_after.unwrap_or(0),
+            trial.unconnected_before.unwrap_or(0)
+        )
+    } else if trial.violations.is_empty() {
         format!(
             "route_path refused: the route leaves {} unconnected items where there were {} (zones refilled).{where_} Nothing was committed (no undo entry).",
             trial.unconnected_after.unwrap_or(0),
