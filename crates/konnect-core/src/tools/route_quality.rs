@@ -1048,6 +1048,20 @@ pub(crate) struct TidyEdit {
     pub defects_after: usize,
     /// Review Q6: the new path's shape (form, length, angle).
     pub shape: Value,
+    /// Final check N1: what identifies this edit in `tidy_routes`' memory
+    /// ([`edit_key`]): its net, the copper it replaces and the path planned
+    /// first. Fixed at planning; a fallback path keeps it.
+    pub key: String,
+}
+
+/// Final check N1: an edit's identity for the convergence memory, so a
+/// refusal is remembered for that edit, not for its whole net. The net, the
+/// KIIDs it removes (sorted) and the first planned path, to the micrometre.
+pub(crate) fn edit_key(net: &str, remove: &[String], path: &[(f64, f64)]) -> String {
+    let mut ids: Vec<&str> = remove.iter().map(String::as_str).collect();
+    ids.sort_unstable();
+    let pts: Vec<String> = path.iter().map(|p| format!("{:.3},{:.3}", p.0, p.1)).collect();
+    format!("{net}|{}|{}", ids.join(","), pts.join(";"))
 }
 
 /// Where a chain's first defect is.
@@ -1413,17 +1427,18 @@ pub(crate) fn tidy_plan(tree: &SexpNode, intent: Option<&crate::tools::design_in
 /// windows' local reroutes (net, neighbour, place).
 /// How `tidy_routes` plans: proposals on locked copper, the direct
 /// (any-angle) segment allowed (`any_angle`, user decision Q6), and the
-/// nets the last call refused on this same board (review M1).
+/// edits a call refused on this same board (review M1; final check N1: per
+/// edit, keyed by [`edit_key`], not per net).
 #[derive(Debug, Clone)]
 pub(crate) struct PlanOptions {
     pub propose_locked: bool,
     pub any_angle: bool,
-    pub refused: BTreeMap<String, String>,
+    pub refused_edits: BTreeMap<String, String>,
 }
 
 impl Default for PlanOptions {
     fn default() -> Self {
-        Self { propose_locked: false, any_angle: true, refused: BTreeMap::new() }
+        Self { propose_locked: false, any_angle: true, refused_edits: BTreeMap::new() }
     }
 }
 
@@ -1463,10 +1478,6 @@ pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::desi
             skipped.push(json!({"net": c.net, "at": [r3(at.0), r3(at.1)], "why": "pair or skew-matched net: both halves would have to change together"}));
             continue;
         }
-        if let Some(why) = options.refused.get(&c.net) {
-            skipped.push(json!({"net": c.net, "at": [r3(at.0), r3(at.1)], "why": format!("refused by the last tidy_routes call on this same board ({why}); not tried again until the board changes")}));
-            continue;
-        }
         let best = optimise_chain(c, &around, options.any_angle);
         let Some(best) = best else {
             // Boxed in: no bypass of any span is clear and better.
@@ -1492,6 +1503,14 @@ pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::desi
         let seg_list = |pts: &Vec<(f64, f64)>| pts.windows(2).map(|w| (c.layer.clone(), c.width, w[0], w[1])).collect::<Vec<_>>();
         let mut remove: Vec<String> = c.uuids.clone();
         remove.extend(best.extra_remove.iter().cloned());
+        // Final check N1: this very edit (same copper, same planned path)
+        // was refused on this board: not planned again. Other edits of the
+        // net still are.
+        let key = edit_key(&c.net, &remove, &best.points);
+        if let Some(why) = options.refused_edits.get(&key) {
+            skipped.push(json!({"net": c.net, "at": [r3(at.0), r3(at.1)], "why": format!("this edit was refused by a tidy_routes call on this same board ({why}); not tried again until the board changes")}));
+            continue;
+        }
         removed.extend(remove.iter().cloned());
         let old_len: f64 = path_len(&c.points) + tracks.iter().filter(|t| best.extra_remove.contains(&t.uuid)).map(|t| len(t.a, t.b)).sum::<f64>();
         edits.push(TidyEdit {
@@ -1507,6 +1526,7 @@ pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::desi
             defects_before: best.score_before,
             defects_after: best.score_after,
             shape: shape_of(&best.points, pad_at(&pads, &c.net, &c.layer, best.points[0]).and_then(pad_exit)),
+            key,
         });
     }
     // Pass 33: defects tidy_routes does not re-lay are named, so a caller
@@ -1538,8 +1558,13 @@ pub(crate) fn tidy_plan_with(tree: &SexpNode, intent: Option<&crate::tools::desi
             continue;
         }
         let l = segs.iter().find(|s| s.uuid == uuid).map(|s| len(s.a, s.b)).unwrap_or(0.0);
+        let key = edit_key(&net, std::slice::from_ref(&uuid), &[]);
+        if let Some(why) = options.refused_edits.get(&key) {
+            skipped.push(json!({"net": net, "at": [r3(at.0), r3(at.1)], "why": format!("this edit was refused by a tidy_routes call on this same board ({why}); not tried again until the board changes")}));
+            continue;
+        }
         removed.insert(uuid.clone());
-        edits.push(TidyEdit { net, kind: "overlap", at, remove: vec![uuid], add: vec![], length_before: r3(l), length_after: 0.0, alternatives: vec![], locked: false, defects_before: 0, defects_after: 0, shape: Value::Null });
+        edits.push(TidyEdit { net, kind: "overlap", at, remove: vec![uuid], add: vec![], length_before: r3(l), length_after: 0.0, alternatives: vec![], locked: false, defects_before: 0, defects_after: 0, shape: Value::Null, key });
     }
     (edits, skipped, reroutes)
 }
@@ -1735,42 +1760,90 @@ fn quality_summary(q: &Value) -> Value {
     json!({"segments": q["segments"], "short_jogs": q["short_jogs"], "stair_steps": q["stair_steps"], "tiny_steps": q["tiny_steps"], "acute_joints": q["acute_joints"], "back_tracks": q["back_tracks"], "off_centre_vias": q["off_centre_vias"], "via_overshoots": q["via_overshoots"], "layer_hops": q["layer_hops"], "defect_score": q["defect_score"], "nets_flagged": q["nets_flagged"]})
 }
 
-/// Review M1 and the coordinator's convergence check: per board state (the
-/// route log's hash), the nets the last `tidy_routes` call could not
-/// improve (refused by DRC or the per-net check, or boxed in), so the next
-/// call plans nothing it already failed on, and `check_design_intent` stops
-/// sending the AI to `tidy_routes` for them. Kept beside the route log
-/// (`<stem>.tidy.json`), the last 8 states.
+/// Review M1 and the coordinator's convergence check, per board state (the
+/// route log's hash): what `tidy_routes` could not do there, so the next call
+/// plans nothing it already failed on and `check_design_intent` stops sending
+/// the AI to `tidy_routes` for nets it cannot improve. Kept beside the route
+/// log (`<stem>.tidy.json`), the last 8 states.
+///
+/// Final check N1: a refusal is remembered for the *edit* that was refused
+/// ([`edit_key`]), not for its net. Per net only what is settled: nets with
+/// a defect left and no edit that passed (every chain refused, boxed in,
+/// locked, a pair, reported only, or with no edit at all). Keyed by net, a
+/// dry run's single refusal used to drop that net's accepted edits from the
+/// apply that followed ("dry run first"), and the advice then forgot it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct TidyMemory {
+    /// Net → why: nothing more tidy_routes can do for it on this state.
+    pub settled: BTreeMap<String, String>,
+    /// [`edit_key`] → why it was refused.
+    pub refused_edits: BTreeMap<String, String>,
+}
+
 fn tidy_memory_path(board: &std::path::Path) -> std::path::PathBuf {
     crate::tools::route_log::log_path(board).with_extension("tidy.json")
 }
 
-pub(crate) fn tidy_refused_on(board: &std::path::Path, board_sha256: &str) -> BTreeMap<String, String> {
+/// The memory for one board state (empty when none is kept).
+pub(crate) fn tidy_memory_on(board: &std::path::Path, board_sha256: &str) -> TidyMemory {
     let memory: Value = std::fs::read_to_string(tidy_memory_path(board)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let map = |v: &Value| -> BTreeMap<String, String> { v.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().unwrap_or("").to_string())).collect() };
     memory["states"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|st| st["board_sha256"] == board_sha256)
-        .flat_map(|st| st["refused"].as_object().cloned().unwrap_or_default())
-        .map(|(k, v)| (k, v.as_str().unwrap_or("").to_string()))
-        .collect()
+        .find(|st| st["board_sha256"] == board_sha256)
+        .map(|st| TidyMemory { settled: map(&st["settled"]), refused_edits: map(&st["refused_edits"]) })
+        .unwrap_or_default()
 }
 
-pub(crate) fn remember_tidy_refused(board: &std::path::Path, shas: &[String], refused: &BTreeMap<String, String>) {
+/// The nets settled on this board state: what the advice leaves out.
+pub(crate) fn tidy_refused_on(board: &std::path::Path, board_sha256: &str) -> BTreeMap<String, String> {
+    tidy_memory_on(board, board_sha256).settled
+}
+
+pub(crate) fn remember_tidy(board: &std::path::Path, board_sha256: &str, remembered: &TidyMemory) {
     let path = tidy_memory_path(board);
     let mut memory: Value = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!({"states": []}));
     let mut states: Vec<Value> = memory["states"].as_array().cloned().unwrap_or_default();
-    for sha in shas {
-        states.retain(|st| st["board_sha256"] != sha.as_str());
-        states.push(json!({"board_sha256": sha, "refused": refused}));
-    }
+    states.retain(|st| st["board_sha256"] != board_sha256);
+    states.push(json!({"board_sha256": board_sha256, "settled": remembered.settled, "refused_edits": remembered.refused_edits}));
     let keep = states.len().saturating_sub(8);
     memory["states"] = json!(states.split_off(keep));
     if let Some(dir) = path.parent() {
         let _ = crate::tools::route_log::ensure_ignored(dir, "Konnect's route logs (check_routability, tidy_routes)");
     }
     let _ = konnect_sexp::writer::write_atomic(&path, &memory.to_string());
+}
+
+/// Final check N1: what one call leaves in the memory, for the board it read
+/// and, when it writes, for the board it wrote: every refused edit (those
+/// read and skipped, and those this call refused; on the written board their
+/// copper is unchanged, and an edit planned differently there is a new key),
+/// and as settled the nets settled before (a call for other nets keeps them)
+/// or with a skip row or a refusal now, but never a net with an edit that
+/// passed, so a net this call changes is looked at again.
+pub(crate) fn tidy_memory_after_call(read: &TidyMemory, rejected: &[(TidyEdit, String)], skipped: &[Value], passed_nets: &BTreeSet<String>) -> TidyMemory {
+    let mut refused_edits = read.refused_edits.clone();
+    for (e, why) in rejected {
+        refused_edits.entry(e.key.clone()).or_insert_with(|| why.chars().take(120).collect());
+    }
+    // What an earlier call (perhaps for other nets) settled on this state
+    // stays settled, unless an edit of the net passed now.
+    let mut settled: BTreeMap<String, String> = read.settled.iter().filter(|(n, _)| !passed_nets.contains(*n)).map(|(n, w)| (n.clone(), w.clone())).collect();
+    for row in skipped {
+        if let (Some(n), Some(why)) = (row["net"].as_str(), row["why"].as_str()) {
+            if !passed_nets.contains(n) {
+                settled.entry(n.to_string()).or_insert_with(|| why.chars().take(120).collect());
+            }
+        }
+    }
+    for (e, why) in rejected {
+        if !passed_nets.contains(&e.net) {
+            settled.entry(e.net.clone()).or_insert_with(|| why.chars().take(120).collect());
+        }
+    }
+    TidyMemory { settled, refused_edits }
 }
 
 /// Review L1: the nets whose whole-board defect score would not fall with
@@ -1831,12 +1904,13 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
             "tidy_routes refused: propose_locked checks replacements for locked copper and never writes them; call it with dry_run true",
         ));
     }
-    // Review M1: what the last call refused on this very board is not
-    // planned again (convergence: a second call plans nothing it failed on).
+    // Review M1: an edit refused on this very board is not planned again
+    // (convergence: a second call plans nothing it failed on). Final check
+    // N1: per edit, so the rest of that net's edits still are.
     let sha_before = crate::tools::route_log::sha256_hex(&before);
-    let options = PlanOptions { propose_locked, any_angle: args["any_angle"].as_bool().unwrap_or(true), refused: tidy_refused_on(&board, &sha_before) };
+    let read = tidy_memory_on(&board, &sha_before);
+    let options = PlanOptions { propose_locked, any_angle: args["any_angle"].as_bool().unwrap_or(true), refused_edits: read.refused_edits.clone() };
     let (edits, skipped, reroutes) = tidy_plan_with(&tree, intent.as_ref(), &only, &options);
-    let mut stuck: BTreeMap<String, String> = options.refused.clone();
     // A net with a re-layable defect class but no planned edit and no
     // skipped row (its defect sits at a joint on a pad or via, which no
     // chain re-lay changes) is named and remembered, so the advice stops.
@@ -1852,19 +1926,6 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
             }
             let why = "its defects sit at a joint on a pad or via, or in a chain no bypass improves; tidy_routes has no edit for it";
             skipped.push(json!({"net": net, "why": why}));
-            stuck.entry(net.to_string()).or_insert_with(|| why.to_string());
-        }
-    }
-    // Every net skipped and not planned (boxed in, locked chains, a pair,
-    // refused before, reported only) is remembered for this board state.
-    {
-        let planned_nets: BTreeSet<&str> = edits.iter().map(|e| e.net.as_str()).collect();
-        for row in &skipped {
-            if let (Some(n), Some(why)) = (row["net"].as_str(), row["why"].as_str()) {
-                if !planned_nets.contains(n) {
-                    stuck.entry(n.to_string()).or_insert_with(|| why.chars().take(120).collect());
-                }
-            }
         }
     }
     let board_arg = json!(board);
@@ -1892,7 +1953,9 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
     };
     let planned: Vec<Value> = edits.iter().map(edit_json).collect();
     if edits.is_empty() {
-        remember_tidy_refused(&board, &[sha_before.clone()], &stuck);
+        // Every net skipped (boxed in, locked chains, a pair, refused
+        // before, reported only, no edit) is settled on this board state.
+        remember_tidy(&board, &sha_before, &tidy_memory_after_call(&read, &[], &skipped, &BTreeSet::new()));
         return Ok(CallToolResult::json(&json!({"basis": basis, "dry_run": dry_run, "edits": [], "skipped": skipped, "needs_action": reroute_actions, "quality_before": quality_summary(&quality_before), "next_step": "nothing to tidy on unlocked, non-pair copper: every defect left is listed in skipped with why (locked, pair, boxed in, refused on this board, or reported only)"})));
     }
     // Review L1: the per-net check runs before the DRC trial, so the trial
@@ -1945,9 +2008,10 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         accepted = again;
         retrial = true;
     }
-    for (e, why) in &rejected {
-        stuck.entry(e.net.clone()).or_insert_with(|| why.chars().take(120).collect());
-    }
+    // Final check N1: refused edits are remembered one by one; a net is
+    // settled only when no edit of it passed.
+    let passed_nets: BTreeSet<String> = accepted.iter().filter(|e| !e.locked).map(|e| e.net.clone()).collect();
+    let memory = tidy_memory_after_call(&read, &rejected, &skipped, &passed_nets);
     // Locked proposals were checked with the rest; they are reported, never applied.
     let (proposals, accepted): (Vec<TidyEdit>, Vec<TidyEdit>) = accepted.into_iter().partition(|e| e.locked);
     let refs: Vec<&TidyEdit> = accepted.iter().collect();
@@ -1974,7 +2038,7 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
     // state and (written) the next one.
     let sha_after = crate::tools::route_log::sha256_hex(&after_text);
     if dry_run || accepted.is_empty() {
-        remember_tidy_refused(&board, &[sha_before.clone()], &stuck);
+        remember_tidy(&board, &sha_before, &memory);
         body["next_step"] = json!(if accepted.is_empty() { "no edit passed the checks" } else { "call again with dry_run false to apply the accepted edits" });
         return Ok(CallToolResult::json(&body));
     }
@@ -1991,7 +2055,8 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         body["written"] = json!(file);
         body["checkpoint_before"] = json!(checkpoint);
         body["undo"] = json!(format!("restore_checkpoint '{checkpoint}'"));
-        remember_tidy_refused(&board, &[sha_before.clone(), sha_after.clone()], &stuck);
+        remember_tidy(&board, &sha_before, &memory);
+        remember_tidy(&board, &sha_after, &memory);
         return Ok(CallToolResult::json(&body));
     }
     // Live: one commit deleting the old copper and creating the new, then
@@ -2041,7 +2106,8 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
             let worse = gate_failed(&gate);
             if !worse {
                 if let Some(after_live) = gate.get("board_after_sha256").and_then(Value::as_str) {
-                    remember_tidy_refused(&board, &[sha_before.clone(), after_live.to_string()], &stuck);
+                    remember_tidy(&board, &sha_before, &memory);
+                    remember_tidy(&board, after_live, &memory);
                 }
             }
             if let Some(o) = gate.as_object_mut() {
@@ -2394,7 +2460,7 @@ mod pass33_metric_tests {
         let board = dir.path().join("t.kicad_pcb");
         std::fs::write(&board, &text).unwrap();
         // R1.1–R2.1 goes, R1.1–R3.1 comes: one pad of A stays unconnected.
-        let edit = TidyEdit { net: "A".into(), kind: "short_jogs", at: (9.2, 10.0), remove: vec!["44440000-0000-4000-8000-000000000001".into()], add: vec![("F.Cu".into(), 0.2, (9.2, 10.0), (9.2, 18.0))], length_before: 10.0, length_after: 8.0, alternatives: vec![], locked: false, defects_before: 1, defects_after: 0, shape: Value::Null };
+        let edit = TidyEdit { net: "A".into(), kind: "short_jogs", at: (9.2, 10.0), remove: vec!["44440000-0000-4000-8000-000000000001".into()], add: vec![("F.Cu".into(), 0.2, (9.2, 10.0), (9.2, 18.0))], length_before: 10.0, length_after: 8.0, alternatives: vec![], locked: false, defects_before: 1, defects_after: 0, shape: Value::Null, key: String::new() };
         let cli = std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".into());
         let (accepted, rejected, _) = accept(&cli, &board, &text, vec![edit], None).await.unwrap();
         assert!(accepted.is_empty(), "{accepted:?}");
@@ -2498,23 +2564,38 @@ mod pass33_metric_tests {
         assert_eq!(e.shape["form"], "direct", "{:?}", e.shape);
     }
 
-    /// Review M1 / convergence: a net the last call refused on this board is
-    /// skipped (named) and not planned again; on another board state it is.
+    /// Review M1 / convergence, final check N1: an edit refused on this
+    /// board is skipped (named) and not planned again; the other edits of
+    /// the same net still are; on another board state it is planned again.
     #[test]
-    fn a_net_refused_on_this_board_is_not_planned_again() {
+    fn an_edit_refused_on_this_board_is_not_planned_again_but_its_nets_other_edits_are() {
         let dir = tempfile::tempdir().unwrap();
         let board = dir.path().join("m.kicad_pcb");
         std::fs::write(&board, "(kicad_pcb)").unwrap();
-        let refused: BTreeMap<String, String> = [("/NRF_SWDIO".to_string(), "clearance".to_string())].into();
-        remember_tidy_refused(&board, &["sha-a".to_string()], &refused);
-        assert_eq!(tidy_refused_on(&board, "sha-a"), refused);
-        assert!(tidy_refused_on(&board, "sha-b").is_empty());
-        let tree = fixture_tree("pass33_module_j7_41ca058.kicad_pcb");
-        let only: BTreeSet<String> = ["/NRF_SWDIO".to_string()].into();
-        let (edits, skipped, _) = tidy_plan_with(&tree, None, &only, &PlanOptions { refused: tidy_refused_on(&board, "sha-a"), ..PlanOptions::default() });
-        assert!(edits.is_empty(), "{edits:?}");
-        assert!(skipped.iter().any(|s| s["why"].as_str().unwrap().contains("refused by the last tidy_routes call on this same board")), "{skipped:?}");
+        let tree = fixture_tree("pass33_module_board_575c5f7.kicad_pcb");
+        let all = tidy_plan_with(&tree, None, &BTreeSet::new(), &PlanOptions::default()).0;
+        // A net with two planned edits (on this board /SWCLK has three).
+        let net = all.iter().map(|e| e.net.clone()).find(|n| all.iter().filter(|e| &e.net == n).count() >= 2).expect("a net with two edits");
+        let mine: Vec<&TidyEdit> = all.iter().filter(|e| e.net == net).collect();
+        let refused = mine[0].clone();
+        let memory = tidy_memory_after_call(&TidyMemory::default(), &[(refused.clone(), "clearance".into())], &[], &[net.clone()].into());
+        assert!(memory.settled.is_empty(), "a net with an edit that passed is not settled: {memory:?}");
+        assert_eq!(memory.refused_edits.keys().cloned().collect::<Vec<_>>(), vec![refused.key.clone()]);
+        remember_tidy(&board, "sha-a", &memory);
+        assert_eq!(tidy_memory_on(&board, "sha-a"), memory);
+        assert_eq!(tidy_memory_on(&board, "sha-b"), TidyMemory::default());
+        let only: BTreeSet<String> = [net.clone()].into();
+        let (edits, skipped, _) = tidy_plan_with(&tree, None, &only, &PlanOptions { refused_edits: tidy_memory_on(&board, "sha-a").refused_edits, ..PlanOptions::default() });
+        assert!(!edits.iter().any(|e| e.key == refused.key), "the refused edit is planned again: {edits:?}");
+        assert_eq!(edits.len(), mine.len() - 1, "every other edit of {net} is still planned");
+        assert!(skipped.iter().any(|s| s["net"] == net.as_str() && s["why"].as_str().unwrap().contains("this edit was refused by a tidy_routes call on this same board")), "{skipped:?}");
         assert!(dir.path().join(".konnect/route-log/.gitignore").is_file());
+        // A net whose only edit was refused, and nets with skip rows, are
+        // settled (the advice leaves them out); the net that passed is not.
+        let rows = vec![json!({"net": "/BOXED", "why": "boxed in"}), json!({"net": net, "why": "boxed in"})];
+        let memory = tidy_memory_after_call(&memory, &[(TidyEdit { net: "/ALONE".into(), ..refused.clone() }, "clearance".into())], &rows, &[net.clone()].into());
+        assert_eq!(memory.settled.keys().cloned().collect::<Vec<_>>(), vec!["/ALONE".to_string(), "/BOXED".to_string()]);
+        assert!(memory.refused_edits.contains_key(&refused.key), "what was read is carried");
     }
 
     /// Review L1: an edit that lowers its chain's score but raises the net's
@@ -2522,7 +2603,7 @@ mod pass33_metric_tests {
     #[test]
     fn an_edit_that_makes_its_net_worse_is_caught() {
         let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pass33_module_j7_575c5f7.kicad_pcb")).unwrap();
-        let worse = TidyEdit { net: "/NRF_RESET".into(), kind: "short_jogs", at: (0.0, 0.0), remove: vec![], add: vec![("F.Cu".into(), 0.2, (101.0, 140.0), (102.0, 140.0)), ("F.Cu".into(), 0.2, (102.0, 140.0), (102.0, 140.2)), ("F.Cu".into(), 0.2, (102.0, 140.2), (103.0, 140.2))], length_before: 0.0, length_after: 2.2, alternatives: vec![], locked: false, defects_before: 1, defects_after: 0, shape: Value::Null };
+        let worse = TidyEdit { net: "/NRF_RESET".into(), kind: "short_jogs", at: (0.0, 0.0), remove: vec![], add: vec![("F.Cu".into(), 0.2, (101.0, 140.0), (102.0, 140.0)), ("F.Cu".into(), 0.2, (102.0, 140.0), (102.0, 140.2)), ("F.Cu".into(), 0.2, (102.0, 140.2), (103.0, 140.2))], length_before: 0.0, length_after: 2.2, alternatives: vec![], locked: false, defects_before: 1, defects_after: 0, shape: Value::Null, key: String::new() };
         assert!(nets_not_improved(&text, &[&worse]).contains("/NRF_RESET"));
         let tree = konnect_sexp::parse_sexp(&text).unwrap();
         let only: BTreeSet<String> = ["/NRF_RESET".to_string()].into();
@@ -2533,7 +2614,7 @@ mod pass33_metric_tests {
     /// Review L2: the live delete list names each KIID once.
     #[test]
     fn the_live_delete_list_has_no_repeats() {
-        let e = |ids: &[&str]| TidyEdit { net: "N".into(), kind: "short_jogs", at: (0.0, 0.0), remove: ids.iter().map(|s| s.to_string()).collect(), add: vec![], length_before: 0.0, length_after: 0.0, alternatives: vec![], locked: false, defects_before: 1, defects_after: 0, shape: Value::Null };
+        let e = |ids: &[&str]| TidyEdit { net: "N".into(), kind: "short_jogs", at: (0.0, 0.0), remove: ids.iter().map(|s| s.to_string()).collect(), add: vec![], length_before: 0.0, length_after: 0.0, alternatives: vec![], locked: false, defects_before: 1, defects_after: 0, shape: Value::Null, key: String::new() };
         assert_eq!(live_remove_list(&[e(&["a", "tail"]), e(&["b", "tail"])]), vec!["a".to_string(), "b".to_string(), "tail".to_string()]);
     }
 

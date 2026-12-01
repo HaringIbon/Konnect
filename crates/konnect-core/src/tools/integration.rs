@@ -192,8 +192,9 @@ pub fn tools() -> Vec<ToolDef> {
              Each edit is accepted only when KiCad's DRC of the board with it (project rules, zones \
              refilled) adds no error and no unconnected item and no design-intent check gets worse; \
              a refused edit tries its octilinear and its window-only alternatives, then is listed in \
-             rejected. What a call could not improve is remembered for that board state, so calling \
-             again plans nothing it already failed on (skipped says so). Returns the quality before \
+             rejected. Each refused edit is remembered for that board state (per edit, so a dry run's \
+             refusal does not hold back the other edits of its net), so calling again plans no edit \
+             it already failed on (skipped says so). Returns the quality before \
              and after with defect_score. Dry run by default. Live: one KiCad undo step after a \
              checkpoint; KiCad closed: the saved file, after a checkpoint.",
             json!({

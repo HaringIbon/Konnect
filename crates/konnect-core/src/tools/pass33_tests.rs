@@ -222,6 +222,72 @@ async fn check_design_intents_tidy_advice_converges_when_followed() {
     panic!("the advice did not converge: {seen:?}");
 }
 
+/// The module board (575c5f7, the current hand routes) with its project,
+/// rules and intent, as `m.*` in `dir`.
+fn module_board(dir: &Path) -> (PathBuf, PathBuf) {
+    let board = board_from(dir, "pass33_module_board_575c5f7.kicad_pcb");
+    for (from, to) in [("pass33_module.intent.json", "m.intent.json"), ("pass33_module.kicad_pro", "m.kicad_pro"), ("pass33_module.kicad_dru", "m.kicad_dru")] {
+        std::fs::write(dir.join(to), fixture(from)).unwrap();
+    }
+    (board, dir.join("m.kicad_pro"))
+}
+
+/// Final check N1 and N5 (the checker's served chain, `pass33-final-artefacts/
+/// scripts/offline_chain.py`, on the module board): follow
+/// check_design_intent's advice the way tidy_routes asks (dry run first, then
+/// apply). The apply makes every edit the dry run accepted (the memory is per
+/// edit: a dry run's one refusal does not drop its net's other edits); the
+/// advice stops within three rounds, never repeats itself, and names what is
+/// left as reported only; a plain tidy_routes then plans nothing at all.
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn the_module_advice_followed_dry_run_first_applies_every_accepted_edit_and_stops() {
+    let dir = tempfile::tempdir().unwrap();
+    let (board, project) = module_board(dir.path());
+    let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass33.sock").await;
+    let mut seen: Vec<serde_json::Value> = Vec::new();
+    let mut scores = Vec::new();
+    for round in 0..4 {
+        let (err, check) = call(&handler, "check_design_intent", json!({"project": project})).await;
+        assert!(!err, "{check}");
+        let quality = &check["routing_quality"];
+        scores.push(quality["defect_score"].as_u64().unwrap());
+        let actions = quality["needs_action"].as_array().cloned().unwrap_or_default();
+        let Some(action) = actions.first() else {
+            assert!(round >= 1 && round <= 3, "converged after {round} rounds: {scores:?}");
+            assert!(quality["note"].as_str().is_some_and(|n| n.contains("reported only")), "{quality}");
+            // A plain tidy plans nothing: every edit left was refused on
+            // this board, every net left is settled.
+            let (err, again) = call(&handler, "tidy_routes", json!({"board": board})).await;
+            assert!(!err, "{again}");
+            assert!(again["edits_planned"].as_u64().unwrap_or(0) == 0 && again["edits"].as_array().is_none_or(|e| e.is_empty()), "a plain tidy plans nothing: {again}");
+            assert!(scores.windows(2).all(|w| w[1] <= w[0]), "{scores:?}");
+            assert!(scores.last() < scores.first(), "{scores:?}");
+            return;
+        };
+        assert!(!seen.contains(&action["args"]["nets"]), "the same advice twice (round {round}): {action}");
+        seen.push(action["args"]["nets"].clone());
+        let mut dry = action["args"].clone();
+        dry["dry_run"] = json!(true);
+        let (err, planned) = call(&handler, "tidy_routes", dry).await;
+        assert!(!err, "{planned}");
+        let mut apply = action["args"].clone();
+        apply["dry_run"] = json!(false);
+        let (err, done) = call(&handler, "tidy_routes", apply).await;
+        assert!(!err, "{done}");
+        // N1: every edit the dry run accepted is made (as a set: net, kind,
+        // place), and the score is the one the dry run promised.
+        let ids = |body: &serde_json::Value| -> Vec<String> {
+            let mut v: Vec<String> = body["edits"].as_array().into_iter().flatten().map(|e| format!("{} {} {}", e["net"], e["kind"], e["at"])).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids(&done), ids(&planned), "round {round}: the apply makes what the dry run accepted\ndry: {planned}\napply: {done}");
+        assert_eq!(done["quality_after"]["defect_score"], planned["quality_after"]["defect_score"], "round {round}");
+    }
+    panic!("the advice did not converge: {seen:?} {scores:?}");
+}
+
 /// Review M2 (the reviewer's G/B case, `pass33-review-artefacts/scripts/indep.py`):
 /// a good partial route on a multi-pad net is not refused because another
 /// route in the batch shorts, in either order.
