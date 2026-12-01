@@ -3125,3 +3125,19 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **Gap value:** it can be lower than the Board Setup `min_hole_to_hole` when a rule says so.
 
 **`apply_fab_rules`:** new `board_setup_minimums` (`[{setting, board_setup_mm, by_pair: [{pair, governed_by, min_mm, note}]}]`).
+
+### Pass 34 final-check fix round
+
+**`check_routability`:**
+- **`rip_up_state.ladder.tried[]`:** gains `bases` (the bases the record holds on).
+- **`rip_up_state.ladder.offered`:** new, the rungs this call offers (`[{kind, nets, rip, basis}]`).
+- **`previous_state.ladder`:** now read when the board has no route log: `tried` (with `bases`) is kept, and `offered` counts as run when its nets are still open. `offered_not_run` and `released` are reported, not read.
+- **`rip_up_state.ladder.released`:** the reason now reads "(a moved part, a pin swap, a route or a rip-up on them)".
+- **`tiebreak_exhausted.why`:** says "(route log, or previous_state without one)".
+
+**Route log:** `import` events carry `rung_end_bases` (rung key → basis on the board the import left).
+
+**`fanout_to_plane` and `apply_fab_rules`:** `.kicad_dru` conditions are read with KiCad's precedence (`||` binds tighter than `&&`). An unparenthesised `A && B || C && D` therefore no longer counts as matching a via/pad pair. `from` texts say "…may hold for some pads or that Konnect cannot decide".
+
+**`apply_fab_rules`:** `board_setup_minimums[].by_pair[]` gains `undecided_rules` and `undecided_note` when a later rule's condition cannot be decided for that pair.
+
