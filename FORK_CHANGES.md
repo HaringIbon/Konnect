@@ -2835,7 +2835,8 @@ New tests:
 **Tests:** in `tools/pass35_tests.rs`:
 - `while_the_resample_is_the_tiebreak_the_advice_leads_with_it` (M1);
 - `a_rung_tried_on_one_whole_board_sample_is_new_on_another` (the reviewer's `review_r2`) and `a_rung_whose_job_is_the_same_on_another_sample_is_not_run_again` (M2);
-- `open_nets_with_no_grouped_step_left_get_the_resample` (M3);
+- `open_nets_with_no_grouped_step_left_get_the_resample` and, for the grouped-only flow, `open_nets_with_no_sample_to_resample_get_a_grouped_pass` (M3);
+- `a_whole_board_import_is_not_a_run_of_a_rung_offered_before_it` (M2 follow-up);
 - `back_at_a_sampled_start_the_advice_names_the_next_seed` (`review_r8`) and `back_at_a_start_with_the_cap_used_the_advice_names_the_best_sample` (L1);
 - `the_best_sample_left_the_fewest_nets_open`, `the_resample_reads_samples_past_the_log_window` (L3);
 - the reviewer's `review_r1`, `r4` and `r7` as regression tests.

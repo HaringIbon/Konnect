@@ -1176,6 +1176,47 @@ async fn open_nets_with_no_grouped_step_left_get_the_resample() {
     }
 }
 
+/// Review M3, the grouped-only flow (no whole-board sample to resample):
+/// open nets after a reroute that nothing in needs_action or the tiebreak
+/// names get a concrete grouped pass, not "autoroute".
+#[tokio::test]
+async fn open_nets_with_no_sample_to_resample_get_a_grouped_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    let mut board = Board::new();
+    board.write(&path);
+    let h = handler().await;
+    let _ = call(&h, 1, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    // A grouped pass of /Q and /P2 routes both; /P was in no job.
+    grouped_pass(&path, &mut board, &s(&["/Q", "/P2"]), &["/Q", "/P2"]);
+    let p = call(&h, 2, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    let rec = p["recommendation"].as_str().unwrap();
+    assert_eq!(p["verdict"], "fine", "{}", line(&p));
+    assert_eq!(strs(&p["rip_up_state"]["open_nets"]), s(&["/P"]), "{}", line(&p));
+    let nothing = p["needs_action"].as_array().unwrap().is_empty() && p["tiebreak"].is_null() && p["tiebreak_exhausted"].is_null();
+    assert!(nothing, "no sample to resample and no action: {}", line(&p));
+    assert!(rec.contains("1 net(s) are still open after the last reroute (/P)") && rec.contains(r#"export_specctra_dsn with nets ["/P"]"#), "{rec}");
+    assert!(!rec.contains("autoroute."), "{rec}");
+}
+
+/// Review M2 follow-up: a whole-board import is not a run of a grouped rung
+/// offered before it, even when its job holds the rung's nets and leaves
+/// them open; a grouped import of the same nets is.
+#[test]
+fn a_whole_board_import_is_not_a_run_of_a_rung_offered_before_it() {
+    let text = Board::new().text();
+    let model = model_of(&text);
+    let b = ladder::basis(&model, &ladder::basis_nets("plain", &s(&["/P"]), &[]));
+    let offer = Event { kind: "precheck".into(), rungs_offered: vec![rung("plain", &["/P"], &b, 0)], ..Event::default() };
+    let import = |job: &str| Event { kind: "import".into(), nets: s(&["/Q"]), open_nets: s(&["/P"]), order_seed: Some(0), job: Some(job.into()), ..Event::default() };
+    let open: BTreeSet<String> = s(&["/P"]).into_iter().collect();
+    let m = ladder::memory(&[offer.clone(), import("board")], &model, "", None, &open);
+    assert!(m.tried.is_empty(), "the whole-board pass did not run the plain rung: {:?}", m.tried);
+    let m = ladder::memory(&[offer, import("group")], &model, "", None, &open);
+    assert!(m.tried_covering("plain", &open, &BTreeSet::new()).is_some());
+}
+
 /// Review L3 (MUT_BEST_MAX): the best sample is the one that left the
 /// fewest job nets open, the first on a tie.
 #[test]
