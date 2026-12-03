@@ -692,6 +692,17 @@ async fn follow_all(grouped: impl Fn(usize, &[String]) -> Vec<&'static str>, sam
         let tb = p["tiebreak"].clone();
         transcript.push(format!("{id:>2} open {:?} actions {:?} tiebreak {} {} seed {} exhausted {}", strs(&p["rip_up_state"]["open_nets"]), acts.keys().collect::<Vec<_>>(), tb["kind"], tb["nets"], tb["order_seed"], !p["tiebreak_exhausted"].is_null()));
         replies.push(p.clone());
+        // Every rip-up-and-route the tool offers (followed or not, fallback
+        // or not) must not rebuild a job already exported.
+        for a in p["needs_action"].as_array().unwrap().iter().filter(|a| a["action"] == "route_with_neighbours") {
+            let rips: BTreeSet<String> = strs(&a["rip_up_args"]["nets"]).into_iter().collect();
+            let mut after = board.clone();
+            after.items.retain(|(n, _)| !rips.contains(n));
+            let job = (sha256_hex(&after.text()), strs(&a["then_route_group"]), 0u64);
+            if exports.contains(&job) {
+                transcript.push(format!("   VIOLATION: route_with_neighbours {rips:?} → {:?} is a job already exported", job.1));
+            }
+        }
         if acts.contains_key("undo_last_round") {
             let Some(b) = round_start.take() else { transcript.push("undo with no round to undo".into()); break };
             board = Board { next: board.next + 10, ..b };
@@ -797,6 +808,7 @@ async fn a_resample_that_leaves_other_nets_open_is_not_a_round_to_undo() {
     .await;
     let t = transcript.join("\n");
     eprintln!("{t}");
+    assert!(!t.contains("VIOLATION"), "{t}");
     // The check right after each resample: no undo, no stop, and a next
     // step (a rung, the next sample, or done).
     for (k, line) in transcript.iter().enumerate().filter(|(_, l)| l.contains("   resample seed")) {
@@ -819,6 +831,7 @@ async fn after_an_undone_rip_up_round_the_resample_is_offered() {
     let (transcript, _replies, exports) = follow_all(|_, _| vec![], |seed| if seed == 0 { vec!["/P", "/P2"] } else { vec!["/P", "/Q"] }).await;
     let t = transcript.join("\n");
     eprintln!("{t}");
+    assert!(!t.contains("VIOLATION"), "{t}");
     assert!(t.contains("resample seed 1"), "{t}");
     // Where the resample is offered, the hand-routing rows are its fallback
     // and the recommendation leads with the resample.
