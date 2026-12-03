@@ -3213,3 +3213,45 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`check_routability` `previous_state.ladder.offered`:** counts as run only when `previous_state.rerouted` is `true`. Before, it counted unless `rerouted` was `false`.
 - **Route log (re-check 2):** `precheck` and `import` events carry `rip_copper` (rip net → its copper item digests: at the offer, and on the board before the import).
 
+
+## Unreleased (fork): seeded routing order and the whole-board resample (Pass 35)
+
+**`export_specctra_dsn`:**
+- **New argument `order_seed`:** integer, 0..4294967295, default 0. Without it, or with 0, the job is unchanged. Any other value lists the same job in another order: components, places, image pins and fixed wiring. A value out of range, negative, fractional or not a number is refused (`invalid_argument`, field `order_seed`).
+- **Reply:** always has `order_seed`. It gains `repeated_job: {order_seed, exported_at_unix, note}` when the route log shows the same board state, scope, nets and seed exported before.
+- **Manifest:** gains `order_seed` only when it is non-zero. Older manifests import unchanged.
+
+**`apply_specctra_ses`:**
+- **New `still_open`:** every job net still open after the import, including nets the session had no wire for. `next_step` now names those nets too.
+- **New `job: {scope, order_seed}`:** echoes the manifest's sample.
+
+**`check_routability`:**
+- **New tiebreak kind `resample`:** `{kind, scope: "board", nets, order_seed, restore_args: {checkpoint}, export_args: {order_seed}, route_args: {max_passes: 40}, import_args: {accept: "per_net"}, steps, in_progress, steps_remaining, samples, cap, resamples_left_after_this, note}`.
+  - **When:** it is offered after the grouped rungs are tried, up to 6 times per start, before `tiebreak_exhausted`.
+  - **Callers:** callers that switch on `tiebreak.kind` must handle it. Restore the checkpoint, `lock_routing`, export the whole board (no `nets`) with `export_args`, route with `route_args`, then import with `import_args`.
+- **More places for the resample:** it can also be the tiebreak on a `fine` verdict, and after an undone rip-up round (where Pass 34 said `stop_rip_up`), once every open net is covered by a tried canonical rung. While it is offered, `stop_rip_up`, `route_by_hand`, `route_power_by_hand`, `route_with_neighbours` and `lane_fenced_by_plane_vias` carry `fallback_for`.
+- **After a resample:** the check after the resample's import no longer advises `undo_last_round`, and no longer says the grouped pass failed.
+- **`route_with_neighbours` is withheld** when its rip-up would rebuild the start of a grouped pass of the same group that already ran. The net gets `route_by_hand` with why `neighbours_tried` instead.
+- **`tiebreak_exhausted`:** gains `order_seeds_tried` and `resample: {available: false, samples, cap, best, why, restore_args}`. Its `tried` rows carry `order_seed`.
+- **`rip_up_state.ladder`:** `tried`, `offered` and `offered_not_run` rows carry `order_seed`, and `previous_state.ladder` accepts it.
+
+**Route log:**
+- **New event kinds:** `export` and `sample_history`.
+- **`import` events:** carry `order_seed` and `job`.
+- **Window:** 200 events (was 50).
+
+### Pass 35 review fixes (Opus review `reviews/pass35-opus-review.md`)
+
+**`check_routability`:**
+- **Recommendation order (M1):** while `tiebreak.kind` is `resample`, the recommendation starts with the resample. The "Stop ripping up … route by hand" sentence is left out; the `stop_rip_up` row is still in `needs_action`, with `fallback_for`. Callers that stop on `stop_rip_up` should check `fallback_for` first.
+- **No false `stop_rip_up` at a sample's start (M1):** when the board is back at a whole-board pass's start (the resample's restore, or the caller's own), `rip_up_state.tried` no longer lists that pass's nets and `rewind_note` says the pass was a sample.
+- **Tried records per whole-board sample (M2):** a grouped rung run on one whole-board sample no longer counts as tried on another, unless the rest of the job (every other net's copper and pads) is the same. The ladder can therefore offer a rung again after a resample. `rip_up_state.ladder.released` names how many records belong to another sample. A whole-board import no longer counts as a run of a grouped rung offered before it.
+- **More places for the resample (M3):** it is the tiebreak whenever nets stay open and no grouped step is left (no canonical rung, no rip-up round, no `route_with_neighbours`), within the cap. A `fine` reply with open nets after a reroute and nothing else to do now names a grouped pass of those nets instead of "autoroute".
+- **Back at a sampled start (L1):** with no resample offered, the tiebreak is the resample with the next unused seed, `in_progress: true` (no restore needed). With the cap used, nothing is offered and the recommendation names the best sample to replay.
+
+**`export_specctra_dsn`:**
+- **Route log (L6):** an export now starts the route log when the board has none, so the first export's repeat is flagged too.
+- **`order_seed` description (L2):** corrected: the network (nets, classes, pins of each net) is not permuted.
+
+**Route log:**
+- **`import` events:** gain `rung_rest_bases` (per offered rung, the digest of the rest of its job on the board before the import).

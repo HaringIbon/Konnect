@@ -2746,3 +2746,101 @@ The checker's ladder chains f1–f6 are kept in `tools/final34_tests.rs`, with t
 - **RN3 (re-check 2):** inside a step, the rip nets' copper may only shrink. On the board before the import, each rip net's copper items must be a subset of those at the offer (`rip_copper` on pre-check and import events), so a hand edit on a rip net no longer passes.
 - **RN4 (re-check 2):** `run_drc`, `lock_routing` and the rules and intent writers are step-neutral; the before-board guard checks geometry.
 
+
+## Pass 35: seeded routing order and the whole-board resample
+
+**Problem:** the 2026-12-03 Ethernet rebuild (`reviews/pass35-inputs/eth-rebuild-20261203.log`) left /PROBE_RST and /PROBE_SWDIO open, and the tiebreak ladder could not help. Freerouting 2.3.0 is deterministic per job text, and since Pass 33 every export of one board state is the same canonical text. So every rung repeats one routing and `tiebreak_exhausted` follows.
+- **Branch:** `tier3-pass35` in `Konnect-p35`, from `safe-writes` e392e53.
+- **Design brief:** `reviews/pass35-design.md`.
+- **Report:** `reviews/pass35-report.md`, with the per-seed tables, the chained-test transcripts and the final live run.
+
+**Research (doc DB):**
+- `freerouting-2-3-0-batchautorouter-java` lines 476–483 (reused): the airline sort of the autoroute items is commented out. Items are routed in board item order, which is the DSN's listing order.
+- `openroad-drt-readme`: `-or_seed` "Random seed for the order of nets to reroute"; `-or_k` "Number of swaps is k * sizeof(rerouteNets)". Also `openroad-drt-flexdr-maze-cpp` lines 1573–1617 (`mazeIterInit_sortRerouteNets`, mt19937 adjacent swaps; reused). Seeding the order is a standard knob.
+- `arxiv-2412-21035-ml-net-ordering-global-routing`, plus reused `arxiv-2407-00009-parallel-fpga-routing-pathfinder` and `arxiv-2611-02304-global-routing-rrr-history`: sequential routers depend on net order.
+- `arxiv-1212-4287-las-vegas-parallel-speedup`, `arxiv-2304-11017-universal-restarts` and `arxiv-2506-19016-motion-planning-restarts`: Luby, Sinclair and Zuckerman's fixed-cutoff restarts. K independent samples with per-sample success p all fail with probability (1−p)^K.
+- **Not stored:** the Luby et al. paper itself and the DAC 1987 net-ordering papers (proxy 403).
+
+### What changed
+
+| Item | Change |
+|---|---|
+| `export_specctra_dsn.order_seed` | **What it does:** optional, integer 0..2³²−1, default 0. Seed 0 is the canonical job, byte for byte as on e392e53: the seed-0 export of the eth before-autoroute board equals the 2026-12-03 board-run DSN except KiCad's temporary file name on line 1.<br>**What a seed permutes** (`specctra::native::seeded_dsn`, SplitMix64 with Fisher–Yates): the order of the placement's components, of the places within each component, of the pins within each image, and of the fixed wiring. Geometry, rules, nets, classes, padstacks and the image list stay as they are.<br>**What it leaves alone:** the network, because permuting nets, net pins or classes did not change Freerouting's result in 9 of 9 runs (offline experiment in the report).<br>**Where the seed is echoed:** in the reply, in the manifest (`order_seed`, only when non-zero) and in the route log's new `export` event. That event carries the job's scope, nets and seed, the board state read (`exported_sha256`) and the DSN's hash (`job_sha256`).<br>**Repeats:** exporting the same board state, scope, nets and seed again adds `repeated_job` to the reply. |
+| `apply_specctra_ses` | **Import event:** it carries the job's `order_seed` and `job` scope (`group` / `board`).<br>**Reply:** gains `job: {scope, order_seed}` and `still_open`, which lists every job net still open, including nets the session had no wire for. `next_step` names them.<br>**Fixed:** on the eth seed-0 import the reply said only "refill zones", while the route log recorded both probe nets as open. |
+| Ladder records | A rung record (`RungRecord.order_seed`, the `|seed=N` key) is tried only by an import of a job with the same seed. A seeded run never stands for the canonical rung or for another seed.<br>`previous_state.ladder` rows (`tried`, `offered`, `offered_not_run`) carry `order_seed`, and the schema now takes it. |
+| Whole-board resample | **When it is offered:** after every canonical rung was run and nets stay open on a board that descends from a whole-board import (`job: board`, with a before-import checkpoint whose text hashes to that import's `before_sha256`). The tiebreak is then `kind: "resample"`: `restore_args.checkpoint`, then `lock_routing`, then `export_args.order_seed` (the smallest seed not yet sampled from that start), `route_args.max_passes` 40 and `import_args.accept` `per_net`.<br>**What it shows:** `steps`, `samples` (seed and open nets of every sample from that start), `cap` and `resamples_left_after_this`. A pre-check between the restore and the export keeps the resample `in_progress` with the same seed.<br>**Stopping:** `tiebreak_exhausted` comes only after `RESAMPLE_CAP` resamples. It names `order_seeds_tried` and the samples, and its `resample` block says why no further resample is offered (cap reached, no checkpoint, or no whole-board pass) and which sample was best.<br>**Kept:** RN1–RN4 are unchanged, and resample records are kept out of the rung bases. |
+| Resample rounds and other stops (final live run) | **What the live run on b6ba424 found:** after the resample (seed 1) left /ETH_MDIO and /SWCLK open, the pre-check compared the sample with the round before it. It advised `undo_last_round`, which restored the unrouted start, then `stop_rip_up`.<br>**Fix 1, a resample is a sample:** a round that is the resample the last check offered (`BoardResample.just_sampled`) sets neither `worse` nor `grouped_failed`.<br>**Fix 2, more places to offer it:** the resample is also offered when the board stopped otherwise with every open net covered by a tried canonical rung. That covers a rip-up round that was undone (stalled, as on the e392e53 board run) and a `fine` verdict (`route_by_hand` `neighbours_tried`). It is never offered while a round is to be undone or the grouped pass's own fallback applies.<br>**What callers see while it is offered:** `stop_rip_up`, `route_by_hand`, `route_power_by_hand`, `route_with_neighbours` and `lane_fenced_by_plane_vias` carry `fallback_for`, and the recommendation leads with the resample.<br>**Fix 3, no repeated job through a rip-up:** `route_with_neighbours` is no longer offered when its rip-up would rebuild the start of a grouped pass of the same group that already ran (`ladder::basis_after_rip`). The net goes to `route_by_hand` `neighbours_tried`. The follower test found this: ripping /P after a plain pass had routed it exported the plain rung's job again. |
+| `RESAMPLE_CAP` = 6 | Measured (report): on eth, seeds 1–10 complete every net in 4 of 10 runs. With p = 0.4, the smallest K with 0.6^K ≤ 0.05 is 6. A judgement on 10 samples per board, listed as an open question. |
+| Route log | **New kinds:** `export`, which only reads the board (`reads_only`: it neither explains a later hand edit nor counts as a step), and `sample_history`, which keeps whole-board samples (start, seed, open nets) after they leave the window (last 100).<br>**Window:** 200 events (was 50). Export events and resample cycles filled 50, and the ladder forgot a rung it had run (caught by the chained test). |
+
+### Tests
+
+New tests:
+- in `tools/pass35_tests.rs`;
+- in `specctra/native.rs` (`seeded_dsn` and the seeded round trip);
+- in `tools/pcb_export.rs` (`export_log_tests`);
+- in `tools/pcb_routing.rs` (`import_reply_tests`).
+
+- **Requirement 1:**
+  - seed 0 is the canonical text;
+  - a seed permutes only the four sections: same words, it parses, and structure, parser and network are byte-identical;
+  - every permuted section moves under some seed;
+  - the seed stream is pinned;
+  - a seeded manifest imports a session exactly as the canonical one does (seeds 1, 7 and 4·10⁹);
+  - served with KiCad's exporter (`--ignored`): no seed and seed 0 give one job, a seed gives its permutation, deterministic, logged and repeat-flagged.
+- **Requirement 3:**
+  - a run with seed s does not mark seed t tried;
+  - pre-Pass-35 imports count as seed 0;
+  - `previous_state` keeps seeds (unit and served, without a route log);
+  - `board_resample` covers start, samples, checkpoint hash, next seed, a hand edit (another start) and in-progress;
+  - samples outlive the log window;
+  - export events read only.
+- **Requirement 4, chained:** `pass35_tests::follow` follows the served tiebreak through grouped rungs and resamples, with export, route, import and restore simulated by the events the tools log. `pass35_tests::follow_all` follows the whole advice as the live driver does: `undo_last_round`, then rip-ups not marked as fallback, then the tiebreak. It checks every offered rip-up-and-route against the jobs already exported, in two scenarios: the live run, and the e392e53 board run.
+  - It asserts that no job is exported twice (same board state, scope, nets and seed) and that no rung is offered again on a basis it ran on.
+  - With a router that never closes, it stops at the cap with `order_seeds_tried` 0..6 and a `route_by_hand` action.
+  - With a pre-check after each restore, the resample stays in progress.
+  - When seed 2 closes the nets, it stops there.
+- **Mutations** (`reviews/pass35-artefacts/tests/mutate.log`): 15 of 15 caught. Besides the nine below, the mutations covered: a resample round counted as worse; resample only on a done tight ladder; the same-job rule off; no fallback marking; a route-log window of 50; and the previous_state schema without `order_seed`. The first nine:
+  - seed check in `ran_and_left_open` removed;
+  - `next_seed` always 1;
+  - cap `<=`;
+  - wiring not permuted;
+  - export not read-only;
+  - import reply rows only;
+  - `repeated_job` without the seed;
+  - checkpoint hash not verified;
+  - manifest without the seed.
+- **Counts:** in `reviews/pass35-report.md`.
+
+### Known limits
+
+- **Resampling discards later work:** a resample starts again from the whole-board pass's before-import checkpoint, so grouped rungs run after that pass are discarded. The best sample is replayed by exporting its seed again from that start.
+- **Grouped rungs are not resampled:** on the eth seed-0 board, a grouped export of the two probe nets with seeds 0–8 routed one of the two nets in 3 of 9 runs and both in none (Freerouting's SES, not imported). The data does not support offering seeded grouped rungs yet (open question).
+- **The cap rests on 10 samples per board.** The module (canonical job complete) never reaches the resample. Its seeds 1–10 still vary in quality: defect score 27–45, vias 20–26, tracks 136–172.
+- **`max_passes` 40** is the whole-board pass's setting in `boards/*/build.py`. It was not varied.
+- **Grouped jobs after a live import are not one canonical text.** The final live run exported the plain rung from the same board state twice, and the two jobs differ: KiCad's exporter chains and lists the other nets' copper (keep-outs in the structure) in its item order, which follows the new items' KIIDs. In one run the plain rung routed /PROBE_RST; in the other it routed nothing. `canonical_dsn` (Pass 33) leaves the structure in KiCad's order. Fixing it changes grouped jobs, which this pass must keep byte-identical; it is listed as an open question in the report.
+
+### Pass 35 review fixes (Opus review `reviews/pass35-opus-review.md`, conditional go)
+
+| Finding | Fix |
+|---|---|
+| M1: while the resample was the tiebreak, the recommendation began "Stop ripping up … route by hand"; after the resample's restore the pre-check reported a `stop_rip_up` of 32 nets "tried and undone" | **Recommendation:** `actions_first` leaves the stop sentence out while the resample is the tiebreak; the `stop_rip_up` row stays, with `fallback_for`.<br>**Restore:** `route_log::rewound` stops the undone calls at a whole-board import from the state the board is back at: that import is a sample of the pass, not a rip-up round, so neither its nets nor the calls after it are `tried` from this state. |
+| M2: canonical rung records carried across whole-board samples, so a later sample got no grouped rungs | **Sample:** a tried record belongs to the whole-board sample it ran on (`ladder::sample_of`: start and seed of the last whole-board import in effect).<br>**Same job on another sample:** it holds there only when the rest of the job is the same (`ladder::rest_basis`, every other net's copper and pads, recorded by each import per offered rung as `rung_rest_bases`). Otherwise the rung is another job and runs again.<br>**Unchanged:** within a sample, unrelated edits keep a record (RN1–RN4).<br>**Also:** a whole-board import is never a rung's run (a plain rung offered before the whole-board pass was read as tried by it). |
+| M3: the reviewer's live eth chain ended `fine` with /ETH_MDIO open, nothing in `needs_action` and 5 resamples unused | **Resample:** it is next whenever nets stay open and no grouped step is left (no canonical rung, rip-up round or `route_with_neighbours`), not only when a held rung covers every open net.<br>**Fine with open nets:** with no resample to offer, a `fine` reply after a reroute with open nets and nothing else names a grouped pass of them instead of "autoroute".<br>**Not done (deferred, the user decides):** canonical grouped jobs. Grouped exports stay byte-identical to e392e53. |
+| L1: back at a sampled start with no offer pending, nothing named the next seed | `board_resample` returns the next unused seed in progress (`at_start`). At the cap nothing is in progress and the recommendation names the best sample to replay. |
+| L2: the `order_seed` description named nets, classes and pins | Corrected. |
+| L3, L4, L5: mutations that survived | **Tests:** the seeded job text pinned by hash (`the_seeded_job_text_is_pinned`); samples read past the log window; the best sample; `resamples_left_after_this` in the follower; the followers flag a resample beside `undo_last_round` and open nets with nothing to do; the import event built by `import_event` and tested. |
+| L6: the first export was logged only once a route log existed | An export starts the route log. |
+
+**Tests:** in `tools/pass35_tests.rs`:
+- `while_the_resample_is_the_tiebreak_the_advice_leads_with_it` (M1);
+- `a_rung_tried_on_one_whole_board_sample_is_new_on_another` (the reviewer's `review_r2`) and `a_rung_whose_job_is_the_same_on_another_sample_is_not_run_again` (M2);
+- `open_nets_with_no_grouped_step_left_get_the_resample` and, for the grouped-only flow, `open_nets_with_no_sample_to_resample_get_a_grouped_pass` (M3);
+- `a_whole_board_import_is_not_a_run_of_a_rung_offered_before_it` (M2 follow-up);
+- `back_at_a_sampled_start_the_advice_names_the_next_seed` (`review_r8`) and `back_at_a_start_with_the_cap_used_the_advice_names_the_best_sample` (L1);
+- `the_best_sample_left_the_fewest_nets_open`, `the_resample_reads_samples_past_the_log_window` (L3);
+- the reviewer's `review_r1`, `r4` and `r7` as regression tests.
+
+Also `the_seeded_job_text_is_pinned` (native), `the_import_event_carries_the_jobs_seed_and_scope` (pcb_routing) and the L6 case in `export_log_tests`. Mutation and live-run counts: `reviews/pass35-report.md` § Fix round.
+
+**Known limit (M3, what holds across runs):** the eth chain is still not one path. Grouped jobs after a live import are not one text per board state (KiCad's keep-out order), so a rung can route a net in one run and nothing in another. What holds in every run: no job is exported twice, the resample count stays within the cap, and the advice never ends with open nets and nothing to do while resamples are left. Whether the nets close depends on the samples.

@@ -4115,6 +4115,27 @@ fn bisection_budget(units: usize) -> usize {
 /// import event records as still open: every net with unconnected items
 /// after it, and every job net KiCad still reports open (a rejected net, a
 /// net the router gave no route), sorted.
+/// The import reply's next step. `still_open`: every job net still open
+/// (`import_still_open`, what the route log records), so the reply never
+/// says less than `check_routability` will read (Pass 35).
+fn import_next_step(created_count: usize, still_open: &[String], refill_zones: bool) -> String {
+    if created_count == 0 {
+        "Nothing was imported; see nets[].reason. Call check_routability for what to do next (it reads this import from the route log).".to_string()
+    } else if !still_open.is_empty() {
+        format!(
+            "{} net(s) are still open ({}{}): call check_routability for what to do next (it reads this round from the route log){}.",
+            still_open.len(),
+            still_open.iter().take(8).map(String::as_str).collect::<Vec<_>>().join(", "),
+            if still_open.len() > 8 { ", …" } else { "" },
+            if refill_zones { "; then refill_zones and save" } else { "; then save" }
+        )
+    } else if refill_zones {
+        "The live board's zones were not refilled; call refill_zones, then save.".to_string()
+    } else {
+        "Save the board.".to_string()
+    }
+}
+
 fn import_still_open(nets: &[NetOutcome], unconnected_by_net: &BTreeMap<String, usize>, job_nets: &BTreeSet<String>) -> Vec<String> {
     nets.iter()
         .filter(|o| o.unconnected_after.unwrap_or(0) > 0)
@@ -4123,6 +4144,55 @@ fn import_still_open(nets: &[NetOutcome], unconnected_by_net: &BTreeMap<String, 
         .collect::<BTreeSet<String>>()
         .into_iter()
         .collect()
+}
+
+#[cfg(test)]
+mod import_reply_tests {
+    use super::*;
+
+    /// Pass 35 review L5 (MUT_IMPORT_SEED0, MUT_IMPORT_GROUP): the import
+    /// event apply_specctra_ses logs carries the job's seed and scope from
+    /// its manifest, and keeps the evidence's fields.
+    #[test]
+    fn the_import_event_carries_the_jobs_seed_and_scope() {
+        use crate::tools::route_log::Event;
+        let base = || Event { nets: vec!["/A".into()], open_nets: vec!["/B".into()], before_sha256: Some("S".into()), board_sha256: Some("T".into()), ..Event::default() };
+        let cases = [
+            (r#"{"schema": 1, "order_seed": 3, "routing_group": ["/A", "/B"]}"#, 3, "group"),
+            (r#"{"schema": 1, "order_seed": 5}"#, 5, "board"),
+            (r#"{"schema": 1, "routing_group": ["/A"]}"#, 0, "group"),
+            (r#"{"schema": 1}"#, 0, "board"),
+        ];
+        for (manifest, seed, scope) in cases {
+            let e = import_event(job_sample(manifest), base());
+            assert_eq!((e.kind.as_str(), e.order_seed, e.job.as_deref()), ("import", Some(seed), Some(scope)), "{manifest}");
+            assert_eq!((e.nets, e.open_nets, e.before_sha256, e.board_sha256), (vec!["/A".to_string()], vec!["/B".to_string()], Some("S".to_string()), Some("T".to_string())));
+        }
+    }
+
+    fn row(net: &str, after: usize) -> NetOutcome {
+        NetOutcome { net: net.into(), status: "imported", reason: None, tracks: 1, arcs: 0, vias: 0, session_length_mm: 1.0, unconnected_before: Some(1), unconnected_after: Some(after), complete: Some(after == 0), decided_by: None, new_drc_errors: Vec::new(), board_length_mm: None, board_vias: None }
+    }
+
+    /// Pass 35, eth board run 2026-12-03 (seed 0): the session had no wire
+    /// for /PROBE_RST and /PROBE_SWDIO, so no row named them; the reply said
+    /// only "refill zones" while the route log recorded both open. The reply
+    /// now names every job net still open, as the route log does; a net
+    /// outside the job (not routed by it) is not named.
+    #[test]
+    fn the_import_reply_names_job_nets_the_session_had_no_wire_for() {
+        let rows = vec![row("/A", 0), row("/B", 1)];
+        let unconnected: BTreeMap<String, usize> = [("/PROBE_RST", 1), ("/PROBE_SWDIO", 1), ("/OUTSIDE", 2), ("/A", 0)].into_iter().map(|(n, c)| (n.to_string(), c)).collect();
+        let job: BTreeSet<String> = ["/A", "/B", "/PROBE_RST", "/PROBE_SWDIO"].into_iter().map(str::to_string).collect();
+        let open = import_still_open(&rows, &unconnected, &job);
+        assert_eq!(open, vec!["/B", "/PROBE_RST", "/PROBE_SWDIO"]);
+        let text = import_next_step(4, &open, true);
+        assert!(text.starts_with("3 net(s) are still open (/B, /PROBE_RST, /PROBE_SWDIO)"), "{text}");
+        assert!(text.contains("refill_zones and save"));
+        assert_eq!(import_next_step(4, &[], true), "The live board's zones were not refilled; call refill_zones, then save.");
+        assert_eq!(import_next_step(4, &[], false), "Save the board.");
+        assert!(import_next_step(0, &open, true).starts_with("Nothing was imported"));
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -4208,6 +4278,9 @@ struct ApplyEvidence {
     rung_before_bases: BTreeMap<String, String>,
     /// Re-check 2 (RN3): the step's rip nets' copper items before the import.
     rip_copper: BTreeMap<String, Vec<String>>,
+    /// Pass 35 review M2: per rung offered since the previous import, the
+    /// rest of its job on the board before the import.
+    rung_rest_bases: BTreeMap<String, String>,
 }
 
 /// DRC of `source` with the project's own rules: KiCad reads the
@@ -4990,6 +5063,24 @@ impl crate::tools::route_verdict::Trial for LiveTrial<'_> {
     }
 }
 
+/// Pass 35: a job manifest's routing-order sample (`order_seed`, 0 when
+/// absent: canonical) and scope (`group` when it names a `routing_group`,
+/// else `board`).
+pub(crate) fn job_sample(manifest: &str) -> (u64, &'static str) {
+    let value: serde_json::Value = serde_json::from_str(manifest).unwrap_or_default();
+    let scope = if value["routing_group"].is_array() { "group" } else { "board" };
+    (value["order_seed"].as_u64().unwrap_or(0), scope)
+}
+
+/// Pass 35 review L5: the route-log event of an import: `base` (the
+/// evidence's fields) as an `import` with the job's routing-order sample
+/// and scope ([`job_sample`] of its manifest). The ladder tells whole-board
+/// samples apart by these two: logged as seed 0 always, every sample would
+/// read as the canonical one and `next_seed` would offer seed 1 forever.
+pub(crate) fn import_event((job_seed, job_scope): (u64, &'static str), base: crate::tools::route_log::Event) -> crate::tools::route_log::Event {
+    crate::tools::route_log::Event { kind: "import".into(), order_seed: Some(job_seed), job: Some(job_scope.to_string()), ..base }
+}
+
 async fn handle_apply_specctra_ses(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -5059,6 +5150,9 @@ async fn handle_apply_specctra_ses(
         Ok(inputs) => inputs,
         Err(error) => return Ok(error),
     };
+    // Pass 35: the job's routing-order sample and scope, for the route log
+    // (the ladder tells samples apart by them).
+    let (job_seed, job_scope) = job_sample(&manifest_source);
     let board = board
         .canonicalize()
         .with_context(|| format!("resolve board {}", board.display()))?;
@@ -5553,6 +5647,8 @@ async fn handle_apply_specctra_ses(
             rung_before_bases: crate::tools::routability::ladder::import_before_bases(&crate::tools::route_log::read(&board_for_ipc), &before),
             // Re-check 2 (RN3): the step's rip nets' copper before the import.
             rip_copper: crate::tools::routability::ladder::import_rip_copper(&crate::tools::route_log::read(&board_for_ipc), &before),
+            // Review M2: the rest of each offered rung's job.
+            rung_rest_bases: crate::tools::routability::ladder::import_rest_bases(&crate::tools::route_log::read(&board_for_ipc), &before),
         })
     })
     .await?;
@@ -5561,22 +5657,12 @@ async fn handle_apply_specctra_ses(
         Ok(evidence) => {
             let count = |status: &str| evidence.nets.iter().filter(|o| o.status == status).count();
             let complete = evidence.nets.iter().filter(|o| o.status == "imported" && o.complete == Some(true)).count();
-            let open_nets: Vec<&str> = evidence.nets.iter().filter(|o| o.status != "imported" || o.complete == Some(false)).filter(|o| o.unconnected_after.unwrap_or(0) > 0).map(|o| o.net.as_str()).collect();
-            let mut next_step = if evidence.created_count == 0 {
-                "Nothing was imported; see nets[].reason. Call check_routability for what to do next (it reads this import from the route log).".to_string()
-            } else if !open_nets.is_empty() {
-                format!(
-                    "{} net(s) are still open ({}{}): call check_routability for what to do next (it reads this round from the route log){}.",
-                    open_nets.len(),
-                    open_nets.iter().take(8).copied().collect::<Vec<_>>().join(", "),
-                    if open_nets.len() > 8 { ", …" } else { "" },
-                    if evidence.refill_zones { "; then refill_zones and save" } else { "; then save" }
-                )
-            } else if evidence.refill_zones {
-                "The live board's zones were not refilled; call refill_zones, then save.".to_string()
-            } else {
-                "Save the board.".to_string()
-            };
+            // Pass 35 (eth board run 2026-12-03): every job net still open,
+            // as the route log records it (`import_still_open`), also one the
+            // session had no wire for (/PROBE_RST, /PROBE_SWDIO were in no
+            // row, and the reply said nothing was open).
+            let still_open = import_still_open(&evidence.nets, &evidence.unconnected_by_net, &evidence.job_nets);
+            let mut next_step = import_next_step(evidence.created_count, &still_open, evidence.refill_zones);
             if let Some(warning) = &evidence.undo.warning {
                 next_step.push(' ');
                 next_step.push_str(warning);
@@ -5598,13 +5684,11 @@ async fn handle_apply_specctra_ses(
             // Pass 32 review M2: every job net still open on the board, also a
             // rejected one or one the router gave no route (/CC2 and a USB
             // half on the module), not only the imported-but-incomplete.
-            let still_open = import_still_open(&evidence.nets, &evidence.unconnected_by_net, &evidence.job_nets);
             let log_note = crate::tools::route_log::append(
                 &board,
-                crate::tools::route_log::Event {
-                    kind: "import".into(),
+                import_event((job_seed, job_scope), crate::tools::route_log::Event {
                     nets: imported,
-                    open_nets: still_open,
+                    open_nets: still_open.clone(),
                     board_sha256: evidence.board_after_sha256.clone(),
                     before_sha256: evidence.board_before_sha256.clone(),
                     undo_entries: Some(evidence.undo.entries_added),
@@ -5614,8 +5698,10 @@ async fn handle_apply_specctra_ses(
                     rung_end_bases: evidence.rung_end_bases.clone(),
                     rung_before_bases: evidence.rung_before_bases.clone(),
                     rip_copper: evidence.rip_copper.clone(),
+                    // Pass 35 review M2.
+                    rung_rest_bases: evidence.rung_rest_bases.clone(),
                     ..Default::default()
-                },
+                }),
             )
             .err()
             .map(|error| format!("the route log could not be written ({error:#})"));
@@ -5655,6 +5741,10 @@ async fn handle_apply_specctra_ses(
                 "verified_by": "KiCad DRC of the board with the routes (unconnected items per net), not the router's log"
             },
             "groups": evidence.groups,
+            // Pass 35: the job nets still open after the import (what the
+            // route log records), and the job's routing-order sample.
+            "still_open": still_open,
+            "job": { "scope": job_scope, "order_seed": job_seed },
             "nets": rows,
             "already_connected_without_routes": {"count": already_names.len(), "nets": already_names},
             "unconnected_by_net": evidence.unconnected_by_net,

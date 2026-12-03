@@ -825,6 +825,130 @@ pub(crate) fn canonical_dsn(dsn: &str) -> String {
     out
 }
 
+/// Pass 35: the largest `order_seed` `export_specctra_dsn` takes (0 is the
+/// canonical order).
+pub(crate) const MAX_ORDER_SEED: u64 = u32::MAX as u64;
+
+/// SplitMix64 (Steele, Lea, Flood 2014; the reference generator Java's
+/// `SplittableRandom` uses): a fixed, documented stream for one seed, so a
+/// seeded job text never depends on a library version.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in `0..n` (n ≥ 1), by rejection (no modulo bias).
+    fn below(&mut self, n: usize) -> usize {
+        let n = n as u64;
+        let zone = u64::MAX - (u64::MAX % n);
+        loop {
+            let v = self.next();
+            if v < zone {
+                return (v % n) as usize;
+            }
+        }
+    }
+
+    /// Fisher–Yates (Durstenfeld) shuffle.
+    fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            let j = self.below(i + 1);
+            items.swap(i, j);
+        }
+    }
+}
+
+/// The list opening at `open` with the child lists of each head in `heads`
+/// shuffled among that head's places (other children stay where they are),
+/// each child first rewritten by `rewrite`.
+fn shuffle_children(text: &str, open: usize, heads: &[&str], rng: &mut SplitMix64, mut rewrite: impl FnMut(&str, &mut SplitMix64) -> String) -> String {
+    let (spans, close) = child_spans(text, open);
+    if spans.is_empty() {
+        return text[open..=close.min(text.len() - 1)].to_string();
+    }
+    let sep = if spans.len() > 1 { &text[spans[0].1..spans[1].0] } else { "" };
+    let mut children: Vec<String> = spans.iter().map(|(a, e)| rewrite(&text[*a..*e], rng)).collect();
+    // Each head among its own places: nets stay before classes, wires
+    // before vias, as the canonical text has them.
+    for head in heads {
+        let slots: Vec<usize> = (0..children.len()).filter(|&i| form_tokens(&children[i], 1).first().is_some_and(|h| h == head)).collect();
+        let mut picked: Vec<String> = slots.iter().map(|&i| std::mem::take(&mut children[i])).collect();
+        rng.shuffle(&mut picked);
+        for (slot, child) in slots.into_iter().zip(picked) {
+            children[slot] = child;
+        }
+    }
+    let mut out = text[open..spans[0].0].to_string();
+    out.push_str(&children.join(sep));
+    out.push_str(&text[spans.last().unwrap().1..=close]);
+    out
+}
+
+/// Pass 35 (eth board run 2026-12-03): the canonical job text with its
+/// routing order permuted from `seed`, so a retry of one board is a new
+/// sample of Freerouting's sequential router. `0` is the canonical text
+/// itself, byte for byte.
+///
+/// Freerouting routes in the order of its board item list, which is the
+/// DSN's insertion order: components in `(placement)` order, each with its
+/// image's pins (`freerouting-2-3-0-network-java` 722–728, 835–882;
+/// `-undoableobjects-java`, `-item-java`); the single-threaded batch pass
+/// takes that "natural order" (`freerouting-2-3-0-batchautorouter-java`
+/// 476–483, the airline sort disabled in 2.3; only the unused multi-thread
+/// pass shuffles, with a fixed `Random(0)`). Net order matters in every
+/// sequential router (`arxiv-2412-21035-ml-net-ordering-global-routing`;
+/// OpenROAD's detailed router perturbs its reroute order from a seed,
+/// `-or_seed`/`-or_k`, `openroad-drt-readme`, `openroad-drt-flexdr-maze-cpp`
+/// 1573–1617). Permuted here: what feeds the item list, each section
+/// measured alone on the eth job of 2026-12-03 (`reviews/pass35-report.md`,
+/// three seeds each): the placement's components, each component's places,
+/// each image's pins and the fixed wiring (fixed wires are connectable
+/// items too) each changed the routing; the network's nets, the pins in a
+/// net and the classes changed nothing and stay canonical. Structure,
+/// layers, padstacks, the network, rules and every coordinate are
+/// untouched; names are unchanged, so the KIID-keyed SES import maps any
+/// seed's session the same way.
+pub(crate) fn seeded_dsn(dsn: &str, seed: u64) -> String {
+    let canonical = canonical_dsn(dsn);
+    if seed == 0 {
+        return canonical;
+    }
+    let dsn = canonical.as_str();
+    let Some(root) = dsn.find('(') else { return canonical };
+    // One stream per seed; the sections draw from it in file order.
+    let mut rng = SplitMix64(seed ^ 0x6B6F_6E6E_6563_7435); // "konnect5"
+    let (sections, _) = child_spans(dsn, root);
+    let mut out = String::with_capacity(dsn.len());
+    let mut copied = 0;
+    for (a, e) in sections {
+        let section = &dsn[a..e];
+        let head = form_tokens(section, 1).pop().unwrap_or_default();
+        let rewritten = match head.as_str() {
+            "placement" => shuffle_children(section, 0, &["component"], &mut rng, |component, rng| shuffle_children(component, 0, &["place"], rng, |p, _| p.to_string())),
+            "library" => shuffle_children(section, 0, &[], &mut rng, |item, rng| {
+                if form_tokens(item, 1).first().map(String::as_str) == Some("image") {
+                    shuffle_children(item, 0, &["pin"], rng, |p, _| p.to_string())
+                } else {
+                    item.to_string()
+                }
+            }),
+            "wiring" => shuffle_children(section, 0, &["wire", "via"], &mut rng, |w, _| w.to_string()),
+            _ => section.to_string(),
+        };
+        out.push_str(&dsn[copied..a]);
+        out.push_str(&rewritten);
+        copied = e;
+    }
+    out.push_str(&dsn[copied..]);
+    out
+}
+
 /// A flat list `(head a b c)` with its atoms after the first `keep` sorted
 /// naturally (a net's pins).
 fn sort_atoms(form: &str, keep: usize) -> String {
@@ -1636,6 +1760,132 @@ mod tests {
         assert_eq!(canonical_dsn(&c), c);
     }
 
+    /// Section `head` of a DSN (the first top-level form with that head).
+    fn section<'a>(dsn: &'a str, head: &str) -> &'a str {
+        let root = dsn.find('(').unwrap();
+        let (spans, _) = super::child_spans(dsn, root);
+        spans.iter().map(|(a, e)| &dsn[*a..*e]).find(|s| super::form_tokens(s, 1).first().map(String::as_str) == Some(head)).unwrap_or("")
+    }
+
+    /// The child forms of `form` with head `head`, each as its sorted words
+    /// (what a listing order cannot change).
+    fn members(form: &str, head: &str) -> Vec<Vec<String>> {
+        let words = |t: &str| { let mut w: Vec<String> = t.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|s| !s.is_empty()).map(str::to_string).collect(); w.sort(); w };
+        let (spans, _) = super::child_spans(form, 0);
+        let mut v: Vec<Vec<String>> = spans.iter().map(|(a, e)| &form[*a..*e]).filter(|c| super::form_tokens(c, 1).first().map(String::as_str) == Some(head)).map(words).collect();
+        v.sort();
+        v
+    }
+
+    fn module_dsn() -> String {
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/module_20261125_job.dsn")).unwrap()
+    }
+
+    /// Pass 35 requirement 1: seed 0 is the canonical text byte for byte
+    /// (what an export without a seed writes), for a canonical input and for
+    /// KiCad's own listing.
+    #[test]
+    fn seed_zero_is_the_canonical_job_text() {
+        let dsn = module_dsn();
+        let canonical = canonical_dsn(&dsn);
+        assert_eq!(seeded_dsn(&dsn, 0), canonical);
+        assert_eq!(seeded_dsn(&canonical, 0), canonical);
+    }
+
+    /// Pass 35: a seed permutes only the listing: every word is kept, the
+    /// text parses, the structure (layers, rules, outline) and the network
+    /// are byte-identical, each component keeps its places, each image its
+    /// pins; the same seed gives the same text, and seeds 1..=8 give eight
+    /// different texts.
+    #[test]
+    fn a_seed_permutes_the_listing_and_nothing_else() {
+        let dsn = canonical_dsn(&module_dsn());
+        let words = |t: &str| { let mut w: Vec<String> = t.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|s| !s.is_empty()).map(str::to_string).collect(); w.sort(); w };
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 1..=8u64 {
+            let s = seeded_dsn(&dsn, seed);
+            assert_ne!(s, dsn, "seed {seed}");
+            assert_eq!(s, seeded_dsn(&dsn, seed), "deterministic");
+            assert_eq!(words(&s), words(&dsn), "seed {seed}: same words");
+            assert!(crate::specctra::parse_dsn_sexp(&s).is_ok());
+            assert_eq!(section(&s, "structure"), section(&dsn, "structure"), "seed {seed}: structure untouched");
+            assert_eq!(section(&s, "parser"), section(&dsn, "parser"));
+            assert_eq!(section(&s, "network"), section(&dsn, "network"), "seed {seed}: the network is not permuted (no measured effect)");
+            for (sec, head) in [("placement", "component"), ("library", "image"), ("library", "padstack"), ("wiring", "wire"), ("wiring", "via")] {
+                assert_eq!(members(section(&s, sec), head), members(section(&dsn, sec), head), "seed {seed}: {sec}/{head} members");
+            }
+            // Padstacks and images keep their places (only image pins move).
+            let lib = |t: &str| -> Vec<String> { let s = section(t, "library"); super::child_spans(s, 0).0.iter().map(|(a, e)| super::form_tokens(&s[*a..*e], 2).join(" ")).collect() };
+            assert_eq!(lib(&s), lib(&dsn), "seed {seed}");
+            assert!(seen.insert(s), "seed {seed} repeats another seed's text");
+        }
+    }
+
+    /// Pass 35: every section the measurement found to matter moves under
+    /// some seed (placement components, places within a component, image
+    /// pins, fixed wiring), so a mutation that drops one is seen.
+    #[test]
+    fn each_permuted_section_moves_under_some_seed() {
+        let dsn = canonical_dsn(&module_dsn());
+        let order = |t: &str, sec: &str, head: &str| -> Vec<String> {
+            let s = section(t, sec);
+            let (spans, _) = super::child_spans(s, 0);
+            spans.iter().map(|(a, e)| &s[*a..*e]).filter(|c| super::form_tokens(c, 1).first().map(String::as_str) == Some(head)).map(|c| super::form_tokens(c, 2).get(1).cloned().unwrap_or_default()).collect()
+        };
+        let inner = |t: &str, sec: &str, head: &str| -> Vec<String> {
+            let s = section(t, sec);
+            let (spans, _) = super::child_spans(s, 0);
+            let mut v: Vec<(String, String)> = spans.iter().map(|(a, e)| &s[*a..*e]).filter(|c| super::form_tokens(c, 1).first().map(String::as_str) == Some(head)).map(|c| (super::form_tokens(c, 2).get(1).cloned().unwrap_or_default(), c.split_whitespace().collect::<Vec<_>>().join(" "))).collect();
+            v.sort();
+            v.into_iter().map(|(_, c)| c).collect()
+        };
+        let mut moved = std::collections::BTreeMap::new();
+        for seed in 1..=4u64 {
+            let s = seeded_dsn(&dsn, seed);
+            for (name, a, b) in [
+                ("components", order(&s, "placement", "component"), order(&dsn, "placement", "component")),
+                ("places", inner(&s, "placement", "component"), inner(&dsn, "placement", "component")),
+                ("image pins", inner(&s, "library", "image"), inner(&dsn, "library", "image")),
+                ("wiring", section(&s, "wiring").split_whitespace().map(str::to_string).collect(), section(&dsn, "wiring").split_whitespace().map(str::to_string).collect()),
+            ] {
+                *moved.entry(name).or_insert(false) |= a != b;
+            }
+        }
+        for (name, m) in moved {
+            assert!(m, "{name} never moved under seeds 1..=4");
+        }
+    }
+
+    /// The seeded stream is fixed (SplitMix64), not a library's: a pinned
+    /// listing for seed 1 on the small two-part job.
+    #[test]
+    fn the_seed_stream_is_pinned() {
+        let mut rng = super::SplitMix64(1);
+        // SplitMix64's published first outputs for state 1.
+        assert_eq!(rng.next(), 0x910a_2dec_8902_5cc1);
+        assert_eq!(rng.next(), 0xbeeb_8da1_658e_ec67);
+        let mut v: Vec<u32> = (0..10).collect();
+        super::SplitMix64(7).shuffle(&mut v);
+        let mut sorted = v.clone();
+        sorted.sort();
+        assert_eq!(sorted, (0..10).collect::<Vec<_>>());
+        assert_ne!(v, (0..10).collect::<Vec<_>>());
+    }
+
+    /// Pass 35 review L3 (MUT_SEED_XOR): the seeded job text itself is
+    /// pinned, not only SplitMix64: the measured tables (eth seed 2
+    /// completes, module seed 4 leaves /SWCLK open, ...) hold for this exact
+    /// stream (`seed ^ "konnect5"`, sections in file order). A change here
+    /// voids them; re-measure before updating these hashes.
+    #[test]
+    fn the_seeded_job_text_is_pinned() {
+        use sha2::{Digest, Sha256};
+        let dsn = canonical_dsn(&module_dsn());
+        let sha = |t: &str| Sha256::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let got: Vec<(u64, String)> = [1u64, 2, 4].iter().map(|&s| (s, sha(&seeded_dsn(&dsn, s)))).collect();
+        assert_eq!(got, vec![(1, "dc34a68c35d129d7dc18eb1423fc983d0fddb812a63a09eafb3d0b6f8a95e4e5".to_string()), (2, "c959e08408ca7a8bf814409ff6d5c73a16a979a132fab059c5bbe16a9e6aa7e9".to_string()), (4, "c21ac335e1d8460e019c9261dcb2e0232fa9a3777af4f8a12f716ae0cc7f1ee3".to_string())]);
+    }
+
     #[test]
     fn via_names_carry_size_and_drill() {
         assert_eq!(via_geometry("Via[0-3]_600:300_um").unwrap(), (600, 300));
@@ -2109,6 +2359,34 @@ mod round_trip_tests {
         assert!(plan.refill_zones);
         assert!(plan.tracks.iter().all(|track| track.layer == "F.Cu" || track.layer == "B.Cu"));
         assert!(plan.vias.iter().all(|via| via.drill_mm > 0.0 && via.size_mm > via.drill_mm));
+    }
+
+    /// Pass 35 requirement 1: a seeded job round-trips. Its manifest (with
+    /// `order_seed` and the seeded DSN's hash, as `export_specctra_dsn`
+    /// writes it) imports the session exactly as the canonical job's does:
+    /// the import matches pins, nets and components by name and KIID, never
+    /// by listing order. The import logs the seed and scope it read.
+    #[test]
+    fn a_seeded_job_imports_its_session_like_the_canonical_one() {
+        let (_dir, path) = board();
+        let export = super::lower(&path, BOARD, DSN).unwrap();
+        let ses = job_ses();
+        let base = crate::specctra_ses::parse_import_plan(&path, BOARD, &export.bundle.manifest, &ses).unwrap();
+        for seed in [1u64, 7, 4_000_000_000] {
+            let dsn = super::seeded_dsn(&export.bundle.dsn, seed);
+            assert_ne!(dsn, export.bundle.dsn, "seed {seed}");
+            let manifest = crate::tools::pcb_export::manifest_with_dsn_hash(&crate::tools::pcb_export::manifest_with_order_seed(&export.bundle.manifest, seed), &dsn);
+            let m: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+            assert_eq!(m["order_seed"], seed);
+            assert_eq!(crate::tools::pcb_routing::job_sample(&manifest), (seed, "board"));
+            let plan = crate::specctra_ses::parse_import_plan(&path, BOARD, &manifest, &ses).unwrap();
+            assert_eq!(format!("{:?}", plan.tracks), format!("{:?}", base.tracks), "seed {seed}");
+            assert_eq!(format!("{:?}", plan.vias), format!("{:?}", base.vias), "seed {seed}");
+            assert_eq!(plan.refill_zones, base.refill_zones);
+        }
+        // Seed 0: the manifest is the canonical one, unchanged.
+        assert_eq!(crate::tools::pcb_export::manifest_with_order_seed(&export.bundle.manifest, 0), export.bundle.manifest);
+        assert_eq!(crate::tools::pcb_routing::job_sample(&export.bundle.manifest), (0, "board"));
     }
 
     /// Pass 27 (re-review N4): a sub-micron session wire (Freerouting's pad

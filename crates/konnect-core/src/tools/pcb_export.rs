@@ -308,6 +308,13 @@ pub fn tools() -> Vec<ToolDef> {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Grouped autoroute: route every net of these KiCad net classes ('Default' is the default class)."
+                    },
+                    "order_seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": crate::specctra::native::MAX_ORDER_SEED,
+                        "default": 0,
+                        "description": "Routing-order sample. Freerouting routes in the DSN's listing order and is deterministic for one job text, so one board always gives one result. A seed permutes the listing deterministically: the order of the placement's components and of the places within each, of the pins within each library image, and of the wiring's fixed wires and vias (each among its own kind); the network (nets, classes, the pins of each net), the structure, the image and padstack lists and every coordinate stay as exported: same board and seed, same job; another seed, a new sample of the sequential router. Geometry, rules and names are unchanged, so apply_specctra_ses imports any seed's session. 0 (default): the canonical order, byte-identical to an export without it. Echoed in the response, the manifest and the route log; check_routability's tiebreak names the next seed to use."
                     }
                 },
                 "required": ["board", "output"]
@@ -709,6 +716,7 @@ fn write_specctra_export_pair(
     dsn: &str,
     manifest_output_path: &Path,
     manifest: &str,
+    order_seed: u64,
 ) -> anyhow::Result<()> {
     if let Some(parent) = output_path
         .parent()
@@ -725,7 +733,16 @@ fn write_specctra_export_pair(
             .with_context(|| format!("create manifest output directory {}", parent.display()))?;
     }
 
-    let manifest = &manifest_with_dsn_hash(manifest, dsn);
+    // Pass 35: a seed permutes the job's listing order (0: canonical, the
+    // text unchanged); the manifest records the seed, then the DSN's hash.
+    let seeded;
+    let dsn = if order_seed == 0 {
+        dsn
+    } else {
+        seeded = crate::specctra::native::seeded_dsn(dsn, order_seed);
+        seeded.as_str()
+    };
+    let manifest = &manifest_with_dsn_hash(&manifest_with_order_seed(manifest, order_seed), dsn);
     // Both writes are create-new and individually atomic. If the second write
     // loses a race, remove only the exact DSN this call just created so callers
     // never receive half of a routing job.
@@ -760,6 +777,7 @@ async fn export_specctra_with_kicad(
     strict_reason: &str,
     group: Option<&crate::specctra::native::RoutingGroup>,
     saved_file: bool,
+    order_seed: u64,
 ) -> anyhow::Result<CallToolResult> {
     let python = crate::specctra::native::kicad_python(&ctx.config.kicad_cli);
     let native = match crate::specctra::native::export(&python, board_path, source_snapshot, group).await
@@ -812,7 +830,7 @@ async fn export_specctra_with_kicad(
         native.bundle.manifest.clone()
     };
     let (dsn, manifest) = (native.bundle.dsn.clone(), manifest);
-    task::spawn_blocking(move || write_specctra_export_pair(&output, &dsn, &manifest_path, &manifest))
+    task::spawn_blocking(move || write_specctra_export_pair(&output, &dsn, &manifest_path, &manifest, order_seed))
         .await
         .map_err(|error| anyhow::anyhow!("Specctra output writer panicked: {error}"))??;
 
@@ -1019,6 +1037,8 @@ async fn export_specctra_with_kicad(
             "nets_to_route": native.nets_to_route,
             "retyped_signal_layers": native.retyped_signal_layers,
             "group": native.group,
+            // Pass 35: the routing-order sample this job is (0: canonical).
+            "order_seed": order_seed,
             "warnings": warnings,
             "capabilities": {
                 "dsn_export_available": true,
@@ -1064,7 +1084,8 @@ async fn handle_export_specctra_dsn(
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     let mut replaced: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let result = export_specctra_dsn_impl(args, ctx, &mut replaced).await;
+    let mut exported: Option<String> = None;
+    let result = export_specctra_dsn_impl(args, ctx, &mut replaced, &mut exported).await;
     // Review L2: the earlier job was set aside, not deleted: a failed
     // re-export puts it back; a successful one drops it.
     let failed = result.as_ref().map(|r| r.is_error).unwrap_or(true);
@@ -1076,19 +1097,130 @@ async fn handle_export_specctra_dsn(
             let _ = std::fs::remove_file(backup);
         }
     }
-    let result = result?;
-    if replaced.is_empty() || result.is_error {
+    let mut result = result?;
+    if result.is_error {
         return Ok(result);
     }
-    // Pass 31 (board run #12): say that an earlier job of this tool's was replaced.
-    let mut result = result;
     if let Some(crate::mcp::protocol::ToolContent::Text { text }) = result.content.first_mut() {
         if let Ok(mut body) = serde_json::from_str::<serde_json::Value>(text) {
-            body["replaced_previous_job"] = serde_json::json!(true);
+            // Pass 31 (board run #12): say that an earlier job of this tool's was replaced.
+            if !replaced.is_empty() {
+                body["replaced_previous_job"] = serde_json::json!(true);
+            }
+            // Pass 35: the job in the route log (when the board has one).
+            log_export(args, exported.as_deref(), &mut body);
             *text = body.to_string();
         }
     }
     Ok(result)
+}
+
+/// Pass 35: an `export` event in the board's route log (started here when
+/// the board has none yet, review L6), with the job's scope, seed,
+/// DSN hash and the board it read. An earlier export of the very same job
+/// (same board state, scope and seed) is named in the reply
+/// (`repeated_job`): Freerouting is deterministic for one job text, so the
+/// same job gives the same result.
+fn log_export(args: &serde_json::Value, exported: Option<&str>, body: &mut serde_json::Value) {
+    use crate::tools::route_log;
+    let (Some(board), Some(output)) = (args["board"].as_str(), body["output"].as_str()) else { return };
+    let board = PathBuf::from(board);
+    // Review L6: an export before any pre-check or import starts the log
+    // (as apply_specctra_ses's import does), so its repeat is flagged too.
+    let seed = body["order_seed"].as_u64().unwrap_or(0);
+    let nets: Vec<String> = body["group"]["nets"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
+    let job = if body["group"].is_object() { "group" } else { "board" };
+    let job_sha256 = std::fs::read(output).ok().map(|bytes| {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect::<String>()
+    });
+    let earlier = route_log::read(&board).into_iter().rev().find(|e| {
+        e.kind == "export" && e.exported_sha256.is_some() && e.exported_sha256.as_deref() == exported && e.job.as_deref() == Some(job) && e.nets == nets && e.order_seed.unwrap_or(0) == seed
+    });
+    if let Some(e) = earlier {
+        body["repeated_job"] = serde_json::json!({
+            "order_seed": seed,
+            "exported_at_unix": e.at_unix,
+            "note": "this exact job (this board state, scope and order_seed) was exported before (route log): Freerouting is deterministic for one job text, so routing it again gives the same result; for a new sample export with another order_seed (check_routability's tiebreak names the next one)",
+        });
+    }
+    let event = route_log::Event {
+        kind: "export".into(),
+        nets,
+        order_seed: Some(seed),
+        job: Some(job.to_string()),
+        exported_sha256: exported.map(str::to_string),
+        job_sha256,
+        ..Default::default()
+    };
+    if let Err(error) = route_log::append(&board, event) {
+        body["route_log_note"] = serde_json::json!(format!("the route log could not be written ({error:#})"));
+    }
+}
+
+#[cfg(test)]
+mod export_log_tests {
+    use super::*;
+    use crate::tools::route_log;
+    use serde_json::json;
+
+    /// Pass 35: an export is logged (starting the route log when there is
+    /// none, review L6) with its scope, nets, seed and the board state it read; the same job again
+    /// (state, scope, nets, seed) is flagged `repeated_job`, another seed or
+    /// scope or board state is not.
+    #[test]
+    fn an_export_is_logged_and_a_repeat_of_one_job_is_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("X.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let out = dir.path().join("job.dsn");
+        std::fs::write(&out, "(pcb job)").unwrap();
+        let args = json!({"board": board, "output": out});
+        let body = |seed: u64, group: Option<&[&str]>| {
+            let mut b = json!({"output": out, "order_seed": seed});
+            if let Some(nets) = group {
+                b["group"] = json!({"nets": nets});
+            }
+            b
+        };
+        // Review L6: no route log yet: the export starts it, and its
+        // repeat (the first job of the loop below) is flagged.
+        assert!(!route_log::exists(&board));
+        let mut b = body(0, None);
+        log_export(&args, Some("S1"), &mut b);
+        assert!(route_log::exists(&board) && b.get("repeated_job").is_none());
+        let mut runs = Vec::new();
+        for (state, seed, group) in [("S1", 0, None), ("S1", 1, None), ("S1", 0, Some(&["/A"][..])), ("S2", 0, None), ("S1", 1, None), ("S1", 0, Some(&["/A"][..]))] {
+            let mut b = body(seed, group);
+            log_export(&args, Some(state), &mut b);
+            runs.push(b.get("repeated_job").map(|r| r["order_seed"].as_u64().unwrap()));
+        }
+        assert_eq!(runs, vec![Some(0), None, None, None, Some(1), Some(0)]);
+        let events: Vec<route_log::Event> = route_log::read(&board).into_iter().filter(|e| e.kind == "export").skip(1).collect();
+        assert_eq!(events.len(), 6);
+        assert_eq!(events[2].job.as_deref(), Some("group"));
+        assert_eq!(events[2].nets, vec!["/A".to_string()]);
+        assert_eq!(events[1].order_seed, Some(1));
+        assert_eq!(events[0].exported_sha256.as_deref(), Some("S1"));
+        let want: String = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(b"(pcb job)").iter().map(|b| format!("{b:02x}")).collect()
+        };
+        assert_eq!(events[0].job_sha256.as_deref(), Some(want.as_str()));
+        assert!(events.iter().all(|e| e.board_sha256.is_none()), "an export reads the board; it is no board state of the log");
+    }
+
+    #[test]
+    fn order_seed_argument_and_manifest() {
+        assert_eq!(order_seed_argument(&json!({})).unwrap(), 0);
+        assert_eq!(order_seed_argument(&json!({"order_seed": 9})).unwrap(), 9);
+        assert!(order_seed_argument(&json!({"order_seed": -1})).is_err());
+        let m = r#"{"schema": 1, "board_path": "/x"}"#;
+        assert_eq!(manifest_with_order_seed(m, 0), m);
+        let v: serde_json::Value = serde_json::from_str(&manifest_with_order_seed(m, 5)).unwrap();
+        assert_eq!(v["order_seed"], 5);
+        assert_eq!(v["board_path"], "/x");
+    }
 }
 
 /// The DSN and manifest at these paths are an earlier export of this board
@@ -1101,6 +1233,33 @@ pub(crate) fn own_previous_job(dsn: &Path, manifest: &Path, board: &Path) -> boo
     let Ok(board) = board.canonicalize() else { return false };
     manifest["board_path"].as_str() == Some(board.display().to_string().as_str())
         && manifest["dsn_sha256"].as_str() == Some(crate::tools::route_log::sha256_hex(&dsn_text).as_str())
+}
+
+/// Pass 35: the manifest with the job's `order_seed` when it is not the
+/// canonical 0 (a canonical export's manifest is unchanged). Not JSON
+/// (tests): unchanged.
+pub(crate) fn manifest_with_order_seed(manifest: &str, order_seed: u64) -> String {
+    if order_seed == 0 {
+        return manifest.to_string();
+    }
+    match serde_json::from_str::<serde_json::Value>(manifest) {
+        Ok(serde_json::Value::Object(mut map)) => {
+            map.insert("order_seed".into(), serde_json::json!(order_seed));
+            serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_else(|_| manifest.to_string())
+        }
+        _ => manifest.to_string(),
+    }
+}
+
+/// Pass 35: `order_seed` from the arguments: absent is 0 (canonical).
+fn order_seed_argument(args: &serde_json::Value) -> Result<u64, CallToolResult> {
+    match &args["order_seed"] {
+        serde_json::Value::Null => Ok(0),
+        value => value
+            .as_u64()
+            .filter(|s| *s <= crate::specctra::native::MAX_ORDER_SEED)
+            .ok_or_else(|| invalid_export_argument("order_seed", format!("must be an integer from 0 to {}", crate::specctra::native::MAX_ORDER_SEED))),
+    }
 }
 
 /// The manifest with the DSN's sha256, so a later export can tell its own
@@ -1119,6 +1278,7 @@ async fn export_specctra_dsn_impl(
     args: &serde_json::Value,
     ctx: &ToolContext,
     replaced: &mut Vec<(PathBuf, PathBuf)>,
+    exported: &mut Option<String>,
 ) -> anyhow::Result<CallToolResult> {
     let board_path = get_path(args, "board")?;
     let output_path = get_path(args, "output")?;
@@ -1136,6 +1296,10 @@ async fn export_specctra_dsn_impl(
     }
     let group = match routing_group_argument(args) {
         Ok(group) => group,
+        Err(refusal) => return Ok(refusal),
+    };
+    let order_seed = match order_seed_argument(args) {
+        Ok(seed) => seed,
         Err(refusal) => return Ok(refusal),
     };
     if group.is_some() && exporter == "strict" {
@@ -1223,7 +1387,10 @@ async fn export_specctra_dsn_impl(
     })
     .await?;
     let (source_snapshot, rules) = match export {
-        Ok(captured) => captured,
+        Ok(captured) => {
+            *exported = Some(crate::tools::route_log::sha256_hex(&captured.0));
+            captured
+        }
         Err(reason) => {
             // Pass 31 (board run #14): KiCad closed or holding no editor for
             // the board: export the saved file with KiCad's own exporter.
@@ -1257,6 +1424,7 @@ async fn export_specctra_dsn_impl(
             }
             let snapshot = konnect_sexp::writer::read_consistent(&board_path)
                 .map_err(|e| anyhow::anyhow!("read {}: {e}", board_path.display()))?;
+            *exported = Some(crate::tools::route_log::sha256_hex(&snapshot));
             let mut result = export_specctra_with_kicad(
                 ctx,
                 &board_path,
@@ -1266,6 +1434,7 @@ async fn export_specctra_dsn_impl(
                 "KiCad is closed: the saved board file is exported",
                 group.as_ref(),
                 true,
+                order_seed,
             )
             .await?;
             // Review L1: only a successful export carries the saved-file note.
@@ -1317,6 +1486,7 @@ async fn export_specctra_dsn_impl(
                 &strict_reason,
                 group.as_ref(),
                 false,
+                order_seed,
             )
             .await;
         }
@@ -1398,6 +1568,7 @@ async fn export_specctra_dsn_impl(
             &dsn_for_write,
             &manifest_for_write,
             &manifest_text_for_write,
+            order_seed,
         )
     })
     .await
@@ -1419,6 +1590,7 @@ async fn export_specctra_dsn_impl(
             "pad_count": export.pad_count,
             "net_count": export.net_count,
             "routing_class_count": export.class_count,
+            "order_seed": order_seed,
             "capabilities": {
                 "dsn_export_available": true,
                 "ses_import_available": false,
@@ -1839,7 +2011,7 @@ mod new_export_format_tests {
         let manifest = dir.path().join("board.dsn.konnect.json");
         std::fs::write(&manifest, "owned by another process").expect("seed conflict");
 
-        let error = write_specctra_export_pair(&dsn, "(pcb board)", &manifest, "{}")
+        let error = write_specctra_export_pair(&dsn, "(pcb board)", &manifest, "{}", 0)
             .expect_err("existing manifest must be preserved");
 
         assert!(error.to_string().contains("create manifest"));

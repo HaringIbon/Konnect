@@ -13,6 +13,9 @@
 //!   rip-up it proposed, its round, its scope: the whole board or a group);
 //! - `rip_up`: the nets `rip_up_nets` actually deleted copper of;
 //! - `import`: the nets `apply_specctra_ses` imported, and those still open;
+//! - `export` (Pass 35): an `export_specctra_dsn` job (whole board or
+//!   group, its `order_seed`, the DSN's hash, the board it read in
+//!   `exported_sha256`); it reads the board only ([`reads_only`]);
 //! - `tool`: another Konnect tool call that may have changed the board;
 //! - `pin_swap`: an applied `apply_pin_swaps` (Pass 29), with the board's
 //!   hash before and after and the swap, so a swap undone back to its
@@ -33,7 +36,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-pub(crate) const MAX_EVENTS: usize = 50;
+/// Pass 35: 200 (was 50). The ladder's memory is derived from the window,
+/// and a run that follows the advice through `RESAMPLE_CAP` whole-board
+/// resamples logs about 8–10 events per sample (pre-checks, restore,
+/// exports, imports, a grouped rung): the chained test
+/// `a_precheck_between_the_restore_and_the_export_keeps_the_resample_in_progress`
+/// re-offered a rung already run on the same basis once its events left a
+/// 50-event window. Events are 0.5–2 KB (eth board log 2026-12-03), so the
+/// log stays a few hundred KB.
+pub(crate) const MAX_EVENTS: usize = 200;
 const LOCK_STALE: Duration = Duration::from_secs(10);
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
@@ -137,6 +148,42 @@ pub(crate) struct Event {
     /// first; new copper on a rip net is a hand edit inside the step.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rip_copper: BTreeMap<String, Vec<String>>,
+    /// `import` (Pass 35 review M2): per rung offered since the previous
+    /// import, the digest of the rest of the job on the board just before
+    /// it (`ladder::rest_basis`: every other net's copper and pads). A rung
+    /// record of another whole-board sample holds only where the rest is
+    /// this one again (the same job, byte for byte in what Freerouting sees).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rung_rest_bases: BTreeMap<String, String>,
+    /// `export`, `import` (Pass 35): the job's routing-order sample
+    /// (`export_specctra_dsn.order_seed`; 0 or absent: canonical). The import
+    /// reads it from the job's manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_seed: Option<u64>,
+    /// `export`, `import` (Pass 35): `board` for a whole-board job, `group`
+    /// for a grouped one (`nets` / `net_classes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
+    /// `export` (Pass 35): the hash (as `board_sha256`) of the board the job
+    /// was exported from. Not `board_sha256`: an export changes nothing, so
+    /// it takes no place in the board-state logic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_sha256: Option<String>,
+    /// `export` (Pass 35): SHA-256 of the DSN text written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_sha256: Option<String>,
+    /// `sample_history` (Pass 35): the start state (board hash before the
+    /// import) of a whole-board sample that fell out of the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_start: Option<String>,
+}
+
+/// Pass 35: events that only read the board (a pre-check, an export). They
+/// carry no `board_sha256` place of their own (an export's hash is
+/// `exported_sha256`), explain no board change, and leave a ladder step's
+/// claim to be its own step intact.
+pub(crate) fn reads_only(e: &Event) -> bool {
+    matches!(e.kind.as_str(), "precheck" | "export")
 }
 
 /// One tiebreak rung as a pre-check offered it (Pass 34 review M1/M2): its
@@ -151,10 +198,44 @@ pub(crate) struct RungRecord {
     pub basis: String,
     #[serde(default)]
     pub rip_needed: bool,
+    /// Pass 35: the routing-order sample the offer names
+    /// (`export_args.order_seed`; 0: canonical). A run with another seed is
+    /// another sample, not a run of this rung. For `kind: "resample"` (a
+    /// whole-board pass again from its start state) `basis` is that start
+    /// state's board hash.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub order_seed: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Applied pin swaps kept beyond the window, at most.
 const MAX_SWAP_HISTORY: usize = 100;
+
+/// Pass 35: whole-board routing-order samples kept beyond the window, at most.
+const MAX_SAMPLE_HISTORY: usize = 100;
+
+/// Pass 35: an event as whole-board sample history: a whole-board import
+/// with its start state (`sample_start`: the board before it), its seed and
+/// the job nets it left open; an existing history event as it is. `None`
+/// for anything else.
+pub(crate) fn sample_history(e: &Event) -> Option<Event> {
+    match e.kind.as_str() {
+        "sample_history" => Some(e.clone()),
+        "import" if e.job.as_deref() == Some("board") && e.before_sha256.is_some() => Some(Event {
+            kind: "sample_history".into(),
+            at_unix: e.at_unix,
+            sample_start: e.before_sha256.clone(),
+            order_seed: Some(e.order_seed.unwrap_or(0)),
+            open_nets: e.open_nets.clone(),
+            job: Some("board".into()),
+            ..Event::default()
+        }),
+        _ => None,
+    }
+}
 
 /// Pass 32 (#8): what the applied swaps say, for the pin-swap advice's tabu
 /// memory (`wikipedia-tabu-search`: the attributes a move changed are tabu,
@@ -440,6 +521,12 @@ pub(crate) fn append(board: &Path, mut event: Event) -> anyhow::Result<()> {
         .collect();
     let drop = kept.len().saturating_sub(MAX_SWAP_HISTORY);
     kept.drain(..drop);
+    // Pass 35: whole-board samples outside the window stay as history (no
+    // board hashes), so a resample never repeats a seed from one start.
+    let mut samples: Vec<Event> = events[..start].iter().filter_map(sample_history).collect();
+    let drop = samples.len().saturating_sub(MAX_SAMPLE_HISTORY);
+    samples.drain(..drop);
+    kept.extend(samples);
     kept.extend(events[start..].iter().cloned());
     let text = serde_json::to_string_pretty(&kept)?;
     konnect_sexp::writer::write_atomic(&path, &text).map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
@@ -526,6 +613,7 @@ fn call_name(e: &Event) -> String {
         "import" => "apply_specctra_ses".into(),
         "pin_swap" => "apply_pin_swaps".into(),
         "precheck" => "check_routability".into(),
+        "export" => "export_specctra_dsn".into(),
         other => other.into(),
     })
 }
@@ -572,7 +660,9 @@ pub(crate) fn state_since_last_precheck(events: &[Event], board_sha256: &str, sc
             if let Some(j) = events.iter().rposition(|e| e.board_sha256.as_deref() == Some(board_sha256)) {
                 return rewound(events, j, scope);
             }
-            let explained = k + 1 < events.len();
+            // Pass 35: an export after the last hashed state explains
+            // no change (it only read the board).
+            let explained = events[k + 1..].iter().any(|e| e.kind != "export");
             if !explained {
                 return Some(stale(events, k, scope));
             }
@@ -587,7 +677,7 @@ pub(crate) fn state_since_last_precheck(events: &[Event], board_sha256: &str, sc
     // advice flipped between blocked_by_protected_or_recent_nets,
     // rip_up_and_reroute and stop_rip_up (board run, module NRF_IRQ and
     // eth VBUS/CC1). A first pre-check had no state; the old reading stays.
-    if events[last].board_sha256.as_deref() == Some(board_sha256) && events[last + 1..].iter().all(|e| e.kind == "precheck") {
+    if events[last].board_sha256.as_deref() == Some(board_sha256) && events[last + 1..].iter().all(reads_only) {
         if let Some(mut seen) = state_since_last_precheck(&events[..last], board_sha256, scope) {
             seen["board_unchanged_since_last_precheck"] = json!(true);
             return Some(seen);
@@ -738,7 +828,14 @@ fn rewound(events: &[Event], j: usize, scope: &str) -> Option<Value> {
     // its hash (the restore or revert that brought the board back), if any.
     let back = events[j + 1..].iter().position(|e| e.board_sha256 == hash).map_or(events.len(), |i| j + 1 + i);
     let undone: Vec<&Event> = events[j + 1..back].iter().filter(|e| changes_board(e)).collect();
-    let mut tried: BTreeSet<String> = undone.iter().filter(|e| matches!(e.kind.as_str(), "rip_up" | "import")).flat_map(|e| e.nets.iter().cloned()).collect();
+    // Pass 35 review M1: a whole-board import from this very state is one
+    // routing-order sample of the whole-board pass, not a rip-up round: back
+    // here (a resample's restore, or the caller's own) it and everything
+    // done on top of it are not "tried from this state". Only the calls
+    // before it are (a rip-up from this state, then the whole-board pass).
+    let sample_at = undone.iter().position(|e| e.kind == "import" && e.job.as_deref() == Some("board") && e.before_sha256.is_some() && e.before_sha256 == hash);
+    let rounds = &undone[..sample_at.unwrap_or(undone.len())];
+    let mut tried: BTreeSet<String> = rounds.iter().filter(|e| matches!(e.kind.as_str(), "rip_up" | "import")).flat_map(|e| e.nets.iter().cloned()).collect();
     let mut state = match base {
         Some(b) => {
             let p = &events[b];
@@ -770,7 +867,7 @@ fn rewound(events: &[Event], j: usize, scope: &str) -> Option<Value> {
             None => json!({"source": "route_log_rewound", "round": 0, "rerouted": false, "board_unchanged_since_last_precheck": false}),
         },
     };
-    let swaps: BTreeSet<String> = undone.iter().filter(|e| e.kind == "pin_swap").flat_map(|e| e.swaps.iter().cloned()).collect();
+    let swaps: BTreeSet<String> = rounds.iter().filter(|e| e.kind == "pin_swap").flat_map(|e| e.swaps.iter().cloned()).collect();
     if !swaps.is_empty() {
         state["tried_swaps"] = json!(swaps);
     }
@@ -782,6 +879,13 @@ fn rewound(events: &[Event], j: usize, scope: &str) -> Option<Value> {
         tried.len(),
         tried.iter().cloned().collect::<Vec<_>>().join(", ")
     );
+    if let Some(k) = sample_at {
+        note.push_str(&format!(
+            "; the whole-board pass from this state (order_seed {}) is among them: a sample of that pass, not a rip-up round, so its nets and the {} call(s) after it are not held back (check_routability offers another order_seed)",
+            undone[k].order_seed.unwrap_or(0),
+            undone.len() - k - 1
+        ));
+    }
     if !swaps.is_empty() {
         note.push_str(&format!("; the {} pin swap(s) undone back to it (rip_up_state.tried_swaps) are not proposed again either, nor any swap that repeats half or more of their moves", swaps.len()));
     }

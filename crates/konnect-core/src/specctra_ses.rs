@@ -167,6 +167,13 @@ struct Manifest {
     /// (Pass 31, board run #14).
     #[serde(default)]
     source_basis: Option<String>,
+    /// Pass 35: the job's routing-order sample (`export_specctra_dsn`
+    /// `order_seed`); absent for the canonical order. The import does not
+    /// depend on it (pins, nets and components are matched by name and
+    /// KIID); `apply_specctra_ses` logs it.
+    #[serde(default)]
+    #[allow(dead_code)]
+    order_seed: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
