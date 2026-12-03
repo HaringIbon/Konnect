@@ -314,7 +314,7 @@ pub fn tools() -> Vec<ToolDef> {
                         "minimum": 0,
                         "maximum": crate::specctra::native::MAX_ORDER_SEED,
                         "default": 0,
-                        "description": "Routing-order sample. Freerouting routes in the DSN's listing order and is deterministic for one job text, so one board always gives one result. A seed permutes the listing (components and their places, nets, classes, pins, image pins, fixed wiring) deterministically: same board and seed, same job; another seed, a new sample of the sequential router. Geometry, rules and names are unchanged, so apply_specctra_ses imports any seed's session. 0 (default): the canonical order, byte-identical to an export without it. Echoed in the response, the manifest and the route log; check_routability's tiebreak names the next seed to use."
+                        "description": "Routing-order sample. Freerouting routes in the DSN's listing order and is deterministic for one job text, so one board always gives one result. A seed permutes the listing deterministically: the order of the placement's components and of the places within each, of the pins within each library image, and of the wiring's fixed wires and vias (each among its own kind); the network (nets, classes, the pins of each net), the structure, the image and padstack lists and every coordinate stay as exported: same board and seed, same job; another seed, a new sample of the sequential router. Geometry, rules and names are unchanged, so apply_specctra_ses imports any seed's session. 0 (default): the canonical order, byte-identical to an export without it. Echoed in the response, the manifest and the route log; check_routability's tiebreak names the next seed to use."
                     }
                 },
                 "required": ["board", "output"]
@@ -1115,8 +1115,8 @@ async fn handle_export_specctra_dsn(
     Ok(result)
 }
 
-/// Pass 35: an `export` event in the board's route log (only when the
-/// board has one: the pre-check starts it), with the job's scope, seed,
+/// Pass 35: an `export` event in the board's route log (started here when
+/// the board has none yet, review L6), with the job's scope, seed,
 /// DSN hash and the board it read. An earlier export of the very same job
 /// (same board state, scope and seed) is named in the reply
 /// (`repeated_job`): Freerouting is deterministic for one job text, so the
@@ -1125,9 +1125,8 @@ fn log_export(args: &serde_json::Value, exported: Option<&str>, body: &mut serde
     use crate::tools::route_log;
     let (Some(board), Some(output)) = (args["board"].as_str(), body["output"].as_str()) else { return };
     let board = PathBuf::from(board);
-    if !route_log::exists(&board) {
-        return;
-    }
+    // Review L6: an export before any pre-check or import starts the log
+    // (as apply_specctra_ses's import does), so its repeat is flagged too.
     let seed = body["order_seed"].as_u64().unwrap_or(0);
     let nets: Vec<String> = body["group"]["nets"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
     let job = if body["group"].is_object() { "group" } else { "board" };
@@ -1165,8 +1164,8 @@ mod export_log_tests {
     use crate::tools::route_log;
     use serde_json::json;
 
-    /// Pass 35: an export is logged only where a route log exists, with its
-    /// scope, nets, seed and the board state it read; the same job again
+    /// Pass 35: an export is logged (starting the route log when there is
+    /// none, review L6) with its scope, nets, seed and the board state it read; the same job again
     /// (state, scope, nets, seed) is flagged `repeated_job`, another seed or
     /// scope or board state is not.
     #[test]
@@ -1184,19 +1183,20 @@ mod export_log_tests {
             }
             b
         };
-        // No route log: nothing written.
+        // Review L6: no route log yet: the export starts it, and its
+        // repeat (the first job of the loop below) is flagged.
+        assert!(!route_log::exists(&board));
         let mut b = body(0, None);
         log_export(&args, Some("S1"), &mut b);
-        assert!(!route_log::exists(&board) && b.get("repeated_job").is_none());
-        route_log::append(&board, route_log::Event { kind: "tool".into(), tool: Some("lock_routing".into()), ..Default::default() }).unwrap();
+        assert!(route_log::exists(&board) && b.get("repeated_job").is_none());
         let mut runs = Vec::new();
         for (state, seed, group) in [("S1", 0, None), ("S1", 1, None), ("S1", 0, Some(&["/A"][..])), ("S2", 0, None), ("S1", 1, None), ("S1", 0, Some(&["/A"][..]))] {
             let mut b = body(seed, group);
             log_export(&args, Some(state), &mut b);
             runs.push(b.get("repeated_job").map(|r| r["order_seed"].as_u64().unwrap()));
         }
-        assert_eq!(runs, vec![None, None, None, None, Some(1), Some(0)]);
-        let events: Vec<route_log::Event> = route_log::read(&board).into_iter().filter(|e| e.kind == "export").collect();
+        assert_eq!(runs, vec![Some(0), None, None, None, Some(1), Some(0)]);
+        let events: Vec<route_log::Event> = route_log::read(&board).into_iter().filter(|e| e.kind == "export").skip(1).collect();
         assert_eq!(events.len(), 6);
         assert_eq!(events[2].job.as_deref(), Some("group"));
         assert_eq!(events[2].nets, vec!["/A".to_string()]);
