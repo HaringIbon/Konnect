@@ -1872,6 +1872,20 @@ mod tests {
         assert_ne!(v, (0..10).collect::<Vec<_>>());
     }
 
+    /// Pass 35 review L3 (MUT_SEED_XOR): the seeded job text itself is
+    /// pinned, not only SplitMix64: the measured tables (eth seed 2
+    /// completes, module seed 4 leaves /SWCLK open, ...) hold for this exact
+    /// stream (`seed ^ "konnect5"`, sections in file order). A change here
+    /// voids them; re-measure before updating these hashes.
+    #[test]
+    fn the_seeded_job_text_is_pinned() {
+        use sha2::{Digest, Sha256};
+        let dsn = canonical_dsn(&module_dsn());
+        let sha = |t: &str| Sha256::digest(t.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let got: Vec<(u64, String)> = [1u64, 2, 4].iter().map(|&s| (s, sha(&seeded_dsn(&dsn, s)))).collect();
+        assert_eq!(got, vec![(1, "dc34a68c35d129d7dc18eb1423fc983d0fddb812a63a09eafb3d0b6f8a95e4e5".to_string()), (2, "c959e08408ca7a8bf814409ff6d5c73a16a979a132fab059c5bbe16a9e6aa7e9".to_string()), (4, "c21ac335e1d8460e019c9261dcb2e0232fa9a3777af4f8a12f716ae0cc7f1ee3".to_string())]);
+    }
+
     #[test]
     fn via_names_carry_size_and_drill() {
         assert_eq!(via_geometry("Via[0-3]_600:300_um").unwrap(), (600, 300));
