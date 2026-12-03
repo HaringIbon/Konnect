@@ -1159,6 +1159,70 @@ fn log_export(args: &serde_json::Value, exported: Option<&str>, body: &mut serde
     }
 }
 
+#[cfg(test)]
+mod export_log_tests {
+    use super::*;
+    use crate::tools::route_log;
+    use serde_json::json;
+
+    /// Pass 35: an export is logged only where a route log exists, with its
+    /// scope, nets, seed and the board state it read; the same job again
+    /// (state, scope, nets, seed) is flagged `repeated_job`, another seed or
+    /// scope or board state is not.
+    #[test]
+    fn an_export_is_logged_and_a_repeat_of_one_job_is_flagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("X.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        let out = dir.path().join("job.dsn");
+        std::fs::write(&out, "(pcb job)").unwrap();
+        let args = json!({"board": board, "output": out});
+        let body = |seed: u64, group: Option<&[&str]>| {
+            let mut b = json!({"output": out, "order_seed": seed});
+            if let Some(nets) = group {
+                b["group"] = json!({"nets": nets});
+            }
+            b
+        };
+        // No route log: nothing written.
+        let mut b = body(0, None);
+        log_export(&args, Some("S1"), &mut b);
+        assert!(!route_log::exists(&board) && b.get("repeated_job").is_none());
+        route_log::append(&board, route_log::Event { kind: "tool".into(), tool: Some("lock_routing".into()), ..Default::default() }).unwrap();
+        let mut runs = Vec::new();
+        for (state, seed, group) in [("S1", 0, None), ("S1", 1, None), ("S1", 0, Some(&["/A"][..])), ("S2", 0, None), ("S1", 1, None), ("S1", 0, Some(&["/A"][..]))] {
+            let mut b = body(seed, group);
+            log_export(&args, Some(state), &mut b);
+            runs.push(b.get("repeated_job").map(|r| r["order_seed"].as_u64().unwrap()));
+        }
+        assert_eq!(runs, vec![None, None, None, None, Some(1), Some(0)]);
+        let events: Vec<route_log::Event> = route_log::read(&board).into_iter().filter(|e| e.kind == "export").collect();
+        assert_eq!(events.len(), 6);
+        assert_eq!(events[2].job.as_deref(), Some("group"));
+        assert_eq!(events[2].nets, vec!["/A".to_string()]);
+        assert_eq!(events[1].order_seed, Some(1));
+        assert_eq!(events[0].exported_sha256.as_deref(), Some("S1"));
+        let want: String = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(b"(pcb job)").iter().map(|b| format!("{b:02x}")).collect()
+        };
+        assert_eq!(events[0].job_sha256.as_deref(), Some(want.as_str()));
+        assert!(events.iter().all(|e| e.board_sha256.is_none()), "an export reads the board; it is no board state of the log");
+    }
+
+    #[test]
+    fn order_seed_argument_and_manifest() {
+        assert_eq!(order_seed_argument(&json!({})).unwrap(), 0);
+        assert_eq!(order_seed_argument(&json!({"order_seed": 9})).unwrap(), 9);
+        assert!(order_seed_argument(&json!({"order_seed": -1})).is_err());
+        let m = r#"{"schema": 1, "board_path": "/x"}"#;
+        assert_eq!(manifest_with_order_seed(m, 0), m);
+        let v: serde_json::Value = serde_json::from_str(&manifest_with_order_seed(m, 5)).unwrap();
+        assert_eq!(v["order_seed"], 5);
+        assert_eq!(v["board_path"], "/x");
+    }
+}
+
 /// The DSN and manifest at these paths are an earlier export of this board
 /// by this tool: the manifest names the board and records the DSN's sha256
 /// (written since Pass 31), and the DSN on disk has that hash. Anything else
