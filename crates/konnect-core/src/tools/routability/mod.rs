@@ -2795,7 +2795,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let resample_offered = tiebreak.as_ref().is_some_and(|t| t["kind"] == "resample");
     if resample_offered {
         for a in needs_action.iter_mut() {
-            if matches!(a["action"].as_str(), Some("stop_rip_up" | "route_by_hand" | "route_power_by_hand" | "route_with_neighbours")) && a.get("fallback_for").is_none() {
+            if matches!(a["action"].as_str(), Some("stop_rip_up" | "route_by_hand" | "route_power_by_hand" | "route_with_neighbours" | "lane_fenced_by_plane_vias")) && a.get("fallback_for").is_none() {
                 a["fallback_for"] = json!("the whole-board resample in tiebreak: use it only if the samples leave these nets open (tiebreak_exhausted then says so)");
             }
         }
