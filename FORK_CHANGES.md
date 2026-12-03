@@ -2632,3 +2632,117 @@ A board KiCad proves it does not hold (another board open) still allows the file
 | N5 | Biting tests for the fix round's surviving mutations: M3C `a_via_grid_link_inside_an_exposed_pad_is_not_an_off_centre_stub`; M2C `a_refused_pair_half_takes_its_partner_and_the_good_route_is_kept`; L1A `edits_that_do_not_improve_their_net_are_dropped_before_the_drc_trial`; L1B `an_alternative_that_does_not_improve_its_net_is_dropped_after_the_drc_trial`; L2 `a_live_tidy_whose_edits_share_a_tail_deletes_it_once`; R3 `a_kicad_that_refuses_at_the_write_check_blocks_the_saved_file_write`; R1's sibling `the_offline_export_refuses_while_kicad_lists_no_document`; M1A–D and M2B by the module chain and the pour-cut test | `reviews/pass33-finalfix-artefacts/tests/mutations.txt` |
 
 **Per-net connectivity in every gate (final-check follow-up):** `route_path`'s single-route trial (`RouteTrial::passes`), its live commit gate, the fan-out gate and `tidy_routes`' live gate refused only a higher *total* of unconnected items, so a change that completed one net and cut another net's pour passed. They now refuse any net with more unconnected items than before (and still a higher total, for items KiCad names no net in), naming the nets (`nets_with_more_unconnected`). The SES import's verdict was already per net; `apply_pin_swaps` runs no DRC gate. Tests: `a_single_route_that_cuts_another_nets_pour_is_refused` (kicad-cli; fails at 4f1b277), `route_paths_live_gate_refuses_a_net_that_opens_while_another_closes`, `tidy_routes_live_gate_refuses_a_net_that_opens_while_another_closes`, `a_net_that_opens_is_seen_when_another_closes` (now also `unconnected_regression`).
+
+## Pass 34: placement, fan-out and pre-check advice
+
+**Problems:** `reviews/board-run-2026-11-27.md` §3 N3, N4, N5, N6, N7 and N9, and the Pass 32 final check's N1, L-b, L-c, L-d and L-e (`reviews/pass32-opus-review.md`).
+- **Branch:** `tier3-pass34` in `Konnect-p34`, from `safe-writes` f4068cc. Pass 33 (restore, routing, route quality, tidy) runs at the same time in `Konnect-live`.
+- **Baseline:** every item was reproduced on f4068cc first, with the f4068cc binary on copies of the module's 2026-11-27 checkpoints and on synthetic boards.
+- **Design note:** `reviews/pass34-design.md`.
+- **Report:** `reviews/pass34-report.md`, with the baseline table and the live results.
+
+**Research (doc DB):**
+- `jlcpcb-pcb-capabilities-2026-11-28` (re-fetched): "Via Hole-to-Hole Spacing 0.2mm", "Pad Hole-to-Hole Spacing 0.45mm", "NPTH to Track 0.2mm". The page gives no via-to-pad-hole figure.
+- `jlcpcb-qa-545-npth-to-pth` and `jlcpcb-qa-693-via-hole-to-pad`: the questions only. The answers are rendered by JavaScript and are not in the pages.
+- `wikipedia-minimum-spanning-tree` (unique only for distinct weights) and `wikipedia-kruskal-algorithm`: with equal weights, the tie-break decides the tree.
+- Reused: `arxiv-2407-00009-parallel-fpga-routing-pathfinder` (net-order dependence) and `arxiv-2611-02304-global-routing-rrr-history`.
+- Not stored: the Eurocircuits drilled-holes guidelines (the page is rendered by JavaScript).
+
+### What changed
+
+| Item | Change |
+|---|---|
+| #1 (N3) advice from geometry only | **Cause (measured):** not the pre-check but `fanout_to_plane`. It is greedy in pad order, and that order is a stable sort on (large, device, rest), so KiCad's item order breaks ties. On the module's `before-autoroute` copy, an item shuffle alone moves up to 11 of 65 vias; fresh KIIDs alone move none. The transcript's runs 12 and 13 made identical calls, but their pre-checks saw different copper (`existing_track_mm` 149.06 vs 149.674).<br>**Fix:** new `tools/canonical.rs`. `canonical_board` orders footprints by reference, and every other item and every pad by its text without `uuid`/`tstamp`. `fanout_to_plane` (live and saved), `plan_tie_placement`, `check_routability`, `suggest_pin_swaps` and `apply_pin_swaps` read through it. Spanning trees break equal lengths by coordinates. The pre-check orders its airwires (`canonical_airwires`) |
+| #2 (N4, L-e) tiebreak | The `tiebreak` is set only on `tight`. The ladder:<ol><li>the lone group (`kind: "neighbours"`), with `rip_up: {tool: rip_up_nets, args}` and `steps`;</li><li>else the plain group (`kind: "plain"`), less the nets a plain pass already left open;</li><li>else none, with `tiebreak_exhausted: {nets, tried, why, next}` and a `route_by_hand` action.</li></ol>Each pre-check logs `groups_offered` (`plain:<net>`, `neighbours:<net>`). An import since then that had those nets in its job and left them open adds them to `groups_tried`. That set is carried on forward steps only; a rewind or a stale log starts afresh |
+| #3 (N6, L-b) lone-net advice | Every net a reroute left open gets one decision:<ul><li>a pair or USB net: `route_by_hand` (`why: pair`);</li><li>a supply net (supply-like name, or intent role `power`): the new `route_power_by_hand`, with `width_mm` and a `neck_down` hint where an end pad is narrower;</li><li>locked copper an import routed (so `lock_routing` locked it): ripped with its neighbours (`rip_up_args.include_locked`);</li><li>a locked hand route: `route_by_hand` (`hand_route_locked`);</li><li>a group already tried: `route_by_hand` (`neighbours_tried`);</li><li>otherwise: `route_by_hand` (`no_neighbour_no_fence`).</li></ul>A net whose airwire ends on partial copper uses its net's two parts as the neighbours' parts |
+| #4 (N5) via room before the pours | When no pour exists, `ViaRoom::new` falls back to the intent's role `plane` nets, by plane_status's rule (coverage *or* role). Each gets a virtual filled zone over the outline box, on its `plane_layers`, else the intent's, else every inner layer. `via_room.planes` says which were used |
+| #5 (N7) corridors | `plan_tie_placement` takes `reserved_routes` in route_path's `routes` shape.<ul><li>A path that names a pad of a part this plan places is skipped (`reserved.skipped`).</li><li>The kept segments, and every track and via already on the board, keep `clearance` from planned pads of other nets on their layer.</li><li>The notes gain `places_refused_for_copper`.</li></ul> |
+| #6 (N9) hole to hole | **JLCPCB fab rules:** `pad hole to pad hole` 0.45 mm and the new `via hole to pad hole` 0.45 mm (default D-6) replace "hole to hole, different/same nets", whose `A.Type == 'pad'` condition also held vias.<br>**Fan-out:**<ul><li>It reads the board's via-to-pad hole minimum (`hole_rules_for_board`) from every `.kicad_dru` `hole_to_hole` rule whose condition can match (via, pad), at any severity (`condition_can_match`), and from the project's `min_hole_to_hole`.</li><li>It refuses via sites closer than that to a drilled pad, plated or NPTH (`Obstacle::Hole`, `PadInfo.drill`).</li><li>The tie planner's via room uses the same gap.</li><li>`settings.pad_hole_to_hole_mm` reports it.</li></ul> |
+| #7 N1 | `stretched` is set only when tie-meeting places were checked and the via room refused all of them; the note says "none of the N best of M". Otherwise the result is `not_met`, with `crowded_by` and the summary `ties_not_met`. `meets` uses the passes' 1e-9 tolerance |
+| #7 L-d | `move_part_to.rip_up_args.args.board` is set. `then: delete_vias` stays only for vias `walk_from_footprint` would not take (run on the board text, `records_from_tree`); otherwise `then` is null, with `then_note` |
+| #7 L-c | Tests for the kept-pad check, scope parity, the cap branch (`joint_full_cover_capped`), the share note, and the import event's still-open set (`import_still_open`, now a pure function) |
+| Also | `pass32_tests` is `#[cfg(test)]` again: it was being compiled into the server |
+
+### Tests
+
+New tests are in `tools/pass34_tests.rs`, which goes through `tools/call` wherever a tool is involved, and in `canonical.rs`, `fanout.rs` and `pcb_routing.rs`.
+
+- **#1:**
+  - the canonical plan is identical for 5 seeded shuffles with fresh KIIDs;
+  - the raw-order plan differs, so the test detects the fault;
+  - two copies of one board give identical fan-out, pre-check and `rip_up_state` through the served tools.
+- **#2:**
+  - a served chain follows the tiebreak through imports that route nothing: plain, then neighbours, then stop, never the same tiebreak twice;
+  - the neighbours tiebreak carries its rip-up.
+- **#3:**
+  - one action per open net, by category, and no tiebreak on `fine`;
+  - chained: following `route_power_by_hand` and `route_by_hand` closes those nets.
+- **#4:**
+  - unit: the plan is the same as on the poured board, the check binds, and with no role nothing is checked;
+  - served;
+  - module chain: plan before the pours, pour, fan out: no `no_site`, and the plane nets agree.
+- **#5:**
+  - with the trunk reserved, no planned pad of another net comes within 0.2 mm of the module trunk; without the reservation, one does;
+  - served: schema, refusals and skipped paths.
+- **#6:**
+  - the NPTH gap, 0.45 vs 0.2 mm;
+  - rules read by object type;
+  - the served settings;
+  - the kicad-cli DRC oracle (`--ignored`) fires on the new `via hole to pad hole` and passes its near-miss.
+- **#7:**
+  - N1: not_met vs stretched, and the counted note;
+  - L-c1 fails with the kept-pad check removed (`MUT_LC1`);
+  - L-c2 to L-c5;
+  - L-d: unit and served.
+- **Cross-tool chain:** tie planner (no pours, trunk reserved, hole gap) → pour → fan-out → pre-check. All ties are met, the trunk is clear, and there is no `no_site` and no open plane pad. The plane nets are the same in every tool.
+- **Changed:** Pass 32's D3 test now runs on a board where the via room must win. At 0.38 mm no place met its tie at all, so the old test was itself the N1 case.
+- **Counts:** in `reviews/pass34-report.md`.
+
+### Known limits
+
+- **Canonical order:** KiCad's own DRC ratsnest (the pre-check's airwires) is still KiCad's choice among equal-length edges; only the order in which the pre-check reads it is canonical. On the module copies the airwire set did not change with item order.
+- **Virtual planes:** they cover the outline's box on every plane layer the intent names. With both nets on In1/In2, each net's via reaches "its" plane anywhere. Keep-outs still apply. Re-run after pouring to check against the real fill.
+- **Corridors:** a path that names a part this plan places is skipped, not followed. A THT pad is checked against a corridor only on the part's layer.
+- **Hole gap:** one gap (the largest rule that can match via/pad) applies to every drilled pad. Rule conditions on nets or layers are taken as possibly true.
+- **Tiebreak memory:** it needs the route log, and a rewind (`restore_checkpoint`) or a stale log resets it, by design.
+
+### Pass 34 review fixes (Opus review `reviews/pass34-opus-review.md`, conditional go; agreed decisions `reviews/decisions-2026-11-28/agreed.md` rows 1, 2, 3, 5)
+
+Each review test (R1–R4, R6, R7) and Fable's D1/D2 failed on 3dd0714 (`reviews/pass34-artefacts/tests/review34-before-fix.log`) and is kept in `tools/review34_tests.rs`.
+
+| Finding | Fix |
+|---|---|
+| **M1, M2** (D-7, agreed row 2) | New `routability/ladder.rs`. **A rung** is one job: kind, group and rip set. **Memory:** pre-checks log the rungs they offer (`Event.rungs_offered`, each with its **basis**: the copper and pad places of the group's nets, plus the rip set's for `neighbours`) and the bases they see (`Event.rung_bases`). The memory is derived from the whole route log at every pre-check, so a rewind or a stale log keeps it.<ul><li>**Tried:** the first import after the offer had the group's nets in its job and left them open. When the rip set had copper, there must first be a logged rip-up of that set (M3).</li><li>**Held:** while the board matches the rung's start or end basis, so it survives restores, repeated checks and unrelated edits. **Released**, with the reason in `rip_up_state.ladder.released`, when the basis changes.</li><li>**Not run yet:** an offered rung stays offered. One whose rip-up is done is `in_progress`, with `steps_remaining`.</li><li>**`tiebreak_exhausted`:** only when the plain rung and every neighbours rung that applies have tried records, all listed in `tried`.</li><li>Each rung runs once per basis; there is no plain retry.</li></ul> |
+| **M3** | <ul><li>**(a)** One `route_with_neighbours` row per group. `include_locked` comes from every net of its rip set, so a locked neighbour that an import routed is ripped (R1).</li><li>**(b)** A lock counts as `lock_routing`'s only for a net that an import still in effect routed (an import a restore undid does not count; Pass 33's `before_sha256` reading, `ladder::imports_in_effect`). In addition, either the import's before-import checkpoint had no locked copper on that net, or, without a checkpoint, the import completed the net. A hand route is never ripped (R2).</li></ul> |
+| **M4** (agreed row 5) | `neck_down` never goes below the governing minimum: the net's `.kicad_dru` width rule, or the board's track minimum. When the pad is narrower, the row says `possible: false` and names the two remedies: the pin's real current in the intent with its source, or a cited custom neck rule. The pin-current piece is backlogged |
+| **D-8, L1, L2** (agreed row 3) | <ul><li>**Width**, as `route_path` resolves it: path, route, top-level (`{width, routes}`), then net class.</li><li>**Clearance:** max(planner, net rule, the part's solder-mask expansion), checked on every copper layer the part has pads on.</li><li>**Legs:** only legs that touch a moving pad are dropped, with no re-anchoring.</li><li>**Reply:** `reserved.check` names the `route_path` dry run (batch, `independent: true` after Pass 33).</li><li>**Refusals:** `places_refused_for_copper.blocking` counts the blocking nets by kind and lock state.</li></ul> |
+| **L3** | Each role-plane net gets a virtual plane only on its own `plane_layers`. Without them, it gets one free inner plane layer, ground-like nets first, and the note says this is assumed. A partial pour gets a virtual plane for the missing net. `ViaRoom::why_none` gives the right reason (for example, a 2-layer board has no inner layer) |
+| **L4** | `lone_not_shown` names the open nets past the 6-net / 8-airwire cap. The cap is stated in the description and in the recommendation |
+| **L5** | `hole_rules_for_board` follows KiCad's order: the last matching rule governs (`kicad-10-doc-pcbnew-advanced`). Board Setup applies only where no rule matches; kicad-cli check in `reviews/pass34-artefacts/fix/l5-kicad-precedence.txt`. A later conditional rule may govern some pads; the gap then takes the larger, and `from` says so (`condition_decided`) |
+| **L6** | `plan_with_judge` (the fan-out handler's own call) plans on the canonical tree, and its unit test guards that. The cross-tool chain runs through the served tools |
+| **Row 1 note** | D-6 stays at 0.45 mm. `apply_fab_rules.board_setup_minimums` reports, per item pair, the rule KiCad applies or the Board Setup value where no rule matches, and when a lower rule value is enforced instead |
+| Also | When a lone net merges into an existing group row, its plane-via fence check still runs |
+
+**Not changed:**
+- The boards' `build.py` still follows `rip_up_nets` rather than `rip_up_args`. `boards/` is out of scope; the switch is for the next board run.
+- The import writer does not record `before_sha256`; Pass 33 adds it. The reader here uses it when present.
+
+### Pass 34 final-check fix round (final check `reviews/pass34-opus-review.md` § Final check 2026-12-01, findings N1–N5 and the necks test)
+
+The checker's ladder chains f1–f6 are kept in `tools/final34_tests.rs`, with the fix round's tests. f1, f2, f4, f5 and f6 failed on 5d83c4e.
+
+| Finding | Fix |
+|---|---|
+| **N1** (Medium; agreed row 2 point 3) | <ul><li>**End basis where it is known:** `apply_specctra_ses` records, in the import event, every offered rung's basis on the board it left (`Event.rung_end_bases`, `ladder::import_end_bases`). Before, the end basis came only from a later pre-check with the import's exact hash. So a rung released itself at the first pre-check after its own import, and under build.py's import → `refill_zones` → pre-check it was never found.</li><li>**What the basis hashes:** the copper the router places (tracks, arcs, vias) and the pads' places, not zone fills. A refill between the import and the pre-check leaves it unchanged.</li><li>**The ladder's own later rungs:** a record that held where a later rung started still holds on the board that rung's import left. Otherwise two rungs sharing nets release each other in turn, and with run-to-run router variation the ladder never stops (f6).</li><li>An import logged without end bases (older logs) falls back to the first pre-check with its hash.</li></ul> |
+| **N2** (Low) | A record keeps every start and end basis of every run. A re-offer half way (a pre-check after the rung's rip-up) no longer replaces the run's start basis. While a step is half way, the step's own rip-up releases no record. A repeated pre-check after the rip-up stays `in_progress` |
+| **N3** (Low) | `condition_decided` parses with KiCad 10.0.8's grammar (`common/libeval_compiler/grammar.lemon`, docdb `kicad-10-0-8-libeval-grammar-lemon`; Lemon's precedence, `sqlite-lemon-parser-generator-doc`).<ul><li>**`\|\|` binds tighter than `&&`.** Comparisons are non-associative, `!` binds above comparisons, parentheses group.</li><li>Three-valued: item-type terms are decided (case-insensitive, `VALUE::EqualTo`). Nets, layers, functions, wildcards and anything unreadable are undecided, never guessed.</li><li>kicad-cli is the oracle: 18 variants (`n3_the_hole_gap_reader_agrees_with_kicad_on_every_oracle_variant`, and `drc_oracle_hole_gap_conditions_follow_kicads_precedence` with kicad-cli).</li><li>`apply_fab_rules.board_setup_minimums` names, per pair, the later rules Konnect cannot decide (`undecided_rules`).</li></ul> |
+| **N4** (Low) | `previous_state.ladder` is read when the board has no route log at all. Its `tried` (with the `bases` each reply record now carries) is kept and judged on the board. Its new `offered` (the rungs that call offered, with their basis) counts as run when its nets are still open, since `previous_state` is passed after following the advice (`rerouted: false` says otherwise). With a log, the log is the record |
+| **N5** (Low) | Tests for the six fixes no test caught: the end basis (the chains), "exhausted only on positive records" (now `ladder::Memory::exhausted`), one row per group, D-8 clearance (net rule and mask), D-8 pad layers (plated holes), `lone_not_shown` |
+| **Necks test** | `the_module_board_runs_session_shows_its_necks` reads a fixture copy of the f443ecc module job (`tests/fixtures/module_20261125_job.*`, from the kicad repository at 05500b3; byte-identical to the fixture Pass 33 adds under the same name), not `boards/` |
+
+**Re-check fixes (re-check `reviews/pass34-opus-review.md` § Re-check 2026-12-01; tests in `tools/recheck34_tests.rs`):**
+- **RN1:** an earlier tried record is carried through a later rung's run only for the step's own changes. Every logged event between the offer and the import must be a pre-check, the step's own rip-up of its offered rip sets, or `refill_zones` / `save_project` / `checkpoint_board`. In addition, on the board just before the import, the rung's basis without the rip sets' copper (pads of every net kept) must equal its value at the offer (new `precheck.rung_kept_bases`, `import.rung_before_bases`). A hand route, a moved part or a pin swap made while the step runs, logged or not, releases the record.
+- **RN2:** without a route log, `previous_state.ladder.offered` counts as run only with `rerouted: true`. An unchanged echo means nothing ran.
+- **RN3 (re-check 2):** inside a step, the rip nets' copper may only shrink. On the board before the import, each rip net's copper items must be a subset of those at the offer (`rip_copper` on pre-check and import events), so a hand edit on a rip net no longer passes.
+- **RN4 (re-check 2):** `run_drc`, `lock_routing` and the rules and intent writers are step-neutral; the before-board guard checks geometry.
+

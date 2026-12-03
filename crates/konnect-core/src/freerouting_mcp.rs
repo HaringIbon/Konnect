@@ -1487,5 +1487,12 @@ mod pass31_settings_tests {
         let necked = necked_wires(&dsn, &ses).unwrap();
         // The f443ecc run: six wires at 0.15 mm in 0.2 mm classes (3/4).
         assert!(necked.iter().any(|w| w.net == "/NRF_SWDCLK" && (w.width_mm / w.class_width_mm - 0.75).abs() < 1e-3), "{necked:?}");
+        assert!(necked.iter().all(|w| w.width_mm < w.class_width_mm - 1e-9), "every wire found is under its class width: {necked:?}");
+        // The same job with every wire at its class width (what a run with
+        // neck-downs off gives): nothing is necked.
+        let unnecked = ses.replace("(path F.Cu 1500\n", "(path F.Cu 2000\n").replace("(path B.Cu 1500\n", "(path B.Cu 2000\n");
+        // Pass 34 final check: the other direction too (same fixture as Pass 33's).
+        let left: Vec<NeckedWire> = necked_wires(&dsn, &unnecked).unwrap().into_iter().filter(|w| (w.class_width_mm - 0.2).abs() < 1e-9).collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 }

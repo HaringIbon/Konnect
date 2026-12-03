@@ -646,7 +646,8 @@ async fn handle_suggest(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallT
             })));
         }
     }
-    let tree = konnect_sexp::parse_sexp(&content)?;
+    // Pass 34 (N3): canonical order (geometry, not item order or KIIDs).
+    let tree = crate::tools::canonical::parse_board(&content)?;
     let mut model = BoardModel::read_with_intent(&tree, &intent);
     let rules = NetRules::for_board(&board).unwrap_or_else(|| NetRules::from_project(None));
     let sch_path = schematic_path(args, &board);
@@ -813,7 +814,8 @@ async fn handle_apply(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToo
         Ok(v) => v,
         Err(e) => return Ok(failed(format!("the design intent beside the board cannot be read: {e:#}"))),
     };
-    let tree = konnect_sexp::parse_sexp(&content)?;
+    // Pass 34 (N3): canonical order (geometry, not item order or KIIDs).
+    let tree = crate::tools::canonical::parse_board(&content)?;
     let mut model = BoardModel::read_with_intent(&tree, &intent);
     let project_dir = board.parent().unwrap_or(Path::new(".")).to_path_buf();
     let sch_early = std::fs::read_to_string(schematic_path(args, &board)).ok();

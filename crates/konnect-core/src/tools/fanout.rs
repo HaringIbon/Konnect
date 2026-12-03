@@ -530,6 +530,9 @@ struct PadInfo {
     /// roundrect corner ratio.
     shape: String,
     roundrect_ratio: f64,
+    /// Pass 34 (N9): the drilled hole, plated or not, as a slot (its two
+    /// centre-line ends, the same point for a round hole) and its radius.
+    drill: Option<(Point, Point, f64)>,
 }
 
 impl PadInfo {
@@ -638,10 +641,394 @@ fn collect_pads(tree: &SexpNode) -> Vec<PadInfo> {
                 uuid: pad.find_str("uuid").or_else(|| pad.find_str("tstamp")).map(str::to_string),
                 shape: pad.get(3).and_then(SexpNode::as_str).unwrap_or("rect").to_string(),
                 roundrect_ratio: pad.find_f64("roundrect_rratio").unwrap_or(0.25),
+                drill: pad_drill(pad, center, pad_at.get_f64(3).unwrap_or(0.0)),
             });
         }
     }
     pads
+}
+
+/// Pass 34 (N9): a pad's drill as a slot in board coordinates: `(drill D)`
+/// is round; `(drill oval W H)` a slot along its longer side; an `offset`
+/// moves it in the pad's frame. `None` for an undrilled pad.
+fn pad_drill(pad: &SexpNode, center: Point, angle: f64) -> Option<(Point, Point, f64)> {
+    let drill = pad.find("drill")?;
+    let nums: Vec<f64> = drill.children()?.iter().skip(1).filter_map(|c| c.as_str()?.parse::<f64>().ok()).collect();
+    let (w, h) = match nums.as_slice() {
+        [d, ..] if drill.get(1).and_then(SexpNode::as_str) != Some("oval") => (*d, *d),
+        [w, h, ..] => (*w, *h),
+        [d] => (*d, *d),
+        _ => return None,
+    };
+    if w <= 0.0 && h <= 0.0 {
+        return None;
+    }
+    let off = drill.find("offset").map(|o| (o.get_f64(1).unwrap_or(0.0), o.get_f64(2).unwrap_or(0.0))).unwrap_or((0.0, 0.0));
+    let half = (w.max(h) - w.min(h)) / 2.0;
+    let (ea, eb) = if w >= h { ((off.0 - half, off.1), (off.0 + half, off.1)) } else { ((off.0, off.1 - half), (off.0, off.1 + half)) };
+    let to_board = |p: Point| konnect_sexp::geometry::transform_pad(p.0, p.1, center.0, center.1, angle);
+    Some((to_board(ea), to_board(eb), w.min(h) / 2.0))
+}
+
+/// Pass 34 (board-run N9; review L5): the hole-to-hole minimum KiCad holds a
+/// via to next to a pad's hole, hole edge to hole edge, and the rule that
+/// governs it. KiCad evaluates custom rules in reverse file order and the
+/// first rule that matches governs ("the last rule in the file is checked
+/// first", `kicad-10-doc-pcbnew-advanced`); the Board Setup minimum
+/// (`min_hole_to_hole`) applies only where no rule matches: with a 0.2 mm
+/// via/via rule KiCad passes two vias 0.22 mm apart under a 0.25 mm board
+/// minimum (`reviews/pass34-artefacts/fix/l5-kicad-precedence.txt`).
+/// Conditions are parsed with KiCad's grammar (`condition_decided`; final
+/// check N3: `||` binds tighter than `&&`): a rule whose condition depends
+/// on more than the item types (nets, layers), or that Konnect cannot read,
+/// may govern only some pairs; the gap then takes the larger of it and the
+/// rule below it, and `from` says so. Any severity counts: a warning left by the
+/// fan-out is still a fab-rule breach. Module rebuild 1 of the 2026-11-27
+/// board run had a fan-out via 0.356 mm from J1's NPTH peg under a 0.45 mm
+/// rule the fan-out never read.
+pub(crate) fn hole_rules_for_board(board: &std::path::Path) -> Option<(f64, String)> {
+    let project_min = std::fs::read_to_string(board.with_extension("kicad_pro"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|p| p["board"]["design_settings"]["rules"]["min_hole_to_hole"].as_f64())
+        .filter(|v| *v > 0.0);
+    let rules = std::fs::read_to_string(board.with_extension("kicad_dru")).map(|d| hole_to_hole_rules(&d)).unwrap_or_default();
+    let mut maybe: Vec<(f64, String)> = Vec::new();
+    for (name, condition, min) in rules.iter().rev() {
+        let c = condition.as_deref().unwrap_or("");
+        let d = [condition_decided(c, "via", "pad"), condition_decided(c, "pad", "via")];
+        if d.contains(&Some(true)) {
+            let mut v = *min;
+            let mut from = format!("rule '{name}' (KiCad's governing rule for a via next to a pad hole: the last matching one in the .kicad_dru)");
+            if let Some((m, n)) = maybe.iter().filter(|(m, _)| *m > v).max_by(|a, b| a.0.total_cmp(&b.0)) {
+                v = *m;
+                from = format!("rule '{n}' ({m} mm, later in the file, with a condition that may hold for some pads or that Konnect cannot decide; '{name}' governs the rest at {min} mm)");
+            }
+            return Some((v, from));
+        }
+        if d.contains(&None) {
+            maybe.push((*min, name.clone()));
+        }
+    }
+    // No rule matches every via/pad pair: the Board Setup minimum governs
+    // those pairs; a conditional rule may raise it for some.
+    let base = project_min.map(|v| (v, "the project's min_hole_to_hole (Board Setup: no .kicad_dru rule matches a via next to a pad hole)".to_string()));
+    let top = maybe.into_iter().max_by(|a, b| a.0.total_cmp(&b.0));
+    match (base, top) {
+        (Some((b, bf)), Some((m, n))) if m > b => Some((m, format!("rule '{n}' ({m} mm, with a condition that may hold for some pads or that Konnect cannot decide; {bf} at {b} mm for the rest)"))),
+        (Some(b), _) => Some(b),
+        (None, Some((m, n))) => Some((m, format!("rule '{n}' (with a condition that may hold for some pads or that Konnect cannot decide)"))),
+        (None, None) => None,
+    }
+}
+
+/// `(name, condition, min mm)` of every `.kicad_dru` rule with a
+/// `hole_to_hole` minimum.
+pub(crate) fn hole_to_hole_rules(dru: &str) -> Vec<(String, Option<String>, f64)> {
+    constraint_rules(dru, "hole_to_hole")
+}
+
+/// `(name, condition, min mm)` of every `.kicad_dru` rule with a `min` for
+/// `constraint`, in file order.
+pub(crate) fn constraint_rules(dru: &str, constraint: &str) -> Vec<(String, Option<String>, f64)> {
+    let Ok(tree) = konnect_sexp::parse_sexp(&format!("(dru\n{dru}\n)")) else { return Vec::new() };
+    let mm = |atom: &str| -> Option<f64> {
+        let atom = atom.trim();
+        if let Some(v) = atom.strip_suffix("mm") {
+            v.parse().ok()
+        } else if let Some(v) = atom.strip_suffix("mil") {
+            v.parse::<f64>().ok().map(|v| v * 0.0254)
+        } else {
+            atom.parse().ok()
+        }
+    };
+    let mut out = Vec::new();
+    for rule in tree.find_all("rule") {
+        let name = rule.get(1).and_then(SexpNode::as_str).unwrap_or("").to_string();
+        let condition = rule.find("condition").and_then(|c| c.get(1)).and_then(SexpNode::as_str).map(str::to_string);
+        for c in rule.find_all("constraint") {
+            if c.get(1).and_then(SexpNode::as_str) == Some(constraint) {
+                if let Some(min) = c.find("min").and_then(|m| m.get(1)).and_then(SexpNode::as_str).and_then(mm) {
+                    out.push((name.clone(), condition.clone(), min));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a DRC condition holds for an item of type `a` (as `A`) and one
+/// of type `b` (as `B`): `Some(true)` when it holds whatever the other
+/// terms are, `Some(false)` when it cannot hold, `None` when it depends on
+/// terms other than the item types (nets, layers, functions) or cannot be
+/// read: undecided, never guessed.
+///
+/// Pass 34 final check N3: the condition is parsed with KiCad 10.0.8's own
+/// grammar (`common/libeval_compiler/grammar.lemon`, docdb
+/// `kicad-10-0-8-libeval-grammar-lemon`). Lemon gives terminals in later
+/// precedence directives the higher precedence (`sqlite-lemon-parser-
+/// generator-doc`: "a AND b OR c" groups as "a AND (b OR c)"), and the
+/// file declares `G_BOOL_AND` before
+/// `G_BOOL_OR`: **`||` binds tighter than `&&`**, so
+/// `A.Type == 'Via' && B.Type == 'Pad' || A.Type == 'Pad' && B.Type == 'Via'`
+/// is `A.Type == 'Via' && (B.Type == 'Pad' || A.Type == 'Pad') && B.Type == 'Via'`,
+/// which no via/pad pair meets. Comparisons bind tighter than both; `!`
+/// tighter than a comparison (`!A.Type == 'Via'` is `(!A.Type) == 'Via'`);
+/// parentheses group. kicad-cli agrees (reviews/pass34-final-artefacts/
+/// offline/l5: p4 and p8 never fire, p3 does). String equality is
+/// case-insensitive (`VALUE::EqualTo`, `IsSameAs(…, false)`,
+/// `kicad-10-0-8-libeval-compiler-cpp`); a wildcard literal is undecided.
+pub(crate) fn condition_decided(condition: &str, a: &str, b: &str) -> Option<bool> {
+    if condition.trim().is_empty() {
+        return Some(true);
+    }
+    let tokens = drc_condition::tokens(condition)?;
+    let mut parser = drc_condition::Parser { tokens: &tokens, at: 0 };
+    let expr = parser.expr(0)?;
+    if parser.at != tokens.len() {
+        return None;
+    }
+    drc_condition::truth(&drc_condition::eval(&expr, a, b))
+}
+
+/// Whether a DRC condition can hold for an item of type `a` (as `A`) and
+/// one of type `b` (as `B`): unless it is decided false.
+#[cfg(test)]
+pub(crate) fn condition_can_match(condition: &str, a: &str, b: &str) -> bool {
+    condition_decided(condition, a, b) != Some(false)
+}
+
+/// The KiCad DRC condition language, as far as deciding item-type terms
+/// needs it (N3): KiCad 10.0.8's tokens (`LIBEVAL::COMPILER::lexDefault`)
+/// and precedence (`grammar.lemon`), evaluated in three-valued logic.
+mod drc_condition {
+    #[derive(Debug, Clone, PartialEq)]
+    pub(super) enum Tok {
+        Str(String),
+        Num,
+        Ident(String),
+        Op(&'static str),
+    }
+
+    /// `None` for a character KiCad's lexer rejects too, or an unclosed string.
+    pub(super) fn tokens(text: &str) -> Option<Vec<Tok>> {
+        let c: Vec<char> = text.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < c.len() {
+            let ch = c[i];
+            if ch.is_whitespace() {
+                i += 1;
+            } else if ch == '\'' {
+                let end = c[i + 1..].iter().position(|&x| x == '\'')? + i + 1;
+                out.push(Tok::Str(c[i + 1..end].iter().collect()));
+                i = end + 1;
+            } else if ch.is_ascii_digit() || (ch == '.' && c.get(i + 1).is_some_and(char::is_ascii_digit)) {
+                // A number, with its unit (`0.3mm`) as KiCad's G_UNIT.
+                while i < c.len() && (c[i].is_ascii_digit() || c[i] == '.') {
+                    i += 1;
+                }
+                while i < c.len() && c[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                out.push(Tok::Num);
+            } else if ch.is_ascii_alphabetic() || ch == '_' {
+                let start = i;
+                while i < c.len() && (c[i].is_ascii_alphanumeric() || c[i] == '_') {
+                    i += 1;
+                }
+                out.push(Tok::Ident(c[start..i].iter().collect()));
+            } else {
+                let two: String = c[i..(i + 2).min(c.len())].iter().collect();
+                let op = ["==", "!=", "<=", ">=", "&&", "||"].into_iter().find(|o| *o == two);
+                if let Some(op) = op {
+                    out.push(Tok::Op(op));
+                    i += 2;
+                } else {
+                    let op = ["!", "<", ">", "(", ")", ".", ",", "+", "-", "*", "/"].into_iter().find(|o| o.starts_with(ch))?;
+                    out.push(Tok::Op(op));
+                    i += 1;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    #[derive(Debug)]
+    pub(super) enum Expr {
+        Str(String),
+        /// `A.Type` / `B.Type`.
+        TypeOf(char),
+        /// Anything whose value Konnect does not know (a number, another
+        /// property, a function call, arithmetic).
+        Other,
+        Not(Box<Expr>),
+        And(Box<Expr>, Box<Expr>),
+        Or(Box<Expr>, Box<Expr>),
+        Cmp(&'static str, Box<Expr>, Box<Expr>),
+    }
+
+    /// Binding power (higher binds tighter), from `grammar.lemon`'s order:
+    /// `,` < `&&` < `||` < comparisons < `!` < `+ -` < `* /` < `.`.
+    fn infix(op: &str) -> Option<u8> {
+        Some(match op {
+            "&&" => 3,
+            "||" => 4,
+            "==" | "!=" | "<" | ">" | "<=" | ">=" => 6,
+            "+" | "-" => 8,
+            "*" | "/" => 9,
+            "." => 10,
+            _ => return None,
+        })
+    }
+    const NOT: u8 = 7;
+
+    pub(super) struct Parser<'a> {
+        pub tokens: &'a [Tok],
+        pub at: usize,
+    }
+
+    impl Parser<'_> {
+        fn peek(&self) -> Option<&Tok> {
+            self.tokens.get(self.at)
+        }
+        fn eat(&mut self, op: &str) -> bool {
+            let hit = matches!(self.peek(), Some(Tok::Op(o)) if *o == op);
+            if hit {
+                self.at += 1;
+            }
+            hit
+        }
+
+        /// Precedence climbing; `None` on a syntax error.
+        pub(super) fn expr(&mut self, min: u8) -> Option<Expr> {
+            let mut lhs = match self.peek()?.clone() {
+                Tok::Str(s) => {
+                    self.at += 1;
+                    Expr::Str(s)
+                }
+                Tok::Num => {
+                    self.at += 1;
+                    Expr::Other
+                }
+                Tok::Ident(name) => {
+                    self.at += 1;
+                    if self.eat("(") {
+                        // A function call: its arguments are read, not judged.
+                        if !self.eat(")") {
+                            loop {
+                                self.expr(0)?;
+                                if self.eat(")") {
+                                    break;
+                                }
+                                if !self.eat(",") {
+                                    return None;
+                                }
+                            }
+                        }
+                        Expr::Other
+                    } else if (name == "A" || name == "B") && self.tokens.get(self.at) == Some(&Tok::Op(".")) && matches!(self.tokens.get(self.at + 1), Some(Tok::Ident(p)) if p == "Type") && self.tokens.get(self.at + 2) != Some(&Tok::Op("(")) {
+                        self.at += 2;
+                        Expr::TypeOf(name.chars().next().unwrap_or('A'))
+                    } else {
+                        Expr::Other
+                    }
+                }
+                Tok::Op("(") => {
+                    self.at += 1;
+                    let e = self.expr(0)?;
+                    if !self.eat(")") {
+                        return None;
+                    }
+                    e
+                }
+                Tok::Op("!") => {
+                    self.at += 1;
+                    Expr::Not(Box::new(self.expr(NOT)?))
+                }
+                Tok::Op("-") | Tok::Op("+") => {
+                    self.at += 1;
+                    self.expr(8)?;
+                    Expr::Other
+                }
+                _ => return None,
+            };
+            while let Some(Tok::Op(op)) = self.peek().cloned() {
+                let Some(bp) = infix(op) else { break };
+                // Comparisons are %nonassoc: `a == b == c` is an error.
+                if bp == 6 && min == 6 {
+                    return None;
+                }
+                if bp < min {
+                    break;
+                }
+                self.at += 1;
+                // Left associative: the right side binds one tighter.
+                let rhs = self.expr(if bp == 6 { 6 } else { bp + 1 })?;
+                lhs = match op {
+                    "&&" => Expr::And(Box::new(lhs), Box::new(rhs)),
+                    "||" => Expr::Or(Box::new(lhs), Box::new(rhs)),
+                    "==" | "!=" | "<" | ">" | "<=" | ">=" => Expr::Cmp(op, Box::new(lhs), Box::new(rhs)),
+                    _ => Expr::Other,
+                };
+            }
+            Some(lhs)
+        }
+    }
+
+    /// A value: a decided or undecided truth, a string, an item type, or
+    /// something unknown.
+    #[derive(Debug, Clone)]
+    pub(super) enum Val {
+        Bool(Option<bool>),
+        Str(String),
+        Type(String),
+        Unknown,
+    }
+
+    pub(super) fn truth(v: &Val) -> Option<bool> {
+        match v {
+            Val::Bool(b) => *b,
+            _ => None,
+        }
+    }
+
+    pub(super) fn eval(e: &Expr, a: &str, b: &str) -> Val {
+        match e {
+            Expr::Str(s) => Val::Str(s.clone()),
+            Expr::TypeOf(side) => Val::Type(if *side == 'A' { a } else { b }.to_string()),
+            Expr::Other => Val::Unknown,
+            Expr::Not(x) => match eval(x, a, b) {
+                Val::Bool(v) => Val::Bool(v.map(|v| !v)),
+                _ => Val::Bool(None),
+            },
+            // Kleene's three-valued AND and OR.
+            Expr::And(x, y) => match (truth(&eval(x, a, b)), truth(&eval(y, a, b))) {
+                (Some(false), _) | (_, Some(false)) => Val::Bool(Some(false)),
+                (Some(true), Some(true)) => Val::Bool(Some(true)),
+                _ => Val::Bool(None),
+            },
+            Expr::Or(x, y) => match (truth(&eval(x, a, b)), truth(&eval(y, a, b))) {
+                (Some(true), _) | (_, Some(true)) => Val::Bool(Some(true)),
+                (Some(false), Some(false)) => Val::Bool(Some(false)),
+                _ => Val::Bool(None),
+            },
+            Expr::Cmp(op, x, y) => {
+                let (l, r) = (eval(x, a, b), eval(y, a, b));
+                let typed = match (&l, &r) {
+                    (Val::Type(t), Val::Str(s)) | (Val::Str(s), Val::Type(t)) => Some((t.clone(), s.clone())),
+                    _ => None,
+                };
+                match (*op, typed) {
+                    // A wildcard literal ('*', '?') is undecided.
+                    (_, Some((_, s))) if s.contains(['*', '?']) => Val::Bool(None),
+                    ("==", Some((t, s))) => Val::Bool(Some(t.eq_ignore_ascii_case(s.trim()))),
+                    ("!=", Some((t, s))) => Val::Bool(Some(!t.eq_ignore_ascii_case(s.trim()))),
+                    _ => Val::Bool(None),
+                }
+            }
+        }
+    }
 }
 
 /// An obstacle of some net (`None`: no net, an obstacle for every net).
@@ -656,6 +1043,10 @@ enum Obstacle {
     Poly { corners: [Point; 4], net: Option<String>, layers: Layers, reference: String, center: Point, large: bool },
     Segment { a: Point, b: Point, half_width: f64, net: Option<String>, layer: String },
     Circle { center: Point, radius: f64, net: Option<String> },
+    /// Pass 34 (N9): a pad's drilled hole (a slot `a`–`b` of `radius`) that
+    /// a new via's drill must keep `keep` from (the rule's hole-to-hole
+    /// minimum plus the via's drill radius), whatever the nets. Not copper.
+    Hole { a: Point, b: Point, radius: f64, keep: f64, reference: String, rule: String },
 }
 
 #[derive(Clone)]
@@ -977,6 +1368,10 @@ pub(crate) struct LowInductance {
     /// Pass 32 (#3): plan only the pads whose centre lies in this box
     /// (the tie planner's via-room check); every obstacle still counts.
     pub scope: Option<Bbox>,
+    /// Pass 34 (board-run N9): the board's hole-to-hole minimum for a via
+    /// next to a pad's hole (plated or not), hole edge to hole edge, and the
+    /// rule it comes from ([`hole_rules_for_board`]). `None`: not checked.
+    pub pad_hole_gap: Option<(f64, String)>,
 }
 
 impl Default for LowInductance {
@@ -992,6 +1387,7 @@ impl Default for LowInductance {
             plane_layers: None,
             ties: Vec::new(),
             scope: None,
+            pad_hole_gap: None,
         }
     }
 }
@@ -1286,6 +1682,7 @@ fn name_blocker(obstacle: &Obstacle, net: &str) -> String {
         Obstacle::Circle { net: owner, .. } => {
             if owner.as_deref() == Some(net) { "drill spacing to a same-net via".to_string() } else { format!("via of {}", owner.as_deref().unwrap_or("no net")) }
         }
+        Obstacle::Hole { reference, rule, .. } => format!("hole to hole with {}'s hole ({rule})", if reference.ends_with('.') { reference.trim_end_matches('.').to_string() } else { reference.clone() }),
     }
 }
 
@@ -1764,6 +2161,10 @@ fn nearby<'a>(obstacles: &'a [Obstacle], pad: &PadInfo, reach: f64) -> Vec<&'a O
                 !(sx1 < x0 || sx0 > x1 || sy1 < y0 || sy0 > y1)
             }
             Obstacle::Circle { center, radius, .. } => inside(*center, *radius),
+            Obstacle::Hole { a, b, radius, keep, .. } => {
+                let m = radius + keep;
+                !(a.0.max(b.0) + m < x0 || a.0.min(b.0) - m > x1 || a.1.max(b.1) + m < y0 || a.1.min(b.1) - m > y1)
+            }
         })
         .collect()
 }
@@ -1793,6 +2194,16 @@ pub(crate) fn plan_low_inductance(
     let (mut obstacles, copper) = routed_copper(tree);
     for pad in &pads {
         obstacles.push(pad_obstacle(pad));
+    }
+    // Pass 34 (N9): every drilled pad's hole keeps the rule's hole-to-hole
+    // gap from a new via's drill (the largest drill of the nets planned).
+    if let Some((gap, rule)) = &li.pad_hole_gap {
+        let drill_r = nets.iter().map(|n| options_for(n).via_drill_mm / 2.0).fold(0.0, f64::max);
+        for pad in &pads {
+            if let Some((a, b, radius)) = pad.drill {
+                obstacles.push(Obstacle::Hole { a, b, radius, keep: gap + drill_r, reference: format!("{}.{}", pad.reference, pad.number), rule: rule.clone() });
+            }
+        }
     }
     let mut result = FanoutPlan { nets: nets.to_vec(), plane_source: geometry.plane_source(nets), mode: "low_inductance", ..FanoutPlan::default() };
     let name = |p: &PadInfo| format!("{}.{}", p.reference, p.number);
@@ -2603,6 +3014,8 @@ fn moved_conflict(ctx: &MoveCtx, m: &Moved, reference: &str) -> Option<&'static 
                     layer == p.layer && net.as_deref() != p.net.as_deref() && segment_polygon_distance(*a, *b, &corners) < half_width + clear - EPS
                 }
                 Obstacle::Circle { center, radius, .. } => point_polygon_distance(*center, &corners) < radius + clear - EPS,
+                // A hole is not copper: the pad's own copper ring is its Poly.
+                Obstacle::Hole { .. } => false,
             };
             if hit {
                 return Some("a pad lands on other copper");
@@ -2754,7 +3167,7 @@ fn move_search(ctx: &MoveCtx, target: usize, named: &[String]) -> Result<serde_j
                     (same(*a, p) && same(*b, q)) || (same(*a, q) && same(*b, p))
                 }),
                 Obstacle::Circle { center, .. } => vias.iter().any(|v| (v.x - center.0).abs() < 1e-6 && (v.y - center.1).abs() < 1e-6),
-                Obstacle::Poly { .. } => false,
+                Obstacle::Poly { .. } | Obstacle::Hole { .. } => false,
             };
             if gone {
                 skip.insert(k);
@@ -2918,36 +3331,161 @@ pub(crate) struct ViaRoom<'a> {
     pub nets: Vec<String>,
     pub options_for: &'a dyn Fn(&str) -> FanoutOptions,
     pub li: LowInductance,
+    /// Pass 34 (board-run N5): planes the board does not have yet. Before
+    /// the pours exist, the intent's role `plane` nets (plane_status's own
+    /// rule: pour coverage *or* intent role) get a virtual plane over the
+    /// board outline on their plane layers, added to every board the
+    /// planner sees, so the via room is checked in WORKFLOW §2's order
+    /// (place before planes).
+    pub virtual_planes: Vec<SexpNode>,
+    /// Which planes the check used, for the reply.
+    pub planes_note: String,
 }
 
 impl<'a> ViaRoom<'a> {
     pub(crate) fn new(tree: &SexpNode, intent: &crate::tools::design_intent::DesignIntent, options_for: &'a dyn Fn(&str) -> FanoutOptions) -> Option<Self> {
-        let nets = crate::tools::plane_status::PlaneNets::read(tree, intent).fanout_nets();
+        let mut nets = crate::tools::plane_status::PlaneNets::read(tree, intent).fanout_nets();
+        let mut virtual_planes = Vec::new();
+        let mut planes_note = format!("the board's plane pours ({})", nets.join(", "));
+        // Review L3: a role plane net with no pour yet gets a virtual plane,
+        // also when the other plane net is poured (a partial pour).
+        if let Some((zones, note, virtual_nets)) = virtual_plane_zones(tree, intent) {
+            virtual_planes = zones;
+            planes_note = if nets.is_empty() { note } else { format!("the board's plane pours ({}); {note}", nets.join(", ")) };
+            nets.extend(virtual_nets);
+            nets.sort();
+            nets.dedup();
+        }
         if nets.is_empty() {
             return None;
         }
-        let before = crate::tools::design_intent::plane_verdicts(tree, intent);
+        let board = with_zones(tree, &virtual_planes);
+        let before = crate::tools::design_intent::plane_verdicts(&board, intent);
         let mut li = LowInductance::default();
         li.absorb(&before);
-        li.ties = crate::tools::design_intent::tie_radii(tree, intent);
+        li.ties = crate::tools::design_intent::tie_radii(&board, intent);
         li.plane_layers = Some(
-            crate::tools::plane_status::PlaneNets::read(tree, intent)
+            crate::tools::plane_status::PlaneNets::read(&board, intent)
                 .nets
                 .into_values()
                 .map(|n| (n.net, n.layers.into_iter().filter(|l| is_inner(l)).collect()))
                 .collect(),
         );
-        Some(Self { nets, options_for, li })
+        Some(Self { nets, options_for, li, virtual_planes, planes_note })
+    }
+
+    /// Why there is no via room to check (review L3: the correct reason).
+    pub(crate) fn why_none(tree: &SexpNode, intent: &crate::tools::design_intent::DesignIntent) -> String {
+        let has_role = intent.nets.values().any(|n| n.role == "plane");
+        let inner = konnect_sexp::layers::copper(&konnect_sexp::layers::layers(tree)).into_iter().any(|l| is_inner(&l.name));
+        if !inner {
+            "the board has no inner copper layer: fanout_to_plane drops vias only to inner planes, so there is no via room to keep (outer plane pads are joined by route_path)".to_string()
+        } else if !has_role {
+            "no plane nets: no plane pour on the board and no intent net with the role plane (set_design_intent nets {NET: {role: plane}})".to_string()
+        } else if !BoardOutline::read(tree).has_edges() {
+            "the board has no outline (Edge.Cuts), so no virtual plane can be drawn for the role plane nets".to_string()
+        } else {
+            "the role plane nets' stated plane_layers name no inner layer of this board".to_string()
+        }
     }
 
     /// The pads in `region` the fan-out leaves without a site on `tree`.
     pub(crate) fn no_site(&self, tree: &SexpNode, region: Bbox) -> BTreeSet<String> {
         let mut li = self.li.clone();
         li.scope = Some(region);
-        let plan = plan_low_inductance(tree, &self.nets, self.options_for, &li);
+        let board = with_zones(tree, &self.virtual_planes);
+        let plan = plan_low_inductance(&board, &self.nets, self.options_for, &li);
         plan.pads.iter().filter(|d| d.action == "no_site").map(|d| d.pad.clone()).collect()
     }
 }
+
+/// `tree` with `zones` appended (none: a plain clone).
+fn with_zones(tree: &SexpNode, zones: &[SexpNode]) -> SexpNode {
+    let mut out = tree.clone();
+    if let SexpNode::List(items) = &mut out {
+        items.extend(zones.iter().cloned());
+    }
+    out
+}
+
+/// Pass 34 (N5; review L3): for each intent role `plane` net that has no
+/// plane pour yet, a filled zone over the board outline's box, on its plane
+/// layers:
+/// - the net's own `plane_layers` (inner ones), as stated;
+/// - else the inner layers of the intent's `plane_layers` (or every inner
+///   layer) that no poured plane net and no other net's stated layers take,
+///   shared out one per net in order (ground-like nets first), and said so:
+///   an assumption the net's `plane_layers` settles.
+///
+/// `None` when every role plane net is poured, the intent names none, the
+/// board has no outline, or no inner layer is left (a 2-layer board:
+/// fanout_to_plane drops vias only to inner planes, [`ViaRoom::why_none`]).
+/// Returns the zones, the note and the nets they serve.
+pub(crate) fn virtual_plane_zones(tree: &SexpNode, intent: &crate::tools::design_intent::DesignIntent) -> Option<(Vec<SexpNode>, String, Vec<String>)> {
+    let poured = crate::tools::plane_status::PlaneNets::read(tree, intent);
+    let mut role: Vec<(&String, &crate::tools::design_intent::NetIntent)> = intent.nets.iter().filter(|(k, n)| n.role == "plane" && !poured.fanout_nets().contains(k)).collect();
+    if role.is_empty() {
+        return None;
+    }
+    // Ground-like nets first, then by name: the order layers are shared out.
+    role.sort_by_key(|(k, _)| (!crate::tools::pcb_routing::ground_like(k), (*k).clone()));
+    let outline = BoardOutline::read(tree);
+    if !outline.has_edges() {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &(a, b) in outline.edges() {
+        for p in [a, b] {
+            (x0, y0, x1, y1) = (x0.min(p.0), y0.min(p.1), x1.max(p.0), y1.max(p.1));
+        }
+    }
+    let inner: Vec<String> = konnect_sexp::layers::copper(&konnect_sexp::layers::layers(tree)).into_iter().map(|l| l.name.clone()).filter(|l| is_inner(l)).collect();
+    if inner.is_empty() {
+        return None;
+    }
+    let taken_by_pours: BTreeSet<String> = poured.nets.values().flat_map(|n| n.solid_layers.iter().cloned()).collect();
+    let stated: BTreeSet<String> = role.iter().flat_map(|(_, n)| n.plane_layers.iter().cloned()).collect();
+    let pool: Vec<String> = if intent.plane_layers.is_empty() { inner.clone() } else { intent.plane_layers.iter().filter(|l| inner.contains(l)).cloned().collect() };
+    let mut free: Vec<String> = pool.into_iter().filter(|l| !taken_by_pours.contains(l) && !stated.contains(l)).collect();
+    let unstated = role.iter().filter(|(_, n)| n.plane_layers.is_empty()).count();
+    let pts = format!("(pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))");
+    let mut zones = Vec::new();
+    let mut parts = Vec::new();
+    let mut nets = Vec::new();
+    let mut assumed = false;
+    for (k, (net, n)) in role.iter().enumerate() {
+        let layers: Vec<String> = if !n.plane_layers.is_empty() {
+            n.plane_layers.iter().filter(|l| inner.contains(l)).cloned().collect()
+        } else if free.is_empty() {
+            Vec::new()
+        } else if unstated == 1 {
+            std::mem::take(&mut free)
+        } else {
+            assumed = true;
+            let _ = k;
+            vec![free.remove(0)]
+        };
+        if layers.is_empty() {
+            continue;
+        }
+        for layer in &layers {
+            let text = format!("(zone (net \"{}\") (layers \"{layer}\") (polygon {pts}) (filled_polygon (layer \"{layer}\") {pts}))", net.replace('"', "\\\""));
+            zones.push(konnect_sexp::parse_sexp(&text).ok()?);
+        }
+        parts.push(format!("{net} on {}", layers.join(", ")));
+        nets.push((*net).clone());
+    }
+    (!zones.is_empty()).then(|| {
+        let note = format!(
+            "no plane pour yet for {}: the intent's role plane nets, each as a plane over the board outline ({}){}; pour the planes and re-run to check against the real fill",
+            nets.join(", "),
+            parts.join("; "),
+            if assumed { "; the layers of nets without their own plane_layers are an assumption, one free plane layer each (set each net's plane_layers to state it)" } else { "" }
+        );
+        (zones, note, nets)
+    })
+}
+
 
 fn footprint_reference(node: &SexpNode) -> Option<&str> {
     node.find_all("property").into_iter().find(|p| p.get(1).and_then(SexpNode::as_str) == Some("Reference")).and_then(|p| p.get(2)).and_then(SexpNode::as_str)
@@ -2998,6 +3536,13 @@ pub(crate) fn tree_without_footprint(tree: &SexpNode, reference: &str) -> SexpNo
 /// none (or none was found within [`JOINT_NODES`] per component).
 /// `conflict` holds `(i, x, j, y)` with `i < j`.
 fn joint_full_cover(cands: &[Vec<Site>], conflict: &BTreeSet<(usize, usize, usize, usize)>) -> Option<Vec<usize>> {
+    joint_full_cover_capped(cands, conflict, JOINT_NODES)
+}
+
+/// [`joint_full_cover`] with the node cap as a parameter (Pass 34, review
+/// L-c3: the "keep the best cover found when capped" branch, tested with a
+/// tiny cap).
+fn joint_full_cover_capped(cands: &[Vec<Site>], conflict: &BTreeSet<(usize, usize, usize, usize)>, cap: usize) -> Option<Vec<usize>> {
     let n = cands.len();
     if cands.iter().any(|c| c.is_empty()) {
         return None;
@@ -3038,10 +3583,11 @@ fn joint_full_cover(cands: &[Vec<Site>], conflict: &BTreeSet<(usize, usize, usiz
             cur: Vec<usize>,
             best: Option<(f64, Vec<usize>)>,
             nodes: usize,
+            cap: usize,
         }
         fn go(s: &mut S, depth: usize, cost: f64) {
             s.nodes += 1;
-            if s.nodes > JOINT_NODES {
+            if s.nodes > s.cap {
                 return;
             }
             if s.best.as_ref().is_some_and(|(b, _)| cost + s.rest[depth] >= *b - 1e-9) {
@@ -3064,7 +3610,7 @@ fn joint_full_cover(cands: &[Vec<Site>], conflict: &BTreeSet<(usize, usize, usiz
                 }
             }
         }
-        let mut st = S { order: &order, cands, conflict, rest: &rest, cur: Vec::new(), best: None, nodes: 0 };
+        let mut st = S { order: &order, cands, conflict, rest: &rest, cur: Vec::new(), best: None, nodes: 0, cap };
         go(&mut st, 0, 0.0);
         let (_, chosen) = st.best?;
         for (d, &i) in order.iter().enumerate() {
@@ -3217,6 +3763,10 @@ pub(crate) fn plan_with_judge(
     settings: &LowInductance,
     intent: &crate::tools::design_intent::DesignIntent,
 ) -> (FanoutPlan, Vec<crate::tools::design_intent::PlaneVerdict>) {
+    // Pass 34 (N3; review L6): the fan-out handler's own call. The plan is a
+    // function of the geometry: planned on the board in canonical order.
+    let canonical = crate::tools::canonical::canonical_board(tree);
+    let tree = &canonical;
     let before = crate::tools::design_intent::plane_verdicts(tree, intent);
     if legacy {
         return (plan(tree, nets, options_for), before);
@@ -3473,6 +4023,11 @@ fn site_is_clear_path<'a>(
                     }
                 } else if via_site && gap < via_r + radius + clear.max(0.25) {
                     // Same-net vias still need drill-to-drill spacing.
+                    return false;
+                }
+            }
+            Obstacle::Hole { a, b, radius, keep, .. } => {
+                if via_site && point_segment_distance(site, *a, *b) < radius + keep - EPS {
                     return false;
                 }
             }
@@ -4316,6 +4871,133 @@ mod low_inductance_tests {
         }
     }
 
+    /// Pass 34 (review L-c3): the node cap keeps the best full cover found
+    /// so far. Two members, the cheapest pair in conflict: uncapped, the
+    /// optimum (1, 0) at 2.1; capped at 3 nodes, the first cover found
+    /// (0, 1) at 6.0, not None.
+    #[test]
+    fn a_capped_joint_search_keeps_the_best_cover_it_found() {
+        let site = |cost: f64| Site { at: (0.0, 0.0), stub: 0.0, via_gap: 0.0, hole_gap: 0.0, placement: "side", cost, elbow: None };
+        let cands = vec![vec![site(1.0), site(1.1)], vec![site(1.0), site(5.0)]];
+        let conflict: BTreeSet<(usize, usize, usize, usize)> = [(0, 0, 1, 0)].into_iter().collect();
+        assert_eq!(joint_full_cover_capped(&cands, &conflict, JOINT_NODES), Some(vec![1, 0]));
+        assert_eq!(joint_full_cover_capped(&cands, &conflict, 3), Some(vec![0, 1]), "capped: the cover found first, kept");
+        assert_eq!(joint_full_cover_capped(&cands, &conflict, 1), None, "no cover found within the cap");
+    }
+
+    /// Pass 34 (review L-c1): the mover's kept pad must have a site in the
+    /// new place. Block, at the place the M1 advice picks, the via sites of
+    /// C1.2 (the pad already fanned out) with a via keep-out on its side:
+    /// the advice moves elsewhere, and following it gives both pads a via.
+    #[test]
+    fn a_move_is_refused_where_the_movers_kept_pad_has_no_site() {
+        let mut walls = String::new();
+        for (net, o) in [("SIG", 0.0), ("SIG2", 0.45)] {
+            for layer in ["F.Cu", "B.Cu"] {
+                for (a, b) in [((13.7 - o, 13.5 - o), (13.7 - o, 16.5 + o)), ((13.7 - o, 14.3 - o), (15.0, 14.3 - o)), ((13.7 - o, 15.7 + o), (15.0, 15.7 + o))] {
+                    walls.push_str(&seg(net, layer, a, b));
+                }
+            }
+        }
+        let fanned = format!("{} {}", gnd_via(16.15, 15.0), seg("GND", "F.Cu", (15.48, 15.0), (16.15, 15.0)));
+        let text = board(&format!("{} {walls} {fanned}", cap("C1", 15.0, 15.0, "+3V3", "GND")));
+        let first = run(&text, &intent(Some(WIDE)));
+        let a = first.decision("C1.1").site_advice.clone().unwrap();
+        assert_eq!(a["kind"], "move_part_to", "{a}");
+        let (x, y) = (a["x"].as_f64().unwrap(), a["y"].as_f64().unwrap());
+        // C1.2 at the new place is (x + 0.48, y): via keep-outs north and
+        // south of the part and east of its middle leave C1.2 no site there
+        // (C1.1's freed site, west of it, stays); the old via is left.
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| format!("(zone (layers \"F.Cu\" \"In1.Cu\" \"In2.Cu\" \"B.Cu\") (keepout (tracks allowed) (vias not_allowed)) (polygon (pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))))");
+        let ko = format!("{} {} {}", rect(x - 1.2, y - 2.0, x + 2.6, y - 0.45), rect(x - 1.2, y + 0.45, x + 2.6, y + 2.0), rect(x, y - 0.45, x + 2.6, y + 0.45));
+        let blocked = board(&format!("{} {walls} {fanned} {ko}", cap("C1", 15.0, 15.0, "+3V3", "GND")));
+        let second = run(&blocked, &intent(Some(WIDE)));
+        let b = second.decision("C1.1").site_advice.clone().unwrap();
+        if b["kind"] == "move_part_to" {
+            let (x2, y2) = (b["x"].as_f64().unwrap(), b["y"].as_f64().unwrap());
+            assert!((x2 - x).abs() > 1e-6 || (y2 - y).abs() > 1e-6, "the place that starves C1.2 is not proposed: {b}");
+            let moved = blocked.replace(&fanned, "").replace("(at 15 15) (property \"Reference\" \"C1\")", &format!("(at {x2} {y2}) (property \"Reference\" \"C1\")"));
+            let r2 = run(&moved, &intent(Some(WIDE)));
+            for pad in ["C1.1", "C1.2"] {
+                assert_eq!(r2.decision(pad).action, "via", "following the move: {:?}", r2.decision(pad));
+            }
+        } else {
+            assert!(b["move_search"]["refused"].to_string().contains("starves the part's other plane pad"), "{b}");
+        }
+    }
+
+    /// Pass 34 (review L3, L-c4): a pad rebuilt by the joint repair keeps
+    /// its share note (module C5.1 at 0.6 mm: "not shared with U1.1: it is
+    /// on the other side").
+    #[test]
+    fn a_jointly_repaired_reason_keeps_its_share_note() {
+        let (_dir, path, intent) = module_project();
+        let classes = crate::tools::pcb_routing::netclass_fanout_options_for_tests(&path);
+        let options = move |net: &str| FanoutOptions { via_size_mm: 0.6, via_drill_mm: 0.3, ..classes(net) };
+        let tree = konnect_sexp::parse_sexp(MODULE).unwrap();
+        let (plan, _) = plan_with_judge(&tree, &nets(), &options, false, &LowInductance::default(), &intent);
+        let d = plan.pads.iter().find(|d| d.pad == "C5.1").unwrap();
+        assert!(d.reason.contains("jointly assigned with"), "{}", d.reason);
+        assert!(d.reason.contains("not shared with U1.1: it is on the other side"), "the share note survives the repair: {}", d.reason);
+    }
+
+    /// Pass 34 (review L-d): the move advice's rip-up gets `board`, and the
+    /// `then: delete_vias` is dropped when rip_up_nets' footprint walk takes
+    /// the via (the module live chain: count 0).
+    #[test]
+    fn the_move_advice_rip_up_is_complete_and_has_no_redundant_delete() {
+        let mut walls = String::new();
+        for (net, o) in [("SIG", 0.0), ("SIG2", 0.45)] {
+            for layer in ["F.Cu", "B.Cu"] {
+                for (a, b) in [((13.7 - o, 13.5 - o), (13.7 - o, 16.5 + o)), ((13.7 - o, 14.3 - o), (15.0, 14.3 - o)), ((13.7 - o, 15.7 + o), (15.0, 15.7 + o))] {
+                    walls.push_str(&seg(net, layer, a, b));
+                }
+            }
+        }
+        let via = "(via (at 16.15 15) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"GND\") (uuid \"00000000-0000-4000-8000-000000000001\"))";
+        let stub = "(segment (start 15.48 15) (end 16.15 15) (width 0.3) (layer \"F.Cu\") (net \"GND\") (uuid \"00000000-0000-4000-8000-000000000002\"))";
+        let text = board(&format!("{} {walls} {via} {stub}", cap("C1", 15.0, 15.0, "+3V3", "GND")));
+        let r = run(&text, &intent(Some(WIDE)));
+        let mut a = r.decision("C1.1").site_advice.clone().unwrap();
+        assert_eq!(a["rip_up_args"]["then"]["tool"], "delete_vias", "f4068cc's advice: {a}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        std::fs::write(&path, &text).unwrap();
+        crate::tools::pcb_routing::complete_move_rip_args(&mut a, &konnect_sexp::parse_sexp(&text).unwrap(), &path);
+        assert_eq!(a["rip_up_args"]["args"]["board"], serde_json::json!(path), "{a}");
+        assert!(a["rip_up_args"]["then"].is_null(), "the footprint walk takes the via: {a}");
+        assert!(a["rip_up_args"]["then_note"].as_str().unwrap().contains("no delete_vias needed"));
+    }
+
+    /// Pass 34 (review L-d), through `tools/call`: the served fan-out's move
+    /// advice carries `board` in its rip-up arguments and no redundant
+    /// delete_vias.
+    #[tokio::test]
+    async fn the_served_move_advice_is_complete() {
+        let mut walls = String::new();
+        for (net, o) in [("SIG", 0.0), ("SIG2", 0.45)] {
+            for layer in ["F.Cu", "B.Cu"] {
+                for (a, b) in [((13.7 - o, 13.5 - o), (13.7 - o, 16.5 + o)), ((13.7 - o, 14.3 - o), (15.0, 14.3 - o)), ((13.7 - o, 15.7 + o), (15.0, 15.7 + o))] {
+                    walls.push_str(&seg(net, layer, a, b));
+                }
+            }
+        }
+        let via = "(via (at 16.15 15) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"GND\") (uuid \"00000000-0000-4000-8000-000000000001\"))";
+        let stub = "(segment (start 15.48 15) (end 16.15 15) (width 0.3) (layer \"F.Cu\") (net \"GND\") (uuid \"00000000-0000-4000-8000-000000000002\"))";
+        let text = board(&format!("{} {walls} {via} {stub}", cap("C1", 15.0, 15.0, "+3V3", "GND")));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        std::fs::write(&path, &text).unwrap();
+        std::fs::write(dir.path().join("b.intent.json"), serde_json::to_string(&intent(Some(WIDE))).unwrap()).unwrap();
+        let h = crate::tools::pass32_tests::handler().await;
+        let f = crate::tools::pass32_tests::call(&h, 1, "fanout_to_plane", serde_json::json!({"board": path, "nets": ["+3V3", "GND"], "dry_run": true, "via_size": 0.6, "via_drill": 0.3, "clearance": 0.2, "track_width": 0.25})).await;
+        let row = f["pads"].as_array().unwrap().iter().find(|p| p["pad"] == "C1.1").unwrap_or_else(|| panic!("{}", f["pads"]));
+        let a = &row["site_advice"];
+        assert_eq!(a["kind"], "move_part_to", "{row}");
+        assert_eq!(a["rip_up_args"]["args"]["board"], serde_json::json!(path), "{a}");
+        assert!(a["rip_up_args"]["then"].is_null(), "{a}");
+    }
+
     /// Review L6: the other-side branch. C1 is hatched in on F.Cu; the
     /// advice takes it to B.Cu at the same place (rotation 0, the
     /// orientation to set after flip_component), where both pads reach a
@@ -4867,7 +5549,7 @@ mod board_validation {
         let model = BoardModel::read(&tree);
         let (report, _) = rt.block_on(crate::tools::pcb_routing::drc_with_project_rules("kicad-cli", board, text, true)).unwrap();
         let airwires = airwires_from_drc(report.unconnected_items.as_deref().unwrap_or(&[]), &model);
-        let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false, previous: None };
+        let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: true, verbose: false, previous: None, power_nets: Default::default(), lock_routing_nets: Default::default(), ladder: Default::default() };
         let r = analyse(&model, &rules, &airwires, None, &options).unwrap();
         let reasons: Vec<String> = r["reasons"].as_array().into_iter().flatten().map(|x| format!("{}:{}", x["metric"].as_str().unwrap_or(""), x["level"].as_str().unwrap_or(""))).collect();
         format!(

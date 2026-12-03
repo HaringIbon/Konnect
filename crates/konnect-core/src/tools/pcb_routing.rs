@@ -964,6 +964,9 @@ async fn handle_fanout_to_plane(
         settings.share_max_gap_mm = Some(gap);
     }
     settings.avoid_courtyards = args["avoid_courtyards"].as_bool().unwrap_or(settings.avoid_courtyards);
+    // Pass 34 (board-run N9): keep new vias clear of every hole-to-hole rule
+    // the board's DRC applies (warnings included).
+    settings.pad_hole_gap = crate::tools::fanout::hole_rules_for_board(&board);
     // The judge's limits and exceptions come from the intent beside the board.
     let (intent, intent_file) = match crate::tools::design_intent::intent_for_board(&board) {
         Ok(found) => found,
@@ -996,10 +999,17 @@ async fn handle_fanout_to_plane(
     let runtime = tokio::runtime::Handle::current();
     let board_for_gate = board.canonicalize().unwrap_or_else(|_| board.clone());
     let nets_for_plan = requested_nets.clone();
+    let board_for_rip = board.clone();
     let planner = {
         let settings = settings.clone();
         let intent = intent.clone();
         move |tree: &konnect_sexp::SexpNode| -> anyhow::Result<_> {
+            // Pass 34 (N3): plan_with_judge plans on the board in canonical
+            // order (an item shuffle alone moved 11 of 65 module vias at
+            // f4068cc); the rip-up completion and the plane nets read the
+            // same order.
+            let canonical = crate::tools::canonical::canonical_board(tree);
+            let tree = &canonical;
             // The plane nets by the one rule every Tier 2 tool shares
             // (`plane_status`, Pass 26 review H1).
             let nets = nets_for_plan.clone().unwrap_or_else(|| crate::tools::plane_status::PlaneNets::read(tree, &intent).fanout_nets());
@@ -1008,6 +1018,12 @@ async fn handle_fanout_to_plane(
             }
             let (mut plan, before) = plan_with_judge(tree, &nets, &options_for, legacy, &settings, &intent);
             exclude_from_plan(&mut plan, &exclude_pads);
+            // Pass 34 (L-d): decision-ready rip-up arguments for part moves.
+            for d in plan.pads.iter_mut() {
+                if let Some(advice) = d.site_advice.as_mut() {
+                    complete_move_rip_args(advice, tree, &board_for_rip);
+                }
+            }
             Ok((plan, before))
         }
     };
@@ -1368,6 +1384,8 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             "share_with_ic": if settings.share_with_ic { "auto" } else { "never" },
             "via_in_pad": if settings.via_in_pad { "filled_capped" } else { "never" },
             "via_hole_gap_mm": settings.hole_gap_mm,
+            // Pass 34 (N9): the via-to-pad-hole minimum the plan keeps.
+            "pad_hole_to_hole_mm": settings.pad_hole_gap.as_ref().map(|(v, from)| json!({"min_mm": v, "from": from})),
             "share_max_gap_mm": settings.share_max_gap_mm.map_or(json!("butted (no connecting trace beyond the own-via gap)"), |g| json!(g)),
             "avoid_courtyards": settings.avoid_courtyards,
         }) },
@@ -2125,6 +2143,75 @@ fn walk_context(tree: &konnect_sexp::SexpNode, board: &Path) -> WalkContext {
 }
 
 /// Item widths (tracks, arcs) and via diameters by KIID, from the board text.
+/// The board's tracks, arcs and vias as `rip_up_nets` sees them, read from
+/// the board text (Pass 34: the footprint walk on a planned board).
+pub(crate) fn records_from_tree(tree: &konnect_sexp::SexpNode) -> Vec<CopperRecord> {
+    let mut out = Vec::new();
+    let locked = |n: &konnect_sexp::SexpNode| n.find("locked").is_some_and(|l| l.get(1).and_then(konnect_sexp::SexpNode::as_str) != Some("no"));
+    for kind in ["segment", "arc"] {
+        for node in tree.find_all(kind) {
+            let pt = |tag: &str| node.find(tag).and_then(|n| Some((n.get_f64(1)?, n.get_f64(2)?)));
+            let points: Vec<(f64, f64)> = if kind == "arc" { [pt("start"), pt("mid"), pt("end")].into_iter().flatten().collect() } else { [pt("start"), pt("end")].into_iter().flatten().collect() };
+            let length_mm = points.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+            out.push(CopperRecord {
+                uuid: node.find_str("uuid").unwrap_or("").to_string(),
+                kind: if kind == "arc" { "arc" } else { "track" },
+                net: node.find("net").and_then(konnect_sexp::net::net_name).unwrap_or("").to_string(),
+                layer: node.find_str("layer").map(str::to_string),
+                locked: locked(node),
+                points,
+                length_mm,
+                width_mm: node.find("width").and_then(|w| w.get_f64(1)).unwrap_or(0.2),
+            });
+        }
+    }
+    for node in tree.find_all("via") {
+        let Some(at) = node.find("at").and_then(|n| Some((n.get_f64(1)?, n.get_f64(2)?))) else { continue };
+        out.push(CopperRecord {
+            uuid: node.find_str("uuid").unwrap_or("").to_string(),
+            kind: "via",
+            net: node.find("net").and_then(konnect_sexp::net::net_name).unwrap_or("").to_string(),
+            layer: None,
+            locked: locked(node),
+            points: vec![at],
+            length_mm: 0.0,
+            width_mm: node.find("size").and_then(|w| w.get_f64(1)).unwrap_or(0.6),
+        });
+    }
+    out
+}
+
+/// Pass 34 (Pass 32 review L-d): complete a `move_part_to` advice's rip-up:
+/// its `rip_up_nets` arguments get `board`, as every other `apply_args`
+/// do, and its `then: delete_vias` stays only for the vias `rip_up_nets`'
+/// own footprint walk would not take (on the module it took them all, and
+/// the follow-up found nothing to delete).
+pub(crate) fn complete_move_rip_args(advice: &mut serde_json::Value, tree: &konnect_sexp::SexpNode, board: &Path) {
+    if advice["kind"] != "move_part_to" || !advice["rip_up_args"].is_object() {
+        return;
+    }
+    let reference = advice["reference"].as_str().unwrap_or("").to_string();
+    advice["rip_up_args"]["args"]["board"] = serde_json::json!(board);
+    let Some(at) = advice["rip_up_args"]["then"]["args"]["at"].as_array().cloned() else { return };
+    let (pads, fills, plane_nets, power_nets) = walk_context(tree, board);
+    let records = records_from_tree(tree);
+    let (found, _) = walk_from_footprint(&reference, &records, &pads, &fills, &plane_nets, &power_nets);
+    let left: Vec<serde_json::Value> = at
+        .into_iter()
+        .filter(|v| {
+            let (x, y) = (v["x"].as_f64().unwrap_or(f64::NAN), v["y"].as_f64().unwrap_or(f64::NAN));
+            !records.iter().any(|r| r.kind == "via" && found.contains(&r.uuid) && !r.uuid.is_empty() && (r.points[0].0 - x).abs() < 1e-3 && (r.points[0].1 - y).abs() < 1e-3)
+        })
+        .collect();
+    if left.is_empty() {
+        advice["rip_up_args"]["then"] = serde_json::Value::Null;
+        advice["rip_up_args"]["then_note"] = serde_json::json!("rip_up_nets' footprint walk takes the attached via(s) too: no delete_vias needed");
+    } else {
+        advice["rip_up_args"]["then"]["args"]["at"] = serde_json::json!(left);
+        advice["rip_up_args"]["then"]["args"]["board"] = serde_json::json!(board);
+    }
+}
+
 fn copper_widths(tree: &konnect_sexp::SexpNode) -> std::collections::HashMap<String, f64> {
     let mut out = std::collections::HashMap::new();
     for kind in ["segment", "arc"] {
@@ -4024,6 +4111,20 @@ fn bisection_budget(units: usize) -> usize {
 }
 
 /// One net's result in an SES import.
+/// Pass 32 review M2 (unit-tested in Pass 34, review L-c5): the nets an
+/// import event records as still open: every net with unconnected items
+/// after it, and every job net KiCad still reports open (a rejected net, a
+/// net the router gave no route), sorted.
+fn import_still_open(nets: &[NetOutcome], unconnected_by_net: &BTreeMap<String, usize>, job_nets: &BTreeSet<String>) -> Vec<String> {
+    nets.iter()
+        .filter(|o| o.unconnected_after.unwrap_or(0) > 0)
+        .map(|o| o.net.clone())
+        .chain(unconnected_by_net.iter().filter(|(n, c)| **c > 0 && job_nets.contains(*n)).map(|(n, _)| n.clone()))
+        .collect::<BTreeSet<String>>()
+        .into_iter()
+        .collect()
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 struct NetOutcome {
     net: String,
@@ -4099,6 +4200,14 @@ struct ApplyEvidence {
     checkpoint: Option<String>,
     /// Session wires dropped as pad snaps (shorter than 10 µm, or no width).
     degenerate_wires_dropped: usize,
+    /// Pass 34 final check N1: per rung offered since the previous import,
+    /// its basis on the board the import left (`ladder::import_end_bases`).
+    rung_end_bases: BTreeMap<String, String>,
+    /// Re-check RN1: per known rung, its basis less the step's rip-set
+    /// copper on the board before the import (`ladder::import_before_bases`).
+    rung_before_bases: BTreeMap<String, String>,
+    /// Re-check 2 (RN3): the step's rip nets' copper items before the import.
+    rip_copper: BTreeMap<String, Vec<String>>,
 }
 
 /// DRC of `source` with the project's own rules: KiCad reads the
@@ -5437,6 +5546,13 @@ async fn handle_apply_specctra_ses(
             degenerate_wires_dropped: plan.degenerate_wires_dropped,
             // The board before the import, as a checkpoint (Pass 28, F2).
             checkpoint: if kept_ids.is_empty() { None } else { crate::tools::board_history::write_checkpoint(&board_for_ipc, &before, "before-import", "live").ok() },
+            // Pass 34 final check N1: each offered rung's basis on the board
+            // this import left, for the ladder's end basis.
+            rung_end_bases: after_text.as_deref().map(|t| crate::tools::routability::ladder::import_end_bases(&crate::tools::route_log::read(&board_for_ipc), t)).unwrap_or_default(),
+            // Re-check RN1: the same rungs on the board before the import.
+            rung_before_bases: crate::tools::routability::ladder::import_before_bases(&crate::tools::route_log::read(&board_for_ipc), &before),
+            // Re-check 2 (RN3): the step's rip nets' copper before the import.
+            rip_copper: crate::tools::routability::ladder::import_rip_copper(&crate::tools::route_log::read(&board_for_ipc), &before),
         })
     })
     .await?;
@@ -5482,15 +5598,7 @@ async fn handle_apply_specctra_ses(
             // Pass 32 review M2: every job net still open on the board, also a
             // rejected one or one the router gave no route (/CC2 and a USB
             // half on the module), not only the imported-but-incomplete.
-            let still_open: Vec<String> = evidence
-                .nets
-                .iter()
-                .filter(|o| o.unconnected_after.unwrap_or(0) > 0)
-                .map(|o| o.net.clone())
-                .chain(evidence.unconnected_by_net.iter().filter(|(n, c)| **c > 0 && evidence.job_nets.contains(*n)).map(|(n, _)| n.clone()))
-                .collect::<BTreeSet<String>>()
-                .into_iter()
-                .collect();
+            let still_open = import_still_open(&evidence.nets, &evidence.unconnected_by_net, &evidence.job_nets);
             let log_note = crate::tools::route_log::append(
                 &board,
                 crate::tools::route_log::Event {
@@ -5502,6 +5610,10 @@ async fn handle_apply_specctra_ses(
                     undo_entries: Some(evidence.undo.entries_added),
                     undo_last_entry: Some(evidence.undo.last_entry.clone()),
                     checkpoint: evidence.checkpoint.clone(),
+                    // Pass 34 final check N1.
+                    rung_end_bases: evidence.rung_end_bases.clone(),
+                    rung_before_bases: evidence.rung_before_bases.clone(),
+                    rip_copper: evidence.rip_copper.clone(),
                     ..Default::default()
                 },
             )
@@ -8542,5 +8654,25 @@ mod fanout_handler_tests {
         let v = fanout_response((plan(0), vec![], 0, None, Some("(kicad_pcb)".into())), &echo(false));
         assert_eq!(v["self_check"]["stage"], "nothing to place: the board as it is", "{v}");
         assert_eq!(v["locked"], false);
+    }
+}
+
+#[cfg(test)]
+mod pass34_import_tests {
+    use super::*;
+
+    fn outcome(net: &str, status: &'static str, after: Option<usize>) -> NetOutcome {
+        NetOutcome { net: net.into(), status, reason: None, tracks: 0, arcs: 0, vias: 0, session_length_mm: 0.0, unconnected_before: Some(1), unconnected_after: after, complete: None, decided_by: None, new_drc_errors: Vec::new(), board_length_mm: None, board_vias: None }
+    }
+
+    /// Pass 32 review M2, tested (Pass 34, review L-c5): the import event's
+    /// open nets are every job net still open, the rejected one and the one
+    /// the router gave no route included, and never a net outside the job.
+    #[test]
+    fn the_import_event_lists_every_job_net_still_open() {
+        let nets = vec![outcome("/A", "imported", Some(0)), outcome("/B", "imported", Some(1)), outcome("/USB_D_N", "rejected", None), outcome("/CC2", "no_routes", None)];
+        let by_net: BTreeMap<String, usize> = [("/USB_D_N", 1), ("/CC2", 2), ("/X", 3), ("/A", 0)].into_iter().map(|(n, c)| (n.to_string(), c)).collect();
+        let job: BTreeSet<String> = ["/A", "/B", "/USB_D_N", "/CC2"].into_iter().map(str::to_string).collect();
+        assert_eq!(import_still_open(&nets, &by_net, &job), vec!["/B", "/CC2", "/USB_D_N"]);
     }
 }

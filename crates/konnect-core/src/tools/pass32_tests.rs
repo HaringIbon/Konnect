@@ -65,7 +65,7 @@ async fn fanout_full_verbosity_lists_every_pad_through_the_served_tool() {
 /// and the strip y ≥ 17.2. C1 is tied to U1.2 (1.5 mm) and parked off its
 /// place. The best tie place (east of U1.2, level with it) puts C1's body
 /// over window E.
-fn via_room_board() -> String {
+pub(crate) fn via_room_board() -> String {
     let fill = |net: &str, layer: &str| format!("(zone (net \"{net}\") (layers \"{layer}\") (polygon (pts (xy 0 0) (xy 30 0) (xy 30 30) (xy 0 30))) (filled_polygon (layer \"{layer}\") (pts (xy 0 0) (xy 30 0) (xy 30 30) (xy 0 30))))");
     let ko = |x0: f64, y0: f64, x1: f64, y1: f64| format!("(zone (layers \"F.Cu\" \"In1.Cu\" \"In2.Cu\" \"B.Cu\") (keepout (tracks allowed) (vias not_allowed)) (polygon (pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))))");
     // Allowed: E = [16.6, 17.4] × [14.6, 15.4], and y ≥ 17.2 (beyond U1.2's 1.5 mm limit).
@@ -88,7 +88,7 @@ fn via_room_board() -> String {
     )
 }
 
-fn via_room_intent() -> crate::tools::design_intent::DesignIntent {
+pub(crate) fn via_room_intent() -> crate::tools::design_intent::DesignIntent {
     use crate::tools::design_intent::{DesignIntent, Tie};
     DesignIntent { schema: 1, ties: vec![Tie { part: "C1".into(), to: "U1".into(), pin: Some("2".into()), max_mm: Some(1.5), ..Default::default() }], ..Default::default() }
 }
@@ -100,9 +100,12 @@ fn via_room_intent() -> crate::tools::design_intent::DesignIntent {
 fn when_no_place_keeps_both_the_via_room_wins_and_the_tie_is_stretched() {
     use crate::tools::design_intent::plan_ties_with;
     use crate::tools::fanout::{tree_with_footprint_at, FanoutOptions, ViaRoom};
-    let tree = konnect_sexp::parse_sexp(&via_room_board()).unwrap();
+    // Pass 34 (final check N1): at 0.38 mm no place meets this tie at all
+    // (the nearest is 0.39 mm), so it was the mislabelled case itself; the
+    // blockers north and south of U1.2 leave only places over its via site.
+    let tree = konnect_sexp::parse_sexp(&crate::tools::pass34_tests::d3_board()).unwrap();
     let mut intent = via_room_intent();
-    intent.ties[0].max_mm = Some(0.38);
+    intent.ties[0].max_mm = Some(0.6);
     let options = |_: &str| FanoutOptions::default();
     let room = ViaRoom::new(&tree, &intent, &options).unwrap();
     let (with, _) = plan_ties_with(&tree, &intent, 0.2, Some(&room));
@@ -110,7 +113,7 @@ fn when_no_place_keeps_both_the_via_room_wins_and_the_tie_is_stretched() {
     assert!(!q.meets, "{q:?}");
     assert_eq!(q.via_room.as_ref().unwrap()["ok"], true, "{q:?}");
     let st = q.stretched.as_ref().unwrap_or_else(|| panic!("{q:?}"));
-    assert!(st["by_mm"].as_f64().unwrap() > 0.0 && st["max_mm"] == 0.38, "{st}");
+    assert!(st["by_mm"].as_f64().unwrap() > 0.0 && st["max_mm"] == 0.6, "{st}");
     let placed = tree_with_footprint_at(&tree, "C1", q.x, q.y, q.rotation);
     assert!(!room.no_site(&placed, (0.0, 0.0, 30.0, 30.0)).contains("U1.2"), "{q:?}");
 }
@@ -196,7 +199,7 @@ fn tie_planner_then_fanout_then_precheck_compose_on_the_module() {
     let fanned = konnect_sexp::parse_sexp(&board_with_plan(&text, &plan)).unwrap();
     let model = BoardModel::read_with_intent(&fanned, &intent);
     let rules = NetRules::for_board(&path).unwrap();
-    let opts = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None };
+    let opts = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None, power_nets: Default::default(), lock_routing_nets: Default::default(), ladder: Default::default() };
     let pre: Value = analyse(&model, &rules, &mst_airwires(&model), None, &opts).unwrap();
     assert_ne!(pre["verdict"], "doomed", "{}", pre["reasons"]);
     let actions: Vec<&str> = pre["needs_action"].as_array().unwrap().iter().filter_map(|a| a["action"].as_str()).collect();

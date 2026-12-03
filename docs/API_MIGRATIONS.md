@@ -3109,3 +3109,107 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`apply_pin_swaps`:** a refused board write returns the gate's own error kind (e.g. `editor_not_ready` with `retry_after_s`), its message extended by "schematic restored: …", instead of a plain `handler_error`.
 - **`restore_checkpoint`:** the mismatch's `needs_action[restore_with_kicad_closed].when` is now "after the user has quit KiCad (PCB editor and project manager)".
 - **Per-net connectivity gates:** `route_path` (single route, its live commit), the fan-out and `tidy_routes` (live) now refuse a change that leaves any net with more unconnected items, even when the total is level (one net completed, another cut). `route_path`'s `drc_trial` and `tidy_routes`' `drc_gate` gain `nets_with_more_unconnected`; the refusal message names the nets.
+
+## Unreleased (fork): placement, fan-out and pre-check advice (Pass 34)
+
+**All advice tools** (`fanout_to_plane`, `plan_tie_placement`, `check_routability`, `suggest_pin_swaps`, and the pre-check that `apply_pin_swaps` returns):
+- **Order:** the board is read in a canonical order: geometry and names, not KiCad's item order or KIIDs.
+- **Results:** they can differ from Pass 32's where two choices were equal, and are now the same on every rebuild of one design.
+- **Airwire lists:** `check_routability`'s airwire lists (examples, `needs_action[].airwires`) are sorted by net and ends.
+
+**`fanout_to_plane`:**
+- **New `settings.pad_hole_to_hole_mm`:** `{min_mm, from}` or null.
+- **Hole gap:** vias keep that hole-to-hole gap from every drilled pad, plated or NPTH. A site Pass 32 took near a connector peg may move.
+- **`site_advice` `move_part_to.rip_up_args`:**
+  - `args.board` is set;
+  - `then` (`delete_vias`) is null when `rip_up_nets`' footprint walk takes the vias, and `then_note` says so;
+  - otherwise `then.args` has `board` and only the vias the walk leaves.
+
+**`apply_fab_rules` (JLCPCB):**
+- **Renamed rules:** `fab: jlcpcb hole to hole, different nets` and `fab: jlcpcb hole to hole, same net` are replaced by `fab: jlcpcb pad hole to pad hole` (0.45 mm) and `fab: jlcpcb via hole to pad hole` (0.45 mm). Re-running `apply_fab_rules` removes the old names.
+- **Scripts:** scripts that look for the old rule names must use the new ones.
+
+**`plan_tie_placement`:**
+- **New argument `reserved_routes`:** route_path's `routes` shape. A malformed entry or an unknown pad is refused (`invalid_argument`).
+- **New top-level `reserved`:** `{segments, skipped: [{net, route, path, layer, why}], existing_copper}`.
+- **Existing copper:** tracks and vias already on the board are now kept clear of planned pads of other nets. A place on other copper is no longer proposed.
+- **`via_room`:**
+  - `checked: true` also before the pours (from the intent's role `plane` nets), with the new `planes`;
+  - the new `ties_not_met`;
+  - when `checked: false`, `why` now names the missing intent role.
+- **`detail[]`:**
+  - new `not_met` (`{distance_mm, max_mm, by_mm, crowded_by, why}`) when no place meets the tie;
+  - `stretched` only when tie-meeting places were refused for room;
+  - `via_room.meeting_places_refused`, and the D3 note counts the places;
+  - `meets` uses a 1e-9 mm tolerance.
+- **`notes`:** may hold `places_refused_for_copper` (`{tie, count, reason}`).
+
+**`check_routability`:**
+- **`tiebreak`:**
+  - now has `kind` (`plain` | `neighbours`);
+  - a `neighbours` tiebreak has `rip_up` (`{tool: rip_up_nets, args: {nets, include_locked, dry_run}}`) and `steps`: rip first;
+  - null on `fine`, and null once every group was tried.
+- **New `tiebreak_exhausted`:** `{nets, tried, why, next}` or null.
+- **`rip_up_state`:** new `groups_offered` and `groups_tried`. Both are also accepted in `previous_state`.
+- **`needs_action`:**
+  - new `route_power_by_hand`: `{tool: route_path, airwires: [{…, width_mm, neck_down?}], why}`;
+  - `route_by_hand` rows carry `why` (`pair`, `hand_route_locked`, `neighbours_tried`, `no_neighbour_no_fence`, `tiebreak_exhausted`), and the action has `reasons`;
+  - `route_with_neighbours` gains `rip_up_args` (`{nets, include_locked, dry_run}`).
+- **Supply nets:** a supply net left open is no longer silent (`fine` with no action) and no longer called "pair, USB or locked".
+- **Locked autorouted copper:** a net whose locked copper came from `lock_routing` is ripped with its neighbours.
+- **`recommendation`:** the lone-net sentence now reads "…; each has its own action in needs_action: …".
+
+**Route log, `precheck` events:** new `groups_offered` and `groups_tried`.
+
+### Pass 34 review fixes
+
+**`check_routability`:**
+- **`rip_up_state.ladder`:** `{tried: [{kind, nets, rip}], offered_not_run: [{kind, nets, rip, in_progress}], released: [why]}`. It replaces `groups_offered` and `groups_tried`.
+- **`tiebreak`:** gains `in_progress`. A `neighbours` tiebreak also gains `steps_remaining`. It can now be a neighbours rung offered earlier and not yet run.
+- **`tiebreak_exhausted.tried`:** now lists the rungs (`{kind, nets, rip}`), not `plain:<net>` keys.
+- **`lone_not_shown`:** new, the open nets past the lone advice's cap.
+- **`route_with_neighbours`:**
+  - one row per group;
+  - new `nets` (the open nets the row covers);
+  - `rip_up_args.include_locked` comes from every rip net.
+
+  A net whose locked copper cannot be shown to be import-created is now `route_by_hand` (`hand_route_locked`), not ripped.
+- **`route_power_by_hand` rows:** `neck_down` gains `possible` and `governing_min` (`{min_mm, from}`), and `remedies` when `possible` is false.
+- **`previous_state`:** accepts `ladder`.
+
+**Route log:** `precheck` events carry `rungs_offered` (`[{kind, nets, rip, basis, rip_needed}]`) and `rung_bases`. `groups_offered` and `groups_tried` are gone.
+
+**`plan_tie_placement`:**
+- **`reserved_routes`:** also takes `{width, routes}`. Widths resolve as in route_path.
+- **`reserved.skipped`:** now lists legs (`leg: [from, to]`), not whole paths.
+- **New `reserved.clearance` and `reserved.check`.**
+- **`notes[].blocking`:** counts per `"<net> (<kind>)"` for `places_refused_for_copper`.
+- **`via_room.planes`:** may name a partial pour plus virtual planes.
+- **`via_room.why`:** when `checked` is false, it gives the actual reason.
+
+**`fanout_to_plane`:**
+- **`settings.pad_hole_to_hole_mm.from`:** names the rule KiCad applies (the last matching one).
+- **Gap value:** it can be lower than the Board Setup `min_hole_to_hole` when a rule says so.
+
+**`apply_fab_rules`:** new `board_setup_minimums` (`[{setting, board_setup_mm, by_pair: [{pair, governed_by, min_mm, note}]}]`).
+
+### Pass 34 final-check fix round
+
+**`check_routability`:**
+- **`rip_up_state.ladder.tried[]`:** gains `bases` (the bases the record holds on).
+- **`rip_up_state.ladder.offered`:** new, the rungs this call offers (`[{kind, nets, rip, basis}]`).
+- **`previous_state.ladder`:** now read when the board has no route log: `tried` (with `bases`) is kept, and `offered` counts as run when its nets are still open. `offered_not_run` and `released` are reported, not read.
+- **`rip_up_state.ladder.released`:** the reason now reads "(a moved part, a pin swap, a route or a rip-up on them)".
+- **`tiebreak_exhausted.why`:** says "(route log, or previous_state without one)".
+
+**Route log:** `import` events carry `rung_end_bases` (rung key → basis on the board the import left).
+
+**`fanout_to_plane` and `apply_fab_rules`:** `.kicad_dru` conditions are read with KiCad's precedence (`||` binds tighter than `&&`). An unparenthesised `A && B || C && D` therefore no longer counts as matching a via/pad pair. `from` texts say "…may hold for some pads or that Konnect cannot decide".
+
+**`apply_fab_rules`:** `board_setup_minimums[].by_pair[]` gains `undecided_rules` and `undecided_note` when a later rule's condition cannot be decided for that pair.
+
+**Re-check fixes:**
+- **Route log:** `precheck` events carry `rung_kept_bases` and `import` events carry `rung_before_bases` (rung key → basis without the step's rip-set copper).
+- **`check_routability` `previous_state.ladder.offered`:** counts as run only when `previous_state.rerouted` is `true`. Before, it counted unless `rerouted` was `false`.
+- **Route log (re-check 2):** `precheck` and `import` events carry `rip_copper` (rip net → its copper item digests: at the offer, and on the board before the import).
+

@@ -112,42 +112,130 @@ fn fence(model: &BoardModel, rules: &NetRules, net: &str, end: &AirwireEnd, rout
     (!freed.is_empty()).then_some(freed)
 }
 
-/// The actions for the open airwires of nets a reroute left open.
-pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], routing_layers: &[String], protected: &dyn Fn(&str) -> Option<&'static str>) -> Vec<Value> {
-    let supply = crate::tools::pcb_routing::supply_like;
-    let mut out = Vec::new();
-    let mut hand: Vec<&Airwire> = Vec::new();
+/// What the pre-check knows about a lone open net beyond the geometry
+/// (Pass 34, board-run N6, Pass 32 review L-b).
+pub(crate) struct LoneContext<'a> {
+    /// A differential-pair half or a USB net (`Some("pair")`).
+    pub pair: &'a dyn Fn(&str) -> bool,
+    /// Some of the net's copper is locked.
+    pub locked: &'a dyn Fn(&str) -> bool,
+    /// A supply net: a supply-like name or the intent's role `power` (plane
+    /// nets are fan-out work and never reach here).
+    pub supply: &'a dyn Fn(&str) -> bool,
+    /// Nets whose locked copper an import in effect created, so the lock is
+    /// `lock_routing`'s, not a hand route (review M3b,
+    /// `ladder::lock_routing_nets`).
+    pub lock_routing: &'a BTreeSet<String>,
+    /// Grouped passes tried and left open, as `neighbours:<net>` /
+    /// `plain:<net>` (the route log, [`super`] tiebreak ladder).
+    pub tried: &'a BTreeSet<String>,
+}
+
+/// The narrowest copper dimension of the pads at the airwire's ends.
+fn narrowest_end(model: &BoardModel, w: &Airwire) -> Option<(String, f64)> {
+    [&w.a, &w.b]
+        .iter()
+        .filter_map(|e| e.pad.as_ref())
+        .filter_map(|(r, n)| model.pads.iter().find(|p| &p.reference == r && &p.number == n).map(|p| (format!("{r}.{n}"), p.size.0.min(p.size.1))))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// The actions for the open airwires of nets a reroute left open. Every
+/// net gets one decision (Pass 34): a pair half or USB net, a supply net, a
+/// hand route left unfinished, or the neighbours / fence advice; when none
+/// of those applies, route it by hand, so no open net is named without an
+/// action.
+pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], routing_layers: &[String], ctx: &LoneContext) -> Vec<Value> {
+    let supply_name = crate::tools::pcb_routing::supply_like;
+    let mut out: Vec<Value> = Vec::new();
+    // (airwire, why) per hand-routing reason, in a stable order.
+    let mut hand: Vec<(&Airwire, &'static str)> = Vec::new();
+    let mut power: Vec<&Airwire> = Vec::new();
     for w in open {
-        // A pair half, a USB or a locked net is routed by hand (WORKFLOW
-        // §4.2), never by another grouped pass (review M2).
-        if protected(&w.net).is_some() {
-            hand.push(w);
+        // A pair half or a USB net is routed by hand (WORKFLOW §4.2), never
+        // by another grouped pass (review M2).
+        if (ctx.pair)(&w.net) {
+            hand.push((w, "pair"));
             continue;
         }
-        let parts: Vec<String> = [&w.a, &w.b].iter().filter_map(|e| e.pad.as_ref().map(|(r, _)| r.clone())).collect::<BTreeSet<_>>().into_iter().collect();
+        // Pass 34 (N6): a supply net left open gets its own advice: a trunk
+        // by hand at its required width (WORKFLOW §4.2), never "fine, no
+        // action" and never the pair text.
+        if (ctx.supply)(&w.net) {
+            power.push(w);
+            continue;
+        }
+        // Pass 32 review L-b: locked copper is a hand route only when no
+        // import routed the net; `lock_routing` locks autorouted copper too.
+        let lock_from_autoroute = (ctx.locked)(&w.net) && ctx.lock_routing.contains(&w.net);
+        if (ctx.locked)(&w.net) && !lock_from_autoroute {
+            hand.push((w, "hand_route_locked"));
+            continue;
+        }
+        let mut acted = false;
+        let mut parts: Vec<String> = [&w.a, &w.b].iter().filter_map(|e| e.pad.as_ref().map(|(r, _)| r.clone())).collect::<BTreeSet<_>>().into_iter().collect();
+        // Pass 34: an airwire that ends on the net's partial copper (a
+        // locked autorouted stub) names one part or none; the net's own
+        // parts decide then, when it has exactly two.
+        if parts.len() < 2 {
+            let of_net: BTreeSet<String> = model.pads.iter().filter(|p| p.net.as_deref() == Some(w.net.as_str())).map(|p| p.reference.clone()).collect();
+            if of_net.len() == 2 {
+                parts = of_net.into_iter().collect();
+            }
+        }
         if parts.len() == 2 {
             let nets_of = |r: &str| -> BTreeSet<String> { model.pads.iter().filter(|p| p.reference == r).filter_map(|p| p.net.clone()).collect() };
             let shared: Vec<String> = nets_of(&parts[0])
                 .intersection(&nets_of(&parts[1]))
-                .filter(|n| **n != w.net && !model.plane.nets.is_plane(n) && !supply(n) && protected(n).is_none() && !n.starts_with("unconnected-"))
+                .filter(|n| **n != w.net && !model.plane.nets.is_plane(n) && !supply_name(n) && !(ctx.supply)(n) && !(ctx.pair)(n) && (ctx.lock_routing.contains(*n) || !(ctx.locked)(n)) && !n.starts_with("unconnected-"))
                 .cloned()
                 .collect();
             if !shared.is_empty() {
                 let mut group = vec![w.net.clone()];
                 group.extend(shared.iter().cloned());
+                // Pass 34 (N4): the same grouped pass, once. A group the
+                // route log says was tried and left open goes by hand.
+                if group.iter().all(|n| ctx.tried.contains(&format!("neighbours:{n}"))) {
+                    hand.push((w, "neighbours_tried"));
+                    continue;
+                }
+                let mut rip: BTreeSet<String> = shared.iter().cloned().collect();
+                if lock_from_autoroute {
+                    rip.insert(w.net.clone());
+                }
+                let key: BTreeSet<String> = group.iter().cloned().collect();
+                // Review M3b: one row per group, one rip-up for it.
+                if let Some(row) = out.iter_mut().find(|a| a["action"] == "route_with_neighbours" && a["then_route_group"].as_array().is_some_and(|g| g.iter().filter_map(|n| n.as_str()).map(str::to_string).collect::<BTreeSet<_>>() == key)) {
+                    let mut nets: Vec<String> = row["nets"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
+                    nets.push(w.net.clone());
+                    let mut all: BTreeSet<String> = row["rip_up_args"]["nets"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
+                    all.extend(rip);
+                    row["nets"] = json!(nets);
+                    row["rip_up_args"] = json!({"nets": all, "include_locked": all.iter().any(|n| (ctx.locked)(n)), "dry_run": true});
+                } else {
+                // Review M3a: include_locked from every net of the rip set (a
+                // locked neighbour that an import routed is ripped too).
+                let include_locked = rip.iter().any(|n| (ctx.locked)(n));
                 out.push(json!({
                     "action": "route_with_neighbours",
                     "tool": "rip_up_nets",
                     "net": w.net,
+                    "nets": [w.net],
                     "airwire": super::airwire_json(w),
                     "parts": parts,
                     "rip_up_nets": shared,
+                    "rip_up_args": {"nets": rip, "include_locked": include_locked, "dry_run": true},
                     "then_route_group": group,
                     "why": format!(
-                        "{} stayed open after the last reroute although no airwire of it is blocked on every layer, so no rip-up round names it: the nets it shares parts {} and {} with compete for the same lanes. Rip them up (dry run first) and route all of them in one grouped pass (export_specctra_dsn nets: then_route_group); this is what routed the module's NRF_IRQ and the eth board's RXD1",
-                        w.net, parts[0], parts[1]
+                        "{} stayed open after the last reroute although no airwire of it is blocked on every layer, so no rip-up round names it: the nets it shares parts {} and {} with compete for the same lanes. Rip them up (dry run first; follow rip_up_args, which sets include_locked when a net's locked copper is lock_routing's) and route all of them in one grouped pass (export_specctra_dsn nets: then_route_group); this is what routed the module's NRF_IRQ and the eth board's RXD1{}",
+                        w.net,
+                        parts[0],
+                        parts[1],
+                        if include_locked { ". Locked copper in the rip set came from an import (lock_routing locked it; no hand route is ripped)".to_string() } else { String::new() }
                     ),
                 }));
+                }
+                acted = true;
             }
         }
         for end in [&w.a, &w.b] {
@@ -164,7 +252,7 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
                             .filter(|p| p.net.as_deref() == Some(net.as_str()))
                             .map(|p| (format!("{}.{}", p.reference, p.number), (p.center.0 - v.at.0).hypot(p.center.1 - v.at.1)))
                             .filter(|(_, d)| *d <= 2.5)
-                            .min_by(|a, b| a.1.total_cmp(&b.1))
+                            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
                             .map(|(p, _)| p);
                         json!({"at": [super::round3(v.at.0), super::round3(v.at.1)], "net": net, "uuid": v.uuid, "serves": served, "locked": v.locked})
                     })
@@ -182,15 +270,79 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
                         rows.len()
                     ),
                 }));
+                acted = true;
             }
         }
+        if !acted {
+            hand.push((w, "no_neighbour_no_fence"));
+        }
+    }
+    if !power.is_empty() {
+        let rows: Vec<Value> = power
+            .iter()
+            .map(|w| {
+                let (width, _) = rules.rule(&w.net);
+                let narrow = narrowest_end(model, w);
+                let mut row = super::airwire_json(w);
+                row["width_mm"] = json!(super::round3(width));
+                if let Some((pad, size)) = narrow.filter(|(_, s)| *s + 1e-9 < width) {
+                    // Review M4 (agreed row 5): never below the governing
+                    // minimum, the net's .kicad_dru width rule or the board's
+                    // track minimum, whichever is larger; route_path's DRC gate
+                    // refuses anything narrower.
+                    let (min, from) = match rules.dru_width(&w.net) {
+                        Some((d, name)) if d >= rules.fab_w => (d, format!("rule '{name}'")),
+                        _ => (rules.fab_w, "the board's minimum track width".to_string()),
+                    };
+                    row["neck_down"] = if size + 1e-9 >= min {
+                        json!({"at_pad": pad, "pad_width_mm": super::round3(size), "to_mm": super::round3(size), "possible": true, "governing_min": {"min_mm": super::round3(min), "from": from}, "why": "the required width is wider than this pad: neck the first segment down to the pad's width at the pad, which the governing minimum allows (route_path takes one width per route: route the neck as its own short route, or start the trunk at a waypoint just outside the pad)"})
+                    } else {
+                        json!({
+                            "at_pad": pad,
+                            "pad_width_mm": super::round3(size),
+                            "to_mm": super::round3(min),
+                            "possible": false,
+                            "governing_min": {"min_mm": super::round3(min), "from": from},
+                            "why": format!("the pad ({:.3} mm) is narrower than the governing minimum {:.3} mm ({from}), so no legal neck exists: a track at the minimum overhangs the pad", size, min),
+                            "remedies": [
+                                format!("state the pin's real current in the intent with its source (set_design_intent nets {{\"{}\": {{current_a, source}}}}, as eth did for /RP_1V1), so the generated width rule allows the narrower neck", w.net),
+                                "or add a cited custom neck rule: a .kicad_dru rule with the lower track_width min, conditioned on the net and the pin's area, with its source (apply_fab_rules custom rules)",
+                            ],
+                        })
+                    };
+                }
+                row
+            })
+            .collect();
+        out.push(json!({
+            "action": "route_power_by_hand",
+            "tool": "route_path",
+            "airwires": rows,
+            "why": "supply nets left open by the autoroute: route each as a trunk by hand with route_path at width_mm (the net's required width: intent current or class), locked (WORKFLOW §4.2: power trunks by hand at their real width). They are not ripped as neighbours of other nets, and another grouped pass does not route them: with Freerouting's neck-down off (Pass 31) a wide class cannot enter a fine-pitch pin, so where a pad is narrower than the width the row says where to neck down",
+        }));
     }
     if !hand.is_empty() {
+        let text = |why: &str| match why {
+            "pair" => "a differential-pair half or USB net: pairs and critical nets are hand-routed before the autoroute (WORKFLOW §4.2), not given another grouped pass",
+            "hand_route_locked" => "its locked copper is a hand route (no import routed this net, so the lock is not lock_routing's): finish the hand route with route_path",
+            "neighbours_tried" => "the grouped pass with the nets that share its parts was tried and left it open (route log); the same pass gives the same result (Freerouting is deterministic for one job), so route it by hand, swap a pin, or move a part",
+            _ => "no net shares both its parts and no plane via fences its pads, so no rip-up or grouped pass has anything to change: route it by hand with route_path, swap a pin, or move a part",
+        };
+        let rows: Vec<Value> = hand
+            .iter()
+            .map(|(w, why)| {
+                let mut row = super::airwire_json(w);
+                row["why"] = json!(why);
+                row
+            })
+            .collect();
+        let reasons: BTreeSet<&str> = hand.iter().map(|(_, why)| *why).collect();
         out.push(json!({
             "action": "route_by_hand",
             "tool": "route_path",
-            "airwires": hand.iter().map(|w| super::airwire_json(w)).collect::<Vec<_>>(),
-            "why": "the last autoroute left these pair, USB or locked nets open; route them by hand with route_path (WORKFLOW §4.2: pairs and critical nets are hand-routed before the autoroute), not with another grouped pass",
+            "airwires": rows,
+            "reasons": reasons.iter().map(|r| json!({"why": r, "text": text(r)})).collect::<Vec<_>>(),
+            "why": format!("route these by hand with route_path: {}", reasons.iter().map(|r| text(r)).collect::<Vec<_>>().join("; ")),
         }));
     }
     out
@@ -199,29 +351,24 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
 /// The lone-net actions' grouped pass, in the shape of Pass 31's structured
 /// `tiebreak` field (`{nets, export_args, route_args, import_args, note}`),
 /// so both name one group (coordinator, 2026-11-26). `None` when no
-/// `route_with_neighbours` fired. MERGE HOOK: when this is `Some`, it takes
-/// the place of Pass 31's `tiebreak` in the response (the lone actions take
-/// precedence in the recommendation only when they fire).
+/// `route_with_neighbours` fired. Pass 34: on a tight verdict it is the
+/// response's `tiebreak` (kind `neighbours`), with the rip-up as data.
 pub(crate) fn tiebreak_group(actions: &[Value]) -> Option<Value> {
-    let nets: BTreeSet<String> = actions
-        .iter()
-        .filter(|a| a["action"] == "route_with_neighbours")
-        .flat_map(|a| a["then_route_group"].as_array().cloned().unwrap_or_default())
-        .filter_map(|n| n.as_str().map(str::to_string))
-        .collect();
-    let rip: BTreeSet<String> = actions
-        .iter()
-        .filter(|a| a["action"] == "route_with_neighbours")
-        .flat_map(|a| a["rip_up_nets"].as_array().cloned().unwrap_or_default())
-        .filter_map(|n| n.as_str().map(str::to_string))
-        .collect();
+    let rwn: Vec<&Value> = actions.iter().filter(|a| a["action"] == "route_with_neighbours").collect();
+    let nets: BTreeSet<String> = rwn.iter().flat_map(|a| a["then_route_group"].as_array().cloned().unwrap_or_default()).filter_map(|n| n.as_str().map(str::to_string)).collect();
+    let rip: BTreeSet<String> = rwn.iter().flat_map(|a| a["rip_up_args"]["nets"].as_array().cloned().unwrap_or_default()).filter_map(|n| n.as_str().map(str::to_string)).collect();
+    let include_locked = rwn.iter().any(|a| a["rip_up_args"]["include_locked"] == true);
     (!nets.is_empty()).then(|| {
         json!({
+            "kind": "neighbours",
             "nets": nets,
+            // Pass 34 (Pass 32 review L-e): the rip-up comes first, as data.
+            "rip_up": {"tool": "rip_up_nets", "args": {"nets": rip, "include_locked": include_locked, "dry_run": true}},
             "export_args": { "nets": nets },
             "route_args": { "max_passes": 15 },
             "import_args": { "accept": "per_net" },
-            "note": format!("after rip_up_nets of {} (needs_action route_with_neighbours, dry run first): a grouped Freerouting pass of these nets, export_specctra_dsn with export_args, route_specctra_dsn with route_args, apply_specctra_ses with import_args", rip.into_iter().collect::<Vec<_>>().join(", ")),
+            "steps": ["rip_up_nets (dry run, then dry_run false)", "export_specctra_dsn", "route_specctra_dsn", "apply_specctra_ses"],
+            "note": format!("first rip_up_nets of {} (rip_up.args; needs_action route_with_neighbours), then a grouped Freerouting pass of these nets: export_specctra_dsn with export_args, route_specctra_dsn with route_args, apply_specctra_ses with import_args", rip.into_iter().collect::<Vec<_>>().join(", ")),
         })
     })
 }

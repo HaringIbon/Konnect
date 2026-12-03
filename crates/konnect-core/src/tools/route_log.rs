@@ -102,6 +102,55 @@ pub(crate) struct Event {
     /// of the window, so the pin-swap advice remembers every applied swap.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub left: BTreeMap<String, Vec<String>>,
+    /// `precheck` (Pass 34 review M1/M2): the tiebreak rungs it offered,
+    /// each with its basis on this board (`routability::ladder`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rungs_offered: Vec<RungRecord>,
+    /// `precheck`: the basis on this board of every rung the ladder knows
+    /// (key → basis), so a tried rung's end basis is the one its import left.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rung_bases: BTreeMap<String, String>,
+    /// `import` (Pass 34 final check N1): per rung offered since the
+    /// previous import (key → basis), its basis on the board this import
+    /// left (`ladder::import_end_bases`). The end basis is known here and
+    /// nowhere later: a refill, a save or a pre-check that never sees this
+    /// exact board hash must not lose it. Empty when the board after the
+    /// import could not be read (then the first pre-check that saw the
+    /// import's hash gives it, as before).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rung_end_bases: BTreeMap<String, String>,
+    /// `precheck` (Pass 34 re-check RN1): per known rung, its basis without
+    /// the copper of the rip sets this pre-check offers (pads of every net
+    /// kept): what the ladder's own next step may change and nothing else.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rung_kept_bases: BTreeMap<String, String>,
+    /// `import` (RN1): the same, on the board just before the import (what
+    /// its before-import checkpoint holds), with the rip sets of the step's
+    /// offering pre-check. Equal to that pre-check's `rung_kept_bases` when
+    /// nothing but the step's own rip-up touched the rung's nets.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rung_before_bases: BTreeMap<String, String>,
+    /// `precheck` (re-check 2, RN3): per net of the rip sets it offers, its
+    /// copper items (`ladder::copper_items`). `import`: the same nets (the
+    /// step's offering pre-check's rip sets) on the board just before it. A
+    /// rip-up only removes copper, so the second must be a subset of the
+    /// first; new copper on a rip net is a hand edit inside the step.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rip_copper: BTreeMap<String, Vec<String>>,
+}
+
+/// One tiebreak rung as a pre-check offered it (Pass 34 review M1/M2): its
+/// job (kind, group, rip set), the basis of that job on the offering board,
+/// and whether its rip set had copper to rip.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RungRecord {
+    pub kind: String,
+    pub nets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rip: Vec<String>,
+    pub basis: String,
+    #[serde(default)]
+    pub rip_needed: bool,
 }
 
 /// Applied pin swaps kept beyond the window, at most.

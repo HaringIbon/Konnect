@@ -5126,14 +5126,19 @@ fn jlcpcb_rules() -> Vec<(&'static str, &'static str)> {
         // DRC oracle test); the pad type does.
         ("NPTH diameter", "(condition \"A.Pad_Type == 'NPTH, mechanical'\")\n  (constraint hole_size (min 0.5mm))"),
         ("annular ring, via and PTH", "(layer outer)\n  (condition \"A.isPlated()\")\n  (constraint annular_width (min 0.075mm))"),
-        // A pad's hole is involved (KiCad tries A and B both ways round);
-        // two vias are the via rule's below. `A.isPlated()` matched vias too
-        // (Pass 31, board run #6).
-        // JLCPCB "Pad Hole-to-Hole Spacing 0.45mm", any net
-        // (jlcpcb-pcb-capabilities-2026-11; user decision 2026-11-26, was the
-        // community 0.5 / 0.254 mm).
-        ("hole to hole, different nets", "(layer outer)\n  (condition \"A.Type == 'pad' && A.Net != B.Net\")\n  (constraint hole_to_hole (min 0.45mm))"),
-        ("hole to hole, same net", "(layer outer)\n  (condition \"A.Type == 'pad' && A.Net == B.Net\")\n  (constraint hole_to_hole (min 0.45mm))"),
+        // Pass 34 (board-run N9): hole to hole by object type. JLCPCB gives
+        // "Pad Hole-to-Hole Spacing 0.45mm" and "Via Hole-to-Hole Spacing
+        // 0.2mm" (jlcpcb-pcb-capabilities-2026-11-28, re-fetched; same as
+        // -2026-11), and no figure for a via next to a pad hole. Before, one
+        // rule (`A.Type == 'pad'`, KiCad tries A and B both ways round) held
+        // pad/pad and via/pad to 0.45 under the name "different nets".
+        // Pad/pad: JLCPCB's pad figure, any nets (user decision 2026-11-26).
+        ("pad hole to pad hole", "(layer outer)\n  (condition \"A.Type == 'pad' && B.Type == 'pad'\")\n  (constraint hole_to_hole (min 0.45mm))"),
+        // Via/pad (plated or not): not stated by JLCPCB; a pad hole is
+        // involved, so its pad figure, the conservative choice (default D-6,
+        // awaiting the user; the alternative is the via figure, 0.2 mm).
+        // fanout_to_plane reads this rule and keeps its vias clear of it.
+        ("via hole to pad hole", "(layer outer)\n  (condition \"A.Type == 'via' && B.Type == 'pad'\")\n  (constraint hole_to_hole (min 0.45mm))"),
         // JLCPCB "Via Hole-to-Hole Spacing 0.2mm" (jlcpcb-pcb-capabilities-2026-11).
         ("via hole to via hole", "(layer outer)\n  (condition \"A.Type == 'via' && B.Type == 'via'\")\n  (constraint hole_to_hole (min 0.2mm))"),
         ("track to NPTH", "(condition \"A.Pad_Type == 'NPTH, mechanical' && B.Type == 'track'\")\n  (constraint hole_clearance (min 0.254mm))"),
@@ -5216,6 +5221,47 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
         return Ok(invalid("custom_rules", message));
     }
     let mut warnings: Vec<String> = Vec::new();
+    // Agreed 2026-11-28 row 1 (note): say where the project's Board Setup
+    // hole minimums govern instead of the fab rules. KiCad applies a Board
+    // Setup minimum only to pairs no custom rule matches; a matching rule
+    // wins, looser or stricter (kicad-cli, reviews/pass34-artefacts/fix/l5-kicad-precedence.txt).
+    let project = std::fs::read_to_string(stem.with_extension("kicad_pro")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let board_min = |key: &str| project.as_ref().and_then(|p| p["board"]["design_settings"]["rules"][key].as_f64());
+    let mut setup = Vec::new();
+    for (key, constraint, pairs) in [
+        ("min_hole_to_hole", "hole_to_hole", vec![("pad", "pad"), ("via", "pad"), ("via", "via")]),
+        ("min_hole_clearance", "hole_clearance", vec![("pad", "track"), ("via", "track"), ("pad", "pad"), ("via", "via"), ("pad", "via")]),
+    ] {
+        let Some(v) = board_min(key) else { continue };
+        let rules_here = crate::tools::fanout::constraint_rules(&merged, constraint);
+        let mut rows = Vec::new();
+        for (a, b) in pairs {
+            // KiCad's grammar (final check N3: `||` binds tighter than `&&`),
+            // either item as A; the last matching rule governs.
+            let reading = |c: &Option<String>| {
+                let c = c.as_deref().unwrap_or("");
+                [crate::tools::fanout::condition_decided(c, a, b), crate::tools::fanout::condition_decided(c, b, a)]
+            };
+            let gi = rules_here.iter().rposition(|(_, c, _)| reading(c).contains(&Some(true)));
+            // Final check N3: a later rule whose condition Konnect cannot
+            // decide for this pair (nets, layers, or unread) may govern some
+            // pairs; it is named, not guessed away.
+            let undecided: Vec<&String> = rules_here[gi.map_or(0, |i| i + 1)..].iter().filter(|(_, c, _)| { let r = reading(c); !r.contains(&Some(true)) && r.contains(&None) }).map(|(n, _, _)| n).collect();
+            let mut row = match gi.map(|i| &rules_here[i]) {
+                Some((name, _, min)) => json!({"pair": format!("{a}/{b}"), "governed_by": name, "min_mm": min, "board_setup_mm": v, "note": if *min < v - 1e-9 { format!("the rule's {min} mm is enforced, not the Board Setup {v} mm") } else { String::new() }}),
+                None => json!({"pair": format!("{a}/{b}"), "governed_by": format!("Board Setup {key}"), "min_mm": v, "note": "no fab rule matches every such pair, so the project's own minimum governs (other-net and same-net alike, where no conditional rule applies)"}),
+            };
+            if !undecided.is_empty() {
+                row["undecided_rules"] = json!(undecided);
+                row["undecided_note"] = json!(format!("later in the file, with a condition that depends on more than the item types or that Konnect cannot read: where it matches, it governs instead ({})", undecided.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+            rows.push(row);
+        }
+        setup.push(json!({"setting": key, "board_setup_mm": v, "by_pair": rows}));
+    }
+    if !setup.is_empty() {
+        plan["board_setup_minimums"] = json!(setup);
+    }
     if !broad.is_empty() {
         warnings.push(format!("{} custom rule(s) have no net, class, part or area condition and override the fab and intent rules they share a constraint with in every DRC gate (broad_custom_rules); for a board-wide minimum use board_minimums", broad.len()));
     }
@@ -5255,6 +5301,10 @@ pub(crate) struct TiePlacement {
     /// room won (`{distance_mm, max_mm, by_mm, why}`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stretched: Option<Value>,
+    /// Pass 34 (Pass 32 final check N1): the tie is missed because no
+    /// place meets it (crowding), not because the via room won.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_met: Option<Value>,
 }
 
 type Rect = (f64, f64, f64, f64);
@@ -5306,7 +5356,156 @@ const ROOM_CHECKS: usize = 12;
 /// candidate keeps the room, the best is proposed and flagged (`via_room.ok:
 /// false`, the pads it starves).
 pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: f64, room: Option<&crate::tools::fanout::ViaRoom>) -> (Vec<TiePlacement>, Vec<Value>) {
+    plan_ties_reserved(tree, intent, clearance, room, &[], &|_| 0.0)
+}
+
+/// Pass 34 (board-run N7): a stretch of copper the planner keeps clear: a
+/// reserved hand-route corridor or a track already on the board.
+#[derive(Debug, Clone)]
+pub(crate) struct Corridor {
+    pub net: String,
+    pub layer: String,
+    pub a: (f64, f64),
+    pub b: (f64, f64),
+    pub half_width: f64,
+    /// Review D-8: the net's own rule clearance (the planner's clearance is
+    /// the floor), and what this copper is, for the refusal note.
+    pub clearance: f64,
+    /// `reserved`, `locked track`, `track`, `locked via`, `via`.
+    pub what: &'static str,
+}
+
+/// The tie parts this plan moves: those whose tie the board fails now.
+pub(crate) fn tie_parts_to_place(tree: &SexpNode, intent: &DesignIntent) -> BTreeSet<String> {
+    let (layers, planes, _) = stack_and_planes(intent, Some(tree));
+    let pads = copper_pads(tree);
+    intent
+        .ties
+        .iter()
+        .filter(|tie| {
+            let Some(max_mm) = tie_limits(tie, &layers, &planes).max_mm else { return false };
+            let target: Vec<&CopperPad> = pads.iter().filter(|p| p.reference == tie.to && tie.pin.as_deref().is_none_or(|pin| p.number == pin)).collect();
+            let part: Vec<&CopperPad> = pads.iter().filter(|p| p.reference == tie.part).collect();
+            let nets: BTreeSet<&str> = target.iter().filter_map(|p| p.net.as_deref()).collect();
+            let on: Vec<&&CopperPad> = part.iter().filter(|p| p.net.as_deref().is_some_and(|n| nets.contains(n))).collect();
+            let job: Vec<&&CopperPad> = if on.is_empty() { part.iter().collect() } else { on };
+            let d = job.iter().flat_map(|a| target.iter().map(move |b| polygon_distance(&a.outline, &b.outline))).fold(f64::INFINITY, f64::min);
+            !target.is_empty() && !part.is_empty() && d > max_mm
+        })
+        .map(|t| t.part.clone())
+        .collect()
+}
+
+/// Pass 34 (N7; review D-8, agreed row 3): `reserved_routes` in
+/// route_path's `routes` shape (an array, or `{width, routes}` with
+/// route_path's top-level `width`) as corridors on the board as it stands.
+/// Width as route_path resolves it: the path's `width`, then the route's,
+/// then the top-level, then the net class (`width_of`, raised to any
+/// .kicad_dru width rule naming the net). A leg that touches a pad of a part
+/// in `moving` is dropped (its geometry follows that part; no re-anchoring),
+/// the fixed-to-fixed legs of the same path are kept; each drop is reported.
+/// `Err` names a malformed entry.
+#[allow(clippy::type_complexity)]
+pub(crate) fn reserved_corridors(routes: &Value, tree: &SexpNode, moving: &BTreeSet<String>, width_of: &dyn Fn(&str) -> f64, clearance_of: &dyn Fn(&str) -> f64) -> Result<(Vec<Corridor>, Vec<Value>), String> {
+    let (list, top_width) = match routes {
+        Value::Array(a) => (a.clone(), None),
+        Value::Object(o) => match o.get("routes").and_then(Value::as_array) {
+            Some(a) => (a.clone(), o.get("width").and_then(Value::as_f64)),
+            None => return Err("an object must hold `routes` (route_path's routes shape) and may hold `width`".into()),
+        },
+        _ => return Err("must be an array of routes (route_path's routes shape), or {width, routes}".into()),
+    };
+    let pads = copper_pads(tree);
+    let mut out = Vec::new();
+    let mut skipped = Vec::new();
+    for (ri, r) in list.iter().enumerate() {
+        let net = r["net"].as_str().ok_or_else(|| format!("routes[{ri}].net is missing"))?.to_string();
+        let route_width = r["width"].as_f64().or(top_width);
+        if route_width.is_some_and(|w| w <= 0.0) {
+            return Err(format!("routes[{ri}].width must be > 0"));
+        }
+        let paths = r["paths"].as_array().ok_or_else(|| format!("routes[{ri}].paths must be an array"))?;
+        for (pi, path) in paths.iter().enumerate() {
+            let layer = path["layer"].as_str().ok_or_else(|| format!("routes[{ri}].paths[{pi}].layer is missing"))?.to_string();
+            let points = path["points"].as_array().ok_or_else(|| format!("routes[{ri}].paths[{pi}].points must be an array"))?;
+            let width = path["width"].as_f64().or(route_width).unwrap_or_else(|| width_of(&net));
+            // None: a pad of a moving part.
+            let mut pts: Vec<Option<(f64, f64)>> = Vec::new();
+            let mut names: Vec<String> = Vec::new();
+            for (k, q) in points.iter().enumerate() {
+                if let (Some(x), Some(y)) = (q["x"].as_f64(), q["y"].as_f64()) {
+                    pts.push(Some((x, y)));
+                    names.push(format!("({x}, {y})"));
+                } else if let (Some(rf), Some(pad)) = (q["ref"].as_str(), q["pad"].as_str()) {
+                    names.push(format!("{rf}.{pad}"));
+                    if moving.contains(rf) {
+                        pts.push(None);
+                        continue;
+                    }
+                    match pads.iter().find(|p| p.reference == rf && p.number == pad) {
+                        Some(p) => pts.push(Some(p.center)),
+                        None => return Err(format!("routes[{ri}].paths[{pi}].points[{k}]: pad {rf}.{pad} is not on the board")),
+                    }
+                } else {
+                    return Err(format!("routes[{ri}].paths[{pi}].points[{k}] must be {{x, y}} or {{ref, pad}}"));
+                }
+            }
+            for (w, nm) in pts.windows(2).zip(names.windows(2)) {
+                match (w[0], w[1]) {
+                    (Some(a), Some(b)) => out.push(Corridor { net: net.clone(), layer: layer.clone(), a, b, half_width: width / 2.0, clearance: clearance_of(&net), what: "reserved" }),
+                    _ => skipped.push(json!({"net": net, "route": ri, "path": pi, "layer": layer, "leg": [nm[0], nm[1]], "why": "this leg touches a pad of a part this plan places: its geometry follows that part (dropped, not re-anchored; the dry run after placing checks it)"})),
+                }
+            }
+        }
+    }
+    Ok((out, skipped))
+}
+
+/// The solder-mask expansion round a part's pads: the board's
+/// `pad_to_mask_clearance`, or a larger footprint/pad `solder_mask_margin`.
+fn mask_expansion(tree: &SexpNode, reference: &str) -> f64 {
+    let board = tree.find("setup").and_then(|s| s.find_f64("pad_to_mask_clearance")).unwrap_or(0.0);
+    let fp = konnect_sexp::board::footprints(tree).into_iter().find(|f| f.find_all("property").into_iter().any(|p| p.get(1).and_then(SexpNode::as_str) == Some("Reference") && p.get(2).and_then(SexpNode::as_str) == Some(reference)));
+    let mut m = board;
+    if let Some(fp) = fp {
+        m = m.max(fp.find_f64("solder_mask_margin").unwrap_or(0.0));
+        for pad in fp.find_all("pad") {
+            m = m.max(pad.find_f64("solder_mask_margin").unwrap_or(0.0));
+        }
+    }
+    m.max(0.0)
+}
+
+fn seg_poly_distance(a: (f64, f64), b: (f64, f64), poly: &[(f64, f64)]) -> f64 {
+    let seg = [a, b];
+    polygon_distance(&seg, poly).min(if crate::tools::fanout::point_in_polygon(a, poly) { 0.0 } else { f64::INFINITY })
+}
+
+/// [`plan_ties_with`] with `reserved` corridors (Pass 34, board-run N7):
+/// a planned pad of another net keeps `clearance` from every reserved
+/// corridor and from the copper already on the board (tracks and vias) on
+/// its layer. At f4068cc the planner put C3.2 on the module's +5V trunk path
+/// (`route_path` refused: solder_mask_bridge at (107.75, 122.363)).
+pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearance: f64, room: Option<&crate::tools::fanout::ViaRoom>, reserved: &[Corridor], clearance_of: &dyn Fn(&str) -> f64) -> (Vec<TiePlacement>, Vec<Value>) {
     let mut board_now = tree.clone();
+    // Existing copper as corridors too, and its vias (review D-8: each with
+    // its net's rule clearance and lock state, for the refusal note).
+    let locked_of = |n: &SexpNode| n.find("locked").is_some_and(|l| l.get(1).and_then(SexpNode::as_str) != Some("no"));
+    let mut copper: Vec<Corridor> = reserved.to_vec();
+    for node in tree.find_all("segment") {
+        let pt = |tag: &str| node.find(tag).and_then(|n| Some((n.get_f64(1)?, n.get_f64(2)?)));
+        let (Some(a), Some(b)) = (pt("start"), pt("end")) else { continue };
+        let net = node.find("net").and_then(konnect_sexp::net::net_name).unwrap_or("").to_string();
+        copper.push(Corridor { clearance: clearance_of(&net), net, layer: node.find_str("layer").unwrap_or("").to_string(), a, b, half_width: node.find_f64("width").unwrap_or(0.2) / 2.0, what: if locked_of(node) { "locked track" } else { "track" } });
+    }
+    let vias: Vec<((f64, f64), f64, String, &'static str)> = tree
+        .find_all("via")
+        .into_iter()
+        .filter_map(|v| {
+            let at = v.find("at").and_then(|n| Some((n.get_f64(1)?, n.get_f64(2)?)))?;
+            Some((at, v.find_f64("size").unwrap_or(0.6) / 2.0, v.find("net").and_then(konnect_sexp::net::net_name).unwrap_or("").to_string(), if locked_of(v) { "locked via" } else { "via" }))
+        })
+        .collect();
     let outline = BoardOutline::read(tree);
     let mut courtyards: Vec<Courtyard> = konnect_sexp::board::footprint_courtyards(tree)
         .items
@@ -5367,6 +5566,12 @@ pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: 
         let others: Vec<Rect> = courtyards.iter().enumerate().filter(|(i, c)| *i != me && c.2 == back).map(|(_, c)| c.1).collect();
         let other_pads: Vec<&CopperPad> = pads.iter().filter(|p| p.reference != tie.part).collect();
         let mut found: Vec<(f64, (f64, f64), f64)> = Vec::new();
+        // Review D-8: every copper layer the part has pads on (a plated
+        // hole: all of them), and its mask expansion.
+        let pad_layers: Vec<Option<&'static str>> = part.iter().map(|p| p.smd.then_some(p.layer)).collect();
+        let mask = mask_expansion(&board_now, &tie.part);
+        let mut corridor_refused = 0usize;
+        let mut blocking: BTreeMap<String, usize> = BTreeMap::new();
         for rotation in [0.0, 90.0, 180.0, 270.0] {
             let offset = to_board(work_center, (0.0, 0.0), rotation);
             let mut s = 0.0;
@@ -5389,12 +5594,41 @@ pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: 
                     if clash {
                         continue;
                     }
+                    // Pass 34 (N7): clear of reserved corridors and existing
+                    // copper of other nets on the part's layer.
+                    let mut hit: Option<String> = None;
+                    'pads: for (pi, (n, c)) in placed.iter().enumerate() {
+                        let net = n.as_deref().unwrap_or("");
+                        let on_layer = |l: &str| pad_layers.get(pi).copied().flatten().is_none_or(|pl| pl == l);
+                        for k in copper.iter().filter(|k| on_layer(&k.layer) && k.net != net) {
+                            let gap = clearance.max(k.clearance).max(mask);
+                            if seg_poly_distance(k.a, k.b, c) < k.half_width + gap - 1e-9 {
+                                hit = Some(format!("{} ({})", k.net, k.what));
+                                break 'pads;
+                            }
+                        }
+                        for (at, r, vn, what) in vias.iter().filter(|v| v.2 != net) {
+                            let gap = clearance.max(clearance_of(vn)).max(mask);
+                            if polygon_distance(&[*at], c) < r + gap - 1e-9 || crate::tools::fanout::point_in_polygon(*at, c) {
+                                hit = Some(format!("{vn} ({what})"));
+                                break 'pads;
+                            }
+                        }
+                    }
+                    if let Some(h) = hit {
+                        corridor_refused += 1;
+                        *blocking.entry(h).or_default() += 1;
+                        continue;
+                    }
                     let work: Vec<(f64, f64)> = work_shape.iter().map(|p| to_board(*p, origin, rotation)).collect();
                     let d = target.iter().map(|b| polygon_distance(&work, &b.outline)).fold(f64::INFINITY, f64::min);
                     let score = d + 0.02 * (t - 0.25).abs();
                     found.push((score, origin, rotation));
                 }
             }
+        }
+        if corridor_refused > 0 {
+            notes.push(json!({"tie": label, "status": "places_refused_for_copper", "count": corridor_refused, "blocking": blocking, "reason": "places whose pads come within the clearance (max of the planner's, the copper's net rule and the part's mask expansion) of a reserved corridor (reserved_routes) or of other nets' copper on a layer the part has pads on; blocking counts them by net and kind (reserved, locked or unlocked track or via)"}));
         }
         // Best first; ties broken by position so the order is stable.
         found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1 .0.total_cmp(&b.1 .0)).then(a.1 .1.total_cmp(&b.1 .1)).then(a.2.total_cmp(&b.2)));
@@ -5415,6 +5649,18 @@ pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: 
             let mut seen: Vec<((f64, f64), f64)> = Vec::new();
             let mut first_fail: Option<Vec<String>> = None;
             let mut accepted: Option<(f64, (f64, f64), f64)> = None;
+            // Pass 34 (Pass 32 final check N1): tie-meeting places checked
+            // and refused for room, and how many exist.
+            let meeting_total = {
+                let mut d: Vec<((f64, f64), f64)> = Vec::new();
+                for &(_, o, r) in found.iter().filter(|(_, o, r)| tie_d(*o, *r) <= max_mm + 1e-9) {
+                    if !d.iter().any(|(q, rr)| *rr == r && (q.0 - o.0).hypot(q.1 - o.1) < 0.2) {
+                        d.push((o, r));
+                    }
+                }
+                d.len()
+            };
+            let mut meeting_refused = 0usize;
             // User decision D3 (2026-11-26): the via room wins. First the
             // places that meet the tie; if none keeps the room, the places
             // past the tie limit, nearest first: the part goes where the room
@@ -5445,14 +5691,19 @@ pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: 
                     let starved: Vec<String> = if with.is_empty() { Vec::new() } else { with.difference(&room.no_site(&away, near)).cloned().collect() };
                     if starved.is_empty() {
                         accepted = Some((score, origin, rotation));
-                        room_note = Some(json!({"ok": true, "checked": checked, "note": if !meets_tie {
-                            "no place that meets the tie keeps a via site for every plane pad near it: the via room wins (user decision D3), this is the nearest place that keeps it, and the tie is stretched (meets false)".to_string()
+                        room_note = Some(json!({"ok": true, "checked": checked, "meeting_places_refused": meeting_refused, "note": if !meets_tie && meeting_refused > 0 {
+                            format!("none of the {meeting_refused} best of {meeting_total} tie-meeting places checked keeps a via site for every plane pad near it: the via room wins (user decision D3), this is the nearest place that keeps it, and the tie is stretched (meets false)")
+                        } else if !meets_tie {
+                            "no place scanned meets the tie (none within the limit clears the other courtyards, pads and copper): this is the nearest place, and it keeps the via room; see not_met".to_string()
                         } else if checked > 1 {
                             format!("{} better-scored place(s) refused: they leave a plane pad near them without a via site", checked - 1)
                         } else {
                             "the fan-out keeps a via site for every plane pad near it".to_string()
                         }}));
                         break 'passes;
+                    }
+                    if meets_tie {
+                        meeting_refused += 1;
                     }
                     first_fail.get_or_insert(starved);
                 }
@@ -5463,6 +5714,7 @@ pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: 
                     room_note = Some(json!({
                         "ok": false,
                         "checked": checked,
+                        "meeting_places_refused": meeting_refused,
                         "starves": first_fail.unwrap_or_default(),
                         "note": "no place checked (meeting the tie or past it) keeps a via site for every plane pad near it: this one is the best for the tie; move another part, or use fanout_to_plane's site_advice after placing",
                     }));
@@ -5488,8 +5740,29 @@ pub(crate) fn plan_ties_with(tree: &SexpNode, intent: &DesignIntent, clearance: 
                     tie: label,
                     distance_mm: r3(d),
                     max_mm,
-                    meets: d <= max_mm,
-                    stretched: (d > max_mm + 1e-9 && room_note.as_ref().is_some_and(|v| v["ok"] == true)).then(|| json!({"distance_mm": r3(d), "max_mm": max_mm, "by_mm": r3(d - max_mm), "why": "the via room wins (user decision D3): no place that meets the tie keeps every nearby plane pad a via site"})),
+                    // Pass 34: the same tolerance the via-room passes use.
+                    meets: d <= max_mm + 1e-9,
+                    // Pass 34 (final check N1): stretched only when tie-meeting
+                    // places were checked and the via room refused them all.
+                    stretched: (d > max_mm + 1e-9 && room_note.as_ref().is_some_and(|v| v["ok"] == true && v["meeting_places_refused"].as_u64().unwrap_or(0) > 0)).then(|| {
+                        let n = room_note.as_ref().and_then(|v| v["meeting_places_refused"].as_u64()).unwrap_or(0);
+                        json!({"distance_mm": r3(d), "max_mm": max_mm, "by_mm": r3(d - max_mm), "why": format!("the via room wins (user decision D3): none of the {n} best tie-meeting places checked keeps every nearby plane pad a via site")})
+                    }),
+                    not_met: (d > max_mm + 1e-9 && room_note.as_ref().is_none_or(|v| v["meeting_places_refused"].as_u64().unwrap_or(0) == 0)).then(|| {
+                        let reach = max_mm + (my_rect.2 - my_rect.0).hypot(my_rect.3 - my_rect.1);
+                        let crowded: Vec<&String> = courtyards
+                            .iter()
+                            .filter(|c| c.0 != tie.part && c.0 != tie.to && c.2 == back)
+                            .filter(|c| {
+                                let r = c.1;
+                                let dx = (r.0 - pin_center.0).max(pin_center.0 - r.2).max(0.0);
+                                let dy = (r.1 - pin_center.1).max(pin_center.1 - r.3).max(0.0);
+                                dx.hypot(dy) <= reach
+                            })
+                            .map(|c| &c.0)
+                            .collect();
+                        json!({"distance_mm": r3(d), "max_mm": max_mm, "by_mm": r3(d - max_mm), "crowded_by": crowded, "why": "no place within the limit clears the other courtyards, pads and copper on this side: move one of crowded_by (or the pin's part), or widen the tie with its source; this is the nearest place found"})
+                    }),
                     via_room: room_note,
                 });
             }
@@ -5782,7 +6055,11 @@ pub fn tools() -> Vec<ToolDef> {
              via_room (default true): a place is taken only if fanout_to_plane's own planner still \
              finds a via site for every plane pad near it (best candidates first). When no place \
              meets the tie and keeps the room, the room wins: the nearest place that keeps it, with \
-             the tie reported stretched (meets false, stretched). Each placement reports via_room.",
+             the tie reported stretched (meets false, stretched); a tie no place meets is \
+             not_met with crowded_by. Before the pours exist the intent's role plane nets \
+             give the via room its planes (via_room.planes). reserved_routes (route_path's \
+             routes shape) and the copper on the board are kept clear of planned pads of other \
+             nets. Each placement reports via_room.",
             json!({
                 "type": "object",
                 "properties": {
@@ -5791,6 +6068,18 @@ pub fn tools() -> Vec<ToolDef> {
                     "via_room": { "type": "boolean", "default": true, "description": "Keep a via site for every plane pad near each placed part (the fan-out planner as the constraint)" },
                     "via_size": { "type": "number", "description": "Fan-out via diameter for the via-room check, mm (default: each net's class)" },
                     "via_drill": { "type": "number", "description": "Fan-out via drill for the via-room check, mm (default: each net's class)" },
+                    "reserved_routes": { "type": ["array", "object"], "description": "Hand-route corridors to keep clear (Pass 34): route_path's own routes shape (an array, or {width, routes} with route_path's top-level width), e.g. the build's hand-route table before it is routed. Width as route_path resolves it (path, route, top level, net class). Each leg is kept max(clearance, its net's rule clearance, the part's mask expansion) from planned pads of other nets on every layer the part has pads on. A leg that touches a pad of a part this plan places is dropped (reserved.skipped), the fixed legs stay. Copper already on the board is always kept clear", "properties": { "width": { "type": "number" }, "routes": { "type": "array" } }, "items": {
+                        "type": "object",
+                        "properties": {
+                            "net": { "type": "string" },
+                            "width": { "type": "number", "description": "Track width, mm (default 0.2)" },
+                            "paths": { "type": "array", "items": { "type": "object", "properties": {
+                                "layer": { "type": "string" },
+                                "points": { "type": "array", "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "ref": { "type": "string" }, "pad": { "type": "string" } } } }
+                            }, "required": ["layer", "points"] } }
+                        },
+                        "required": ["net", "paths"]
+                    } },
                     "board_source": board_source::board_source_schema()
                 },
                 "required": ["project"]
@@ -6194,7 +6483,8 @@ async fn read_intent_board(args: &Value, ctx: &ToolContext, what: &str) -> anyho
         ),
         BoardRead::Refused(result) => return Ok(Err(result)),
     };
-    let tree = konnect_sexp::parse_sexp(&snapshot).context("parse board")?;
+    // Pass 34 (N3): canonical order (geometry, not item order or KIIDs).
+    let tree = crate::tools::canonical::parse_board(&snapshot).context("parse board")?;
     Ok(Ok((intent, board, tree, from)))
 }
 
@@ -6220,8 +6510,26 @@ async fn handle_plan_tie_placement(args: &Value, ctx: &ToolContext) -> anyhow::R
     if !(probe.via_drill_mm > 0.0 && probe.via_size_mm > probe.via_drill_mm) {
         return Ok(invalid("via_size", "need via_size > via_drill > 0"));
     }
-    let room = if args["via_room"].as_bool().unwrap_or(true) { crate::tools::fanout::ViaRoom::new(&tree, &intent, &options_for) } else { None };
-    let (plans, notes) = plan_ties_with(&tree, &intent, clearance, room.as_ref());
+    let mut room = if args["via_room"].as_bool().unwrap_or(true) { crate::tools::fanout::ViaRoom::new(&tree, &intent, &options_for) } else { None };
+    // Pass 34 (N9): the via room keeps the same hole-to-hole gap as the fan-out.
+    if let Some(r) = room.as_mut() {
+        r.li.pad_hole_gap = crate::tools::fanout::hole_rules_for_board(&board);
+    }
+    // Pass 34 (N7): the hand-route corridors the build will route later.
+    // Review D-8: widths and clearances by the project's own rules.
+    let classes_w = crate::tools::pcb_routing::netclass_fanout_options(&board);
+    let net_rules = crate::tools::routability::NetRules::for_board(&board).unwrap_or_else(|| crate::tools::routability::NetRules::from_project(None));
+    let clearance_of = move |n: &str| net_rules.rule(n).1;
+    let moving = tie_parts_to_place(&tree, &intent);
+    let (corridors, skipped) = if args["reserved_routes"].is_null() {
+        (Vec::new(), Vec::new())
+    } else {
+        match reserved_corridors(&args["reserved_routes"], &tree, &moving, &|n: &str| classes_w(n).track_width_mm, &clearance_of) {
+            Ok(v) => v,
+            Err(e) => return Ok(invalid("reserved_routes", &e)),
+        }
+    };
+    let (plans, notes) = plan_ties_reserved(&tree, &intent, clearance, room.as_ref(), &corridors, &clearance_of);
     let starving: Vec<&String> = plans.iter().filter(|p| p.via_room.as_ref().is_some_and(|v| v["ok"] == false)).map(|p| &p.reference).collect();
     Ok(CallToolResult::json(&json!({
         "board": board,
@@ -6230,9 +6538,16 @@ async fn handle_plan_tie_placement(args: &Value, ctx: &ToolContext) -> anyhow::R
         "detail": plans,
         "notes": notes,
         "via_room": match (&room, starving.is_empty()) {
-            (None, _) => json!({"checked": false, "why": if args["via_room"].as_bool() == Some(false) { "via_room: false" } else { "no plane nets on the board" }}),
-            (Some(_), true) => json!({"checked": true, "ok": true, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
-            (Some(_), false) => json!({"checked": true, "ok": false, "starving": starving, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
+            (None, _) => json!({"checked": false, "why": if args["via_room"].as_bool() == Some(false) { "via_room: false".to_string() } else { crate::tools::fanout::ViaRoom::why_none(&tree, &intent) }}),
+            (Some(r), true) => json!({"checked": true, "ok": true, "planes": r.planes_note, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>(), "ties_not_met": plans.iter().filter(|p| p.not_met.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
+            (Some(r), false) => json!({"checked": true, "ok": false, "planes": r.planes_note, "starving": starving, "ties_stretched": plans.iter().filter(|p| p.stretched.is_some()).map(|p| &p.reference).collect::<Vec<_>>()}),
+        },
+        "reserved": {
+            "segments": corridors.len(),
+            "skipped": skipped,
+            "existing_copper": "tracks and vias already on the board are kept clear too",
+            "clearance": "max of the planner's clearance, the copper's net rule clearance and the part's solder-mask expansion, on every copper layer the part has pads on",
+            "check": "after set_component_placements, run route_path with the same routes, dry_run: true (as a batch, independent: true once Pass 33 is merged): it is the check for the dropped legs and the exact DRC",
         },
         "next_step": "set_component_placements with `placements`, then check_design_intent, then fanout_to_plane",
     })))
@@ -6854,6 +7169,13 @@ mod drc_oracle {
         b += &footprint("Q2", 30.0 + 0.3 + 0.45 + e, 40.0, &pth(2));
         b += &footprint("Q3", 40.0, 40.0, &pth(1));
         b += &footprint("Q4", 40.0 + 0.3 + 0.45 + e, 40.0, &pth(1));
+        // Via hole to pad hole (0.45, Pass 34): a 0.3 mm via beside a plated
+        // pad's 0.3 mm hole (same net, so only the holes count) and beside an
+        // NPTH peg (board-run N9: a fan-out via 0.356 mm from J1's peg).
+        b += &footprint("Q6", 30.0, 45.0, &pth(1));
+        b += &via(30.0 + 0.3 + 0.45 + e, 45.0, 0.45, 0.3, 1);
+        b += &footprint("H3", 40.0, 45.0, "(pad \"\" np_thru_hole circle (at 0 0) (size 0.65 0.65) (drill 0.65) (layers \"*.Cu\" \"*.Mask\"))");
+        b += &via(40.0 + 0.325 + 0.15 + 0.45 + e, 45.0, 0.45, 0.3, 1);
         // Via hole to via hole (0.2), any nets: one net here so the 0.45 mm
         // copper (0.075 rings) may touch.
         b += &via(70.0, 40.0, 0.45, 0.3, 1);
@@ -6955,7 +7277,7 @@ mod drc_oracle {
         b += &via(30.0 + 0.3 + gap, 40.0, 0.45, 0.3, 2);
         let via_board = format!("{b})\n");
         let found = drc(&via_board, &dru);
-        for rule in ["fab: jlcpcb track to PTH hole", "fab: jlcpcb hole to hole, different nets", "fab: jlcpcb via hole to track", "fab: jlcpcb via hole to via hole"] {
+        for rule in ["fab: jlcpcb track to PTH hole", "fab: jlcpcb pad hole to pad hole", "fab: jlcpcb via hole to pad hole", "fab: jlcpcb via hole to track", "fab: jlcpcb via hole to via hole"] {
             assert!(fired(&found, rule).is_empty(), "'{rule}' fired on a via within JLCPCB's via limits: {found:#?}");
         }
         // Under 0.2 mm the via rules fire. Copper clearance (0.2 by default)
@@ -6975,7 +7297,7 @@ mod drc_oracle {
         p += &footprint("P7", 30.0 + 0.3 + gap, 40.0, &th(2, "B"));
         let pad_board = format!("{p})\n");
         let found = drc(&pad_board, &dru);
-        for rule in ["fab: jlcpcb track to PTH hole", "fab: jlcpcb hole to hole, different nets"] {
+        for rule in ["fab: jlcpcb track to PTH hole", "fab: jlcpcb pad hole to pad hole"] {
             assert!(!fired(&found, rule).is_empty(), "'{rule}' must still hold plated pads: {found:#?}");
         }
     }
