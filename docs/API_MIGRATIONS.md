@@ -3213,3 +3213,26 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **`check_routability` `previous_state.ladder.offered`:** counts as run only when `previous_state.rerouted` is `true`. Before, it counted unless `rerouted` was `false`.
 - **Route log (re-check 2):** `precheck` and `import` events carry `rip_copper` (rip net → its copper item digests: at the offer, and on the board before the import).
 
+
+## Unreleased (fork): seeded routing order and the whole-board resample (Pass 35)
+
+**`export_specctra_dsn`:**
+- **New argument `order_seed`:** integer, 0..4294967295, default 0. Without it, or with 0, the job is unchanged. Any other value lists the same job in another order: components, places, image pins and fixed wiring. A value out of range, negative, fractional or not a number is refused (`invalid_argument`, field `order_seed`).
+- **Reply:** always has `order_seed`. It gains `repeated_job: {order_seed, exported_at_unix, note}` when the route log shows the same board state, scope, nets and seed exported before.
+- **Manifest:** gains `order_seed` only when it is non-zero. Older manifests import unchanged.
+
+**`apply_specctra_ses`:**
+- **New `still_open`:** every job net still open after the import, including nets the session had no wire for. `next_step` now names those nets too.
+- **New `job: {scope, order_seed}`:** echoes the manifest's sample.
+
+**`check_routability`:**
+- **New tiebreak kind `resample`:** `{kind, scope: "board", nets, order_seed, restore_args: {checkpoint}, export_args: {order_seed}, route_args: {max_passes: 40}, import_args: {accept: "per_net"}, steps, in_progress, steps_remaining, samples, cap, resamples_left_after_this, note}`.
+  - **When:** it is offered after the grouped rungs are tried, up to 6 times per start, before `tiebreak_exhausted`.
+  - **Callers:** callers that switch on `tiebreak.kind` must handle it. Restore the checkpoint, `lock_routing`, export the whole board (no `nets`) with `export_args`, route with `route_args`, then import with `import_args`.
+- **`tiebreak_exhausted`:** gains `order_seeds_tried` and `resample: {available: false, samples, cap, best, why, restore_args}`. Its `tried` rows carry `order_seed`.
+- **`rip_up_state.ladder`:** `tried`, `offered` and `offered_not_run` rows carry `order_seed`, and `previous_state.ladder` accepts it.
+
+**Route log:**
+- **New event kinds:** `export` and `sample_history`.
+- **`import` events:** carry `order_seed` and `job`.
+- **Window:** 200 events (was 50).
