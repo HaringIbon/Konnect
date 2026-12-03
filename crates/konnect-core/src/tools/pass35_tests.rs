@@ -1,0 +1,538 @@
+//! Pass 35: the seeded job order (`export_specctra_dsn.order_seed`) and the
+//! whole-board resample in `check_routability`'s ladder.
+//!
+//! The chained tests follow the served pre-check's own advice, as the Pass 34
+//! final-check chains do (`final34_tests.rs`): the board tools that need
+//! KiCad or Freerouting (export, route, import, restore) are simulated by
+//! editing the board file as the tool would leave it and appending the
+//! route-log event the tool writes (an `export` event with the job's seed and
+//! the board it read, an `import` event with `job`, `order_seed`,
+//! `before_sha256` and its before-import checkpoint). The simulated router
+//! is deterministic per job (board state, scope, seed), as Freerouting is.
+
+use crate::tools::pass32_tests::{call, handler, raw};
+use crate::tools::route_log::{append, read, sha256_hex, Event, RungRecord};
+use crate::tools::routability::{ladder, BoardModel};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+const HEAD: &str = "(kicad_pcb (version 20260206) (general (thickness 1.6)) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal)) (gr_rect (start 0 0) (end 30 40) (layer \"Edge.Cuts\"))";
+
+fn part(r: &str, x: f64, y: f64, nets: &[&str]) -> String {
+    let pads: String = nets.iter().enumerate().map(|(i, n)| format!("(pad \"{}\" smd rect (at 0 {}) (size 0.8 0.8) (layers \"F.Cu\" \"B.Cu\") (net \"{n}\"))", i + 1, 2 * i)).collect::<Vec<_>>().join(" ");
+    format!("(footprint \"P\" (layer \"F.Cu\") (at {x} {y}) (property \"Reference\" \"{r}\") {pads})")
+}
+
+/// Board X of Pass 34 (/P, /P2 share R1/R2 and both cross /Q: tight), with
+/// copper items and a far mounting hole H1 standing for an unrelated edit.
+#[derive(Clone)]
+struct Board {
+    items: Vec<(String, String)>,
+    hole_x: f64,
+    next: u32,
+}
+
+impl Board {
+    fn new() -> Self {
+        let mut b = Board { items: Vec::new(), hole_x: 2.0, next: 100 };
+        b.add("/P2", (5.0, 7.0), (12.0, 7.0), "F.Cu");
+        b
+    }
+    fn add(&mut self, net: &str, (x1, y1): (f64, f64), (x2, y2): (f64, f64), layer: &str) {
+        let id = self.next;
+        self.next += 1;
+        self.items.push((net.to_string(), format!("(segment (start {x1} {y1}) (end {x2} {y2}) (width 0.25) (layer \"{layer}\") (net \"{net}\") (uuid \"00000000-0000-4000-8000-{id:012}\"))")));
+    }
+    fn text(&self) -> String {
+        let mut parts = vec![
+            HEAD.to_string(),
+            part("R1", 5.0, 5.0, &["/P", "/P2"]),
+            part("R2", 25.0, 25.0, &["/P", "/P2"]),
+            part("R3", 5.0, 27.0, &["/Q"]),
+            part("R4", 25.0, 3.0, &["/Q"]),
+            format!("(footprint \"H\" (layer \"F.Cu\") (at {} 38) (property \"Reference\" \"H1\") (pad \"\" np_thru_hole circle (at 0 0) (size 1 1) (drill 1) (layers \"*.Cu\")))", self.hole_x),
+        ];
+        parts.extend(self.items.iter().map(|(_, t)| t.clone()));
+        parts.join(" ") + ")"
+    }
+    fn write(&self, path: &Path) {
+        std::fs::write(path, self.text()).unwrap();
+    }
+}
+
+const ALL: [&str; 3] = ["/P", "/P2", "/Q"];
+
+fn s(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| x.to_string()).collect()
+}
+
+fn strs(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = v.as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
+    out.sort();
+    out
+}
+
+fn basis_now(path: &Path, kind: &str, nets: &[String], rip: &[String]) -> String {
+    let tree = konnect_sexp::parse_sexp(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let model = BoardModel::read_with_intent(&tree, &Default::default());
+    ladder::basis(&model, &ladder::basis_nets(kind, nets, rip))
+}
+
+/// What `export_specctra_dsn` logs (`log_export`).
+fn log_export(path: &Path, job: &str, nets: &[String], seed: u64) -> (String, String, Vec<String>, u64) {
+    let sha = sha256_hex(&std::fs::read_to_string(path).unwrap());
+    append(path, Event { kind: "export".into(), nets: nets.to_vec(), order_seed: Some(seed), job: Some(job.into()), exported_sha256: Some(sha.clone()), ..Event::default() }).unwrap();
+    (sha, job.to_string(), nets.to_vec(), seed)
+}
+
+/// What `apply_specctra_ses` logs: the import event with the rung bases,
+/// its seed and scope, the board before it and its before-import checkpoint.
+fn log_import(path: &Path, before: &str, job: &str, seed: u64, nets: &[String], open: &[String]) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let checkpoint = crate::tools::board_history::write_checkpoint(path, before, "before-import", "test").unwrap();
+    append(
+        path,
+        Event {
+            kind: "import".into(),
+            nets: nets.to_vec(),
+            open_nets: open.to_vec(),
+            board_sha256: Some(sha256_hex(&text)),
+            before_sha256: Some(sha256_hex(before)),
+            checkpoint: Some(checkpoint),
+            rung_end_bases: ladder::import_end_bases(&read(path), &text),
+            rung_before_bases: ladder::import_before_bases(&read(path), before),
+            rip_copper: ladder::import_rip_copper(&read(path), before),
+            order_seed: Some(seed),
+            job: Some(job.into()),
+            ..Event::default()
+        },
+    )
+    .unwrap();
+}
+
+fn log_tool(path: &Path, tool: &str) {
+    let text = std::fs::read_to_string(path).unwrap();
+    append(path, Event { kind: "tool".into(), tool: Some(tool.into()), board_sha256: Some(sha256_hex(&text)), ..Event::default() }).unwrap();
+}
+
+/// The simulated whole-board router: deterministic per seed (the start is
+/// always the same board here). `closes`: the seed whose routing completes
+/// every net; any other seed lays a stub that differs per seed and leaves
+/// all three open.
+fn route_whole_board(board: &mut Board, seed: u64, closes: Option<u64>) -> Vec<String> {
+    if closes == Some(seed) {
+        board.add("/P", (5.0, 5.0), (25.0, 25.0), "F.Cu");
+        board.add("/P2", (12.0, 7.0), (25.0, 27.0), "F.Cu");
+        board.add("/Q", (5.0, 27.0), (25.0, 3.0), "F.Cu");
+        Vec::new()
+    } else {
+        board.add("/Q", (5.0, 27.0), (6.0 + seed as f64 * 0.25, 27.0), "B.Cu");
+        s(&ALL)
+    }
+}
+
+struct Run {
+    transcript: Vec<String>,
+    violations: Vec<String>,
+    exports: Vec<(String, String, Vec<String>, u64)>,
+    last: Value,
+    stopped: bool,
+    open_start: usize,
+    open_end: usize,
+}
+
+/// Follow the pre-check's tiebreak (rungs and resamples) until it is null.
+/// `precheck_after_restore`: a pre-check between a resample's restore and
+/// its export (the resample must then be in progress, with the same seed).
+async fn follow(closes: Option<u64>, precheck_after_restore: bool) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    let mut board = Board::new();
+    board.write(&path);
+    let h = handler().await;
+    let args = json!({"board": path, "airwires": "mst"});
+    let mut run = Run { transcript: Vec::new(), violations: Vec::new(), exports: Vec::new(), last: Value::Null, stopped: false, open_start: 0, open_end: 0 };
+    let mut tried: BTreeMap<(String, Vec<String>, Vec<String>, u64), BTreeSet<String>> = BTreeMap::new();
+    let mut id = 0u64;
+    let mut checks = 0;
+    macro_rules! precheck {
+        ($tag:expr) => {{
+            id += 1;
+            checks += 1;
+            let p = call(&h, id, "check_routability", args.clone()).await;
+            let tb = &p["tiebreak"];
+            run.transcript.push(format!("{:>2} {:<26} {} open {:?} tiebreak {} seed {} in_progress {} exhausted {}", checks, $tag, p["verdict"], strs(&p["rip_up_state"]["open_nets"]), tb["kind"], tb["order_seed"], tb["in_progress"], !p["tiebreak_exhausted"].is_null()));
+            if !tb.is_null() && tb["kind"] != "resample" {
+                let kind = tb["kind"].as_str().unwrap().to_string();
+                let rip = if kind == "neighbours" { strs(&tb["rip_up"]["args"]["nets"]) } else { Vec::new() };
+                let r = (kind, strs(&tb["nets"]), rip, tb["export_args"]["order_seed"].as_u64().unwrap_or(0));
+                let b = basis_now(&path, &r.0, &r.1, &r.2);
+                if tried.get(&r).is_some_and(|s| s.contains(&b)) && tb["in_progress"] != true {
+                    run.violations.push(format!("pre-check {checks} offers {r:?} again on basis {b}"));
+                }
+            }
+            p
+        }};
+    }
+    let p0 = precheck!("start");
+    run.open_start = strs(&p0["rip_up_state"]["open_nets"]).len();
+    let start_board = board.clone();
+    // The whole-board pass (canonical): lock_routing, export, route, import.
+    let before = std::fs::read_to_string(&path).unwrap();
+    run.exports.push(log_export(&path, "board", &[], 0));
+    let open = route_whole_board(&mut board, 0, closes);
+    board.write(&path);
+    log_import(&path, &before, "board", 0, &[], &open);
+    let mut p = precheck!("after the whole-board pass");
+    while checks < 80 {
+        let tb = p["tiebreak"].clone();
+        if tb.is_null() {
+            run.stopped = true;
+            break;
+        }
+        let kind = tb["kind"].as_str().unwrap().to_string();
+        let seed = tb["export_args"]["order_seed"].as_u64().unwrap_or(0);
+        if kind == "resample" {
+            if tb["in_progress"] != true {
+                // restore_checkpoint with restore_args (a logged tool event).
+                let cp = tb["restore_args"]["checkpoint"].as_str().expect("a resample names its checkpoint").to_string();
+                let text = crate::tools::board_history::checkpoint_board_text(&path, &cp).expect("the checkpoint exists");
+                assert_eq!(text, start_board.text(), "the checkpoint is the whole-board pass's start");
+                std::fs::write(&path, &text).unwrap();
+                board = Board { next: board.next, ..start_board.clone() };
+                log_tool(&path, "restore_checkpoint");
+                if precheck_after_restore {
+                    let pm = precheck!("after the resample's restore");
+                    assert_eq!(pm["tiebreak"]["kind"], "resample", "{}", pm["tiebreak"]);
+                    assert_eq!(pm["tiebreak"]["in_progress"], true, "{}", pm["tiebreak"]);
+                    assert_eq!(pm["tiebreak"]["order_seed"], json!(seed), "the same seed while in progress");
+                    assert_eq!(pm["tiebreak"]["steps_remaining"][0], "lock_routing");
+                }
+            }
+            // lock_routing (nothing to lock: unchanged, not logged), export
+            // of the whole board with export_args, route, import.
+            assert!(tb["export_args"].get("nets").is_none(), "a resample exports the whole board");
+            let before = std::fs::read_to_string(&path).unwrap();
+            run.exports.push(log_export(&path, "board", &[], seed));
+            let open = route_whole_board(&mut board, seed, closes);
+            board.write(&path);
+            log_import(&path, &before, "board", seed, &[], &open);
+            p = precheck!(format!("after resample seed {seed}"));
+            continue;
+        }
+        // A grouped rung (plain or neighbours), as final34's chain runs it.
+        let nets = strs(&tb["nets"]);
+        let rip = if kind == "neighbours" { strs(&tb["rip_up"]["args"]["nets"]) } else { Vec::new() };
+        let start = basis_now(&path, &kind, &nets, &rip);
+        if kind == "neighbours" && tb["in_progress"] != true {
+            let rips: BTreeSet<&String> = rip.iter().collect();
+            let ripped: BTreeSet<String> = board.items.iter().filter(|(n, _)| rips.contains(n)).map(|(n, _)| n.clone()).collect();
+            board.items.retain(|(n, _)| !rips.contains(n));
+            board.write(&path);
+            if !ripped.is_empty() {
+                let text = std::fs::read_to_string(&path).unwrap();
+                append(&path, Event { kind: "rip_up".into(), nets: ripped.into_iter().collect(), board_sha256: Some(sha256_hex(&text)), ..Event::default() }).unwrap();
+            }
+        }
+        let before = std::fs::read_to_string(&path).unwrap();
+        run.exports.push(log_export(&path, "group", &nets, seed));
+        board.write(&path);
+        log_import(&path, &before, "group", seed, &[], &nets);
+        let end = basis_now(&path, &kind, &nets, &rip);
+        tried.entry((kind.clone(), nets.clone(), rip.clone(), seed)).or_default().extend([start, end]);
+        p = precheck!(format!("after the {kind} rung"));
+    }
+    run.open_end = strs(&p["rip_up_state"]["open_nets"]).len();
+    run.last = p;
+    run
+}
+
+fn report(name: &str, run: &Run) {
+    eprintln!("── {name}\n{}\nviolations: {:#?}\nstopped: {}", run.transcript.join("\n"), run.violations, run.stopped);
+}
+
+/// No job is exported twice: (board state read, scope, nets, seed) unique.
+fn assert_no_repeated_job(run: &Run) {
+    let mut seen = BTreeSet::new();
+    for e in &run.exports {
+        assert!(seen.insert(e.clone()), "job exported twice (same board state, scope and seed): {e:?}\n{}", run.transcript.join("\n"));
+    }
+}
+
+/// Requirement 4, the standing rule: the ladder followed through resamples
+/// on a router that never closes the nets ends in `tiebreak_exhausted`
+/// after exactly RESAMPLE_CAP resamples, never exports a job twice (same
+/// board state, scope and seed), and the stop names every seed tried, the
+/// samples and a hand-route action.
+#[tokio::test]
+async fn the_ladder_with_resamples_followed_until_it_stops_never_repeats_a_job() {
+    let run = follow(None, false).await;
+    report("resamples, router never closes", &run);
+    assert!(run.violations.is_empty() && run.stopped, "{:#?}", run.violations);
+    assert_no_repeated_job(&run);
+    let whole: Vec<u64> = run.exports.iter().filter(|e| e.1 == "board").map(|e| e.3).collect();
+    assert_eq!(whole, (0..=crate::tools::routability::RESAMPLE_CAP as u64).collect::<Vec<_>>(), "seed 0, then each resample's next seed, up to the cap");
+    let ex = &run.last["tiebreak_exhausted"];
+    assert!(!ex.is_null(), "{}", run.last);
+    assert_eq!(ex["order_seeds_tried"], json!((0..=crate::tools::routability::RESAMPLE_CAP as u64).collect::<Vec<_>>()));
+    assert_eq!(ex["resample"]["available"], false);
+    assert_eq!(ex["resample"]["samples"].as_array().unwrap().len(), crate::tools::routability::RESAMPLE_CAP + 1);
+    assert!(ex["resample"]["why"].as_str().unwrap().contains("cap"), "{}", ex["resample"]);
+    assert!(run.last["needs_action"].as_array().unwrap().iter().any(|a| a["action"] == "route_by_hand"), "{}", run.last["needs_action"]);
+}
+
+/// The same with the undo recipe's extra pre-check after each restore: the
+/// resample is in progress there (same seed, steps from lock_routing), and
+/// following it still never repeats a job.
+#[tokio::test]
+async fn a_precheck_between_the_restore_and_the_export_keeps_the_resample_in_progress() {
+    let run = follow(None, true).await;
+    report("resamples with a pre-check after each restore", &run);
+    assert!(run.violations.is_empty() && run.stopped);
+    assert_no_repeated_job(&run);
+    assert!(!run.last["tiebreak_exhausted"].is_null());
+}
+
+/// When a resample's sample routes everything, the open set shrinks to
+/// none and the ladder stops there (no further resample).
+#[tokio::test]
+async fn the_ladder_stops_when_a_resample_closes_the_nets() {
+    let run = follow(Some(2), false).await;
+    report("resamples, seed 2 closes", &run);
+    assert!(run.violations.is_empty() && run.stopped);
+    assert_no_repeated_job(&run);
+    let whole: Vec<u64> = run.exports.iter().filter(|e| e.1 == "board").map(|e| e.3).collect();
+    assert_eq!(whole, vec![0, 1, 2]);
+    assert!(run.open_end < run.open_start && run.open_end == 0, "{} → {}", run.open_start, run.open_end);
+    assert!(run.last["tiebreak_exhausted"].is_null());
+}
+
+// ── Unit tests: the ladder's memory per sample ──
+
+fn model_of(text: &str) -> BoardModel {
+    BoardModel::read_with_intent(&konnect_sexp::parse_sexp(text).unwrap(), &Default::default())
+}
+
+fn rung(kind: &str, nets: &[&str], basis: &str, seed: u64) -> RungRecord {
+    RungRecord { kind: kind.into(), nets: s(nets), rip: Vec::new(), basis: basis.into(), rip_needed: false, order_seed: seed }
+}
+
+/// Requirement 3: a run with seed s does not mark seed t as tried. A plain
+/// rung offered canonical (seed 0) is not tried by an import whose job had
+/// seed 3; it is by one with seed 0. A rung offered with seed 2 is tried by
+/// seed 2 only, and its record names that seed (key `|seed=2`).
+#[test]
+fn a_run_with_one_seed_does_not_mark_another_seed_tried() {
+    let text = Board::new().text();
+    let model = model_of(&text);
+    let b = ladder::basis(&model, &ladder::basis_nets("plain", &s(&["/P"]), &[]));
+    let offer = |seed| Event { kind: "precheck".into(), rungs_offered: vec![rung("plain", &["/P"], &b, seed)], ..Event::default() };
+    let import = |seed| Event { kind: "import".into(), open_nets: s(&["/P"]), order_seed: Some(seed), job: Some("group".into()), ..Event::default() };
+    let open: BTreeSet<String> = s(&["/P"]).into_iter().collect();
+    let m = ladder::memory(&[offer(0), import(3)], &model, None, &open);
+    assert!(m.tried.is_empty(), "seed 3 is not the canonical rung's run: {:?}", m.tried);
+    let m = ladder::memory(&[offer(0), import(0)], &model, None, &open);
+    assert!(m.tried_covering("plain", &open, &BTreeSet::new()).is_some());
+    // An import logged before Pass 35 (no seed) is the canonical job.
+    let mut old = import(0);
+    old.order_seed = None;
+    assert!(ladder::memory(&[offer(0), old], &model, None, &open).tried_covering("plain", &open, &BTreeSet::new()).is_some());
+    let m = ladder::memory(&[offer(2), import(0)], &model, None, &open);
+    assert!(m.tried.is_empty());
+    let m = ladder::memory(&[offer(2), import(2)], &model, None, &open);
+    assert_eq!(m.tried.len(), 1);
+    assert_eq!(m.tried[0].rung.order_seed, 2);
+    assert!(m.tried_covering("plain", &open, &BTreeSet::new()).is_none(), "a seeded record is not the canonical rung's");
+    assert_eq!(ladder::rung_key(&m.tried[0].rung), "plain|/P||seed=2");
+    assert_eq!(ladder::rung_key(&rung("plain", &["/P"], &b, 0)), ladder::key("plain", &s(&["/P"]), &[]), "canonical keys are the Pass 34 keys");
+    assert_eq!(m.json()["tried"][0]["order_seed"], 2);
+}
+
+/// Without a route log, `previous_state.ladder` carries the seed: a tried
+/// record keeps its seed, and an offered seeded rung run with
+/// `rerouted: true` is a record of that seed only.
+#[test]
+fn previous_state_keeps_the_seed_of_each_record() {
+    let text = Board::new().text();
+    let model = model_of(&text);
+    let open: BTreeSet<String> = s(&["/P"]).into_iter().collect();
+    let b = ladder::basis(&model, &ladder::basis_nets("plain", &s(&["/P"]), &[]));
+    let prev = json!({"rerouted": true, "ladder": {"tried": [{"kind": "plain", "nets": ["/P"], "rip": [], "order_seed": 4, "bases": [b]}], "offered": [{"kind": "plain", "nets": ["/P"], "rip": [], "basis": b, "order_seed": 5}]}});
+    let m = ladder::memory(&[], &model, Some(&prev), &open);
+    let seeds: BTreeSet<u64> = m.tried.iter().map(|t| t.rung.order_seed).collect();
+    assert_eq!(seeds, [4, 5].into_iter().collect());
+    assert!(m.tried_covering("plain", &open, &BTreeSet::new()).is_none(), "neither is the canonical rung");
+}
+
+/// `board_resample`: the start is the board before the last whole-board
+/// import still in effect; its samples are every whole-board import from
+/// that start (any seed, also undone ones); the checkpoint must hash to the
+/// start; the next seed is the smallest unused one; a hand edit before a
+/// later import makes that import a sample of another start.
+#[test]
+fn board_resample_reads_the_samples_of_one_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    let mut board = Board::new();
+    board.write(&path);
+    let start_board = board.clone();
+    let start = std::fs::read_to_string(&path).unwrap();
+    let start_sha = sha256_hex(&start);
+    assert!(ladder::board_resample(&read(&path), &start_sha, &path).is_none(), "no whole-board import yet");
+    // Seed 0 from the start.
+    route_whole_board(&mut board, 0, None);
+    board.write(&path);
+    log_import(&path, &start, "board", 0, &[], &s(&ALL));
+    let after0 = sha256_hex(&std::fs::read_to_string(&path).unwrap());
+    let r = ladder::board_resample(&read(&path), &after0, &path).unwrap();
+    assert_eq!(r.start, start_sha);
+    assert_eq!(r.seeds(), [0].into_iter().collect());
+    assert_eq!(r.next_seed(), 1);
+    assert!(r.checkpoint.is_some());
+    assert_eq!(r.in_progress, None);
+    // Restore, seed 3 (a caller's own choice), restore, seed 1: next is 2.
+    for seed in [3u64, 1] {
+        std::fs::write(&path, &start).unwrap();
+        log_tool(&path, "restore_checkpoint");
+        let mut b = Board { next: 500 + seed as u32 * 10, ..start_board.clone() };
+        route_whole_board(&mut b, seed, None);
+        b.write(&path);
+        log_import(&path, &start, "board", seed, &[], &s(&ALL));
+    }
+    let now = sha256_hex(&std::fs::read_to_string(&path).unwrap());
+    let r = ladder::board_resample(&read(&path), &now, &path).unwrap();
+    assert_eq!(r.seeds(), [0, 1, 3].into_iter().collect());
+    assert_eq!(r.next_seed(), 2);
+    assert_eq!(r.samples.len(), 3);
+    // A grouped import on top does not end the descent from the start.
+    let before = std::fs::read_to_string(&path).unwrap();
+    log_import(&path, &before, "group", 0, &[], &s(&["/P"]));
+    assert_eq!(ladder::board_resample(&read(&path), &now, &path).unwrap().start, start_sha);
+    // A checkpoint that does not hash to the start is not offered.
+    let mut events = read(&path);
+    for e in events.iter_mut().filter(|e| e.job.as_deref() == Some("board")) {
+        e.checkpoint = Some(crate::tools::board_history::write_checkpoint(&path, "(kicad_pcb (version 1))", "other", "test").unwrap());
+    }
+    assert!(ladder::board_resample(&events, &now, &path).unwrap().checkpoint.is_none());
+    // A hand edit before the next whole-board import: another start.
+    std::fs::write(&path, &start).unwrap();
+    log_tool(&path, "restore_checkpoint");
+    let mut b = Board { next: 900, ..start_board.clone() };
+    b.hole_x = 3.0;
+    b.write(&path);
+    log_tool(&path, "move_parts");
+    let edited = std::fs::read_to_string(&path).unwrap();
+    route_whole_board(&mut b, 2, None);
+    b.write(&path);
+    log_import(&path, &edited, "board", 2, &[], &s(&ALL));
+    let now = sha256_hex(&std::fs::read_to_string(&path).unwrap());
+    let r = ladder::board_resample(&read(&path), &now, &path).unwrap();
+    assert_eq!(r.start, sha256_hex(&edited));
+    assert_eq!(r.seeds(), [2].into_iter().collect(), "the edited start has only its own sample");
+}
+
+/// In progress: the last pre-check offered a resample (start, seed), no
+/// import ran since, and the board is that start again.
+#[test]
+fn a_resample_is_in_progress_only_at_its_start_before_its_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    let mut board = Board::new();
+    board.write(&path);
+    let start_board = board.clone();
+    let start = std::fs::read_to_string(&path).unwrap();
+    let start_sha = sha256_hex(&start);
+    route_whole_board(&mut board, 0, None);
+    board.write(&path);
+    log_import(&path, &start, "board", 0, &[], &s(&ALL));
+    append(&path, Event { kind: "precheck".into(), board_sha256: Some(sha256_hex(&board.text())), rungs_offered: vec![rung("resample", &[], &start_sha, 1)], ..Event::default() }).unwrap();
+    // Not restored yet: not in progress (the resample is offered afresh).
+    let r = ladder::board_resample(&read(&path), &sha256_hex(&board.text()), &path).unwrap();
+    assert_eq!(r.in_progress, None);
+    // Restored: in progress with seed 1; an export in between changes nothing.
+    std::fs::write(&path, &start).unwrap();
+    log_tool(&path, "restore_checkpoint");
+    log_export(&path, "board", &[], 1);
+    let r = ladder::board_resample(&read(&path), &start_sha, &path).unwrap();
+    assert_eq!(r.in_progress, Some(1));
+    // A hand edit at the start: no longer the start, not in progress.
+    let mut b = Board { next: 700, ..start_board.clone() };
+    b.hole_x = 4.0;
+    assert!(ladder::board_resample(&read(&path), &sha256_hex(&b.text()), &path).is_none_or(|r| r.in_progress.is_none()));
+    // After its import: a sample, not in progress.
+    let mut b = Board { next: 800, ..start_board.clone() };
+    route_whole_board(&mut b, 1, None);
+    b.write(&path);
+    log_import(&path, &start, "board", 1, &[], &s(&ALL));
+    let r = ladder::board_resample(&read(&path), &sha256_hex(&b.text()), &path).unwrap();
+    assert_eq!(r.in_progress, None);
+    assert_eq!(r.seeds(), [0, 1].into_iter().collect());
+}
+
+/// Whole-board samples outside the route log's window are kept as
+/// `sample_history`, so a long run never offers a seed again.
+#[test]
+fn whole_board_samples_outlive_the_log_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    Board::new().write(&path);
+    append(&path, Event { kind: "import".into(), job: Some("board".into()), before_sha256: Some("S".into()), order_seed: Some(0), open_nets: s(&["/P"]), board_sha256: Some("A".into()), ..Event::default() }).unwrap();
+    append(&path, Event { kind: "import".into(), job: Some("group".into()), before_sha256: Some("S".into()), order_seed: Some(0), board_sha256: Some("B".into()), ..Event::default() }).unwrap();
+    for i in 0..crate::tools::route_log::MAX_EVENTS + 5 {
+        append(&path, Event { kind: "tool".into(), tool: Some("refill_zones".into()), board_sha256: Some(format!("T{i}")), ..Event::default() }).unwrap();
+    }
+    let events = read(&path);
+    let history: Vec<&Event> = events.iter().filter(|e| e.kind == "sample_history").collect();
+    assert_eq!(history.len(), 1, "the whole-board import only, not the grouped one");
+    assert_eq!(history[0].sample_start.as_deref(), Some("S"));
+    assert_eq!(history[0].order_seed, Some(0));
+    assert_eq!(history[0].open_nets, s(&["/P"]));
+    assert!(history[0].board_sha256.is_none() && history[0].before_sha256.is_none(), "no place in the board-state logic");
+    // A second trim keeps it once.
+    append(&path, Event { kind: "tool".into(), tool: Some("refill_zones".into()), board_sha256: Some("U".into()), ..Event::default() }).unwrap();
+    assert_eq!(read(&path).iter().filter(|e| e.kind == "sample_history").count(), 1);
+}
+
+/// An export event only reads the board: after a pre-check, an export
+/// changes neither the "nothing happened since" reading (Pass 32 #9) nor
+/// explains a hand edit that follows it.
+#[test]
+fn an_export_event_reads_only() {
+    use crate::tools::route_log::state_since_last_precheck;
+    let p = Event { kind: "precheck".into(), board_sha256: Some("A".into()), scope: Some("board".into()), open_nets: s(&["/P"]), ..Event::default() };
+    let imp = Event { kind: "import".into(), board_sha256: Some("A0".into()), ..Event::default() };
+    let x = Event { kind: "export".into(), exported_sha256: Some("A".into()), order_seed: Some(3), job: Some("board".into()), ..Event::default() };
+    let with = state_since_last_precheck(&[imp.clone(), p.clone(), x.clone()], "A", "board").unwrap();
+    let without = state_since_last_precheck(&[imp.clone(), p.clone()], "A", "board").unwrap();
+    assert_eq!(with, without, "an export after the pre-check changes nothing");
+    // A board matching no logged state after an export is stale, not explained.
+    let stale = state_since_last_precheck(&[imp, p, x], "HAND-EDIT", "board").unwrap();
+    assert_eq!(stale["source"], "route_log_stale", "{stale}");
+}
+
+/// `order_seed` is validated before anything else: negative, fractional,
+/// over the maximum or not a number is refused naming the field.
+#[tokio::test]
+async fn export_refuses_an_invalid_order_seed() {
+    let h = handler().await;
+    for (i, bad) in [json!(-1), json!(1.5), json!(crate::specctra::native::MAX_ORDER_SEED + 1), json!("3")].into_iter().enumerate() {
+        let r = raw(&h, i as u64 + 1, "export_specctra_dsn", json!({"board": "/nonexistent/x.kicad_pcb", "output": "/nonexistent/x.dsn", "order_seed": bad})).await;
+        assert_eq!(r["isError"], true, "{bad}: {r}");
+        assert!(r.to_string().contains("order_seed"), "{bad}: {r}");
+    }
+}
+
+/// The served schema names order_seed with its range and default.
+#[tokio::test]
+async fn the_export_schema_has_order_seed() {
+    let h = handler().await;
+    let list = h.handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})).await.unwrap().result.unwrap();
+    let tool = list["tools"].as_array().unwrap().iter().find(|t| t["name"] == "export_specctra_dsn").unwrap();
+    let p = &tool["inputSchema"]["properties"]["order_seed"];
+    assert_eq!(p["type"], "integer");
+    assert_eq!(p["minimum"], 0);
+    assert_eq!(p["maximum"], crate::specctra::native::MAX_ORDER_SEED);
+    assert_eq!(p["default"], 0);
+}

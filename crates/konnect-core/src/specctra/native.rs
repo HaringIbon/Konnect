@@ -2347,6 +2347,34 @@ mod round_trip_tests {
         assert!(plan.vias.iter().all(|via| via.drill_mm > 0.0 && via.size_mm > via.drill_mm));
     }
 
+    /// Pass 35 requirement 1: a seeded job round-trips. Its manifest (with
+    /// `order_seed` and the seeded DSN's hash, as `export_specctra_dsn`
+    /// writes it) imports the session exactly as the canonical job's does:
+    /// the import matches pins, nets and components by name and KIID, never
+    /// by listing order. The import logs the seed and scope it read.
+    #[test]
+    fn a_seeded_job_imports_its_session_like_the_canonical_one() {
+        let (_dir, path) = board();
+        let export = super::lower(&path, BOARD, DSN).unwrap();
+        let ses = job_ses();
+        let base = crate::specctra_ses::parse_import_plan(&path, BOARD, &export.bundle.manifest, &ses).unwrap();
+        for seed in [1u64, 7, 4_000_000_000] {
+            let dsn = super::seeded_dsn(&export.bundle.dsn, seed);
+            assert_ne!(dsn, export.bundle.dsn, "seed {seed}");
+            let manifest = crate::tools::pcb_export::manifest_with_dsn_hash(&crate::tools::pcb_export::manifest_with_order_seed(&export.bundle.manifest, seed), &dsn);
+            let m: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+            assert_eq!(m["order_seed"], seed);
+            assert_eq!(crate::tools::pcb_routing::job_sample(&manifest), (seed, "board"));
+            let plan = crate::specctra_ses::parse_import_plan(&path, BOARD, &manifest, &ses).unwrap();
+            assert_eq!(format!("{:?}", plan.tracks), format!("{:?}", base.tracks), "seed {seed}");
+            assert_eq!(format!("{:?}", plan.vias), format!("{:?}", base.vias), "seed {seed}");
+            assert_eq!(plan.refill_zones, base.refill_zones);
+        }
+        // Seed 0: the manifest is the canonical one, unchanged.
+        assert_eq!(crate::tools::pcb_export::manifest_with_order_seed(&export.bundle.manifest, 0), export.bundle.manifest);
+        assert_eq!(crate::tools::pcb_routing::job_sample(&export.bundle.manifest), (0, "board"));
+    }
+
     /// Pass 27 (re-review N4): a sub-micron session wire (Freerouting's pad
     /// snap) is dropped at import, so a net it alone "routes" reads no_routes.
     #[test]
