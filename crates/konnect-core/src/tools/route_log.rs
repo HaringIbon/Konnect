@@ -36,7 +36,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-pub(crate) const MAX_EVENTS: usize = 50;
+/// Pass 35: 200 (was 50). The ladder's memory is derived from the window,
+/// and a run that follows the advice through `RESAMPLE_CAP` whole-board
+/// resamples logs about 8–10 events per sample (pre-checks, restore,
+/// exports, imports, a grouped rung): the chained test
+/// `a_precheck_between_the_restore_and_the_export_keeps_the_resample_in_progress`
+/// re-offered a rung already run on the same basis once its events left a
+/// 50-event window. Events are 0.5–2 KB (eth board log 2026-12-03), so the
+/// log stays a few hundred KB.
+pub(crate) const MAX_EVENTS: usize = 200;
 const LOCK_STALE: Duration = Duration::from_secs(10);
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
