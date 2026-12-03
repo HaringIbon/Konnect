@@ -129,6 +129,9 @@ pub(crate) struct LoneContext<'a> {
     /// Grouped passes tried and left open, as `neighbours:<net>` /
     /// `plain:<net>` (the route log, [`super`] tiebreak ladder).
     pub tried: &'a BTreeSet<String>,
+    /// Pass 35: a grouped pass of `group` after ripping up `rip` would be
+    /// a job a tried canonical rung already ran (`ladder::basis_after_rip`).
+    pub same_job: &'a dyn Fn(&BTreeSet<String>, &BTreeSet<String>) -> bool,
 }
 
 /// The narrowest copper dimension of the pads at the airwire's ends.
@@ -204,6 +207,12 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
                     rip.insert(w.net.clone());
                 }
                 let key: BTreeSet<String> = group.iter().cloned().collect();
+                // Pass 35: the rip-up would rebuild the start of a grouped
+                // pass of this group that already ran: the same job.
+                if (ctx.same_job)(&key, &rip) {
+                    hand.push((w, "neighbours_tried"));
+                    continue;
+                }
                 // Review M3b: one row per group, one rip-up for it.
                 if let Some(row) = out.iter_mut().find(|a| a["action"] == "route_with_neighbours" && a["then_route_group"].as_array().is_some_and(|g| g.iter().filter_map(|n| n.as_str()).map(str::to_string).collect::<BTreeSet<_>>() == key)) {
                     let mut nets: Vec<String> = row["nets"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();

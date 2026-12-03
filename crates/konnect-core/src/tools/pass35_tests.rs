@@ -645,3 +645,189 @@ async fn a_seeded_export_through_dispatch_permutes_the_canonical_job_only() {
     assert_eq!(exports.iter().map(|e| e.order_seed.unwrap()).collect::<Vec<_>>(), vec![3, 3, 4]);
     assert!(exports.iter().all(|e| e.job.as_deref() == Some("board") && e.exported_sha256.as_deref() == Some(sha256_hex(&two_part_board()).as_str())));
 }
+
+/// The tool's whole advice, followed as the live driver does
+/// (`reviews/pass35-artefacts/live/follow.py`): `undo_last_round` first,
+/// then a rip-up that is not marked as the tiebreak's fallback, then the
+/// tiebreak; stop on `stop_rip_up` or when nothing is offered. `grouped`
+/// decides what a grouped job routes (by call count), `sample` what a
+/// whole-board sample leaves open (by seed). Returns the transcript and the
+/// pre-check replies.
+async fn follow_all(grouped: impl Fn(usize, &[String]) -> Vec<&'static str>, sample: impl Fn(u64) -> Vec<&'static str>) -> (Vec<String>, Vec<Value>, Vec<(String, Vec<String>, u64)>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    let start_board = Board::new();
+    start_board.write(&path);
+    let h = handler().await;
+    let args = json!({"board": path, "airwires": "mst"});
+    let seg = |net: &str| match net {
+        "/P" => ((5.0, 5.0), (25.0, 25.0)),
+        "/P2" => ((12.0, 7.0), (25.0, 27.0)),
+        _ => ((5.0, 27.0), (25.0, 3.0)),
+    };
+    let mut board = start_board.clone();
+    let mut exports = Vec::new();
+    let whole = |board: &mut Board, seed: u64, exports: &mut Vec<(String, Vec<String>, u64)>| {
+        let before = std::fs::read_to_string(&path).unwrap();
+        let x = log_export(&path, "board", &[], seed);
+        exports.push((x.0.clone(), x.2, x.3));
+        let open: Vec<&str> = sample(seed);
+        for n in ALL.iter().filter(|n| !open.contains(n)) {
+            let (a, b) = seg(n);
+            board.add(n, a, b, "F.Cu");
+        }
+        board.write(&path);
+        let routed: Vec<&str> = ALL.iter().copied().filter(|n| !open.contains(n)).collect();
+        log_import(&path, &before, "board", seed, &s(&routed), &s(&open));
+    };
+    whole(&mut board, 0, &mut exports);
+    let mut transcript = Vec::new();
+    let mut replies = Vec::new();
+    let mut groups = 0;
+    let mut round_start: Option<Board> = None;
+    for id in 1..60u64 {
+        let p = call(&h, id, "check_routability", args.clone()).await;
+        let acts: BTreeMap<String, Value> = p["needs_action"].as_array().unwrap().iter().filter_map(|a| Some((a["action"].as_str()?.to_string(), a.clone()))).collect();
+        let tb = p["tiebreak"].clone();
+        transcript.push(format!("{id:>2} open {:?} actions {:?} tiebreak {} {} seed {} exhausted {}", strs(&p["rip_up_state"]["open_nets"]), acts.keys().collect::<Vec<_>>(), tb["kind"], tb["nets"], tb["order_seed"], !p["tiebreak_exhausted"].is_null()));
+        replies.push(p.clone());
+        if acts.contains_key("undo_last_round") {
+            let Some(b) = round_start.take() else { transcript.push("undo with no round to undo".into()); break };
+            board = Board { next: board.next + 10, ..b };
+            board.write(&path);
+            log_tool(&path, "restore_checkpoint");
+            transcript.push("   undo_last_round".into());
+            continue;
+        }
+        let step = acts.get("rip_up_and_reroute").or(acts.get("route_with_neighbours")).filter(|a| !(tb.is_object() && a["fallback_for"].as_str().is_some_and(|f| f.contains("use it only if"))));
+        if acts.contains_key("stop_rip_up") && tb.is_null() {
+            transcript.push("   stop_rip_up".into());
+            break;
+        }
+        if let Some(a) = step {
+            let rips: BTreeSet<String> = if a["rip_up_args"].is_object() {
+                strs(&a["rip_up_args"]["nets"]).into_iter().collect()
+            } else {
+                a["rip_up_nets"].as_array().unwrap().iter().filter_map(|r| r["net"].as_str().map(str::to_string)).collect()
+            };
+            round_start = Some(board.clone());
+            let had: BTreeSet<String> = board.items.iter().filter(|(n, _)| rips.contains(n)).map(|(n, _)| n.clone()).collect();
+            board.items.retain(|(n, _)| !rips.contains(n));
+            board.write(&path);
+            let text = std::fs::read_to_string(&path).unwrap();
+            append(&path, Event { kind: "rip_up".into(), nets: had.into_iter().collect(), board_sha256: Some(sha256_hex(&text)), ..Event::default() }).unwrap();
+            let group = strs(&a["then_route_group"]);
+            let before = std::fs::read_to_string(&path).unwrap();
+            let x = log_export(&path, "group", &group, 0);
+            exports.push((x.0.clone(), x.2, x.3));
+            groups += 1;
+            let routes = grouped(groups, &group);
+            for n in &routes {
+                let (a, b) = seg(n);
+                board.add(n, a, b, "F.Cu");
+            }
+            board.write(&path);
+            let still: Vec<String> = group.iter().filter(|n| !routes.contains(&n.as_str())).cloned().collect();
+            log_import(&path, &before, "group", 0, &s(&routes), &still);
+            transcript.push(format!("   {} {rips:?} group {group:?} on {} routed {routes:?}", a["action"].as_str().unwrap(), &x.0[..8]));
+            continue;
+        }
+        if tb.is_null() {
+            break;
+        }
+        let kind = tb["kind"].as_str().unwrap().to_string();
+        if kind == "resample" {
+            let seed = tb["export_args"]["order_seed"].as_u64().unwrap();
+            if tb["in_progress"] != true {
+                let cp = tb["restore_args"]["checkpoint"].as_str().unwrap().to_string();
+                std::fs::write(&path, crate::tools::board_history::checkpoint_board_text(&path, &cp).unwrap()).unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), start_board.text());
+                board = Board { next: board.next + 10, ..start_board.clone() };
+                log_tool(&path, "restore_checkpoint");
+            }
+            whole(&mut board, seed, &mut exports);
+            round_start = None;
+            transcript.push(format!("   resample seed {seed}"));
+            continue;
+        }
+        let nets = strs(&tb["nets"]);
+        round_start = Some(board.clone());
+        if kind == "neighbours" && tb["in_progress"] != true {
+            let rips: BTreeSet<String> = strs(&tb["rip_up"]["args"]["nets"]).into_iter().collect();
+            let had: BTreeSet<String> = board.items.iter().filter(|(n, _)| rips.contains(n)).map(|(n, _)| n.clone()).collect();
+            board.items.retain(|(n, _)| !rips.contains(n));
+            board.write(&path);
+            if !had.is_empty() {
+                let text = std::fs::read_to_string(&path).unwrap();
+                append(&path, Event { kind: "rip_up".into(), nets: had.into_iter().collect(), board_sha256: Some(sha256_hex(&text)), ..Event::default() }).unwrap();
+            }
+        }
+        let before = std::fs::read_to_string(&path).unwrap();
+        let x = log_export(&path, "group", &nets, 0);
+        exports.push((x.0.clone(), x.2, x.3));
+        groups += 1;
+        let routes = grouped(groups, &nets);
+        for n in &routes {
+            let (a, b) = seg(n);
+            board.add(n, a, b, "F.Cu");
+        }
+        board.write(&path);
+        let still: Vec<String> = nets.iter().filter(|n| !routes.contains(&n.as_str())).cloned().collect();
+        log_import(&path, &before, "group", 0, &s(&routes), &still);
+        transcript.push(format!("   {kind} {nets:?} on {} routed {routes:?}", &x.0[..8]));
+    }
+    (transcript, replies, exports)
+}
+
+/// Requirement 4, the live run 2026-12-03 (b6ba424): the canonical
+/// whole-board sample left two nets open, the plain rung closed one, the
+/// resample (seed 1) left two other nets open. The pre-check then compared
+/// the sample with the round before it: `undo_last_round` (back to the
+/// unrouted start), then `stop_rip_up`, and no tiebreak. A resample round is
+/// a new sample from the start: no undo, no stop, no "grouped pass failed"
+/// fallback; the ladder goes on with the sample's own open nets, every seed
+/// is new, and no job is exported twice.
+#[tokio::test]
+async fn a_resample_that_leaves_other_nets_open_is_not_a_round_to_undo() {
+    let (transcript, replies, exports) = follow_all(
+        |n, nets| if n == 1 && nets.iter().any(|x| x == "/P") { vec!["/P"] } else { vec![] },
+        |seed| if seed == 0 { vec!["/P", "/P2"] } else if seed == 3 { vec![] } else { vec!["/P", "/Q"] },
+    )
+    .await;
+    let t = transcript.join("\n");
+    eprintln!("{t}");
+    // The check right after each resample: no undo, no stop, and a next
+    // step (a rung, the next sample, or done).
+    for (k, line) in transcript.iter().enumerate().filter(|(_, l)| l.contains("   resample seed")) {
+        let next = transcript.get(k + 1).expect("a check follows each resample");
+        assert!(!next.contains("undo_last_round") && !next.contains("stop_rip_up"), "{line} → {next}\n{t}");
+    }
+    assert!(t.contains("resample seed 1") && t.contains("resample seed 3"), "{t}");
+    assert!(replies.last().unwrap()["rip_up_state"]["open_nets"].as_array().unwrap().is_empty(), "seed 3 closes everything: {t}");
+    let mut seen = BTreeSet::new();
+    let twice: Vec<_> = exports.iter().filter(|e| !seen.insert((*e).clone())).collect();
+    assert!(twice.is_empty(), "a job exported twice: {twice:?}\n{t}");
+}
+
+/// The board run 2026-12-03 on e392e53: the plain rung routed nothing, the
+/// rip-up fallback made it worse (undo), and the ladder stopped. With the
+/// whole-board pass logged, the resample comes after the undo instead of
+/// the stop, and every seed is new.
+#[tokio::test]
+async fn after_an_undone_rip_up_round_the_resample_is_offered() {
+    let (transcript, _replies, exports) = follow_all(|_, _| vec![], |seed| if seed == 0 { vec!["/P", "/P2"] } else { vec!["/P", "/Q"] }).await;
+    let t = transcript.join("\n");
+    eprintln!("{t}");
+    assert!(t.contains("resample seed 1"), "{t}");
+    // Where the resample is offered, the hand-routing rows are its fallback
+    // and the recommendation leads with the resample.
+    for p in _replies.iter().filter(|p| p["tiebreak"]["kind"] == "resample") {
+        assert!(p["recommendation"].as_str().unwrap().contains("new sample of the whole-board pass"), "{}", p["recommendation"]);
+        for a in p["needs_action"].as_array().unwrap().iter().filter(|a| matches!(a["action"].as_str(), Some("route_by_hand" | "stop_rip_up"))) {
+            assert!(a["fallback_for"].as_str().is_some_and(|f| f.contains("resample")), "{a}");
+        }
+    }
+    let mut seen = BTreeSet::new();
+    assert!(exports.iter().all(|e| seen.insert(e.clone())), "a job exported twice: {t}");
+}

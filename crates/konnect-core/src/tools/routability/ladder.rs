@@ -94,6 +94,26 @@ pub(crate) fn kept_basis(model: &BoardModel, nets: &BTreeSet<String>, rip: &BTre
     digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
 }
 
+/// Pass 35 (chained test `a_resample_that_leaves_other_nets_open_is_not_a_round_to_undo`):
+/// the basis of `nets` once the copper of the nets in `rip` is ripped up
+/// (their pads stay). A grouped pass of `nets` after that rip-up is the job
+/// a tried rung ran when one of its bases is this one: after a plain pass
+/// routed /P of {/P, /P2}, ripping /P up to route both again rebuilt the
+/// plain rung's own start, and exported the same job a second time.
+pub(crate) fn basis_after_rip(model: &BoardModel, nets: &BTreeSet<String>, rip: &BTreeSet<String>) -> String {
+    use sha2::{Digest, Sha256};
+    let none = BTreeSet::new();
+    let empty: String = Sha256::digest(b"").iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let map = super::tried_basis(model, nets, &none, &none);
+    let text: Vec<String> = map
+        .into_iter()
+        .filter(|(k, _)| k != "open" && k != "blocked")
+        .map(|(k, v)| if k.strip_prefix("copper:").is_some_and(|n| rip.contains(n)) { format!("{k}={empty}") } else { format!("{k}={v}") })
+        .collect();
+    let digest = Sha256::digest(text.join("\n").as_bytes());
+    digest.iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
+
 /// Re-check 2 (RN3): per net, its copper items (tracks with their ends in
 /// one order, layer and width; vias with place and size; as
 /// `routability::tried_basis` writes them), each as a short digest.
@@ -196,6 +216,15 @@ pub(crate) struct BoardResample {
     /// A resample offered for `start` with this seed whose import has not
     /// run yet, the board being back at `start` (restored).
     pub in_progress: Option<u64>,
+    /// The round since the last pre-check was the resample that pre-check
+    /// offered (its whole-board import, from `start`, with its seed, and no
+    /// import after it). Such a round is a new sample, not a rip-up or
+    /// grouped round: comparing its open set with the round before says
+    /// nothing (live run 2026-12-03: seed 1 left /ETH_MDIO and /SWCLK open
+    /// where the canonical sample plus its plain rung left /PROBE_SWDIO, and
+    /// the pre-check advised undoing the sample back to the unrouted start,
+    /// then stop_rip_up).
+    pub just_sampled: bool,
 }
 
 impl BoardResample {
@@ -250,7 +279,7 @@ pub(crate) fn board_resample(events: &[Event], board_sha: &str, board: &std::pat
     if let Some(r) = offer.filter(|r| r.basis == board_sha) {
         let samples = samples_from(&r.basis);
         if !samples.iter().any(|s| s.order_seed == r.order_seed) {
-            return Some(BoardResample { start: r.basis.clone(), checkpoint: None, samples, in_progress: Some(r.order_seed) });
+            return Some(BoardResample { start: r.basis.clone(), checkpoint: None, samples, in_progress: Some(r.order_seed), just_sampled: false });
         }
     }
     let k = imports_in_effect(events, board_sha).into_iter().rev().find(|&k| events[k].job.as_deref() == Some("board") && events[k].before_sha256.is_some())?;
@@ -262,7 +291,14 @@ pub(crate) fn board_resample(events: &[Event], board_sha: &str, board: &std::pat
         .filter(|e| e.kind == "import" && e.job.as_deref() == Some("board") && e.before_sha256.as_deref() == Some(start.as_str()))
         .filter_map(|e| e.checkpoint.clone())
         .find(|id| crate::tools::board_history::checkpoint_board_text(board, id).is_some_and(|text| crate::tools::route_log::sha256_hex(&text) == start));
-    Some(BoardResample { start, checkpoint, samples, in_progress: None })
+    let last_precheck = events.iter().rposition(|e| e.kind == "precheck");
+    let seed = events[k].order_seed.unwrap_or(0);
+    let just_sampled = last_precheck.is_some_and(|p| {
+        k > p
+            && !events[k + 1..].iter().any(|e| e.kind == "import")
+            && events[p].rungs_offered.iter().any(|r| r.kind == "resample" && r.basis == start && r.order_seed == seed)
+    });
+    Some(BoardResample { start, checkpoint, samples, in_progress: None, just_sampled })
 }
 
 impl Memory {
