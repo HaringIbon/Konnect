@@ -57,14 +57,25 @@ const CUT_STEP_MM: f64 = 0.5;
 const CHANNEL_MAX_GAP_MM: f64 = 3.0;
 const MIN_ESCAPE_PADS: usize = 8;
 /// Pass 35: whole-board resamples (`order_seed` 1, 2, …) offered from one
-/// start state before `tiebreak_exhausted`. Measured, not guessed:
-/// `reviews/pass35-report.md` (per-seed table on both boards' 2026-12-03
-/// before-autoroute checkpoints), with the fixed-cutoff restart rule of
-/// Luby, Sinclair and Zuckerman (1993) as cited by
+/// start state before `tiebreak_exhausted`.
+///
+/// Measured (`reviews/pass35-report.md`, live runs 2026-12-03 from the
+/// before-autoroute checkpoints, Freerouting 2.3.0, `max_passes` 40, import
+/// `per_net`, open nets judged by KiCad's DRC): on the Ethernet board the
+/// canonical job left /PROBE_RST and /PROBE_SWDIO open; seeds 1–10
+/// completed every net in 4 of 10 (seeds 2, 4, 5, 7) and closed both probe
+/// nets in 6 of 10. On the module the canonical job completed; seeds 1–10
+/// completed in 7 of 10 (one other net open in the rest).
+///
+/// Rule: independent samples with per-sample success p all fail with
+/// probability (1-p)^K (the fixed-cutoff restart argument of Luby,
+/// Sinclair and Zuckerman 1993, as cited by
 /// `arxiv-1212-4287-las-vegas-parallel-speedup` and
-/// `arxiv-2304-11017-universal-restarts`: with a per-sample success
-/// probability p, K samples all fail with probability (1-p)^K.
-pub(crate) const RESAMPLE_CAP: usize = 4;
+/// `arxiv-2304-11017-universal-restarts`). With the harder board's
+/// p = 0.4, K = ceil(ln 0.05 / ln 0.6) = 6 gives a 95 % chance that one
+/// sample completes (0.6^6 = 4.7 %). A judgement on two boards and ten
+/// samples each (an open question in the report): 4/10 is a wide estimate.
+pub(crate) const RESAMPLE_CAP: usize = 6;
 
 // ─── Thresholds ─────────────────────────────────────────────────────────────
 
