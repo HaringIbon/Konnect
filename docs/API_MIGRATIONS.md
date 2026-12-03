@@ -3229,6 +3229,9 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **New tiebreak kind `resample`:** `{kind, scope: "board", nets, order_seed, restore_args: {checkpoint}, export_args: {order_seed}, route_args: {max_passes: 40}, import_args: {accept: "per_net"}, steps, in_progress, steps_remaining, samples, cap, resamples_left_after_this, note}`.
   - **When:** it is offered after the grouped rungs are tried, up to 6 times per start, before `tiebreak_exhausted`.
   - **Callers:** callers that switch on `tiebreak.kind` must handle it. Restore the checkpoint, `lock_routing`, export the whole board (no `nets`) with `export_args`, route with `route_args`, then import with `import_args`.
+- **More places for the resample:** it can also be the tiebreak on a `fine` verdict, and after an undone rip-up round (where Pass 34 said `stop_rip_up`), once every open net is covered by a tried canonical rung. While it is offered, `stop_rip_up`, `route_by_hand`, `route_power_by_hand` and `route_with_neighbours` carry `fallback_for`.
+- **After a resample:** the check after the resample's import no longer advises `undo_last_round`, and no longer says the grouped pass failed.
+- **`route_with_neighbours` is withheld** when its rip-up would rebuild the start of a grouped pass of the same group that already ran. The net gets `route_by_hand` with why `neighbours_tried` instead.
 - **`tiebreak_exhausted`:** gains `order_seeds_tried` and `resample: {available: false, samples, cap, best, why, restore_args}`. Its `tried` rows carry `order_seed`.
 - **`rip_up_state.ladder`:** `tried`, `offered` and `offered_not_run` rows carry `order_seed`, and `previous_state.ladder` accepts it.
 

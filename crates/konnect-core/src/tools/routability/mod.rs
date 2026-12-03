@@ -152,9 +152,9 @@ pub fn tools() -> Vec<ToolDef> {
          where it ended; zone refills do not change it): it is remembered through restores, \
          unrelated edits and the ladder's own later rungs, and released, with the reason \
          (rip_up_state.ladder), when that basis changes otherwise. When every applicable rung ran and left \
-         them open on a board that descends from a whole-board import, the tiebreak is a whole-board \
-         resample (kind 'resample': restore_args, then lock_routing, export with export_args.order_seed, \
-         route, import per_net), each seed once per start, up to RESAMPLE_CAP; tiebreak_exhausted \
+         them open (also after an undone rip-up round, or on 'fine') on a board that descends from a \
+         whole-board import, the tiebreak is a whole-board resample (hand routing is then its fallback_for) (kind 'resample': restore_args, then lock_routing, export with export_args.order_seed, \
+         route, import per_net), each seed once per start, up to 6 per start; tiebreak_exhausted \
          (with order_seeds_tried and the samples) only after that. Every net a reroute left open gets one action (route_with_neighbours, \
          lane_fenced_by_plane_vias, route_power_by_hand with width_mm, or route_by_hand with \
          its why), for the first 6 such nets and 8 airwires per check; the rest are named in \
