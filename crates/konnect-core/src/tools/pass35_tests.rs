@@ -103,6 +103,7 @@ fn log_import(path: &Path, before: &str, job: &str, seed: u64, nets: &[String], 
             rung_end_bases: ladder::import_end_bases(&read(path), &text),
             rung_before_bases: ladder::import_before_bases(&read(path), before),
             rip_copper: ladder::import_rip_copper(&read(path), before),
+            rung_rest_bases: ladder::import_rest_bases(&read(path), before),
             order_seed: Some(seed),
             job: Some(job.into()),
             ..Event::default()
@@ -154,7 +155,10 @@ async fn follow(closes: Option<u64>, precheck_after_restore: bool) -> Run {
     let h = handler().await;
     let args = json!({"board": path, "airwires": "mst"});
     let mut run = Run { transcript: Vec::new(), violations: Vec::new(), exports: Vec::new(), last: Value::Null, stopped: false, open_start: 0, open_end: 0 };
-    let mut tried: BTreeMap<(String, Vec<String>, Vec<String>, u64), BTreeSet<String>> = BTreeMap::new();
+    // Keyed by the whole-board sample too (review M2): a rung run on one
+    // sample is another job on the next (the other nets' copper differs).
+    let mut tried: BTreeMap<(u64, String, Vec<String>, Vec<String>, u64), BTreeSet<String>> = BTreeMap::new();
+    let mut sample = 0u64;
     let mut id = 0u64;
     let mut checks = 0;
     macro_rules! precheck {
@@ -167,10 +171,18 @@ async fn follow(closes: Option<u64>, precheck_after_restore: bool) -> Run {
             if !tb.is_null() && tb["kind"] != "resample" {
                 let kind = tb["kind"].as_str().unwrap().to_string();
                 let rip = if kind == "neighbours" { strs(&tb["rip_up"]["args"]["nets"]) } else { Vec::new() };
-                let r = (kind, strs(&tb["nets"]), rip, tb["export_args"]["order_seed"].as_u64().unwrap_or(0));
-                let b = basis_now(&path, &r.0, &r.1, &r.2);
+                let r = (sample, kind, strs(&tb["nets"]), rip, tb["export_args"]["order_seed"].as_u64().unwrap_or(0));
+                let b = basis_now(&path, &r.1, &r.2, &r.3);
                 if tried.get(&r).is_some_and(|s| s.contains(&b)) && tb["in_progress"] != true {
                     run.violations.push(format!("pre-check {checks} offers {r:?} again on basis {b}"));
+                }
+            }
+            // Review L3 (MUT_LEFT_OFF): seeds 1, 2, ... from one start, so
+            // seed k leaves CAP − k resamples after it.
+            if tb["kind"] == "resample" {
+                let k = tb["order_seed"].as_u64().unwrap_or(0) as usize;
+                if tb["resamples_left_after_this"].as_u64() != Some(crate::tools::routability::RESAMPLE_CAP.saturating_sub(k) as u64) {
+                    run.violations.push(format!("pre-check {checks}: seed {k} says {} resamples left after it", tb["resamples_left_after_this"]));
                 }
             }
             p
@@ -219,6 +231,7 @@ async fn follow(closes: Option<u64>, precheck_after_restore: bool) -> Run {
             let open = route_whole_board(&mut board, seed, closes);
             board.write(&path);
             log_import(&path, &before, "board", seed, &[], &open);
+            sample = seed;
             p = precheck!(format!("after resample seed {seed}"));
             continue;
         }
@@ -241,7 +254,7 @@ async fn follow(closes: Option<u64>, precheck_after_restore: bool) -> Run {
         board.write(&path);
         log_import(&path, &before, "group", seed, &[], &nets);
         let end = basis_now(&path, &kind, &nets, &rip);
-        tried.entry((kind.clone(), nets.clone(), rip.clone(), seed)).or_default().extend([start, end]);
+        tried.entry((sample, kind.clone(), nets.clone(), rip.clone(), seed)).or_default().extend([start, end]);
         p = precheck!(format!("after the {kind} rung"));
     }
     run.open_end = strs(&p["rip_up_state"]["open_nets"]).len();
@@ -331,17 +344,17 @@ fn a_run_with_one_seed_does_not_mark_another_seed_tried() {
     let offer = |seed| Event { kind: "precheck".into(), rungs_offered: vec![rung("plain", &["/P"], &b, seed)], ..Event::default() };
     let import = |seed| Event { kind: "import".into(), open_nets: s(&["/P"]), order_seed: Some(seed), job: Some("group".into()), ..Event::default() };
     let open: BTreeSet<String> = s(&["/P"]).into_iter().collect();
-    let m = ladder::memory(&[offer(0), import(3)], &model, None, &open);
+    let m = ladder::memory(&[offer(0), import(3)], &model, "", None, &open);
     assert!(m.tried.is_empty(), "seed 3 is not the canonical rung's run: {:?}", m.tried);
-    let m = ladder::memory(&[offer(0), import(0)], &model, None, &open);
+    let m = ladder::memory(&[offer(0), import(0)], &model, "", None, &open);
     assert!(m.tried_covering("plain", &open, &BTreeSet::new()).is_some());
     // An import logged before Pass 35 (no seed) is the canonical job.
     let mut old = import(0);
     old.order_seed = None;
-    assert!(ladder::memory(&[offer(0), old], &model, None, &open).tried_covering("plain", &open, &BTreeSet::new()).is_some());
-    let m = ladder::memory(&[offer(2), import(0)], &model, None, &open);
+    assert!(ladder::memory(&[offer(0), old], &model, "", None, &open).tried_covering("plain", &open, &BTreeSet::new()).is_some());
+    let m = ladder::memory(&[offer(2), import(0)], &model, "", None, &open);
     assert!(m.tried.is_empty());
-    let m = ladder::memory(&[offer(2), import(2)], &model, None, &open);
+    let m = ladder::memory(&[offer(2), import(2)], &model, "", None, &open);
     assert_eq!(m.tried.len(), 1);
     assert_eq!(m.tried[0].rung.order_seed, 2);
     assert!(m.tried_covering("plain", &open, &BTreeSet::new()).is_none(), "a seeded record is not the canonical rung's");
@@ -360,7 +373,7 @@ fn previous_state_keeps_the_seed_of_each_record() {
     let open: BTreeSet<String> = s(&["/P"]).into_iter().collect();
     let b = ladder::basis(&model, &ladder::basis_nets("plain", &s(&["/P"]), &[]));
     let prev = json!({"rerouted": true, "ladder": {"tried": [{"kind": "plain", "nets": ["/P"], "rip": [], "order_seed": 4, "bases": [b]}], "offered": [{"kind": "plain", "nets": ["/P"], "rip": [], "basis": b, "order_seed": 5}]}});
-    let m = ladder::memory(&[], &model, Some(&prev), &open);
+    let m = ladder::memory(&[], &model, "", Some(&prev), &open);
     let seeds: BTreeSet<u64> = m.tried.iter().map(|t| t.rung.order_seed).collect();
     assert_eq!(seeds, [4, 5].into_iter().collect());
     assert!(m.tried_covering("plain", &open, &BTreeSet::new()).is_none(), "neither is the canonical rung");
@@ -654,6 +667,13 @@ async fn a_seeded_export_through_dispatch_permutes_the_canonical_job_only() {
 /// whole-board sample leaves open (by seed). Returns the transcript and the
 /// pre-check replies.
 async fn follow_all(grouped: impl Fn(usize, &[String]) -> Vec<&'static str>, sample: impl Fn(u64) -> Vec<&'static str>) -> (Vec<String>, Vec<Value>, Vec<(String, Vec<String>, u64)>) {
+    follow_all_q(grouped, sample, |_| "F.Cu").await
+}
+
+/// [`follow_all`] where the whole-board sample with seed s routes /Q on
+/// `qlayer(s)`: "alt" is another path (two segments), so a sample differs
+/// from the last in a net that is no rung's own (review M2, `review_r2`).
+async fn follow_all_q(grouped: impl Fn(usize, &[String]) -> Vec<&'static str>, sample: impl Fn(u64) -> Vec<&'static str>, qlayer: impl Fn(u64) -> &'static str) -> (Vec<String>, Vec<Value>, Vec<(String, Vec<String>, u64)>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("X.kicad_pcb");
     std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
@@ -675,7 +695,12 @@ async fn follow_all(grouped: impl Fn(usize, &[String]) -> Vec<&'static str>, sam
         let open: Vec<&str> = sample(seed);
         for n in ALL.iter().filter(|n| !open.contains(n)) {
             let (a, b) = seg(n);
-            board.add(n, a, b, "F.Cu");
+            if *n == "/Q" && qlayer(seed) == "alt" {
+                board.add(n, (5.0, 27.0), (15.0, 16.0), "F.Cu");
+                board.add(n, (15.0, 16.0), (25.0, 3.0), "F.Cu");
+            } else {
+                board.add(n, a, b, "F.Cu");
+            }
         }
         board.write(&path);
         let routed: Vec<&str> = ALL.iter().copied().filter(|n| !open.contains(n)).collect();
@@ -692,6 +717,16 @@ async fn follow_all(grouped: impl Fn(usize, &[String]) -> Vec<&'static str>, sam
         let tb = p["tiebreak"].clone();
         transcript.push(format!("{id:>2} open {:?} actions {:?} tiebreak {} {} seed {} exhausted {}", strs(&p["rip_up_state"]["open_nets"]), acts.keys().collect::<Vec<_>>(), tb["kind"], tb["nets"], tb["order_seed"], !p["tiebreak_exhausted"].is_null()));
         replies.push(p.clone());
+        // Review L4 (MUT_RESAMPLE_ON_WORSE): never a resample while a round
+        // is to be undone (the undo comes first; the sample's start is not
+        // this round's start).
+        if acts.contains_key("undo_last_round") && tb["kind"] == "resample" {
+            transcript.push("   VIOLATION: a resample offered beside undo_last_round".into());
+        }
+        // Review M3: never open nets with nothing to do.
+        if !strs(&p["rip_up_state"]["open_nets"]).is_empty() && acts.is_empty() && tb.is_null() && p["tiebreak_exhausted"].is_null() {
+            transcript.push(format!("   VIOLATION: open nets and nothing to do: {}", p["recommendation"]));
+        }
         // Every rip-up-and-route the tool offers (followed or not, fallback
         // or not) must not rebuild a job already exported.
         for a in p["needs_action"].as_array().unwrap().iter().filter(|a| a["action"] == "route_with_neighbours") {
@@ -843,4 +878,448 @@ async fn after_an_undone_rip_up_round_the_resample_is_offered() {
     }
     let mut seen = BTreeSet::new();
     assert!(exports.iter().all(|e| seen.insert(e.clone())), "a job exported twice: {t}");
+}
+
+// ───────────── Fix round (Opus review 2026-12-03: M1–M3, L1–L6) ─────────────
+
+fn line(p: &Value) -> String {
+    format!(
+        "verdict {} open {:?} tiebreak {} {} seed {} in_progress {} exhausted {} actions {:?}",
+        p["verdict"],
+        strs(&p["rip_up_state"]["open_nets"]),
+        p["tiebreak"]["kind"],
+        p["tiebreak"]["nets"],
+        p["tiebreak"]["order_seed"],
+        p["tiebreak"]["in_progress"],
+        !p["tiebreak_exhausted"].is_null(),
+        p["needs_action"].as_array().unwrap().iter().map(|a| format!("{}{}", a["action"].as_str().unwrap_or("?"), if a.get("fallback_for").is_some() { "(fb)" } else { "" })).collect::<Vec<_>>()
+    )
+}
+
+/// Board X, a pre-check, then the canonical whole-board sample from the
+/// start with `routed` laid on F.Cu (and /Q also on B.Cu when `q_both`, so
+/// /P's airwire is blocked on every layer) and the rest open.
+async fn start_with_sample(dir: &Path, routed: &[&str], q_both: bool) -> (std::path::PathBuf, crate::mcp::handler::McpHandler, Board, Board) {
+    let path = dir.join("X.kicad_pcb");
+    std::fs::write(dir.join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    let start = Board::new();
+    start.write(&path);
+    let h = handler().await;
+    let _ = call(&h, 1, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    let mut b = start.clone();
+    let before = std::fs::read_to_string(&path).unwrap();
+    log_export(&path, "board", &[], 0);
+    for n in routed {
+        match *n {
+            "/P" => b.add("/P", (5.0, 5.0), (25.0, 25.0), "F.Cu"),
+            "/P2" => b.add("/P2", (12.0, 7.0), (25.0, 27.0), "F.Cu"),
+            _ => {
+                b.add("/Q", (5.0, 27.0), (25.0, 3.0), "F.Cu");
+                if q_both {
+                    b.add("/Q", (5.0, 27.0), (25.0, 3.0), "B.Cu");
+                }
+            }
+        }
+    }
+    b.write(&path);
+    let open: Vec<&str> = ALL.iter().copied().filter(|n| !routed.contains(n)).collect();
+    log_import(&path, &before, "board", 0, &s(routed), &s(&open));
+    (path, h, start, b)
+}
+
+/// A grouped pass of `nets` on the board as it is (rip-up done by the
+/// caller), routing `routes`.
+fn grouped_pass(path: &Path, board: &mut Board, nets: &[String], routes: &[&str]) {
+    let before = std::fs::read_to_string(path).unwrap();
+    log_export(path, "group", nets, 0);
+    for n in routes {
+        match *n {
+            "/P" => board.add("/P", (5.0, 5.0), (25.0, 25.0), "F.Cu"),
+            "/P2" => board.add("/P2", (12.0, 7.0), (25.0, 27.0), "F.Cu"),
+            _ => board.add("/Q", (5.0, 27.0), (25.0, 3.0), "F.Cu"),
+        }
+    }
+    board.write(path);
+    let still: Vec<String> = nets.iter().filter(|n| !routes.contains(&n.as_str())).cloned().collect();
+    log_import(path, &before, "group", 0, &s(routes), &still);
+}
+
+fn rip(path: &Path, board: &mut Board, nets: &BTreeSet<String>) {
+    let had: BTreeSet<String> = board.items.iter().filter(|(n, _)| nets.contains(n)).map(|(n, _)| n.clone()).collect();
+    board.items.retain(|(n, _)| !nets.contains(n));
+    board.write(path);
+    if !had.is_empty() {
+        let text = std::fs::read_to_string(path).unwrap();
+        append(path, Event { kind: "rip_up".into(), nets: had.into_iter().collect(), board_sha256: Some(sha256_hex(&text)), ..Event::default() }).unwrap();
+    }
+}
+
+/// Review M1, the live eth run's pre-checks 4 and 5: a plain rung that
+/// routes nothing, its rip-up fallback that makes it worse, the undo; the
+/// next check stops the rip-up rounds and offers the resample. Its
+/// recommendation must lead with the resample (build.py and an AI read
+/// the first sentence), the stop row being its fallback. After the
+/// resample's restore, nothing claims a rip-up of the restored start was
+/// "tried and undone".
+#[tokio::test]
+async fn while_the_resample_is_the_tiebreak_the_advice_leads_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, h, start, mut board) = start_with_sample(dir.path(), &["/Q"], true).await;
+    let mut id = 10;
+    macro_rules! check {
+        ($h:expr) => {{
+            id += 1;
+            call($h, id, "check_routability", json!({"board": path, "airwires": "mst"})).await
+        }};
+    }
+    let mut seen_stop_with_resample = false;
+    let mut transcript = Vec::new();
+    let mut board_before_round: Option<Board> = None;
+    for _ in 0..12 {
+        let p = check!(&h);
+        transcript.push(line(&p));
+        let acts = p["needs_action"].as_array().unwrap().clone();
+        let tb = p["tiebreak"].clone();
+        if tb["kind"] == "resample" {
+            let rec = p["recommendation"].as_str().unwrap();
+            let lead = rec.find("whole-board").unwrap_or(usize::MAX);
+            for word in ["Stop ripping up", "by hand", "route_path"] {
+                assert!(rec.find(word).is_none_or(|i| i > lead), "the recommendation leads with '{word}', not the resample: {rec}\n{}", transcript.join("\n"));
+            }
+            assert!(!rec.contains("Stop ripping up"), "{rec}");
+            for a in acts.iter().filter(|a| matches!(a["action"].as_str(), Some("stop_rip_up" | "route_by_hand"))) {
+                assert!(a["fallback_for"].as_str().is_some_and(|f| f.contains("resample")), "{a}");
+            }
+            seen_stop_with_resample |= acts.iter().any(|a| a["action"] == "stop_rip_up");
+            // Follow it: restore the start, then check before the export.
+            if tb["in_progress"] != true {
+                let cp = tb["restore_args"]["checkpoint"].as_str().unwrap().to_string();
+                std::fs::write(&path, crate::tools::board_history::checkpoint_board_text(&path, &cp).unwrap()).unwrap();
+                log_tool(&path, "restore_checkpoint");
+                let pm = check!(&h);
+                transcript.push(format!("after the restore: {}", line(&pm)));
+                assert_eq!(pm["tiebreak"]["in_progress"], true, "{}", transcript.join("\n"));
+                assert!(pm["recommendation"].as_str().unwrap().starts_with("The whole-board resample"), "{}", pm["recommendation"]);
+                assert!(!pm["needs_action"].as_array().unwrap().iter().any(|a| a["action"] == "stop_rip_up"), "a false stop_rip_up after the restore: {}", pm["needs_action"]);
+                assert!(!pm.to_string().contains("tried and undone"), "{}", pm["rip_up_state"]);
+                assert!(strs(&pm["rip_up_state"]["tried"]).is_empty(), "{}", pm["rip_up_state"]);
+            }
+            break;
+        }
+        if acts.iter().any(|a| a["action"] == "undo_last_round") {
+            board = board_before_round.take().unwrap();
+            board.write(&path);
+            log_tool(&path, "restore_checkpoint");
+            continue;
+        }
+        if let Some(a) = acts.iter().find(|a| a["action"] == "rip_up_and_reroute" && a["fallback_for"].as_str().is_some_and(|f| f.contains("applies now"))) {
+            board_before_round = Some(board.clone());
+            let rips: BTreeSet<String> = a["rip_up_nets"].as_array().unwrap().iter().filter_map(|r| r["net"].as_str().map(str::to_string)).collect();
+            rip(&path, &mut board, &rips);
+            grouped_pass(&path, &mut board, &strs(&a["then_route_group"]), &[]);
+            continue;
+        }
+        if tb["kind"] == "plain" {
+            grouped_pass(&path, &mut board, &strs(&tb["nets"]), &[]);
+            continue;
+        }
+        panic!("unexpected step: {}\n{}", line(&p), transcript.join("\n"));
+    }
+    eprintln!("{}", transcript.join("\n"));
+    let _ = start;
+    assert!(seen_stop_with_resample, "the scenario reaches a stop_rip_up beside the resample:\n{}", transcript.join("\n"));
+}
+
+/// The grouped rounds (rungs and rip-up rounds) between the import of
+/// whole-board sample `k` and the next sample.
+fn grouped_on_sample(transcript: &[String], k: u64) -> usize {
+    let from = if k == 0 { 0 } else { transcript.iter().position(|l| l.contains(&format!("resample seed {k}"))).map_or(transcript.len(), |i| i + 1) };
+    transcript[from..]
+        .iter()
+        .take_while(|l| !l.contains("   resample seed"))
+        .filter(|l| l.starts_with("   plain") || l.starts_with("   neighbours") || l.starts_with("   rip_up_and_reroute") || l.starts_with("   route_with_neighbours"))
+        .count()
+}
+
+/// Review M2 (the reviewer's `review_r2`): a grouped rung tried on one
+/// whole-board sample is another job on a sample that routed another net
+/// otherwise (/Q on another path: other obstacles), so the ladder runs the
+/// rungs again on that sample before the next seed. On a sample whose rest
+/// of the job is one a sample already had (seed 2 routes /Q as seed 0 did),
+/// the rungs run there are the same jobs and are not run again. No job is
+/// exported twice, and the stop comes at the cap.
+#[tokio::test]
+async fn a_rung_tried_on_one_whole_board_sample_is_new_on_another() {
+    let (transcript, replies, exports) = follow_all_q(|_, _| vec![], |_| vec!["/P", "/P2"], |seed| if seed % 2 == 0 { "F.Cu" } else { "alt" }).await;
+    let t = transcript.join("\n");
+    eprintln!("{t}");
+    assert!(!t.contains("VIOLATION"), "{t}");
+    let per: Vec<usize> = (0..=crate::tools::routability::RESAMPLE_CAP as u64).map(|k| grouped_on_sample(&transcript, k)).collect();
+    eprintln!("grouped rounds per sample: {per:?}");
+    assert!(per[0] > 0 && per[1] > 0, "sample 1 (/Q on another path) is another job for every rung: {per:?}\n{t}");
+    // Sample 2 routes /Q as sample 0 did: every rung that applies there ran
+    // on sample 0 with this very rest of the job. (A later sample may still
+    // run a rung no earlier sample with its rest ran: sample 3 has sample
+    // 1's rest, where the plain rung was not offered; the export check
+    // below is what rules out a repeat.)
+    assert_eq!(per[2], 0, "sample 2 repeats sample 0's rest of the job: {per:?}\n{t}");
+    let whole: Vec<u64> = exports.iter().filter(|e| e.1.is_empty()).map(|e| e.2).collect();
+    assert_eq!(whole, (0..=crate::tools::routability::RESAMPLE_CAP as u64).collect::<Vec<_>>(), "{t}");
+    let mut seen = BTreeSet::new();
+    assert!(exports.iter().all(|e| seen.insert(e.clone())), "a job exported twice: {t}");
+    assert!(!replies.last().unwrap()["tiebreak_exhausted"].is_null(), "{t}");
+}
+
+/// Review M2, the other side: every sample routes /Q the same way (only its
+/// KIIDs differ), so a rung's job on sample 1 is byte for byte the job it
+/// ran on sample 0 (same own basis, same rest): not run again.
+#[tokio::test]
+async fn a_rung_whose_job_is_the_same_on_another_sample_is_not_run_again() {
+    let (transcript, _replies, exports) = follow_all(|_, _| vec![], |_| vec!["/P", "/P2"]).await;
+    let t = transcript.join("\n");
+    eprintln!("{t}");
+    assert!(!t.contains("VIOLATION"), "{t}");
+    let per: Vec<usize> = (0..=crate::tools::routability::RESAMPLE_CAP as u64).map(|k| grouped_on_sample(&transcript, k)).collect();
+    assert!(per[0] > 0 && per[1..].iter().all(|&n| n == 0), "{per:?}\n{t}");
+    let mut seen = BTreeSet::new();
+    assert!(exports.iter().all(|e| seen.insert(e.clone())), "a job exported twice: {t}");
+}
+
+/// Review L1 (the reviewer's `review_r8`): the caller restores the sampled
+/// start itself (the build's second attempt, an AI's own retry), with no
+/// resample offered. The advice names the next unused seed, in progress
+/// (no restore needed), never the seed-0 job again.
+#[tokio::test]
+async fn back_at_a_sampled_start_the_advice_names_the_next_seed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, h, start, _b) = start_with_sample(dir.path(), &["/Q"], false).await;
+    std::fs::write(&path, start.text()).unwrap();
+    log_tool(&path, "restore_checkpoint");
+    let p = call(&h, 20, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    eprintln!("{}\n{}", line(&p), p["recommendation"]);
+    assert_eq!(p["tiebreak"]["kind"], "resample", "{}", line(&p));
+    assert_eq!(p["tiebreak"]["order_seed"], 1, "{}", line(&p));
+    assert_eq!(p["tiebreak"]["in_progress"], true);
+    assert_eq!(p["tiebreak"]["export_args"]["order_seed"], 1);
+    assert!(p["recommendation"].as_str().unwrap().contains("order_seed 1"), "{}", p["recommendation"]);
+    // Followed: seed 1 from the start, a sample of that start.
+    let before = std::fs::read_to_string(&path).unwrap();
+    log_export(&path, "board", &[], 1);
+    let mut b = Board { next: 500, ..start.clone() };
+    b.add("/Q", (5.0, 27.0), (6.0, 27.0), "B.Cu");
+    b.write(&path);
+    log_import(&path, &before, "board", 1, &[], &s(&ALL));
+    let r = ladder::board_resample(&read(&path), &sha256_hex(&b.text()), &path).unwrap();
+    assert_eq!(r.seeds(), BTreeSet::from([0, 1]));
+    assert!(r.just_sampled, "the offer made it a resample round");
+    // Back at the start again: seed 2.
+    std::fs::write(&path, start.text()).unwrap();
+    log_tool(&path, "restore_checkpoint");
+    let p = call(&h, 21, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    assert_eq!(p["tiebreak"]["order_seed"], 2, "{}", line(&p));
+}
+
+/// Review L1 at the cap: back at a start whose samples used every resample
+/// the cap allows, nothing is offered in progress, and the recommendation
+/// says a used seed repeats its job and names the best sample to replay.
+#[tokio::test]
+async fn back_at_a_start_with_the_cap_used_the_advice_names_the_best_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, h, start, _b) = start_with_sample(dir.path(), &["/Q"], false).await;
+    let cap = crate::tools::routability::RESAMPLE_CAP as u64;
+    for seed in 1..=cap {
+        std::fs::write(&path, start.text()).unwrap();
+        let before = start.text();
+        let mut b = Board { next: 600 + 10 * seed as u32, ..start.clone() };
+        b.add("/Q", (5.0, 27.0), (25.0, 3.0), "F.Cu");
+        let open: Vec<&str> = if seed == 4 { vec!["/P2"] } else { vec!["/P", "/P2"] };
+        if seed == 4 {
+            b.add("/P", (5.0, 5.0), (25.0, 25.0), "F.Cu");
+        }
+        b.write(&path);
+        log_import(&path, &before, "board", seed, &[], &s(&open));
+    }
+    std::fs::write(&path, start.text()).unwrap();
+    log_tool(&path, "restore_checkpoint");
+    let p = call(&h, 30, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    eprintln!("{}\n{}", line(&p), p["recommendation"]);
+    assert_ne!(p["tiebreak"]["kind"], "resample", "{}", line(&p));
+    let rec = p["recommendation"].as_str().unwrap();
+    assert!(rec.contains("cap") && rec.contains("best sample was order_seed 4") && rec.contains("repeated_job"), "{rec}");
+}
+
+/// Review M3 (the reviewer's live eth chain): after a whole-board sample, a
+/// grouped round of other nets closes one open net and leaves another that
+/// no rung record covers and no lone action names (it was not in that
+/// round's job). Before the fix the reply was `fine`/`tight` with nothing
+/// in needs_action and no tiebreak, while resamples were left. Now the
+/// resample is next whenever no grouped step is left.
+#[tokio::test]
+async fn open_nets_with_no_grouped_step_left_get_the_resample() {
+    let dir = tempfile::tempdir().unwrap();
+    // Sample 0 routes /Q and /P; /P2 stays open.
+    let (path, h, _start, mut board) = start_with_sample(dir.path(), &["/Q", "/P"], false).await;
+    let p = call(&h, 39, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    eprintln!("after the sample: {}", line(&p));
+    // A grouped round of /Q only (rip it up, route it again): /P2 is in no
+    // job since that check.
+    rip(&path, &mut board, &BTreeSet::from(["/Q".to_string()]));
+    grouped_pass(&path, &mut board, &s(&["/Q"]), &["/Q"]);
+    let p = call(&h, 40, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    eprintln!("{}\n{}", line(&p), p["recommendation"]);
+    let open = strs(&p["rip_up_state"]["open_nets"]);
+    let nothing = p["needs_action"].as_array().unwrap().is_empty() && p["tiebreak"].is_null() && p["tiebreak_exhausted"].is_null();
+    assert!(!(open.contains(&"/P2".to_string()) && nothing), "open nets and nothing to do: {}", line(&p));
+    if p["tiebreak"]["kind"] == "resample" {
+        assert_eq!(p["tiebreak"]["order_seed"], 1);
+        assert!(!p["recommendation"].as_str().unwrap().contains("autoroute."), "{}", p["recommendation"]);
+    }
+}
+
+/// Review L3 (MUT_BEST_MAX): the best sample is the one that left the
+/// fewest job nets open, the first on a tie.
+#[test]
+fn the_best_sample_left_the_fewest_nets_open() {
+    let sample = |seed: u64, open: &[&str]| ladder::Sample { order_seed: seed, open_after: s(open) };
+    let r = ladder::BoardResample { samples: vec![sample(0, &["/A", "/B", "/C"]), sample(1, &["/A"]), sample(2, &["/B", "/C"]), sample(3, &["/C"])], ..Default::default() };
+    assert_eq!(r.best().unwrap().order_seed, 1);
+    assert_eq!(r.next_seed(), 4);
+}
+
+/// Review L3 (MUT_HISTORY_IGNORED): the resample reads the samples that
+/// left the log window from their history: seed 0's import is gone, seed
+/// 1's is in the window, so the next seed is 2, not 1 again.
+#[test]
+fn the_resample_reads_samples_past_the_log_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    Board::new().write(&path);
+    append(&path, Event { kind: "import".into(), job: Some("board".into()), before_sha256: Some("S".into()), order_seed: Some(0), open_nets: s(&["/P"]), board_sha256: Some("A".into()), ..Event::default() }).unwrap();
+    for i in 0..crate::tools::route_log::MAX_EVENTS + 5 {
+        append(&path, Event { kind: "tool".into(), tool: Some("refill_zones".into()), board_sha256: Some(format!("T{i}")), ..Event::default() }).unwrap();
+    }
+    append(&path, Event { kind: "tool".into(), tool: Some("restore_checkpoint".into()), board_sha256: Some("S".into()), ..Event::default() }).unwrap();
+    append(&path, Event { kind: "import".into(), job: Some("board".into()), before_sha256: Some("S".into()), order_seed: Some(1), open_nets: s(&["/Q"]), board_sha256: Some("B".into()), ..Event::default() }).unwrap();
+    let events = read(&path);
+    assert!(!events.iter().any(|e| e.kind == "import" && e.order_seed == Some(0)), "seed 0's import left the window");
+    let r = ladder::board_resample(&events, "B", &path).unwrap();
+    assert_eq!(r.start, "S");
+    assert_eq!(r.seeds(), BTreeSet::from([0, 1]), "{:?}", r.samples);
+    assert_eq!(r.next_seed(), 2);
+    // Back at the start (L1): the same samples.
+    let r = ladder::board_resample(&events, "S", &path).unwrap();
+    assert_eq!((r.at_start, r.in_progress), (true, Some(2)));
+}
+
+/// The reviewer's `review_r1`: the resample reached through the stalled path (an undone rip-up
+/// round, as on the e392e53 board run) and followed to the cap. Every
+/// resample marks the hand-routing rows "use it only if the samples leave
+/// these nets open (tiebreak_exhausted then says so)". At the cap the
+/// final check must say so: name the seeds tried and the best sample.
+#[tokio::test]
+async fn the_stop_after_the_cap_on_the_stalled_path_names_the_samples() {
+    let (transcript, replies, exports) = follow_all(|_, _| vec![], |seed| if seed == 0 { vec!["/P", "/P2"] } else { vec!["/P", "/Q"] }).await;
+    let t = transcript.join("\n");
+    eprintln!("{t}");
+    let whole: Vec<u64> = exports.iter().filter(|e| e.1.is_empty()).map(|e| e.2).collect();
+    eprintln!("whole-board seeds exported: {whole:?}");
+    assert!(whole.len() <= crate::tools::routability::RESAMPLE_CAP + 1, "{whole:?}");
+    let last = replies.last().unwrap();
+    eprintln!("last {}", line(last));
+    assert!(last["tiebreak"].is_null() || last["tiebreak"]["kind"] != "resample", "{}", line(last));
+    assert!(!last["tiebreak_exhausted"].is_null(), "after {} resamples the stop does not name the samples (no tiebreak_exhausted): {}", whole.len() - 1, line(last));
+}
+
+/// The reviewer's `review_r4`: a hand edit between the resample's restore and its export. The
+/// board is no longer the start: not in progress; a resample then offered
+/// is the same unused seed with its restore, never a used seed.
+#[tokio::test]
+async fn a_hand_edit_between_restore_and_export() {
+    // Get to an offered resample (the e392e53 board-run path), then stop.
+    let dir = tempfile::tempdir().unwrap();
+    let (path, h, start, _b) = start_with_sample(dir.path(), &["/Q"], false).await;
+    let _p1 = call(&h, 2, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    let mut board = start.clone();
+    board.add("/Q", (5.0, 27.0), (25.0, 3.0), "F.Cu");
+    let mut round_start: Option<Board> = None;
+    let mut offered = None;
+    for id in 10..40u64 {
+        let p = call(&h, id, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+        eprintln!("{id} {}", line(&p));
+        let tb = p["tiebreak"].clone();
+        let undo = p["needs_action"].as_array().unwrap().iter().any(|a| a["action"] == "undo_last_round");
+        if undo {
+            board = round_start.take().unwrap();
+            board.write(&path);
+            log_tool(&path, "restore_checkpoint");
+            continue;
+        }
+        if tb["kind"] == "resample" { offered = Some(p); break; }
+        let step = p["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "rip_up_and_reroute" && a["fallback_for"].as_str().is_some_and(|f| f.contains("applies now"))).cloned();
+        let (nets, rips): (Vec<String>, BTreeSet<String>) = if let Some(a) = step {
+            (strs(&a["then_route_group"]), a["rip_up_nets"].as_array().unwrap().iter().filter_map(|r| r["net"].as_str().map(str::to_string)).collect())
+        } else if tb.is_object() {
+            (strs(&tb["nets"]), if tb["kind"] == "neighbours" && tb["in_progress"] != true { strs(&tb["rip_up"]["args"]["nets"]).into_iter().collect() } else { BTreeSet::new() })
+        } else { break };
+        round_start = Some(board.clone());
+        let had: BTreeSet<String> = board.items.iter().filter(|(n, _)| rips.contains(n)).map(|(n, _)| n.clone()).collect();
+        board.items.retain(|(n, _)| !rips.contains(n));
+        board.write(&path);
+        if !had.is_empty() {
+            append(&path, Event { kind: "rip_up".into(), nets: had.into_iter().collect(), board_sha256: Some(sha256_hex(&std::fs::read_to_string(&path).unwrap())), ..Event::default() }).unwrap();
+        }
+        let before = std::fs::read_to_string(&path).unwrap();
+        log_export(&path, "group", &nets, 0);
+        log_import(&path, &before, "group", 0, &[], &nets);
+    }
+    let p2 = offered.expect("a resample is offered");
+    let seed = p2["tiebreak"]["order_seed"].clone();
+    std::fs::write(&path, start.text()).unwrap();
+    log_tool(&path, "restore_checkpoint");
+    let pm = call(&h, 50, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    eprintln!("after restore {}", line(&pm));
+    assert_eq!(pm["tiebreak"]["in_progress"], true);
+    let mut b = start.clone();
+    b.hole_x = 3.0;
+    b.write(&path);
+    log_tool(&path, "move_parts");
+    let p3 = call(&h, 51, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    eprintln!("after hand edit {}", line(&p3));
+    assert_ne!(p3["tiebreak"]["in_progress"], true, "{}", line(&p3));
+    if p3["tiebreak"]["kind"] == "resample" {
+        assert_eq!(p3["tiebreak"]["order_seed"], seed, "{}", line(&p3));
+    }
+    let mut b2 = start.clone();
+    b2.hole_x = 4.0;
+    b2.write(&path);
+    let p4 = call(&h, 52, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    eprintln!("after unlogged edit {}", line(&p4));
+    assert_ne!(p4["tiebreak"]["in_progress"], true, "{}", line(&p4));
+    if p4["tiebreak"]["kind"] == "resample" {
+        assert_eq!(p4["tiebreak"]["order_seed"], seed, "{}", line(&p4));
+    }
+}
+
+/// The reviewer's `review_r7`: two whole-board imports from the same start with the same seed (the
+/// old build's attempt 2: restore before-autoroute, export again without a
+/// seed). The samples list holds seed 0 twice; next_seed is still 1, the
+/// cap counts seeds, not imports.
+#[tokio::test]
+async fn the_same_seed_twice_from_one_start_is_one_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, h, start, _b) = start_with_sample(dir.path(), &["/Q"], false).await;
+    let _p1 = call(&h, 2, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    std::fs::write(&path, start.text()).unwrap();
+    log_tool(&path, "restore_checkpoint");
+    let mut b = Board { next: 400, ..start.clone() };
+    let before = std::fs::read_to_string(&path).unwrap();
+    log_export(&path, "board", &[], 0);
+    b.add("/Q", (5.0, 27.0), (25.0, 3.0), "F.Cu");
+    b.write(&path);
+    log_import(&path, &before, "board", 0, &s(&["/Q"]), &s(&["/P", "/P2"]));
+    let r = ladder::board_resample(&read(&path), &sha256_hex(&std::fs::read_to_string(&path).unwrap()), &path).unwrap();
+    eprintln!("samples {:?}", r.samples);
+    assert_eq!(r.next_seed(), 1);
+    let p = call(&h, 9, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    eprintln!("{}", line(&p));
 }

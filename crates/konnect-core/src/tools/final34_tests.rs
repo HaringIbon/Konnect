@@ -685,7 +685,7 @@ fn n5_the_ladder_is_exhausted_only_on_positive_records() {
     use crate::tools::route_log::RungRecord;
     use crate::tools::routability::ladder::{Memory, Tried};
     let set = |v: &[&str]| -> BTreeSet<String> { v.iter().map(|s| s.to_string()).collect() };
-    let tried = |kind: &str, nets: &[&str], rip: &[&str], held: bool| Tried { rung: RungRecord { kind: kind.into(), nets: nets.iter().map(|s| s.to_string()).collect(), rip: rip.iter().map(|s| s.to_string()).collect(), basis: "b".into(), rip_needed: false, order_seed: 0 }, bases: Default::default(), held };
+    let tried = |kind: &str, nets: &[&str], rip: &[&str], held: bool| Tried { rung: RungRecord { kind: kind.into(), nets: nets.iter().map(|s| s.to_string()).collect(), rip: rip.iter().map(|s| s.to_string()).collect(), basis: "b".into(), rip_needed: false, order_seed: 0 }, bases: Default::default(), held, own_held: held, ..Default::default() };
     let plain = set(&["/P", "/P2", "/Q"]);
     let lone = (set(&["/P", "/P2"]), set(&["/P", "/P2"]));
     let mem = |t: Vec<Tried>| Memory { tried: t, ..Default::default() };

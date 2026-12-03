@@ -4278,6 +4278,9 @@ struct ApplyEvidence {
     rung_before_bases: BTreeMap<String, String>,
     /// Re-check 2 (RN3): the step's rip nets' copper items before the import.
     rip_copper: BTreeMap<String, Vec<String>>,
+    /// Pass 35 review M2: per rung offered since the previous import, the
+    /// rest of its job on the board before the import.
+    rung_rest_bases: BTreeMap<String, String>,
 }
 
 /// DRC of `source` with the project's own rules: KiCad reads the
@@ -5644,6 +5647,8 @@ async fn handle_apply_specctra_ses(
             rung_before_bases: crate::tools::routability::ladder::import_before_bases(&crate::tools::route_log::read(&board_for_ipc), &before),
             // Re-check 2 (RN3): the step's rip nets' copper before the import.
             rip_copper: crate::tools::routability::ladder::import_rip_copper(&crate::tools::route_log::read(&board_for_ipc), &before),
+            // Review M2: the rest of each offered rung's job.
+            rung_rest_bases: crate::tools::routability::ladder::import_rest_bases(&crate::tools::route_log::read(&board_for_ipc), &before),
         })
     })
     .await?;
@@ -5693,6 +5698,8 @@ async fn handle_apply_specctra_ses(
                     rung_end_bases: evidence.rung_end_bases.clone(),
                     rung_before_bases: evidence.rung_before_bases.clone(),
                     rip_copper: evidence.rip_copper.clone(),
+                    // Pass 35 review M2.
+                    rung_rest_bases: evidence.rung_rest_bases.clone(),
                     ..Default::default()
                 }),
             )

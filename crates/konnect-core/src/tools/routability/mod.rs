@@ -344,6 +344,7 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
     let mut ladder_memory = ladder::memory(
         &crate::tools::route_log::read(&board_path),
         &model,
+        &board_sha,
         previous.as_ref().filter(|p| p["source"] == "previous_state"),
         &airwires.iter().map(|w| w.net.clone()).collect(),
     );
@@ -2495,7 +2496,9 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         let supply_net = |n: &str| (supply(n) || options.power_nets.contains(n)) && !model.plane.nets.is_plane(n);
         let same_job = |group: &BTreeSet<String>, rip: &BTreeSet<String>| -> bool {
             options.ladder.tried.iter().any(|t| {
-                t.held
+                // Review M2: on its own whole-board sample, or the same rest.
+                t.own_held
+                    && t.same_sample_or_rest(model, &options.ladder.sample, rip)
                     && t.rung.order_seed == 0
                     && t.rung.kind != "resample"
                     && t.rung.nets.iter().cloned().collect::<BTreeSet<String>>() == *group
@@ -2521,7 +2524,10 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // The lone actions' group in Pass 31's `tiebreak` shape (wired below,
     // Pass 34: it is the tiebreak on a tight verdict, rip-up first).
     let lone_tiebreak: Option<Value> = lone::tiebreak_group(&lone_actions);
-    let actions_first = |rest: String| -> String {
+    // Review M1 (Pass 35): `lead_resample` when the whole-board resample is
+    // the tiebreak: the stop sentence is then its fallback (the stop_rip_up
+    // row carries `fallback_for`), never the first thing said.
+    let actions_first = |rest: String, lead_resample: bool| -> String {
         let mut first = Vec::new();
         if !open_plane_pads.is_empty() {
             first.push(format!(
@@ -2551,7 +2557,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
                 newly_open.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
             ));
         }
-        if stalled {
+        if stalled && !lead_resample {
             first.push(format!(
                 "Stop ripping up: {stop_reason} ({} open nets before, {} now); {}route the blocked airwires by hand with route_path or move a part (needs_action[stop_rip_up]).",
                 prev_open.len(),
@@ -2680,7 +2686,10 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             },
         })
     };
-    let resample_in_progress: Option<Value> = resample.and_then(|r| r.in_progress.map(|s| resample_json(r, s, true))).filter(|_| verdict != "doomed");
+    // Review L1: back at a sampled start by the caller's own restore, the
+    // next unused seed is in progress only within the cap.
+    let at_start_capped = resample.is_some_and(|r| r.at_start && resamples_used(r) >= RESAMPLE_CAP);
+    let resample_in_progress: Option<Value> = resample.filter(|_| !at_start_capped).and_then(|r| r.in_progress.map(|s| resample_json(r, s, true))).filter(|_| verdict != "doomed");
     // When a resample is next: the canonical ladder is done (tight), or
     // the board stopped otherwise with every open net covered by a tried
     // canonical rung: a rip-up round undone (stalled, as on the eth board
@@ -2691,11 +2700,29 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let all_open_tried = !open_now.is_empty()
         && open_now.iter().all(|n| ladder_mem.tried.iter().any(|t| t.held && t.rung.order_seed == 0 && t.rung.kind != "resample" && t.rung.nets.contains(n)));
     let fallback_pending = grouped_failed && !rip_up_candidates.is_empty();
+    // Review M3 (live eth run 2026-12-03: `fine`, /ETH_MDIO open, nothing
+    // in needs_action, 5 resamples unused, because the plain record that
+    // covered it was released when /SWCLK got copper): the resample is also
+    // next whenever nets stay open and no grouped step is left on this
+    // board: no canonical rung, no rip-up round, no route_with_neighbours.
+    // Hand routing, a pin swap or a fenced lane is then its fallback.
+    let grouped_step_left = needs_action.iter().any(|a| matches!(a["action"].as_str(), Some("rip_up_and_reroute" | "route_with_neighbours")));
+    let planes_only = verdict == "tight" && reasons.iter().all(|r| r.metric == "planes");
     let resample_ready = verdict != "doomed"
         && canonical_tiebreak.is_none()
         && !worse
         && !fallback_pending
-        && (ladder_done || ((stalled || verdict == "fine") && all_open_tried));
+        && !open_now.is_empty()
+        && !planes_only
+        && (ladder_done || ((stalled || verdict == "fine") && all_open_tried) || !grouped_step_left);
+    // Why the resample is next, for the recommendation.
+    let resample_why = if ladder_done || all_open_tried {
+        format!("Every grouped pass offered for {} on this whole-board sample was run and left them open.", open_now.iter().take(8).cloned().collect::<Vec<_>>().join(", "))
+    } else if stalled {
+        format!("The rip-up rounds stop here ({stop_reason}), and no grouped pass is left for {}.", open_now.iter().take(8).cloned().collect::<Vec<_>>().join(", "))
+    } else {
+        format!("{} stay open and no grouped pass is left to offer for them on this board (no rung, rip-up round or route_with_neighbours applies).", open_now.iter().take(8).cloned().collect::<Vec<_>>().join(", "))
+    };
     let resample_next: Option<Value> = resample
         .filter(|r| r.in_progress.is_none() && r.checkpoint.is_some() && resamples_used(r) < RESAMPLE_CAP)
         .map(|r| resample_json(r, r.next_seed(), false))
@@ -2811,51 +2838,80 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             } else {
                 "Routing itself is near no limit: after these, autoroute (export_specctra_dsn, route_specctra_dsn, apply_specctra_ses accept 'per_net'; a whole-board export needs the existing tracks locked: lock_routing, or export a group).".to_string()
             },
+            false,
         ),
         // Pass 35: the whole-board resample (in progress, or offered once
         // the grouped rungs are tried).
         "tight" | "fine" if tiebreak.as_ref().is_some_and(|t| t["kind"] == "resample" && t["in_progress"] == true) => actions_first(format!(
             "The whole-board resample with order_seed {} is in progress: the board is back at that pass's start, so run it now: lock_routing, export_specctra_dsn of the whole board with tiebreak.export_args, route_specctra_dsn (route_args), apply_specctra_ses (import_args).",
             tiebreak.as_ref().map(|t| t["order_seed"].to_string()).unwrap_or_default()
-        )),
+        ), true),
         "tight" | "fine" if tiebreak.as_ref().is_some_and(|t| t["kind"] == "resample") => actions_first(format!(
-            "Every grouped pass offered for {} was run and left them open. Next is a new sample of the whole-board pass this board came from (tiebreak, kind resample): Freerouting routes in the job's listing order and gives one result per job, so restore_checkpoint {} (tiebreak.restore_args; the routing since is discarded), lock_routing, then export_specctra_dsn of the whole board with order_seed {} (tiebreak.export_args), route_specctra_dsn (route_args), apply_specctra_ses (import_args). Samples so far: {}; {} resample(s) left after this one (cap {RESAMPLE_CAP}). Hand routing (needs_action) is the fallback if the samples leave them open.",
-            open_now.iter().take(8).cloned().collect::<Vec<_>>().join(", "),
+            "{} Next is a new sample of the whole-board pass this board came from (tiebreak, kind resample): Freerouting routes in the job's listing order and gives one result per job, so restore_checkpoint {} (tiebreak.restore_args; the routing since is discarded), lock_routing, then export_specctra_dsn of the whole board with order_seed {} (tiebreak.export_args), route_specctra_dsn (route_args), apply_specctra_ses (import_args). Samples so far: {}; {} resample(s) left after this one (cap {RESAMPLE_CAP}). Hand routing (needs_action) is the fallback if the samples leave them open.",
+            resample_why,
             tiebreak.as_ref().and_then(|t| t["restore_args"]["checkpoint"].as_str().map(str::to_string)).unwrap_or_default(),
             tiebreak.as_ref().map(|t| t["order_seed"].to_string()).unwrap_or_default(),
             tiebreak.as_ref().map(|t| t["samples"].as_array().into_iter().flatten().map(|s| format!("order_seed {} left {} open", s["order_seed"], s["open_nets_after"].as_array().map_or(0, |a| a.len()))).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
             tiebreak.as_ref().map(|t| t["resamples_left_after_this"].to_string()).unwrap_or_default()
-        )),
-        "tight" if stalled || worse || (grouped_failed && !rip_up_candidates.is_empty()) => actions_first(String::new()),
+        ), true),
+        "tight" if stalled || worse || (grouped_failed && !rip_up_candidates.is_empty()) => actions_first(String::new(), false),
         "tight" if tiebreak.is_none() && tiebreak_exhausted.is_some() => actions_first(format!(
             "Tight, and the tiebreak is exhausted: every grouped pass offered for {} was run and left them open (tiebreak_exhausted); route them by hand or act on the reasons ({}).",
             tried_open.join(", "),
             reasons.iter().map(|r| r.metric).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")
-        )),
+        ), false),
         "tight" if tiebreak.as_ref().is_some_and(|t| t["kind"] == "neighbours" && t["in_progress"] == true) => actions_first(format!(
             "Tight; the neighbours tiebreak is in progress: the rip-up of {} is done, so run its grouped Freerouting pass of {} now (tiebreak.steps_remaining).",
             tiebreak.as_ref().map(|t| t["rip_up"]["args"]["nets"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
             tiebreak.as_ref().map(|t| t["nets"].to_string()).unwrap_or_default()
-        )),
-        "tight" if tiebreak.is_none() => actions_first(String::new()),
+        ), false),
+        "tight" if tiebreak.is_none() => actions_first(String::new(), false),
         "tight" if tiebreak.as_ref().is_some_and(|t| t["kind"] == "neighbours") => actions_first(format!(
             "Tight, not proven either way; the tiebreak is the lone group: rip up {} first (tiebreak.rip_up), then one grouped Freerouting pass of {} (tiebreak.export_args, route_args, import_args). If it leaves them open, the next check says what is next.",
             tiebreak.as_ref().map(|t| t["rip_up"]["args"]["nets"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
             tiebreak.as_ref().map(|t| t["nets"].to_string()).unwrap_or_default()
-        )),
+        ), false),
         "tight" => actions_first(format!(
             "Tight, not proven either way: estimators miss what a real router sees (kim-iccad11-simplr), so the tiebreaker is a short time-boxed Freerouting pass of these nets first: export_specctra_dsn with nets {}, route_specctra_dsn with about 10-20 passes, apply_specctra_ses accept 'per_net'. If they route, route the rest; if not, act on the reasons ({}). Tight is the usual verdict for a real board; it does not predict how many nets stay open (calibrated in-sample on 5 designs, FORK_CHANGES Pass 23/26).",
             serde_json::to_string(&plain_nets).unwrap_or_default(),
             reasons.iter().map(|r| r.metric).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")
-        )),
+        ), false),
         _ if group_note.is_some() => format!("Fine: nothing left to route in this group ({} net(s) already connected).", group.map_or(0, |g| g.nets.len())),
         _ if !open_plane_pads.is_empty() => format!(
             "Fine for this group's routes; note that {} plane pad(s) elsewhere have no way down (needs_action).",
             open_plane_pads.len()
         ),
+        // Review M3: open nets after a reroute, and nothing in needs_action
+        // or the tiebreak names them (no whole-board sample to resample:
+        // a grouped-only flow, the cap reached, or no checkpoint): a
+        // concrete step, not "autoroute".
+        _ if rerouted && !open_now.is_empty() && needs_action.is_empty() && tiebreak.is_none() => format!(
+            "Fine: no metric is near its limit, but {} net(s) are still open after the last reroute ({}){}. Route them in one grouped pass (export_specctra_dsn with nets {}, route_specctra_dsn, apply_specctra_ses accept 'per_net'), then check again: the next check names each net the pass leaves open with its own action. If the export reports repeated_job, that pass already ran from this board: route them by hand with route_path instead.",
+            open_now.len(),
+            open_now.iter().take(8).cloned().collect::<Vec<_>>().join(", "),
+            match resample {
+                Some(r) if r.checkpoint.is_some() && resamples_used(r) >= RESAMPLE_CAP => format!("; the {RESAMPLE_CAP} whole-board resamples from this board's start were run"),
+                Some(r) if r.checkpoint.is_none() => "; the whole-board pass's start has no checkpoint left, so it cannot be resampled".to_string(),
+                _ => String::new(),
+            },
+            serde_json::to_string(&open_now).unwrap_or_default()
+        ),
         _ => "Fine: no metric is near its limit; autoroute.".to_string(),
     };
 
+    // Review L1: back at a sampled start with every resample the cap allows
+    // run: exporting it again repeats a sample; say which one to replay.
+    let recommendation = match resample.filter(|_| at_start_capped) {
+        Some(r) => format!(
+            "{recommendation} Note: this board is the start of {} whole-board samples (order_seed {}; cap {RESAMPLE_CAP} resamples reached): a whole-board export of it with a used order_seed repeats that job (repeated_job). The best sample was order_seed {}{}: replay it with export_specctra_dsn order_seed {} if that is the one to keep, or route the nets it leaves open by hand.",
+            r.samples.len(),
+            r.seeds().iter().map(u64::to_string).collect::<Vec<_>>().join(", "),
+            r.best().map_or(0, |b| b.order_seed),
+            r.best().map(|b| format!(" ({} job net(s) left open)", b.open_after.len())).unwrap_or_default(),
+            r.best().map_or(0, |b| b.order_seed)
+        ),
+        None => recommendation,
+    };
     // Pass 32 (#9): say it first, whatever the verdict.
     let recommendation = if lone_actions.is_empty() || resample_offered {
         recommendation

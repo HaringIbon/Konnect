@@ -148,6 +148,13 @@ pub(crate) struct Event {
     /// first; new copper on a rip net is a hand edit inside the step.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rip_copper: BTreeMap<String, Vec<String>>,
+    /// `import` (Pass 35 review M2): per rung offered since the previous
+    /// import, the digest of the rest of the job on the board just before
+    /// it (`ladder::rest_basis`: every other net's copper and pads). A rung
+    /// record of another whole-board sample holds only where the rest is
+    /// this one again (the same job, byte for byte in what Freerouting sees).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rung_rest_bases: BTreeMap<String, String>,
     /// `export`, `import` (Pass 35): the job's routing-order sample
     /// (`export_specctra_dsn.order_seed`; 0 or absent: canonical). The import
     /// reads it from the job's manifest.
@@ -821,7 +828,14 @@ fn rewound(events: &[Event], j: usize, scope: &str) -> Option<Value> {
     // its hash (the restore or revert that brought the board back), if any.
     let back = events[j + 1..].iter().position(|e| e.board_sha256 == hash).map_or(events.len(), |i| j + 1 + i);
     let undone: Vec<&Event> = events[j + 1..back].iter().filter(|e| changes_board(e)).collect();
-    let mut tried: BTreeSet<String> = undone.iter().filter(|e| matches!(e.kind.as_str(), "rip_up" | "import")).flat_map(|e| e.nets.iter().cloned()).collect();
+    // Pass 35 review M1: a whole-board import from this very state is one
+    // routing-order sample of the whole-board pass, not a rip-up round: back
+    // here (a resample's restore, or the caller's own) it and everything
+    // done on top of it are not "tried from this state". Only the calls
+    // before it are (a rip-up from this state, then the whole-board pass).
+    let sample_at = undone.iter().position(|e| e.kind == "import" && e.job.as_deref() == Some("board") && e.before_sha256.is_some() && e.before_sha256 == hash);
+    let rounds = &undone[..sample_at.unwrap_or(undone.len())];
+    let mut tried: BTreeSet<String> = rounds.iter().filter(|e| matches!(e.kind.as_str(), "rip_up" | "import")).flat_map(|e| e.nets.iter().cloned()).collect();
     let mut state = match base {
         Some(b) => {
             let p = &events[b];
@@ -853,7 +867,7 @@ fn rewound(events: &[Event], j: usize, scope: &str) -> Option<Value> {
             None => json!({"source": "route_log_rewound", "round": 0, "rerouted": false, "board_unchanged_since_last_precheck": false}),
         },
     };
-    let swaps: BTreeSet<String> = undone.iter().filter(|e| e.kind == "pin_swap").flat_map(|e| e.swaps.iter().cloned()).collect();
+    let swaps: BTreeSet<String> = rounds.iter().filter(|e| e.kind == "pin_swap").flat_map(|e| e.swaps.iter().cloned()).collect();
     if !swaps.is_empty() {
         state["tried_swaps"] = json!(swaps);
     }
@@ -865,6 +879,13 @@ fn rewound(events: &[Event], j: usize, scope: &str) -> Option<Value> {
         tried.len(),
         tried.iter().cloned().collect::<Vec<_>>().join(", ")
     );
+    if let Some(k) = sample_at {
+        note.push_str(&format!(
+            "; the whole-board pass from this state (order_seed {}) is among them: a sample of that pass, not a rip-up round, so its nets and the {} call(s) after it are not held back (check_routability offers another order_seed)",
+            undone[k].order_seed.unwrap_or(0),
+            undone.len() - k - 1
+        ));
+    }
     if !swaps.is_empty() {
         note.push_str(&format!("; the {} pin swap(s) undone back to it (rip_up_state.tried_swaps) are not proposed again either, nor any swap that repeats half or more of their moves", swaps.len()));
     }
