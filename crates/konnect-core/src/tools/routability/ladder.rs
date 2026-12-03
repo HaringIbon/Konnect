@@ -48,6 +48,15 @@ pub(crate) fn key(kind: &str, nets: &[String], rip: &[String]) -> String {
     format!("{kind}|{}|{}", nets.join(","), rip.join(","))
 }
 
+/// Pass 35: the key of one sample of a rung: [`key`] for the canonical
+/// order (seed 0, so logs written before Pass 35 keep their keys), with
+/// `|seed=N` for another routing-order sample. A run with seed s is a
+/// record of that sample only; it never marks seed t as tried.
+pub(crate) fn rung_key(r: &RungRecord) -> String {
+    let k = key(&r.kind, &r.nets, &r.rip);
+    if r.order_seed == 0 { k } else { format!("{k}|seed={}", r.order_seed) }
+}
+
 /// The nets a rung's basis covers: the group, plus the rip set for
 /// `neighbours`.
 pub(crate) fn basis_nets(kind: &str, nets: &[String], rip: &[String]) -> BTreeSet<String> {
@@ -129,7 +138,7 @@ const STEP_NEUTRAL_TOOLS: [&str; 9] = ["refill_zones", "save_project", "checkpoi
 pub(crate) fn record(model: &BoardModel, kind: &str, nets: &[String], rip: &[String]) -> RungRecord {
     let bn = basis_nets(kind, nets, rip);
     let rip_needed = kind == "neighbours" && rip.iter().any(|n| model.tracks.iter().any(|t| t.seg.net.as_deref() == Some(n.as_str())) || model.vias.iter().any(|v| v.net.as_deref() == Some(n.as_str())));
-    RungRecord { kind: kind.to_string(), nets: nets.to_vec(), rip: rip.to_vec(), basis: basis(model, &bn), rip_needed }
+    RungRecord { kind: kind.to_string(), nets: nets.to_vec(), rip: rip.to_vec(), basis: basis(model, &bn), rip_needed, order_seed: 0 }
 }
 
 /// A tried rung and whether its record holds on this board.
@@ -157,6 +166,103 @@ pub(crate) struct Memory {
     pub offered: Vec<Offered>,
     /// Why a tried record was released (its basis changed).
     pub released: Vec<String>,
+    /// Pass 35: the whole-board samples this board descends from
+    /// ([`board_resample`]); set by the handler, which knows the board.
+    pub resample: Option<BoardResample>,
+}
+
+/// Pass 35: one whole-board routing-order sample: the seed its job had and
+/// the job nets its import left open.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Sample {
+    pub order_seed: u64,
+    pub open_after: Vec<String>,
+}
+
+/// Pass 35: the whole-board passes run from one start state (the board
+/// just before their import, `before_sha256`): one job per seed, since
+/// Freerouting is deterministic for one job text. A resample is that start
+/// again (`checkpoint`, a before-import checkpoint whose board hashes to
+/// `start`) with a seed not in `samples`. Its record is the import event
+/// itself (job `board`, `before_sha256`, `order_seed`), so a hand edit
+/// before the import makes it a sample of another start, never a false
+/// "tried" for this one (the RN1–RN4 concern, by construction).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct BoardResample {
+    pub start: String,
+    pub checkpoint: Option<String>,
+    /// Every sample from `start` (the log and its history), in order.
+    pub samples: Vec<Sample>,
+    /// A resample offered for `start` with this seed whose import has not
+    /// run yet, the board being back at `start` (restored).
+    pub in_progress: Option<u64>,
+}
+
+impl BoardResample {
+    pub(crate) fn seeds(&self) -> BTreeSet<u64> {
+        self.samples.iter().map(|s| s.order_seed).collect()
+    }
+
+    /// The smallest seed ≥ 1 no sample from this start has used.
+    pub(crate) fn next_seed(&self) -> u64 {
+        let used = self.seeds();
+        (1..).find(|s| !used.contains(s)).unwrap_or(1)
+    }
+
+    /// The sample that left the fewest job nets open (the first on a tie).
+    pub(crate) fn best(&self) -> Option<&Sample> {
+        self.samples.iter().min_by_key(|s| s.open_after.len())
+    }
+
+    pub(crate) fn samples_json(&self) -> Value {
+        json!(self.samples.iter().map(|s| json!({"order_seed": s.order_seed, "open_nets_after": s.open_after})).collect::<Vec<_>>())
+    }
+}
+
+/// Pass 35: the samples of the whole-board start the board descends from,
+/// read from the route log (`events`, history included) and judged on the
+/// board whose hash is `board_sha`:
+/// - **in progress:** the last pre-check offered a `resample` (start, seed)
+///   and no import has run since, and the board is that start again (the
+///   restore done; `lock_routing` on the restored board changes nothing);
+/// - **else:** the last whole-board import still in effect
+///   ([`imports_in_effect`]) gives the start; the checkpoint is the newest
+///   before-import checkpoint of that start whose board text hashes to it.
+///
+/// `None` without a whole-board import in effect that logged its start.
+pub(crate) fn board_resample(events: &[Event], board_sha: &str, board: &std::path::Path) -> Option<BoardResample> {
+    let samples_from = |start: &str| -> Vec<Sample> {
+        events
+            .iter()
+            .filter_map(crate::tools::route_log::sample_history)
+            .filter(|h| h.sample_start.as_deref() == Some(start))
+            .map(|h| Sample { order_seed: h.order_seed.unwrap_or(0), open_after: h.open_nets })
+            .collect()
+    };
+    // In progress: the offer since the last import, the board at its start.
+    let last_import = events.iter().rposition(|e| e.kind == "import");
+    let offer = events
+        .iter()
+        .enumerate()
+        .rev()
+        .take_while(|(i, _)| last_import.is_none_or(|k| *i > k))
+        .find_map(|(_, e)| (e.kind == "precheck").then(|| e.rungs_offered.iter().find(|r| r.kind == "resample")).flatten());
+    if let Some(r) = offer.filter(|r| r.basis == board_sha) {
+        let samples = samples_from(&r.basis);
+        if !samples.iter().any(|s| s.order_seed == r.order_seed) {
+            return Some(BoardResample { start: r.basis.clone(), checkpoint: None, samples, in_progress: Some(r.order_seed) });
+        }
+    }
+    let k = imports_in_effect(events, board_sha).into_iter().rev().find(|&k| events[k].job.as_deref() == Some("board") && events[k].before_sha256.is_some())?;
+    let start = events[k].before_sha256.clone()?;
+    let samples = samples_from(&start);
+    let checkpoint = events
+        .iter()
+        .rev()
+        .filter(|e| e.kind == "import" && e.job.as_deref() == Some("board") && e.before_sha256.as_deref() == Some(start.as_str()))
+        .filter_map(|e| e.checkpoint.clone())
+        .find(|id| crate::tools::board_history::checkpoint_board_text(board, id).is_some_and(|text| crate::tools::route_log::sha256_hex(&text) == start));
+    Some(BoardResample { start, checkpoint, samples, in_progress: None })
 }
 
 impl Memory {
@@ -164,7 +270,7 @@ impl Memory {
     /// rip set covers `rip`.
     pub(crate) fn tried_covering(&self, kind: &str, nets: &BTreeSet<String>, rip: &BTreeSet<String>) -> Option<&Tried> {
         self.tried.iter().find(|t| {
-            t.held && t.rung.kind == kind && nets.iter().all(|n| t.rung.nets.contains(n)) && rip.iter().all(|n| t.rung.rip.contains(n))
+            t.held && t.rung.order_seed == 0 && t.rung.kind == kind && nets.iter().all(|n| t.rung.nets.contains(n)) && rip.iter().all(|n| t.rung.rip.contains(n))
         })
     }
 
@@ -188,17 +294,20 @@ impl Memory {
         json!({
             // Final check N4: with `bases`, so a caller without a route
             // log keeps the memory by passing this back (`previous_state`).
-            "tried": self.tried.iter().filter(|t| t.held).map(|t| json!({"kind": t.rung.kind, "nets": t.rung.nets, "rip": t.rung.rip, "bases": t.bases})).collect::<Vec<_>>(),
-            "offered_not_run": self.offered.iter().map(|o| json!({"kind": o.rung.kind, "nets": o.rung.nets, "rip": o.rung.rip, "in_progress": o.in_progress})).collect::<Vec<_>>(),
+            "tried": self.tried.iter().filter(|t| t.held).map(|t| json!({"kind": t.rung.kind, "nets": t.rung.nets, "rip": t.rung.rip, "order_seed": t.rung.order_seed, "bases": t.bases})).collect::<Vec<_>>(),
+            "offered_not_run": self.offered.iter().map(|o| json!({"kind": o.rung.kind, "nets": o.rung.nets, "rip": o.rung.rip, "order_seed": o.rung.order_seed, "in_progress": o.in_progress})).collect::<Vec<_>>(),
             "released": self.released,
         })
     }
 }
 
-/// Whether import `imp` ran rung `r`'s job and left it open.
+/// Whether import `imp` ran rung `r`'s job and left it open. Pass 35: the
+/// job's routing-order sample must be the one the offer named (an import
+/// logged before Pass 35 carries none: canonical). A whole-board resample
+/// is not a rung run here ([`board_resample`] keeps its record).
 fn ran_and_left_open(r: &RungRecord, imp: &Event) -> bool {
     let job: BTreeSet<&String> = imp.nets.iter().chain(imp.open_nets.iter()).collect();
-    r.nets.iter().all(|n| job.contains(n)) && r.nets.iter().any(|n| imp.open_nets.contains(n))
+    r.kind != "resample" && imp.order_seed.unwrap_or(0) == r.order_seed && r.nets.iter().all(|n| job.contains(n)) && r.nets.iter().any(|n| imp.open_nets.contains(n))
 }
 
 /// The ladder memory from the whole route log, judged on `model`. With no
@@ -225,7 +334,7 @@ pub(crate) fn memory(events: &[Event], model: &BoardModel, previous: Option<&Val
                 if r.rip_needed && !events[i + 1..ki].iter().any(|x| x.kind == "rip_up" && x.nets.iter().any(|n| r.rip.contains(n))) {
                     continue;
                 }
-                let k = key(&r.kind, &r.nets, &r.rip);
+                let k = rung_key(r);
                 // Final check N1: the end basis as the import recorded it on
                 // the board it left. An import logged without it (before
                 // this fix, or the board after it could not be read): the
@@ -262,7 +371,8 @@ pub(crate) fn memory(events: &[Event], model: &BoardModel, previous: Option<&Val
         if let Some(p) = (window..ki).find(|&p| events[p].kind == "precheck" && !events[p].rungs_offered.is_empty()) {
             let rips = rips_of(&events[p].rungs_offered);
             let own_step = events[p + 1..ki].iter().all(|x| match x.kind.as_str() {
-                "precheck" => true,
+                // Pass 35: an export only reads the board.
+                "precheck" | "export" => true,
                 "rip_up" => x.nets.iter().all(|n| rips.contains(n)),
                 "tool" => x.tool.as_deref().is_some_and(|t| STEP_NEUTRAL_TOOLS.contains(&t)),
                 _ => false,
@@ -332,13 +442,13 @@ pub(crate) fn memory(events: &[Event], model: &BoardModel, previous: Option<&Val
         // The run's window: since the last import before that pre-check.
         let window = events[..li].iter().rposition(|x| x.kind == "import").map_or(0, |p| p + 1);
         for r in &events[li].rungs_offered {
-            let k = key(&r.kind, &r.nets, &r.rip);
+            let k = rung_key(r);
             if tried.get(&k).is_some_and(|t| t.held) {
                 continue;
             }
             // Half way: its rip-up ran after the run's first offer (a
             // repeated pre-check after the rip-up keeps it in progress).
-            let first = (window..=li).find(|&j| events[j].kind == "precheck" && events[j].rungs_offered.iter().any(|x| key(&x.kind, &x.nets, &x.rip) == k)).unwrap_or(li);
+            let first = (window..=li).find(|&j| events[j].kind == "precheck" && events[j].rungs_offered.iter().any(|x| rung_key(x) == k)).unwrap_or(li);
             let in_progress = !imported_since && events[first + 1..].iter().any(|x| x.kind == "rip_up" && x.nets.iter().any(|n| r.rip.contains(n)));
             let now = basis(model, &basis_nets(&r.kind, &r.nets, &r.rip));
             if in_progress || (!imported_since && now == r.basis) {
@@ -346,7 +456,7 @@ pub(crate) fn memory(events: &[Event], model: &BoardModel, previous: Option<&Val
             }
         }
     }
-    Memory { tried: tried.into_values().collect(), offered, released }
+    Memory { tried: tried.into_values().collect(), offered, released, resample: None }
 }
 
 /// Final check N4: a caller without a route log keeps the ladder memory by
@@ -370,12 +480,12 @@ fn from_previous(tried: &mut BTreeMap<String, Tried>, model: &BoardModel, prev: 
     let rung = |v: &Value| -> Option<RungRecord> {
         let kind = v["kind"].as_str().filter(|k| matches!(*k, "plain" | "neighbours"))?.to_string();
         let nets = strings(&v["nets"]);
-        (!nets.is_empty()).then(|| RungRecord { rip: strings(&v["rip"]), nets, kind, basis: v["basis"].as_str().unwrap_or("").to_string(), rip_needed: false })
+        (!nets.is_empty()).then(|| RungRecord { rip: strings(&v["rip"]), nets, kind, basis: v["basis"].as_str().unwrap_or("").to_string(), rip_needed: false, order_seed: v["order_seed"].as_u64().unwrap_or(0) })
     };
     let ladder = &prev["ladder"];
     for v in ladder["tried"].as_array().into_iter().flatten() {
         let Some(r) = rung(v) else { continue };
-        let t = tried.entry(key(&r.kind, &r.nets, &r.rip)).or_insert_with(|| Tried { rung: r.clone(), bases: BTreeSet::new(), held: false });
+        let t = tried.entry(rung_key(&r)).or_insert_with(|| Tried { rung: r.clone(), bases: BTreeSet::new(), held: false });
         t.bases.extend(strings(&v["bases"]));
     }
     if prev["rerouted"].as_bool() != Some(true) {
@@ -387,7 +497,7 @@ fn from_previous(tried: &mut BTreeMap<String, Tried>, model: &BoardModel, prev: 
             continue;
         }
         let now = basis(model, &basis_nets(&r.kind, &r.nets, &r.rip));
-        let t = tried.entry(key(&r.kind, &r.nets, &r.rip)).or_insert_with(|| Tried { rung: r.clone(), bases: BTreeSet::new(), held: false });
+        let t = tried.entry(rung_key(&r)).or_insert_with(|| Tried { rung: r.clone(), bases: BTreeSet::new(), held: false });
         t.bases.insert(r.basis.clone());
         t.bases.insert(now);
     }
@@ -399,7 +509,7 @@ fn from_previous(tried: &mut BTreeMap<String, Tried>, model: &BoardModel, prev: 
 /// basis known for sure. The rungs of earlier runs are in it too, so a
 /// record can follow the ladder's own later steps (`memory`).
 pub(crate) fn import_end_bases(events: &[Event], board_after: &str) -> BTreeMap<String, String> {
-    let rungs: Vec<&RungRecord> = events.iter().filter(|e| e.kind == "precheck").flat_map(|e| e.rungs_offered.iter()).collect();
+    let rungs: Vec<&RungRecord> = events.iter().filter(|e| e.kind == "precheck").flat_map(|e| e.rungs_offered.iter()).filter(|r| r.kind != "resample").collect();
     if rungs.is_empty() {
         return BTreeMap::new();
     }
@@ -407,7 +517,7 @@ pub(crate) fn import_end_bases(events: &[Event], board_after: &str) -> BTreeMap<
     // Tracks, vias and pads do not depend on the design intent (it decides
     // plane exceptions only).
     let model = BoardModel::read_with_intent(&tree, &Default::default());
-    rungs.into_iter().map(|r| (key(&r.kind, &r.nets, &r.rip), basis(&model, &basis_nets(&r.kind, &r.nets, &r.rip)))).collect()
+    rungs.into_iter().map(|r| (rung_key(r), basis(&model, &basis_nets(&r.kind, &r.nets, &r.rip)))).collect()
 }
 
 /// Re-check RN1: for the import event, every rung the log knows, its
@@ -429,10 +539,10 @@ pub(crate) fn import_before_bases(events: &[Event], board_before: &str) -> BTree
     let window = events.iter().rposition(|e| e.kind == "import").map_or(0, |i| i + 1);
     let Some(p) = events[window..].iter().find(|e| e.kind == "precheck" && !e.rungs_offered.is_empty()) else { return BTreeMap::new() };
     let rips = rips_of(&p.rungs_offered);
-    let rungs: Vec<&RungRecord> = events.iter().filter(|e| e.kind == "precheck").flat_map(|e| e.rungs_offered.iter()).collect();
+    let rungs: Vec<&RungRecord> = events.iter().filter(|e| e.kind == "precheck").flat_map(|e| e.rungs_offered.iter()).filter(|r| r.kind != "resample").collect();
     let Ok(tree) = konnect_sexp::parse_sexp(board_before) else { return BTreeMap::new() };
     let model = BoardModel::read_with_intent(&tree, &Default::default());
-    rungs.into_iter().map(|r| (key(&r.kind, &r.nets, &r.rip), kept_basis(&model, &basis_nets(&r.kind, &r.nets, &r.rip), &rips))).collect()
+    rungs.into_iter().map(|r| (rung_key(r), kept_basis(&model, &basis_nets(&r.kind, &r.nets, &r.rip), &rips))).collect()
 }
 
 /// The nets whose locked copper an import in effect created (review M3b):

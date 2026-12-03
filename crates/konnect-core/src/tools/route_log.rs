@@ -13,6 +13,9 @@
 //!   rip-up it proposed, its round, its scope: the whole board or a group);
 //! - `rip_up`: the nets `rip_up_nets` actually deleted copper of;
 //! - `import`: the nets `apply_specctra_ses` imported, and those still open;
+//! - `export` (Pass 35): an `export_specctra_dsn` job (whole board or
+//!   group, its `order_seed`, the DSN's hash, the board it read in
+//!   `exported_sha256`); it reads the board only ([`reads_only`]);
 //! - `tool`: another Konnect tool call that may have changed the board;
 //! - `pin_swap`: an applied `apply_pin_swaps` (Pass 29), with the board's
 //!   hash before and after and the swap, so a swap undone back to its
@@ -137,6 +140,35 @@ pub(crate) struct Event {
     /// first; new copper on a rip net is a hand edit inside the step.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub rip_copper: BTreeMap<String, Vec<String>>,
+    /// `export`, `import` (Pass 35): the job's routing-order sample
+    /// (`export_specctra_dsn.order_seed`; 0 or absent: canonical). The import
+    /// reads it from the job's manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_seed: Option<u64>,
+    /// `export`, `import` (Pass 35): `board` for a whole-board job, `group`
+    /// for a grouped one (`nets` / `net_classes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<String>,
+    /// `export` (Pass 35): the hash (as `board_sha256`) of the board the job
+    /// was exported from. Not `board_sha256`: an export changes nothing, so
+    /// it takes no place in the board-state logic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exported_sha256: Option<String>,
+    /// `export` (Pass 35): SHA-256 of the DSN text written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_sha256: Option<String>,
+    /// `sample_history` (Pass 35): the start state (board hash before the
+    /// import) of a whole-board sample that fell out of the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_start: Option<String>,
+}
+
+/// Pass 35: events that only read the board (a pre-check, an export). They
+/// carry no `board_sha256` place of their own (an export's hash is
+/// `exported_sha256`), explain no board change, and leave a ladder step's
+/// claim to be its own step intact.
+pub(crate) fn reads_only(e: &Event) -> bool {
+    matches!(e.kind.as_str(), "precheck" | "export")
 }
 
 /// One tiebreak rung as a pre-check offered it (Pass 34 review M1/M2): its
@@ -151,10 +183,44 @@ pub(crate) struct RungRecord {
     pub basis: String,
     #[serde(default)]
     pub rip_needed: bool,
+    /// Pass 35: the routing-order sample the offer names
+    /// (`export_args.order_seed`; 0: canonical). A run with another seed is
+    /// another sample, not a run of this rung. For `kind: "resample"` (a
+    /// whole-board pass again from its start state) `basis` is that start
+    /// state's board hash.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub order_seed: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Applied pin swaps kept beyond the window, at most.
 const MAX_SWAP_HISTORY: usize = 100;
+
+/// Pass 35: whole-board routing-order samples kept beyond the window, at most.
+const MAX_SAMPLE_HISTORY: usize = 100;
+
+/// Pass 35: an event as whole-board sample history: a whole-board import
+/// with its start state (`sample_start`: the board before it), its seed and
+/// the job nets it left open; an existing history event as it is. `None`
+/// for anything else.
+pub(crate) fn sample_history(e: &Event) -> Option<Event> {
+    match e.kind.as_str() {
+        "sample_history" => Some(e.clone()),
+        "import" if e.job.as_deref() == Some("board") && e.before_sha256.is_some() => Some(Event {
+            kind: "sample_history".into(),
+            at_unix: e.at_unix,
+            sample_start: e.before_sha256.clone(),
+            order_seed: Some(e.order_seed.unwrap_or(0)),
+            open_nets: e.open_nets.clone(),
+            job: Some("board".into()),
+            ..Event::default()
+        }),
+        _ => None,
+    }
+}
 
 /// Pass 32 (#8): what the applied swaps say, for the pin-swap advice's tabu
 /// memory (`wikipedia-tabu-search`: the attributes a move changed are tabu,
@@ -440,6 +506,12 @@ pub(crate) fn append(board: &Path, mut event: Event) -> anyhow::Result<()> {
         .collect();
     let drop = kept.len().saturating_sub(MAX_SWAP_HISTORY);
     kept.drain(..drop);
+    // Pass 35: whole-board samples outside the window stay as history (no
+    // board hashes), so a resample never repeats a seed from one start.
+    let mut samples: Vec<Event> = events[..start].iter().filter_map(sample_history).collect();
+    let drop = samples.len().saturating_sub(MAX_SAMPLE_HISTORY);
+    samples.drain(..drop);
+    kept.extend(samples);
     kept.extend(events[start..].iter().cloned());
     let text = serde_json::to_string_pretty(&kept)?;
     konnect_sexp::writer::write_atomic(&path, &text).map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
@@ -526,6 +598,7 @@ fn call_name(e: &Event) -> String {
         "import" => "apply_specctra_ses".into(),
         "pin_swap" => "apply_pin_swaps".into(),
         "precheck" => "check_routability".into(),
+        "export" => "export_specctra_dsn".into(),
         other => other.into(),
     })
 }
@@ -572,7 +645,9 @@ pub(crate) fn state_since_last_precheck(events: &[Event], board_sha256: &str, sc
             if let Some(j) = events.iter().rposition(|e| e.board_sha256.as_deref() == Some(board_sha256)) {
                 return rewound(events, j, scope);
             }
-            let explained = k + 1 < events.len();
+            // Pass 35: an export after the last hashed state explains
+            // no change (it only read the board).
+            let explained = events[k + 1..].iter().any(|e| e.kind != "export");
             if !explained {
                 return Some(stale(events, k, scope));
             }
@@ -587,7 +662,7 @@ pub(crate) fn state_since_last_precheck(events: &[Event], board_sha256: &str, sc
     // advice flipped between blocked_by_protected_or_recent_nets,
     // rip_up_and_reroute and stop_rip_up (board run, module NRF_IRQ and
     // eth VBUS/CC1). A first pre-check had no state; the old reading stays.
-    if events[last].board_sha256.as_deref() == Some(board_sha256) && events[last + 1..].iter().all(|e| e.kind == "precheck") {
+    if events[last].board_sha256.as_deref() == Some(board_sha256) && events[last + 1..].iter().all(reads_only) {
         if let Some(mut seen) = state_since_last_precheck(&events[..last], board_sha256, scope) {
             seen["board_unchanged_since_last_precheck"] = json!(true);
             return Some(seen);

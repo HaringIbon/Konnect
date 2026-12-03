@@ -4990,6 +4990,15 @@ impl crate::tools::route_verdict::Trial for LiveTrial<'_> {
     }
 }
 
+/// Pass 35: a job manifest's routing-order sample (`order_seed`, 0 when
+/// absent: canonical) and scope (`group` when it names a `routing_group`,
+/// else `board`).
+pub(crate) fn job_sample(manifest: &str) -> (u64, &'static str) {
+    let value: serde_json::Value = serde_json::from_str(manifest).unwrap_or_default();
+    let scope = if value["routing_group"].is_array() { "group" } else { "board" };
+    (value["order_seed"].as_u64().unwrap_or(0), scope)
+}
+
 async fn handle_apply_specctra_ses(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -5059,6 +5068,9 @@ async fn handle_apply_specctra_ses(
         Ok(inputs) => inputs,
         Err(error) => return Ok(error),
     };
+    // Pass 35: the job's routing-order sample and scope, for the route log
+    // (the ladder tells samples apart by them).
+    let (job_seed, job_scope) = job_sample(&manifest_source);
     let board = board
         .canonicalize()
         .with_context(|| format!("resolve board {}", board.display()))?;
@@ -5614,6 +5626,9 @@ async fn handle_apply_specctra_ses(
                     rung_end_bases: evidence.rung_end_bases.clone(),
                     rung_before_bases: evidence.rung_before_bases.clone(),
                     rip_copper: evidence.rip_copper.clone(),
+                    // Pass 35.
+                    order_seed: Some(job_seed),
+                    job: Some(job_scope.to_string()),
                     ..Default::default()
                 },
             )
