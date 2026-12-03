@@ -4150,6 +4150,26 @@ fn import_still_open(nets: &[NetOutcome], unconnected_by_net: &BTreeMap<String, 
 mod import_reply_tests {
     use super::*;
 
+    /// Pass 35 review L5 (MUT_IMPORT_SEED0, MUT_IMPORT_GROUP): the import
+    /// event apply_specctra_ses logs carries the job's seed and scope from
+    /// its manifest, and keeps the evidence's fields.
+    #[test]
+    fn the_import_event_carries_the_jobs_seed_and_scope() {
+        use crate::tools::route_log::Event;
+        let base = || Event { nets: vec!["/A".into()], open_nets: vec!["/B".into()], before_sha256: Some("S".into()), board_sha256: Some("T".into()), ..Event::default() };
+        let cases = [
+            (r#"{"schema": 1, "order_seed": 3, "routing_group": ["/A", "/B"]}"#, 3, "group"),
+            (r#"{"schema": 1, "order_seed": 5}"#, 5, "board"),
+            (r#"{"schema": 1, "routing_group": ["/A"]}"#, 0, "group"),
+            (r#"{"schema": 1}"#, 0, "board"),
+        ];
+        for (manifest, seed, scope) in cases {
+            let e = import_event(job_sample(manifest), base());
+            assert_eq!((e.kind.as_str(), e.order_seed, e.job.as_deref()), ("import", Some(seed), Some(scope)), "{manifest}");
+            assert_eq!((e.nets, e.open_nets, e.before_sha256, e.board_sha256), (vec!["/A".to_string()], vec!["/B".to_string()], Some("S".to_string()), Some("T".to_string())));
+        }
+    }
+
     fn row(net: &str, after: usize) -> NetOutcome {
         NetOutcome { net: net.into(), status: "imported", reason: None, tracks: 1, arcs: 0, vias: 0, session_length_mm: 1.0, unconnected_before: Some(1), unconnected_after: Some(after), complete: Some(after == 0), decided_by: None, new_drc_errors: Vec::new(), board_length_mm: None, board_vias: None }
     }
@@ -5049,6 +5069,15 @@ pub(crate) fn job_sample(manifest: &str) -> (u64, &'static str) {
     (value["order_seed"].as_u64().unwrap_or(0), scope)
 }
 
+/// Pass 35 review L5: the route-log event of an import: `base` (the
+/// evidence's fields) as an `import` with the job's routing-order sample
+/// and scope ([`job_sample`] of its manifest). The ladder tells whole-board
+/// samples apart by these two: logged as seed 0 always, every sample would
+/// read as the canonical one and `next_seed` would offer seed 1 forever.
+pub(crate) fn import_event((job_seed, job_scope): (u64, &'static str), base: crate::tools::route_log::Event) -> crate::tools::route_log::Event {
+    crate::tools::route_log::Event { kind: "import".into(), order_seed: Some(job_seed), job: Some(job_scope.to_string()), ..base }
+}
+
 async fn handle_apply_specctra_ses(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -5652,8 +5681,7 @@ async fn handle_apply_specctra_ses(
             // half on the module), not only the imported-but-incomplete.
             let log_note = crate::tools::route_log::append(
                 &board,
-                crate::tools::route_log::Event {
-                    kind: "import".into(),
+                import_event((job_seed, job_scope), crate::tools::route_log::Event {
                     nets: imported,
                     open_nets: still_open.clone(),
                     board_sha256: evidence.board_after_sha256.clone(),
@@ -5665,11 +5693,8 @@ async fn handle_apply_specctra_ses(
                     rung_end_bases: evidence.rung_end_bases.clone(),
                     rung_before_bases: evidence.rung_before_bases.clone(),
                     rip_copper: evidence.rip_copper.clone(),
-                    // Pass 35.
-                    order_seed: Some(job_seed),
-                    job: Some(job_scope.to_string()),
                     ..Default::default()
-                },
+                }),
             )
             .err()
             .map(|error| format!("the route log could not be written ({error:#})"));
