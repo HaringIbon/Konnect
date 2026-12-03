@@ -536,3 +536,39 @@ async fn the_export_schema_has_order_seed() {
     assert_eq!(p["maximum"], crate::specctra::native::MAX_ORDER_SEED);
     assert_eq!(p["default"], 0);
 }
+
+/// Served, without a route log (`previous_state` is the memory): the
+/// schema takes the `order_seed` the reply writes into the ladder rows; a
+/// seeded record does not stand for the canonical rung, so the plain rung
+/// is offered (with `order_seed: 0`); run canonically, the ladder stops,
+/// and with no route log no resample is offered (no checkpoint to resample
+/// from), which the stop says.
+#[tokio::test]
+async fn previous_state_with_seeds_is_served_and_kept_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    std::fs::write(dir.path().join(".konnect"), "not a directory").unwrap();
+    Board::new().write(&path);
+    let h = handler().await;
+    let p0 = call(&h, 1, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    assert_eq!(p0["tiebreak"]["kind"], "plain", "{}", p0["tiebreak"]);
+    let offered = &p0["rip_up_state"]["ladder"]["offered"][0];
+    assert_eq!(offered["order_seed"], 0, "{offered}");
+    // The caller ran the rung with seed 4 instead (its own choice).
+    let mut prev = p0["rip_up_state"].clone();
+    prev["ladder"]["offered"][0]["order_seed"] = json!(4);
+    prev["rerouted"] = json!(true);
+    let p1 = call(&h, 2, "check_routability", json!({"board": path, "airwires": "mst", "previous_state": prev})).await;
+    assert_eq!(p1["tiebreak"]["kind"], "plain", "a seed-4 run is not the canonical rung: {}", p1["tiebreak"]);
+    let tried = &p1["rip_up_state"]["ladder"]["tried"];
+    assert!(tried.as_array().unwrap().iter().any(|t| t["order_seed"] == 4), "{tried}");
+    // Echo it back (seeded tried rows pass the schema) and run it canonically.
+    let mut prev = p1["rip_up_state"].clone();
+    prev["rerouted"] = json!(true);
+    let p2 = call(&h, 3, "check_routability", json!({"board": path, "airwires": "mst", "previous_state": prev})).await;
+    assert!(p2["tiebreak"].is_null(), "{}", p2["tiebreak"]);
+    let ex = &p2["tiebreak_exhausted"];
+    assert_eq!(ex["resample"]["available"], false, "{ex}");
+    assert!(ex["resample"]["why"].as_str().is_some_and(|w| !w.is_empty()), "{ex}");
+}

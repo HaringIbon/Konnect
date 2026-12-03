@@ -547,9 +547,9 @@ fn previous_state_schema() -> Value {
                         "tried_swaps": { "type": "array", "items": { "type": "string" } },
                         "ripped_since": { "type": "array", "items": { "type": "string" } },
                         "ladder": { "type": "object", "description": "Read only when the board has no route log (it cannot be written): tried (with bases) is kept, and offered counts as run only with rerouted: true (set it when you ran that tiebreak; an unchanged echo means nothing ran) and when its nets are still open. offered_not_run and released are reported, not read.", "properties": {
-                            "tried": { "type": "array", "items": { "type": "object", "properties": { "kind": { "type": "string" }, "nets": { "type": "array", "items": { "type": "string" } }, "rip": { "type": "array", "items": { "type": "string" } }, "bases": { "type": "array", "items": { "type": "string" } } } } },
-                            "offered": { "type": "array", "items": { "type": "object", "properties": { "kind": { "type": "string" }, "nets": { "type": "array", "items": { "type": "string" } }, "rip": { "type": "array", "items": { "type": "string" } }, "basis": { "type": "string" } } } },
-                            "offered_not_run": { "type": "array", "items": { "type": "object", "properties": { "kind": { "type": "string" }, "nets": { "type": "array", "items": { "type": "string" } }, "rip": { "type": "array", "items": { "type": "string" } }, "in_progress": { "type": "boolean" } } } },
+                            "tried": { "type": "array", "items": { "type": "object", "properties": { "kind": { "type": "string" }, "nets": { "type": "array", "items": { "type": "string" } }, "rip": { "type": "array", "items": { "type": "string" } }, "order_seed": { "type": "integer", "minimum": 0, "description": "Pass 35: the job's order_seed (0: the canonical job)." }, "bases": { "type": "array", "items": { "type": "string" } } } } },
+                            "offered": { "type": "array", "items": { "type": "object", "properties": { "kind": { "type": "string" }, "nets": { "type": "array", "items": { "type": "string" } }, "rip": { "type": "array", "items": { "type": "string" } }, "order_seed": { "type": "integer", "minimum": 0, "description": "Pass 35: the job's order_seed (0: the canonical job)." }, "basis": { "type": "string" } } } },
+                            "offered_not_run": { "type": "array", "items": { "type": "object", "properties": { "kind": { "type": "string" }, "nets": { "type": "array", "items": { "type": "string" } }, "rip": { "type": "array", "items": { "type": "string" } }, "order_seed": { "type": "integer", "minimum": 0, "description": "Pass 35: the job's order_seed (0: the canonical job)." }, "in_progress": { "type": "boolean" } } } },
                             "released": { "type": "array", "items": { "type": "string" } }
                         } },
                         "scope": { "type": "string" },
@@ -2841,7 +2841,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let mut ladder_json = ladder_mem.json();
     // Final check N4: the rungs this call offers, with their basis (read
     // back from previous_state when there is no route log).
-    ladder_json["offered"] = json!(rungs_offered.iter().map(|r| json!({"kind": r.kind, "nets": r.nets, "rip": r.rip, "basis": r.basis})).collect::<Vec<_>>());
+    ladder_json["offered"] = json!(rungs_offered.iter().map(|r| json!({"kind": r.kind, "nets": r.nets, "rip": r.rip, "order_seed": r.order_seed, "basis": r.basis})).collect::<Vec<_>>());
     let rip_up_state = json!({
         "source": state_source,
         // Once per reroute (re-review Low): the log gives the last round.
