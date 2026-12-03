@@ -572,3 +572,76 @@ async fn previous_state_with_seeds_is_served_and_kept_apart() {
     assert_eq!(ex["resample"]["available"], false, "{ex}");
     assert!(ex["resample"]["why"].as_str().is_some_and(|w| !w.is_empty()), "{ex}");
 }
+
+/// Requirement 1 through dispatch, KiCad closed (KiCad's exporter on the
+/// saved file): no `order_seed` and `order_seed: 0` write the same job
+/// (KiCad's exporter names its temporary file on the DSN's first line, the
+/// only difference between any two exports) and the same manifest less its
+/// DSN hash, with no `order_seed` key; a seed writes a permutation of that
+/// job, the manifest names the seed and hashes the seeded DSN, the reply
+/// echoes the seed, and the same seed again writes the same job. The
+/// export is logged with its seed once the board has a route log, and the
+/// repeat is flagged.
+#[tokio::test]
+#[ignore = "needs kicad-cli and KiCad's Python"]
+async fn a_seeded_export_through_dispatch_permutes_the_canonical_job_only() {
+    use crate::tools::pass31_tests::{call as call31, handler_with, kicad_cli, two_part_board};
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    std::fs::write(&board, two_part_board()).unwrap();
+    let h = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass35.sock").await;
+    let export = |name: &str, seed: Option<u64>| {
+        let dsn = dir.path().join(name);
+        let mut args = json!({"board": board, "output": dsn});
+        if let Some(s) = seed {
+            args["order_seed"] = json!(s);
+        }
+        let h = &h;
+        async move {
+            let (err, reply) = call31(h, "export_specctra_dsn", args).await;
+            assert!(!err, "{reply}");
+            let text = std::fs::read_to_string(&dsn).unwrap();
+            let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dsn.with_extension("dsn.konnect.json")).unwrap()).unwrap();
+            (reply, text, manifest)
+        }
+    };
+    let body = |t: &str| t.split_once('\n').unwrap().1.to_string();
+    let without = |mut m: Value| {
+        m.as_object_mut().unwrap().remove("dsn_sha256");
+        m
+    };
+    let (r_none, d_none, m_none) = export("none.dsn", None).await;
+    let (r_zero, d_zero, m_zero) = export("zero.dsn", Some(0)).await;
+    assert_eq!(body(&d_none), body(&d_zero));
+    assert!(m_none.get("order_seed").is_none() && m_zero.get("order_seed").is_none());
+    assert_eq!(without(m_none.clone()), without(m_zero));
+    assert_eq!((r_none["order_seed"].clone(), r_zero["order_seed"].clone()), (json!(0), json!(0)));
+    // The first seed that moves something on this small job (two places,
+    // two image pins): the served export is the seeded canonical job.
+    let seed = (1u64..64).find(|s| body(&crate::specctra::native::seeded_dsn(&d_none, *s)) != body(&d_none)).expect("some seed permutes the job");
+    let (r_3, d_3, m_3) = export("three.dsn", Some(seed)).await;
+    assert_eq!(r_3["order_seed"], seed);
+    assert_eq!(m_3["order_seed"], seed);
+    assert_eq!(m_3["dsn_sha256"], json!(sha256_hex(&d_3)));
+    assert_ne!(body(&d_3), body(&d_none));
+    assert_eq!(body(&d_3), body(&crate::specctra::native::seeded_dsn(&d_none, seed)), "the seed is a permutation of the canonical job");
+    let words = |t: &str| {
+        let mut w: Vec<String> = body(t).split_whitespace().map(str::to_string).collect();
+        w.sort();
+        w
+    };
+    assert_eq!(words(&d_3), words(&d_none), "same items, other order");
+    let (_, d_3b, _) = export("three-again.dsn", Some(seed)).await;
+    assert_eq!(body(&d_3b), body(&d_3), "deterministic");
+    // With a route log: logged, and the same job again is flagged.
+    append(&board, Event { kind: "tool".into(), tool: Some("lock_routing".into()), ..Event::default() }).unwrap();
+    let (first, _, _) = export("log1.dsn", Some(3)).await;
+    assert!(first.get("repeated_job").is_none(), "{first}");
+    let (again, _, _) = export("log2.dsn", Some(3)).await;
+    assert_eq!(again["repeated_job"]["order_seed"], 3, "{again}");
+    let (other, _, _) = export("log3.dsn", Some(4)).await;
+    assert!(other.get("repeated_job").is_none(), "{other}");
+    let exports: Vec<Event> = read(&board).into_iter().filter(|e| e.kind == "export").collect();
+    assert_eq!(exports.iter().map(|e| e.order_seed.unwrap()).collect::<Vec<_>>(), vec![3, 3, 4]);
+    assert!(exports.iter().all(|e| e.job.as_deref() == Some("board") && e.exported_sha256.as_deref() == Some(sha256_hex(&two_part_board()).as_str())));
+}
