@@ -151,10 +151,13 @@ pub fn tools() -> Vec<ToolDef> {
          copper and pad places of its nets, recorded where it started and by the import \
          where it ended; zone refills do not change it): it is remembered through restores, \
          unrelated edits and the ladder's own later rungs, and released, with the reason \
-         (rip_up_state.ladder), when that basis changes otherwise. When every applicable rung ran and left \
-         them open (also after an undone rip-up round, or on 'fine') on a board that descends from a \
-         whole-board import, the tiebreak is a whole-board resample (hand routing is then its fallback_for) (kind 'resample': restore_args, then lock_routing, export with export_args.order_seed, \
-         route, import per_net), each seed once per start, up to 6 per start; tiebreak_exhausted \
+         (rip_up_state.ladder), when that basis changes otherwise, and it holds only on the \
+         whole-board sample it ran on (on another sample only where the rest of the job is the same). \
+         When nets stay open and no grouped step is left (every applicable rung ran, an undone \
+         rip-up round, or 'fine') on a board that descends from a whole-board import, the tiebreak \
+         is a whole-board resample, and the recommendation leads with it (hand routing is then its \
+         fallback_for) (kind 'resample': restore_args, then lock_routing, export with export_args.order_seed, \
+         route, import per_net; back at the start already, in_progress with the next unused seed), each seed once per start, up to 6 per start; tiebreak_exhausted \
          (with order_seeds_tried and the samples) only after that. Every net a reroute left open gets one action (route_with_neighbours, \
          lane_fenced_by_plane_vias, route_power_by_hand with width_mm, or route_by_hand with \
          its why), for the first 6 such nets and 8 airwires per check; the rest are named in \

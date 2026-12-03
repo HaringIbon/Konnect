@@ -3239,3 +3239,19 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **New event kinds:** `export` and `sample_history`.
 - **`import` events:** carry `order_seed` and `job`.
 - **Window:** 200 events (was 50).
+
+### Pass 35 review fixes (Opus review `reviews/pass35-opus-review.md`)
+
+**`check_routability`:**
+- **Recommendation order (M1):** while `tiebreak.kind` is `resample`, the recommendation starts with the resample. The "Stop ripping up … route by hand" sentence is left out; the `stop_rip_up` row is still in `needs_action`, with `fallback_for`. Callers that stop on `stop_rip_up` should check `fallback_for` first.
+- **No false `stop_rip_up` at a sample's start (M1):** when the board is back at a whole-board pass's start (the resample's restore, or the caller's own), `rip_up_state.tried` no longer lists that pass's nets and `rewind_note` says the pass was a sample.
+- **Tried records per whole-board sample (M2):** a grouped rung run on one whole-board sample no longer counts as tried on another, unless the rest of the job (every other net's copper and pads) is the same. The ladder can therefore offer a rung again after a resample. `rip_up_state.ladder.released` names how many records belong to another sample. A whole-board import no longer counts as a run of a grouped rung offered before it.
+- **More places for the resample (M3):** it is the tiebreak whenever nets stay open and no grouped step is left (no canonical rung, no rip-up round, no `route_with_neighbours`), within the cap. A `fine` reply with open nets after a reroute and nothing else to do now names a grouped pass of those nets instead of "autoroute".
+- **Back at a sampled start (L1):** with no resample offered, the tiebreak is the resample with the next unused seed, `in_progress: true` (no restore needed). With the cap used, nothing is offered and the recommendation names the best sample to replay.
+
+**`export_specctra_dsn`:**
+- **Route log (L6):** an export now starts the route log when the board has none, so the first export's repeat is flagged too.
+- **`order_seed` description (L2):** corrected: the network (nets, classes, pins of each net) is not permuted.
+
+**Route log:**
+- **`import` events:** gain `rung_rest_bases` (per offered rung, the digest of the rest of its job on the board before the import).
