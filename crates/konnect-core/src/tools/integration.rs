@@ -158,11 +158,11 @@ pub fn tools() -> Vec<ToolDef> {
                     "jar_path": { "type": "string", "description": freerouting_jar_path_description() },
                     "max_passes": { "type": "integer", "minimum": 1, "maximum": 100 },
                     "optimizer_enabled": { "type": "boolean" },
-                    "optimizer_improvement_threshold": { "type": "number", "minimum": 0, "maximum": 0.1, "default": 0.001, "description": "The optimizer stops when a pass improves the score by less than this fraction. Freerouting's own 0.01 stops it before its first pass on a nearly complete board and after one pass while nets stay unrouted, which leaves jogs and detours (Pass 31)" },
+                    "optimizer_improvement_threshold": { "type": "number", "minimum": 0, "maximum": 0.1, "default": 0.001, "description": "The optimizer stops when a pass improves the score by less than this fraction (Freerouting's own default 0.01). Measured on both benchmark boards (Pass 31): 0.001 vs 0.01 made no measurable difference to jogs or detours; tidy_routes is what straightens copper" },
                     "optimizer_max_passes": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Optimizer passes at most (Freerouting's default 100); job_timeout_seconds bounds the time" },
                     "pull_tight_accuracy": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Freerouting's trace_pull_tight_accuracy (its default 500; smaller pulls traces tighter and runs slower)" },
                     "freerouting_fanout": { "type": "boolean", "default": false, "description": "Run Freerouting's own SMD fanout pre-pass. Off by default: its escapes neck traces to 3/4, 3/5 or 1/2 of the class width (rejected by the import's DRC) and depend on wall-clock time per pin. Freerouting's pin neck-down (automatic_neckdown) is always off, so no trace is laid under its class width" },
-                    "job_timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "Freerouting's own time limit, after which it returns what it has. Omitted: overall_timeout_seconds less a tenth (at least 60 s), so a long run ends with a result instead of being killed" },
+                    "job_timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "description": "Freerouting's own time limit, after which it returns what it has. Omitted: overall_timeout_seconds less max(a tenth, 60 s), but never under half of it (60 → 30 s, 900 → 810 s), so a long run ends with a result instead of being killed" },
                     "overall_timeout_seconds": { "type": "integer", "minimum": 10, "maximum": 86400, "default": 900 }
                 },
                 "required": ["dsn_path", "ses_output_path"]
@@ -174,25 +174,36 @@ pub fn tools() -> Vec<ToolDef> {
     tools.push(
         tool!(
             "tidy_routes",
-            "Clean up autorouted copper (Pass 31): on unlocked tracks only (hand routes and \
-             fan-out stay), never on pair or skew-matched nets, replace jog staircases (segments \
-             under 0.5 mm between two turns), acute joints (interior under 90°) and back-tracks \
-             by the straight, one-bend or two-bend octilinear run between the same two points \
-             (never longer), and remove a segment lying back over another. A window boxed in by \
-             another net's unlocked copper gets needs_action[reroute_with_neighbour] (rip both up, \
-             route them together, every step DRC-gated). Each edit is accepted only when KiCad's \
-             DRC of the board with it (project rules, zones refilled) adds no error and no \
-             unconnected item and no design-intent check gets worse; failing edits are dropped \
-             by blame or bisection and listed in rejected. Returns the quality before and after \
-             (segments, short jogs, acute joints, back-tracks). Dry run by default. Live: one \
-             KiCad undo step after a checkpoint; KiCad closed: the saved file, after a \
-             checkpoint.",
+            "Clean up autorouted copper (Passes 31, 33) on unlocked tracks only (hand routes and \
+             fan-out stay), never on pair or skew-matched nets. Each chain (a run between pads, vias \
+             and junctions) with defects by the routing-quality metric (zig-zag jogs, 0.5-1 mm \
+             stair-steps, pad-exit steps, tiny steps, acute joints, back-tracks, off-centre via \
+             kinks and stubs) is re-laid, spans longest first, by straight, one-bend (the pad stub \
+             + 45° first) or two-bend octilinear runs, or by one direct segment at any angle for a \
+             whole chain between two pads or vias (pad to pad, via to pad, via to via) where no \
+             octilinear run reaches the same defect score (octilinear wins a tie; any_angle false \
+             turns the direct segment off). A run is never longer, never closer to another net's \
+             copper than min(the clearance the router left there, 0.2 mm), and never over a pad, via \
+             or track of its own net other than at its ends; an end inside a pad moves to its \
+             centre. An edit is planned only when the chain's defect score falls, and kept only when \
+             the net's whole-board score falls too; each edit names its shape (form, length, angle). \
+             Via overshoots and layer hops are reported in skipped (vias are never moved). A chain \
+             boxed in by another net's unlocked copper gets needs_action[reroute_with_neighbour]. \
+             Each edit is accepted only when KiCad's DRC of the board with it (project rules, zones \
+             refilled) adds no error and no unconnected item and no design-intent check gets worse; \
+             a refused edit tries its octilinear and its window-only alternatives, then is listed in \
+             rejected. Each refused edit is remembered for that board state (per edit, so a dry run's \
+             refusal does not hold back the other edits of its net), so calling again plans no edit \
+             it already failed on (skipped says so). Returns the quality before \
+             and after with defect_score. Dry run by default. Live: one KiCad undo step after a \
+             checkpoint; KiCad closed: the saved file, after a checkpoint.",
             json!({
                 "type": "object",
                 "properties": {
                     "board": { "type": "string" },
                     "nets": { "type": "array", "items": { "type": "string" }, "description": "Only these nets; omit for every eligible net" },
                     "propose_locked": { "type": "boolean", "default": false, "description": "Also check replacements for locked copper (hand routes) under the same DRC and intent checks and list them in locked_proposals with their paths; never written (dry run only)" },
+                    "any_angle": { "type": "boolean", "default": true, "description": "Allow one direct segment at any angle for a whole chain between two pads or vias where no octilinear run reaches the same defect score (user decision Q6). false: octilinear runs only" },
                     "dry_run": { "type": "boolean", "default": true }
                 },
                 "required": ["board"]
@@ -2354,8 +2365,12 @@ async fn handle_check_freerouting(
 
 /// The Freerouting job timeout used when the caller gives none: inside
 /// Konnect's overall timeout with a margin to download the result.
+///
+/// Pass 33 (P31 final check N3): never under half the overall timeout, so a
+/// short overall timeout does not leave Freerouting a second or two (60 s
+/// gave 1 s before): 60 → 30 s, 100 → 50 s, 300 → 240 s, 900 → 810 s.
 pub(crate) fn default_job_timeout(overall_seconds: u64) -> u64 {
-    overall_seconds.saturating_sub((overall_seconds / 10).max(60)).max(1)
+    overall_seconds.saturating_sub((overall_seconds / 10).max(60)).max(overall_seconds / 2).max(1)
 }
 
 async fn handle_route_specctra_dsn(
@@ -2397,10 +2412,9 @@ async fn handle_route_specctra_dsn(
         max_passes,
         optimizer_enabled,
         freerouting_fanout: args["freerouting_fanout"].as_bool().unwrap_or(false),
-        // Pass 31 #18: Freerouting's 1 % stops the optimizer before its first
-        // pass on a nearly complete board (score × 1.01 ≥ 1000) and after one
-        // pass while connections stay unrouted (their penalty swamps the
-        // gain); 0.1 % lets it tidy. Not sent when the optimizer is off.
+        // Pass 31 #18: 0.1 % instead of Freerouting's 1 %; the review measured
+        // no difference on either board (P31 final check N5), it is kept as
+        // the echoed default. Not sent when the optimizer is off.
         optimizer_improvement_threshold: if optimizer_enabled == Some(false) { None } else { Some(args["optimizer_improvement_threshold"].as_f64().unwrap_or(0.001)) },
         optimizer_max_passes: args["optimizer_max_passes"].as_u64().map(|v| v.min(1000) as u32),
         pull_tight_accuracy: args["pull_tight_accuracy"].as_u64().map(|v| v.min(10_000) as u32),

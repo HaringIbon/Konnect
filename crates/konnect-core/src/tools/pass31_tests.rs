@@ -554,6 +554,12 @@ fn the_default_job_timeout_leaves_room_for_the_result() {
     assert_eq!(default_job_timeout(300), 240);
     assert_eq!(default_job_timeout(1500), 1350);
     assert!(default_job_timeout(10) >= 1);
+    // Pass 33 (P31 final check N3): short runs keep half their time.
+    assert_eq!(default_job_timeout(60), 30);
+    assert_eq!(default_job_timeout(61), 30);
+    assert_eq!(default_job_timeout(100), 50);
+    assert_eq!(default_job_timeout(119), 59);
+    assert_eq!(default_job_timeout(120), 60);
 }
 
 /// Review L2 (KiCad's exporter needed): a re-export that fails puts the

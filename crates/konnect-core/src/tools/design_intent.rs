@@ -5737,7 +5737,9 @@ pub fn tools() -> Vec<ToolDef> {
              the managed rules off), and board_minimums ('board-min: <name>', kept first, \
              under every other rule). Rewritten in place, never duplicated. Other rules are kept. The result is proved to load in KiCad (a sentinel \
              rule must fire: kicad-cli drops a whole rules file with one bad rule). Works with \
-             KiCad open (KiCad never writes the .kicad_dru). Dry run by default.",
+             KiCad open: Konnect writes the .kicad_dru (KiCad writes it only on Save As to a new \
+             project) and its DRC gates read it at once; KiCad's own engine reads it at the next \
+             board load (restore_checkpoint, or reopening the board). Dry run by default.",
             json!({
                 "type": "object",
                 "properties": {
@@ -6270,21 +6272,48 @@ async fn handle_check_design_intent(args: &Value, ctx: &ToolContext) -> anyhow::
         "source": from,
         "summary": { "pass": count("pass"), "fail": count("fail"), "unverified": count("unverified"), "excepted_pass": count("excepted_pass"), "excepted_fail": count("excepted_fail"), "excepted_unverified": count("excepted_unverified") },
         "plane_connection": plane_connection_summary(&checks),
-        "routing_quality": routing_quality_advice(&tree, &board),
+        "routing_quality": routing_quality_advice(&tree, &board, &crate::tools::route_log::sha256_hex(&snapshot), Some(&intent)),
         "checks": checks,
     })))
 }
 
 /// Pass 31 (board run #18): untidy copper as an action item. Advisory: it
 /// does not change pass/fail.
-fn routing_quality_advice(tree: &SexpNode, board: &Path) -> Value {
-    let mut q = crate::tools::route_quality::route_quality(tree, 10);
-    let unlocked: Vec<String> = q["nets"].as_array().into_iter().flatten().filter(|n| n["locked"] == false).filter_map(|n| n["net"].as_str().map(str::to_string)).collect();
-    q["needs_action"] = if unlocked.is_empty() {
+/// Review M1: advice that converges. `needs_action` names `tidy_routes` only
+/// for unlocked, non-pair nets with a defect class tidy re-lays (jogs,
+/// stairs, tiny steps, acute joints, back-tracks, off-centre vias), and not
+/// for nets the last `tidy_routes` call on this very board could not improve
+/// (`route_quality::tidy_refused_on`). Layer hops and via overshoots are
+/// reported only. Every flagged net is considered, not only the listed rows.
+pub(crate) fn routing_quality_advice(tree: &SexpNode, board: &Path, board_sha256: &str, intent: Option<&DesignIntent>) -> Value {
+    let mut q = crate::tools::route_quality::route_quality(tree, usize::MAX);
+    let rows: Vec<Value> = q["nets"].as_array().cloned().unwrap_or_default();
+    let names: BTreeSet<String> = rows.iter().filter_map(|n| n["net"].as_str().map(str::to_string)).collect();
+    let protected = crate::tools::route_quality::protected_nets(intent, &names);
+    let refused = crate::tools::route_quality::tidy_refused_on(board, board_sha256);
+    let relayable = |n: &Value| ["short_jogs", "stair_steps", "tiny_steps", "acute_joints", "back_tracks", "off_centre_vias"].iter().any(|k| n[*k].as_u64().unwrap_or(0) > 0);
+    let todo: Vec<String> = rows
+        .iter()
+        .filter(|n| n["locked"] == false && relayable(n))
+        .filter_map(|n| n["net"].as_str().map(str::to_string))
+        .filter(|n| !protected.contains(n) && !refused.contains_key(n))
+        .collect();
+    // The listed rows: unlocked first, then by score (as before), ten.
+    let mut listed = rows.clone();
+    listed.sort_by_key(|n| (n["locked"] == true, std::cmp::Reverse(n["defect_score"].as_u64().unwrap_or(0))));
+    q["nets"] = json!(listed.into_iter().take(10).collect::<Vec<_>>());
+    q["needs_action"] = if todo.is_empty() {
         json!([])
     } else {
-        json!([{"action": "tidy_routes", "tool": "tidy_routes", "args": {"board": board, "nets": unlocked}, "why": "unlocked copper with short jogs, acute joints or back-tracks; tidy_routes straightens it under the DRC gate (dry run first)"}])
+        json!([{"action": "tidy_routes", "tool": "tidy_routes", "args": {"board": board, "nets": todo}, "why": "unlocked copper with zig-zag jogs, stair-steps, tiny steps, acute joints, back-tracks or off-centre via kinks; tidy_routes re-lays it under the DRC gate (dry run first)"}])
     };
+    let score = q["defect_score"].as_u64().unwrap_or(0);
+    if todo.is_empty() && score > 0 {
+        q["note"] = json!(format!(
+            "the remaining defects (score {score}) are reported only: locked or pair copper, layer hops and via overshoots (tidy_routes never moves a via){}; no tool call is advised for them",
+            if refused.is_empty() { String::new() } else { format!(", and nets the last tidy_routes call on this board could not improve ({})", refused.keys().cloned().collect::<Vec<_>>().join(", ")) }
+        ));
+    }
     q
 }
 

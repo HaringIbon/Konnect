@@ -202,6 +202,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "width": { "type": "number", "description": "mm; default from the net class" },
                     "lock": { "type": "boolean", "default": false },
                     "drc_gate": { "type": "boolean", "default": true, "description": "Run KiCad DRC before and after (project rules, zones refilled) and undo the path if it adds any DRC error. Always on when writing the saved file (KiCad closed): false is refused there" },
+                    "independent": { "type": "boolean", "default": false, "description": "Pass 33: the routes are independent. One DRC trial for all. A route that adds a DRC error (named by the error; of two routes that clash, the later) is refused with its located violations; a net whose unconnected count rises has its routes trialled alone, and one that raises it alone is refused. A refused route takes its pair partner (intent pair or _P/_N names) and its net's other routes with it. The rest are committed together in one undo step and one gate, which passes only with no new error and no net with more unconnected items. Saves a DRC run per route over one call per route" },
                     "routes": { "type": "array", "description": "Several nets in one undo step and one DRC gate (a differential pair must go in together): each {net?, width?, paths, vias} as at the top level", "items": {
                         "type": "object",
                         "properties": {
@@ -3108,8 +3109,12 @@ fn located_violation(v: &cli::DrcViolation, index: &BTreeMap<String, serde_json:
 
 /// The offline trial: KiCad DRC (project rules, zones refilled when the board
 /// has zones) of the board before and with the routes. Nothing is written.
+#[derive(Clone)]
 pub(crate) struct RouteTrial {
     pub(crate) baseline: cli::DrcReport,
+    /// The DRC of the board with the routes (Pass 33 review M2: per-net
+    /// unconnected counts).
+    pub(crate) report: cli::DrcReport,
     pub(crate) violations: Vec<serde_json::Value>,
     pub(crate) new_unconnected: Vec<serde_json::Value>,
     pub(crate) unconnected_before: Option<usize>,
@@ -3117,8 +3122,18 @@ pub(crate) struct RouteTrial {
 }
 
 impl RouteTrial {
+    /// No new DRC error, and no net with more unconnected items than in the
+    /// baseline (a net that was complete counts as 0). The total is checked
+    /// too, for unconnected items KiCad names no net in. Final check
+    /// follow-up: by total alone, a route that completes its own net and
+    /// cuts another net's pour (one closes, one opens) passed.
     pub(crate) fn passes(&self) -> bool {
-        self.violations.is_empty() && !matches!((self.unconnected_before, self.unconnected_after), (Some(b), Some(a)) if a > b)
+        self.violations.is_empty() && self.nets_with_more_unconnected().is_empty() && !matches!((self.unconnected_before, self.unconnected_after), (Some(b), Some(a)) if a > b)
+    }
+
+    /// The nets whose unconnected count rose from the baseline.
+    pub(crate) fn nets_with_more_unconnected(&self) -> BTreeSet<String> {
+        nets_with_more_unconnected(&self.baseline, &self.report)
     }
 
     pub(crate) fn json(&self) -> serde_json::Value {
@@ -3128,6 +3143,7 @@ impl RouteTrial {
             "violations": self.violations,
             "unconnected_before": self.unconnected_before,
             "unconnected_after": self.unconnected_after,
+            "nets_with_more_unconnected": self.nets_with_more_unconnected(),
             "new_unconnected": self.new_unconnected,
             "method": "offline kicad-cli DRC of the board text with and without the routes (project .kicad_pro and .kicad_dru; zones refilled when the board has zones)",
         })
@@ -3144,7 +3160,228 @@ pub(crate) async fn route_trial(cli_path: &str, board: &Path, before: &str, cand
     let keys: BTreeSet<String> = baseline.unconnected_items.iter().flatten().map(violation_key).collect();
     let new_unconnected = report.unconnected_items.iter().flatten().filter(|v| !keys.contains(&violation_key(v))).map(|v| located_violation(v, &index, &created)).collect();
     let count = |r: &cli::DrcReport| r.unconnected_items.as_ref().map(Vec::len);
-    Ok(RouteTrial { unconnected_before: count(&baseline), unconnected_after: count(&report), baseline, violations, new_unconnected })
+    Ok(RouteTrial { unconnected_before: count(&baseline), unconnected_after: count(&report), baseline, report, violations, new_unconnected })
+}
+
+/// Review M2: the net named in a DRC item's description (`Track [/NRST] on
+/// F.Cu …`, `Pad 1 [GND] of U1 …`), KiCad's own wording.
+fn item_net(description: &str) -> Option<String> {
+    let start = description.find('[')?;
+    let end = description[start + 1..].find(']')? + start + 1;
+    Some(description[start + 1..end].to_string())
+}
+
+/// Per net, the unconnected items of a report (an item pair counts for each
+/// net it names, once).
+fn unconnected_by_net(report: &cli::DrcReport) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for v in report.unconnected_items.iter().flatten() {
+        let nets: BTreeSet<String> = v.items.iter().filter_map(|i| item_net(&i.description)).collect();
+        for n in nets {
+            *out.entry(n).or_insert(0) += 1;
+        }
+    }
+    out
+}
+
+/// Review M2: the nets whose unconnected count rose from the trial's
+/// baseline to `after` (a total can hide one net closing and another opening).
+pub(crate) fn nets_with_more_unconnected(baseline: &cli::DrcReport, after: &cli::DrcReport) -> BTreeSet<String> {
+    let (was, now) = (unconnected_by_net(baseline), unconnected_by_net(after));
+    now.into_iter().filter(|(n, c)| *c > was.get(n).copied().unwrap_or(0)).map(|(n, _)| n).collect()
+}
+
+/// Why a gate refuses on connectivity: a net with more unconnected items
+/// than in the baseline (named), or more in all (items KiCad names no net
+/// in). Shared by every DRC gate on KiCad's board (route_path's commit, the
+/// fan-out, tidy_routes): by total alone one net closing hid another opening.
+pub(crate) fn unconnected_regression(baseline: &cli::DrcReport, report: &cli::DrcReport) -> Option<String> {
+    let rose = nets_with_more_unconnected(baseline, report);
+    let total = |r: &cli::DrcReport| r.unconnected_items.as_ref().map(Vec::len);
+    if !rose.is_empty() {
+        let (was, now) = (unconnected_by_net(baseline), unconnected_by_net(report));
+        let list: Vec<String> = rose.iter().map(|n| format!("{n} {} -> {}", was.get(n).copied().unwrap_or(0), now.get(n).copied().unwrap_or(0))).collect();
+        return Some(format!("the change leaves more unconnected items on {} (zones refilled)", list.join(", ")));
+    }
+    match (total(baseline), total(report)) {
+        (Some(was), Some(now)) if now > was => Some(format!("the change leaves {now} unconnected items where there were {was} (zones refilled)")),
+        _ => None,
+    }
+}
+
+/// Review M2: which routes a batch's violations blame: for each violation,
+/// the latest route whose created KIIDs it names (two routes that clash: the
+/// later one is refused, the earlier stays). Unconnected items are not blame
+/// (a good partial route on a multi-pad net always names one: KiCad redraws
+/// the net's remaining airwire from it).
+pub(crate) fn blame_routes(violations: &[serde_json::Value], ids_of: &[Vec<String>]) -> BTreeSet<usize> {
+    violations
+        .iter()
+        .filter_map(|v| v["items"].as_array().into_iter().flatten().filter_map(|i| i["uuid"].as_str()).filter_map(|id| ids_of.iter().position(|ids| ids.iter().any(|x| x == id))).max())
+        .collect()
+}
+
+/// The routes whose created KIIDs a violation names.
+fn routes_named(v: &serde_json::Value, ids_of: &[Vec<String>]) -> BTreeSet<usize> {
+    v["items"].as_array().into_iter().flatten().filter_map(|i| i["uuid"].as_str()).filter_map(|id| ids_of.iter().position(|ids| ids.iter().any(|x| x == id))).collect()
+}
+
+/// Review M2: route indices grouped so the halves of a pair go together (an
+/// intent `pair`, or `_P`/`_N`, `+`/`-`, `_DP`/`_DN` names, as tidy_routes'
+/// protected nets).
+pub(crate) fn pair_groups(nets: &[String], intent: Option<&crate::tools::design_intent::DesignIntent>) -> Vec<usize> {
+    let partner = |a: &str, b: &str| -> bool {
+        if let Some(i) = intent {
+            if i.nets.get(a).and_then(|n| n.pair.as_deref()) == Some(b) || i.nets.get(b).and_then(|n| n.pair.as_deref()) == Some(a) {
+                return true;
+            }
+        }
+        ["_P", "_N", "+", "-", "_DP", "_DN"].iter().any(|x| ["_P", "_N", "+", "-", "_DP", "_DN"].iter().any(|y| x != y && a.strip_suffix(x).is_some_and(|base| Some(base) == b.strip_suffix(y))))
+    };
+    let mut group: Vec<usize> = (0..nets.len()).collect();
+    for i in 0..nets.len() {
+        for j in 0..i {
+            if nets[i] == nets[j] || partner(&nets[i], &nets[j]) {
+                let (gi, gj) = (group[i], group[j]);
+                for g in group.iter_mut() {
+                    if *g == gi {
+                        *g = gj;
+                    }
+                }
+            }
+        }
+    }
+    group
+}
+
+/// Pass 33 (board run N10), review M2: independent routes in one trial. A
+/// violation is blamed on the route whose created items it names (the later
+/// of two that clash). A net whose unconnected count rose has its routes
+/// trialled alone, and a route whose own net's count rises alone is refused.
+/// Refusing a route refuses its pair partner and the other routes of its
+/// net in the batch. The rest are trialled again until the trial passes:
+/// no violation and no net with more unconnected items.
+pub(crate) async fn select_independent(cli_path: &str, board: &Path, before: &str, routes: Vec<RoutedNet>, lock: bool) -> anyhow::Result<(Vec<RoutedNet>, Vec<(String, RouteTrial)>, Option<RouteTrial>)> {
+    let intent = crate::tools::design_intent::intent_for_board(board).ok().map(|(i, _)| i);
+    let mut kept = routes;
+    let mut refused: Vec<(String, RouteTrial)> = Vec::new();
+    let only = |trial: &RouteTrial, ids: &[String]| -> RouteTrial {
+        let names = |v: &serde_json::Value| v["items"].as_array().into_iter().flatten().any(|i| i["uuid"].as_str().is_some_and(|u| ids.iter().any(|x| x == u)));
+        RouteTrial {
+            baseline: trial.baseline.clone(),
+            report: trial.report.clone(),
+            violations: trial.violations.iter().filter(|v| names(v)).cloned().collect(),
+            new_unconnected: trial.new_unconnected.iter().filter(|v| names(v)).cloned().collect(),
+            unconnected_before: trial.unconnected_before,
+            unconnected_after: trial.unconnected_after,
+        }
+    };
+    while !kept.is_empty() {
+        let mut text = before.to_string();
+        let mut ids_of: Vec<Vec<String>> = Vec::new();
+        for route in &kept {
+            let (next, ids) = insert_routes(&text, std::slice::from_ref(route), lock)?;
+            text = next;
+            ids_of.push(ids);
+        }
+        let all: Vec<String> = ids_of.concat();
+        let trial = route_trial(cli_path, board, before, &text, &all).await?;
+        let rose = nets_with_more_unconnected(&trial.baseline, &trial.report);
+        if trial.violations.is_empty() && rose.is_empty() {
+            return Ok((kept, refused, Some(trial)));
+        }
+        // A violation naming one route blames it. One naming two routes (a
+        // clash): each of them is trialled alone, and the one that fails
+        // alone is blamed (the reviewer's case: a good route crossed by a
+        // short); when neither fails alone, the later one.
+        let (single, clashes): (Vec<serde_json::Value>, Vec<serde_json::Value>) = trial.violations.iter().cloned().partition(|v| routes_named(v, &ids_of).len() <= 1);
+        let mut blamed = blame_routes(&single, &ids_of);
+        let mut alone_trials: BTreeMap<usize, RouteTrial> = BTreeMap::new();
+        let mut alone_ok: BTreeSet<usize> = BTreeSet::new();
+        let in_clash: BTreeSet<usize> = clashes.iter().flat_map(|v| routes_named(v, &ids_of)).collect();
+        for &k in in_clash.difference(&blamed.clone()) {
+            let (alone_text, ids) = insert_routes(before, std::slice::from_ref(&kept[k]), lock)?;
+            let alone = route_trial(cli_path, board, before, &alone_text, &ids).await?;
+            if !alone.violations.is_empty() || nets_with_more_unconnected(&alone.baseline, &alone.report).contains(&kept[k].net) {
+                blamed.insert(k);
+                alone_trials.insert(k, alone);
+            } else {
+                alone_ok.insert(k);
+            }
+        }
+        for v in &clashes {
+            let named = routes_named(v, &ids_of);
+            if !named.iter().any(|k| blamed.contains(k)) {
+                if let Some(&later) = named.iter().max() {
+                    blamed.insert(later);
+                }
+            }
+        }
+        for (k, route) in kept.iter().enumerate() {
+            if blamed.contains(&k) || alone_ok.contains(&k) || !rose.contains(&route.net) {
+                continue;
+            }
+            let (alone_text, ids) = insert_routes(before, std::slice::from_ref(route), lock)?;
+            let alone = route_trial(cli_path, board, before, &alone_text, &ids).await?;
+            if !alone.violations.is_empty() || nets_with_more_unconnected(&alone.baseline, &alone.report).contains(&route.net) {
+                blamed.insert(k);
+                alone_trials.insert(k, alone);
+            }
+        }
+        if blamed.is_empty() {
+            // Final check N8: nothing is blamed yet (the batch raised the
+            // unconnected count of a net none of them routes, e.g. by
+            // cutting a pour, or a clash resolved nowhere): each route not
+            // already tried alone is trialled alone, and one that adds an
+            // error or raises any net's unconnected count on its own is the
+            // culprit.
+            for (k, route) in kept.iter().enumerate() {
+                if alone_ok.contains(&k) || alone_trials.contains_key(&k) {
+                    continue;
+                }
+                let (alone_text, ids) = insert_routes(before, std::slice::from_ref(route), lock)?;
+                let alone = route_trial(cli_path, board, before, &alone_text, &ids).await?;
+                if !alone.violations.is_empty() || !nets_with_more_unconnected(&alone.baseline, &alone.report).is_empty() {
+                    blamed.insert(k);
+                    alone_trials.insert(k, alone);
+                }
+            }
+        }
+        if blamed.is_empty() {
+            // Only their combination fails: refuse them all, as one.
+            let nets: Vec<String> = kept.iter().map(|r| r.net.clone()).collect();
+            refused.push((nets.join(" + "), trial));
+            return Ok((Vec::new(), refused, None));
+        }
+        // A refused route takes its pair partner (and its own net's other
+        // routes) with it: a half-routed pair fails its own skew rule.
+        let groups = pair_groups(&kept.iter().map(|r| r.net.clone()).collect::<Vec<_>>(), intent.as_ref());
+        let refused_groups: BTreeSet<usize> = blamed.iter().map(|k| groups[*k]).collect();
+        let all_blamed: BTreeSet<usize> = (0..kept.len()).filter(|k| refused_groups.contains(&groups[*k])).collect();
+        for &k in &all_blamed {
+            let t = alone_trials.remove(&k).unwrap_or_else(|| only(&trial, &ids_of[k]));
+            let name = if blamed.contains(&k) { kept[k].net.clone() } else { format!("{} (with its pair or net, refused together)", kept[k].net) };
+            refused.push((name, t));
+        }
+        kept = kept.into_iter().enumerate().filter(|(k, _)| !all_blamed.contains(k)).map(|(_, r)| r).collect();
+    }
+    Ok((kept, refused, None))
+}
+
+/// The refused routes of an independent batch, for the response.
+fn refused_routes_json(refused: &[(String, RouteTrial)]) -> serde_json::Value {
+    json!(refused
+        .iter()
+        .map(|(net, trial)| {
+            let first = trial.violations.first().or(trial.new_unconnected.first());
+            json!({
+                "net": net,
+                "why": first.map(|v| format!("{} at ({}, {}) on {}", v["rule"].as_str().unwrap_or("unconnected"), v["at"]["x"], v["at"]["y"], v["layer"].as_str().unwrap_or("?"))).unwrap_or_else(|| "more unconnected items".to_string()),
+                "violations": trial.violations,
+                "new_unconnected": trial.new_unconnected,
+            })
+        })
+        .collect::<Vec<_>>())
 }
 
 fn trial_refusal(trial: &RouteTrial, basis: &str) -> CallToolResult {
@@ -3159,7 +3396,15 @@ fn trial_refusal(trial: &RouteTrial, basis: &str) -> CallToolResult {
             format!(" First: {} at ({}, {}) on {} between {}.", v["rule"].as_str().unwrap_or("?"), v["at"]["x"], v["at"]["y"], v["layer"].as_str().unwrap_or("?"), names.join(" and "))
         })
         .unwrap_or_default();
-    let message = if trial.violations.is_empty() {
+    let rose = trial.nets_with_more_unconnected();
+    let message = if trial.violations.is_empty() && !rose.is_empty() {
+        format!(
+            "route_path refused: the route leaves more unconnected items on {} than before (zones refilled; {} in all where there were {}).{where_} Nothing was committed (no undo entry).",
+            rose.iter().cloned().collect::<Vec<_>>().join(", "),
+            trial.unconnected_after.unwrap_or(0),
+            trial.unconnected_before.unwrap_or(0)
+        )
+    } else if trial.violations.is_empty() {
         format!(
             "route_path refused: the route leaves {} unconnected items where there were {} (zones refilled).{where_} Nothing was committed (no undo entry).",
             trial.unconnected_after.unwrap_or(0),
@@ -3187,6 +3432,10 @@ fn trial_refusal(trial: &RouteTrial, basis: &str) -> CallToolResult {
 
 enum RouteOutcome {
     Refused(RouteTrial),
+    /// Pass 33: every route of an independent batch was refused.
+    BatchRefused(Vec<(String, RouteTrial)>),
+    /// Pass 33: part of an independent batch went in (or would, dry run).
+    Partial(Box<RouteOutcome>, Vec<(String, RouteTrial)>),
     DryRun(Vec<serde_json::Value>, RouteTrial),
     Committed(Vec<serde_json::Value>, Option<GateEvidence>, Option<serde_json::Value>),
 }
@@ -3213,6 +3462,7 @@ async fn handle_route_path(
     }
     let lock = args["lock"].as_bool().unwrap_or(false);
     let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+    let independent = args["independent"].as_bool().unwrap_or(false);
     let source = match crate::tools::board_source::BoardSource::from_args(args) {
         Ok(source) => source,
         Err(refusal) => return Ok(refusal),
@@ -3231,9 +3481,17 @@ async fn handle_route_path(
                 let pads = client.get_footprint_pads_in(document.clone(), reference)?.with_context(|| format!("no footprint '{reference}' on the board"))?;
                 Ok(pads.into_iter().map(|p| RoutePad { number: p.number.clone(), x: p.x, y: p.y, net: p.net.clone(), smd: p.pad_type.as_deref() == Some("smd"), layers: p.layers.clone() }).collect())
             };
-            let routes = resolve_routes(&specs_live, &mut pads_of, &classes)?;
-            let summary = route_summary(&routes);
-            let trial = if drc_gate {
+            let mut routes = resolve_routes(&specs_live, &mut pads_of, &classes)?;
+            let mut refused_batch = Vec::new();
+            let trial = if drc_gate && independent && routes.len() > 1 {
+                let (kept, refused, trial) = runtime.block_on(select_independent(&cli_live, &board_live, &before, routes, lock))?;
+                routes = kept;
+                refused_batch = refused;
+                match trial {
+                    Some(trial) => Some(trial),
+                    None => return Ok(RouteOutcome::BatchRefused(refused_batch)),
+                }
+            } else if drc_gate {
                 let (candidate, created) = insert_routes(&before, &routes, lock)?;
                 let trial = runtime.block_on(route_trial(&cli_live, &board_live, &before, &candidate, &created))?;
                 if !trial.passes() {
@@ -3243,8 +3501,10 @@ async fn handle_route_path(
             } else {
                 None
             };
+            let summary = route_summary(&routes);
+            let wrap = |o: RouteOutcome| if refused_batch.is_empty() { o } else { RouteOutcome::Partial(Box::new(o), refused_batch.clone()) };
             if dry_run {
-                return Ok(RouteOutcome::DryRun(summary, trial.expect("a dry run always runs the trial")));
+                return Ok(wrap(RouteOutcome::DryRun(summary, trial.expect("a dry run always runs the trial"))));
             }
             let locked = if lock { LockedState::LsLocked } else { LockedState::LsUnlocked } as i32;
             let mut items = Vec::new();
@@ -3265,14 +3525,14 @@ async fn handle_route_path(
             let trial_json = trial.as_ref().map(RouteTrial::json);
             if let Some(trial) = trial {
                 let evidence = gated_commit_with_baseline(client, document, &before, "Route path", items, &board_live, &cli_live, &runtime, Some(trial.baseline))?;
-                return Ok(RouteOutcome::Committed(summary, Some(evidence), trial_json));
+                return Ok(wrap(RouteOutcome::Committed(summary, Some(evidence), trial_json)));
             }
             let expected = items.len();
             let created = client.run_commit("Route path", |client| client.create_items_in_returning(document.clone(), items))?;
             if created.len() != expected {
                 anyhow::bail!("KiCad created {} of {} route items", created.len(), expected);
             }
-            Ok(RouteOutcome::Committed(summary, None, None))
+            Ok(wrap(RouteOutcome::Committed(summary, None, None)))
         })
         .await?;
         match bound {
@@ -3303,13 +3563,14 @@ async fn handle_route_path(
             }
         }
     }
-    route_path_offline(ctx, &board, &board_for_gate, &specs, lock, dry_run, drc_gate).await
+    route_path_offline(ctx, &board, &board_for_gate, &specs, lock, dry_run, drc_gate, independent).await
 }
 
 /// route_path against the saved file (Pass 31, board run #14): a dry run
 /// whenever KiCad does not hold the board (or board_source 'saved'); a write
 /// only when no KiCad holds it (no editor lock), after a checkpoint and the
 /// same DRC trial, and only if the file is unchanged since it was read.
+#[allow(clippy::too_many_arguments)]
 async fn route_path_offline(
     ctx: &ToolContext,
     board: &Path,
@@ -3318,6 +3579,7 @@ async fn route_path_offline(
     lock: bool,
     dry_run: bool,
     drc_gate: bool,
+    independent: bool,
 ) -> anyhow::Result<CallToolResult> {
     let text = match konnect_sexp::writer::read_consistent(file) {
         Ok(text) => text,
@@ -3336,9 +3598,11 @@ async fn route_path_offline(
             "route_path refused: drc_gate false is not allowed when writing the saved board file (KiCad does not hold it); omit drc_gate, or use dry_run",
         ));
     }
-    let held = if dry_run { None } else { crate::tools::pcb_board::refuse_if_board_open_in_kicad(ctx, file, "route").await? };
-    if held.is_some() {
-        return Ok(saved_file_held_refusal("route_path", file));
+    // A write KiCad already holds (or is starting with) is refused before
+    // the DRC trial, which can take tens of seconds.
+    let held = if dry_run { None } else { crate::tools::pcb_board::saved_file_hold(ctx, file, "route").await? };
+    if let Some(hold) = held {
+        return Ok(saved_file_held_refusal("route_path", file, hold));
     }
     let tree = konnect_sexp::parse_sexp(&text).context("parse the saved board")?;
     let pads = crate::tools::fanout::copper_pads(&tree);
@@ -3367,16 +3631,39 @@ async fn route_path_offline(
             return Ok(CallToolResult::error_kind(ToolErrorKind::HandlerError { reason: format!("{e:#}") }, format!("route_path refused: {e:#}")))
         }
     };
+    let mut routes = routes;
+    let mut refused_batch = Vec::new();
+    let mut batch_trial = None;
+    if drc_gate && independent && routes.len() > 1 {
+        let (kept, refused, trial) = select_independent(&ctx.config.kicad_cli, file, &text, routes, lock).await?;
+        if trial.is_none() {
+            return Ok(route_outcome_result(RouteOutcome::BatchRefused(refused), lock, "saved_file"));
+        }
+        routes = kept;
+        refused_batch = refused;
+        batch_trial = trial;
+    }
+    let wrap = |o: RouteOutcome| if refused_batch.is_empty() { o } else { RouteOutcome::Partial(Box::new(o), refused_batch.clone()) };
     let summary = route_summary(&routes);
     let (candidate, created) = insert_routes(&text, &routes, lock)?;
-    let trial = if drc_gate { Some(route_trial(&ctx.config.kicad_cli, file, &text, &candidate, &created).await?) } else { None };
+    let trial = match batch_trial {
+        Some(t) => Some(t),
+        None if drc_gate => Some(route_trial(&ctx.config.kicad_cli, file, &text, &candidate, &created).await?),
+        None => None,
+    };
     if let Some(trial) = &trial {
         if !trial.passes() {
             return Ok(trial_refusal(trial, "saved_file"));
         }
     }
     if dry_run {
-        return Ok(route_outcome_result(RouteOutcome::DryRun(summary, trial.expect("a dry run always runs the trial")), lock, "saved_file"));
+        return Ok(route_outcome_result(wrap(RouteOutcome::DryRun(summary, trial.expect("a dry run always runs the trial"))), lock, "saved_file"));
+    }
+    // Final check N6: the race guard again right before the write, as
+    // tidy_routes does: KiCad may have started with this board during the
+    // trial (the live check measured 16 s for one batch trial).
+    if let Some(hold) = crate::tools::pcb_board::saved_file_hold(ctx, file, "route").await? {
+        return Ok(saved_file_held_refusal("route_path", file, hold));
     }
     let checkpoint = crate::tools::board_history::write_checkpoint(board, &text, "before-route-path", "saved file")?;
     match konnect_sexp::writer::write_atomic_if_unchanged(file, &text, &candidate) {
@@ -3389,7 +3676,7 @@ async fn route_path_offline(
         }
         Err(e) => return Err(e.into()),
     }
-    let mut result = route_outcome_result(RouteOutcome::Committed(summary, None, trial.as_ref().map(RouteTrial::json)), lock, "saved_file");
+    let mut result = route_outcome_result(wrap(RouteOutcome::Committed(summary, None, trial.as_ref().map(RouteTrial::json))), lock, "saved_file");
     if let Some(crate::mcp::protocol::ToolContent::Text { text }) = result.content.first_mut() {
         if let Ok(mut body) = serde_json::from_str::<serde_json::Value>(text) {
             body["written"] = json!(file);
@@ -3404,11 +3691,15 @@ async fn route_path_offline(
 
 /// Review L3: a saved-file write refused because KiCad holds the board (or
 /// its lock is there) names the live path, not "no IPC path".
-pub(crate) fn saved_file_held_refusal(tool: &str, file: &Path) -> CallToolResult {
-    let lock = crate::tools::live_board::editor_lock(file);
-    let message = match lock {
-        crate::tools::live_board::EditorLock::Absent => format!("{tool} refused: KiCad holds this board, so the saved file is not written; call {tool} without board_source 'saved' to work on KiCad's board live"),
-        _ => format!("{tool} refused: KiCad's editor lock for this board is present, so the saved file is not written. If KiCad has the board open (or is still starting), retry once it answers: {tool} then works on KiCad's board live; if no KiCad runs, the lock is left from a crash: delete it and retry"),
+/// Pass 33 (P31 final check N2): the remedy follows the check that fired.
+/// KiCad answering over IPC that it holds the board is the usual case (its
+/// editor lock is always there then): drop `board_source: "saved"`.
+pub(crate) fn saved_file_held_refusal(tool: &str, file: &Path, hold: crate::tools::pcb_board::SavedFileHold) -> CallToolResult {
+    use crate::tools::pcb_board::SavedFileHold;
+    let message = match hold {
+        SavedFileHold::KiCad => format!("{tool} refused: KiCad holds this board (it answered over IPC), so the saved file is not written; call {tool} again without board_source 'saved' (or with 'live') to work on KiCad's board live"),
+        SavedFileHold::LockOnly => format!("{tool} refused: KiCad's editor lock for this board is present but no KiCad answered over IPC, so the saved file is not written. If KiCad is still starting, retry once it answers ({tool} then works on KiCad's board live); if no KiCad runs, the lock is left from a crash: delete it and retry"),
+        SavedFileHold::Other(result) => return result,
     };
     CallToolResult::error_kind(ToolErrorKind::Conflict { paths: vec![file.display().to_string()] }, message)
 }
@@ -3416,6 +3707,24 @@ pub(crate) fn saved_file_held_refusal(tool: &str, file: &Path) -> CallToolResult
 fn route_outcome_result(outcome: RouteOutcome, lock: bool, basis: &str) -> CallToolResult {
     let (summary, mut body) = match outcome {
         RouteOutcome::Refused(trial) => return trial_refusal(&trial, basis),
+        RouteOutcome::BatchRefused(refused) => {
+            let message = format!(
+                "route_path refused every route of the independent batch ({}): each adds a DRC error or an unconnected item, located in refused_routes. Nothing was committed (no undo entry).",
+                refused.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+            );
+            return CallToolResult::error(json!({"message": message, "error": ToolErrorKind::HandlerError { reason: message.clone() }, "basis": basis, "refused_routes": refused_routes_json(&refused), "undo": "nothing was committed: no undo entry"}).to_string());
+        }
+        RouteOutcome::Partial(inner, refused) => {
+            let mut result = route_outcome_result(*inner, lock, basis);
+            if let Some(crate::mcp::protocol::ToolContent::Text { text }) = result.content.first_mut() {
+                if let Ok(mut body) = serde_json::from_str::<serde_json::Value>(text) {
+                    body["refused_routes"] = refused_routes_json(&refused);
+                    body["partial"] = json!(format!("{} route(s) of the independent batch were refused and left out (refused_routes, each with its located violations); the others went through the gate together", refused.len()));
+                    *text = body.to_string();
+                }
+            }
+            return result;
+        }
         RouteOutcome::DryRun(summary, trial) => (
             summary.clone(),
             json!({
@@ -3781,6 +4090,9 @@ struct ApplyEvidence {
     groups: Vec<serde_json::Value>,
     /// The board's hash after the import, for the route log (re-review R2).
     board_after_sha256: Option<String>,
+    /// Pass 33 (P32 L-a): the board's hash before the import, so a restore
+    /// to it reads as the pre-import stage again.
+    board_before_sha256: Option<String>,
     /// Pass 31 (#18): jogs, acute joints and back-tracks of the imported nets.
     routing_quality: serde_json::Value,
     /// The checkpoint of the board before the import, when it changed it.
@@ -3801,22 +4113,73 @@ pub(crate) async fn drc_with_project_rules(
     let dir = tempfile::tempdir().context("create DRC directory")?;
     let stem = board.file_stem().context("board has no file name")?;
     let copy = dir.path().join(stem).with_extension("kicad_pcb");
-    std::fs::write(&copy, source).context("write board for DRC")?;
     let dru = board.with_extension("kicad_dru");
-    if dru.is_file() {
-        std::fs::copy(&dru, copy.with_extension("kicad_dru")).with_context(|| format!("copy {} for DRC", dru.display()))?;
-    }
+    let rules = if dru.is_file() { Some(std::fs::read_to_string(&dru).with_context(|| format!("read {} for DRC", dru.display()))?) } else { None };
     let project = board.with_extension("kicad_pro");
-    if project.is_file() {
+    let project_text = if project.is_file() {
         let text = std::fs::read_to_string(&project).with_context(|| format!("read {} for DRC", project.display()))?;
-        std::fs::write(copy.with_extension("kicad_pro"), project_for_drc(&text)).context("write project for DRC")?;
+        Some(project_for_drc(&text))
+    } else {
+        None
+    };
+    // Pass 33 (board run N10): the same input gives the same report, so a
+    // DRC already run on exactly this board text, rules, project, kicad-cli
+    // and refill flag is not run again. route_path's gate DRC of KiCad's
+    // board after one commit is the next call's trial baseline.
+    let key = drc_cache_key(cli_path, &stem.to_string_lossy(), source, rules.as_deref(), project_text.as_deref(), refill_zones);
+    if let Some(hit) = drc_cache_get(&key) {
+        return Ok(hit);
+    }
+    std::fs::write(&copy, source).context("write board for DRC")?;
+    if let Some(rules) = &rules {
+        std::fs::write(copy.with_extension("kicad_dru"), rules).with_context(|| format!("copy {} for DRC", dru.display()))?;
+    }
+    if let Some(text) = &project_text {
+        std::fs::write(copy.with_extension("kicad_pro"), text).context("write project for DRC")?;
     }
     let report = cli::run_drc(cli_path, &copy, refill_zones).await?;
     // `run_drc` deletes KiCad's own JSON once it has parsed it (the file this
     // used to read, so `apply_specctra_ses` wrote an empty `.drc.json`); the
     // parsed report is what is kept.
     let json = serde_json::to_string_pretty(&report).context("serialize DRC report")?;
+    drc_cache_put(key, (report.clone(), json.clone()));
     Ok((report, json))
+}
+
+/// Pass 33: DRC reports kept in this process, newest last.
+const DRC_CACHE_SIZE: usize = 16;
+type DrcCache = std::collections::VecDeque<(String, (cli::DrcReport, String))>;
+static DRC_CACHE: std::sync::Mutex<DrcCache> = std::sync::Mutex::new(std::collections::VecDeque::new());
+/// Cache hits since the process started (read by the tests).
+pub(crate) static DRC_CACHE_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn drc_cache_key(cli_path: &str, stem: &str, source: &str, rules: Option<&str>, project: Option<&str>, refill: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for part in [cli_path, stem, source, rules.unwrap_or("\u{0}none"), project.unwrap_or("\u{0}none"), if refill { "refill" } else { "no-refill" }] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    format!("{:x}", h.finalize())
+}
+
+fn drc_cache_get(key: &str) -> Option<(cli::DrcReport, String)> {
+    let cache = DRC_CACHE.lock().ok()?;
+    let hit = cache.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+    if hit.is_some() {
+        DRC_CACHE_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    hit
+}
+
+fn drc_cache_put(key: String, value: (cli::DrcReport, String)) {
+    if let Ok(mut cache) = DRC_CACHE.lock() {
+        cache.retain(|(k, _)| *k != key);
+        cache.push_back((key, value));
+        while cache.len() > DRC_CACHE_SIZE {
+            cache.pop_front();
+        }
+    }
 }
 
 /// The project as the gates' DRC reads it: the user's rules, except that
@@ -4065,10 +4428,7 @@ fn gated_fanout_commit(
         let after = client.save_document_to_string_in(document.clone())?;
         let (baseline, _) = runtime.block_on(drc_with_project_rules(cli_path, board, before, refill))?;
         let (report, _) = runtime.block_on(drc_with_project_rules(cli_path, board, &after, refill))?;
-        let worse = |r: &cli::DrcReport| match (unconnected(&baseline), unconnected(r)) {
-            (Some(was), Some(now)) if now > was => Some(format!("the change leaves {now} unconnected items where there were {was} (zones refilled)")),
-            _ => None,
-        };
+        let worse = |r: &cli::DrcReport| unconnected_regression(&baseline, r);
         let added = new_drc_errors(&baseline, &report);
         let mut rejected: BTreeMap<String, Vec<crate::tools::route_verdict::ErrorBrief>> = BTreeMap::new();
         let mut final_report = report.clone();
@@ -4194,13 +4554,11 @@ pub(crate) fn gated_commit_with_baseline(
         if !added.is_empty() {
             anyhow::bail!("the change adds DRC errors ({})", describe_new_errors(&added));
         }
-        // A via or track can cut a plane neck once zones refill; pairs change,
-        // so the count is what is compared.
-        let unconnected = |r: &cli::DrcReport| r.unconnected_items.as_ref().map(Vec::len);
-        if let (Some(was), Some(now)) = (unconnected(&baseline), unconnected(&report)) {
-            if now > was {
-                anyhow::bail!("the change leaves {now} unconnected items where there were {was} (zones refilled)");
-            }
+        // A via or track can cut a plane neck once zones refill; item pairs
+        // change, so counts are compared, per net (one net closing must not
+        // hide another opening) and in all.
+        if let Some(why) = unconnected_regression(&baseline, &report) {
+            anyhow::bail!("{why}");
         }
         let errors = |r: &cli::DrcReport| r.violations.iter().filter(|v| v.severity == "error").count();
         Ok(GateEvidence {
@@ -5067,6 +5425,7 @@ async fn handle_apply_specctra_ses(
             undo: verdict::undo_plan(decision.accepted.len(), with_routes.len()),
             groups: groups_used,
             board_after_sha256: after_text.as_ref().map(|t| crate::tools::route_log::sha256_hex(t)),
+            board_before_sha256: Some(crate::tools::route_log::sha256_hex(&before)),
             routing_quality: after_text.as_deref().and_then(|t| konnect_sexp::parse_sexp(t).ok()).map(|tree| {
                 let mut q = crate::tools::route_quality::route_quality(&tree, 1000);
                 let imported: BTreeSet<&String> = decision.accepted.iter().collect();
@@ -5139,6 +5498,7 @@ async fn handle_apply_specctra_ses(
                     nets: imported,
                     open_nets: still_open,
                     board_sha256: evidence.board_after_sha256.clone(),
+                    before_sha256: evidence.board_before_sha256.clone(),
                     undo_entries: Some(evidence.undo.entries_added),
                     undo_last_entry: Some(evidence.undo.last_entry.clone()),
                     checkpoint: evidence.checkpoint.clone(),
@@ -7886,6 +8246,84 @@ mod zone_selection_tests {
         assert_eq!(pick(&["GND"], &["In2.Cu"], &[]), Vec::<String>::new(), "filters combine");
         assert_eq!(pick(&[], &[], &["GND plane"]), ["a"]);
         assert!(zones[2].keepout && zones[2].net.is_none());
+    }
+}
+
+#[cfg(test)]
+mod pass33_batch_tests {
+    use super::*;
+
+    fn v(ids: &[&str]) -> serde_json::Value {
+        json!({"items": ids.iter().map(|i| json!({"uuid": i})).collect::<Vec<_>>()})
+    }
+
+    /// Review M2 / L6 (MUT-H): of two routes that clash, the later is blamed;
+    /// a violation naming one route blames it; unconnected items blame none
+    /// (they are not passed in).
+    #[test]
+    fn a_clash_blames_the_later_route_only() {
+        let ids = vec![vec!["a1".to_string(), "a2".to_string()], vec!["b1".to_string()], vec!["c1".to_string()]];
+        assert_eq!(blame_routes(&[v(&["a2", "b1"])], &ids), [1usize].into());
+        assert_eq!(blame_routes(&[v(&["c1", "pad-x"])], &ids), [2usize].into());
+        assert_eq!(blame_routes(&[v(&["pad-x", "pad-y"])], &ids), BTreeSet::new());
+    }
+
+    /// Review M2: pair halves and routes of one net form one group.
+    #[test]
+    fn pair_halves_and_one_nets_routes_go_together() {
+        let nets: Vec<String> = ["/USB_D_P", "/A", "/USB_D_N", "/A", "/B+", "/B-", "/C"].iter().map(|s| s.to_string()).collect();
+        let g = pair_groups(&nets, None);
+        assert_eq!(g[0], g[2]);
+        assert_eq!(g[1], g[3]);
+        assert_eq!(g[4], g[5]);
+        assert!(g[6] != g[0] && g[6] != g[1] && g[6] != g[4] && g[0] != g[1]);
+    }
+
+    /// Review M2: a total unconnected count can stay level while one net
+    /// opens; the per-net comparison sees it.
+    #[test]
+    fn a_net_that_opens_is_seen_when_another_closes() {
+        let report = |items: &[&[&str]]| {
+            let raw = json!({"violations": [], "unconnected_items": items.iter().map(|nets| json!({"type": "unconnected_items", "severity": "error", "description": "Missing connection between items", "items": nets.iter().map(|n| json!({"description": format!("Pad 1 [{n}] of U1 on F.Cu"), "pos": {"x": 0.0, "y": 0.0}, "uuid": "u"})).collect::<Vec<_>>()})).collect::<Vec<_>>()});
+            cli::parse_drc_report(&raw).unwrap()
+        };
+        let before = report(&[&["A", "A"], &["A", "A"]]);
+        let after = report(&[&["A", "A"], &["B", "B"]]);
+        assert_eq!(before.unconnected_items.as_ref().map(Vec::len), after.unconnected_items.as_ref().map(Vec::len), "the totals are level");
+        assert_eq!(nets_with_more_unconnected(&before, &after), ["B".to_string()].into());
+        // The gates on KiCad's board (route_path's commit, the fan-out,
+        // tidy_routes) refuse it too, naming the net; a level, unchanged
+        // board passes; a rise in items naming no net is caught by total.
+        let why = unconnected_regression(&before, &after).expect("a net opened");
+        assert!(why.contains("B 0 -> 1"), "{why}");
+        assert_eq!(unconnected_regression(&before, &before), None);
+        assert_eq!(unconnected_regression(&before, &report(&[&["A", "A"]])), None, "fewer is fine");
+        let unnamed = cli::parse_drc_report(&json!({"violations": [], "unconnected_items": [
+            {"type": "unconnected_items", "severity": "error", "description": "x", "items": [{"description": "Pad 1 [A] of U1 on F.Cu", "pos": {"x": 0.0, "y": 0.0}, "uuid": "u"}]},
+            {"type": "unconnected_items", "severity": "error", "description": "x", "items": [{"description": "Pad 1 [A] of U1 on F.Cu", "pos": {"x": 0.0, "y": 0.0}, "uuid": "u"}]},
+            {"type": "unconnected_items", "severity": "error", "description": "x", "items": [{"description": "an item", "pos": {"x": 0.0, "y": 0.0}, "uuid": "u"}]}]})).unwrap();
+        assert!(unconnected_regression(&before, &unnamed).is_some_and(|w| w.contains("3 unconnected items where there were 2")));
+    }
+
+    #[test]
+    fn a_drc_items_net_is_read_from_kicads_wording() {
+        assert_eq!(item_net("Track [/NRST] on F.Cu, length 1.2 mm").as_deref(), Some("/NRST"));
+        assert_eq!(item_net("Pad 1 [GND] of U1 on F.Cu").as_deref(), Some("GND"));
+        assert_eq!(item_net("Board outline"), None);
+    }
+
+    /// Review L6 (MUT-G): the DRC cache key changes with the rules file and
+    /// the project, not only the board text.
+    #[test]
+    fn the_drc_cache_key_covers_rules_and_project() {
+        let k = |rules: Option<&str>, pro: Option<&str>, refill: bool| drc_cache_key("kicad-cli", "b", "(kicad_pcb)", rules, pro, refill);
+        let base = k(Some("(rule a)"), Some("{}"), true);
+        assert_eq!(base, k(Some("(rule a)"), Some("{}"), true));
+        assert_ne!(base, k(Some("(rule b)"), Some("{}"), true));
+        assert_ne!(base, k(None, Some("{}"), true));
+        assert_ne!(base, k(Some("(rule a)"), Some("{\"x\":1}"), true));
+        assert_ne!(base, k(Some("(rule a)"), Some("{}"), false));
+        assert_ne!(base, drc_cache_key("kicad-cli", "b", "(kicad_pcb (x))", Some("(rule a)"), Some("{}"), true));
     }
 }
 

@@ -123,8 +123,14 @@ pub(crate) struct SwapHistory {
 /// later state of it): the last `import` event or an event after it carries
 /// this board's hash. `lock_routing` locks autorouted copper, so the lock
 /// state alone cannot tell an autorouted board from a hand-routed one.
+///
+/// Pass 33 (P32 L-a): a state the board held before that import (logged by an
+/// earlier event, or the import's own `before_sha256`) is not after it, even
+/// when a pre-check after a restore logged it again.
 pub(crate) fn after_import(events: &[Event], board_sha256: &str) -> bool {
-    events.iter().rposition(|e| e.kind == "import").is_some_and(|k| events[k..].iter().any(|e| e.board_sha256.as_deref() == Some(board_sha256)))
+    let Some(k) = events.iter().rposition(|e| e.kind == "import") else { return false };
+    let earlier = events[..k].iter().any(|e| e.board_sha256.as_deref() == Some(board_sha256)) || events[k].before_sha256.as_deref() == Some(board_sha256);
+    !earlier && events[k..].iter().any(|e| e.board_sha256.as_deref() == Some(board_sha256))
 }
 
 pub(crate) fn swap_history(events: &[Event]) -> SwapHistory {
@@ -165,13 +171,82 @@ fn log_dir(board: &Path) -> PathBuf {
 /// `(generator_version …)` that KiCad's live text repeats inside every
 /// footprint and the file writes only at the top. The saved file and the
 /// live text of one state hash the same (tested on a real pair).
+///
+/// Pass 33 (board run N1): the hash names the board, not KiCad's listing of
+/// it. KiCad 10 lists tracks by net code, which a reload renumbers, and its
+/// loader writes a text angle held as `-90` as `270`; the same board read
+/// before and after `restore_checkpoint` must hash the same, or the rewind
+/// and stage tests miss the restored state. So the top-level items are
+/// hashed as a sorted multiset of their canonical token strings, and angles
+/// (`(at x y a)`, `(angle a)`) modulo 360°.
 pub(crate) fn sha256_hex(text: &str) -> String {
+    let tokens = canonical_tokens(text);
+    let mut items: Vec<String> = Vec::new();
+    let mut header: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    let mut heads: Vec<(String, usize)> = Vec::new();
+    let mut k = 0;
+    while k < tokens.len() {
+        let t = tokens[k];
+        match t {
+            "(" => {
+                depth += 1;
+                heads.push((tokens.get(k + 1).copied().unwrap_or("").to_string(), 0));
+                if depth >= 2 {
+                    current.push_str("(\n");
+                }
+            }
+            ")" => {
+                heads.pop();
+                if depth >= 2 {
+                    current.push_str(")\n");
+                }
+                if depth == 2 {
+                    items.push(std::mem::take(&mut current));
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {
+                let angle = heads.last_mut().map(|(head, n)| {
+                    *n += 1;
+                    (head == "at" && *n == 4) || (head == "angle" && *n == 2)
+                });
+                let value = if angle == Some(true) { normal_angle(t) } else { t.to_string() };
+                if depth >= 2 {
+                    current.push_str(&value);
+                    current.push('\n');
+                } else {
+                    header.push(value);
+                }
+            }
+        }
+        k += 1;
+    }
+    items.sort_unstable();
     let mut hasher = Sha256::new();
-    for token in canonical_tokens(text) {
+    for token in header.iter() {
         hasher.update(token.as_bytes());
         hasher.update(b"\n");
     }
+    for item in &items {
+        hasher.update(item.as_bytes());
+    }
     format!("{:x}", hasher.finalize())
+}
+
+/// An angle token modulo 360° in [0, 360), written without a trailing
+/// `.0`; a token that is not a number is kept.
+fn normal_angle(token: &str) -> String {
+    match token.parse::<f64>() {
+        Ok(a) => {
+            let r = a.rem_euclid(360.0);
+            let r = if (360.0 - r).abs() < 1e-9 { 0.0 } else { r };
+            let s = format!("{:.6}", r);
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        }
+        Err(_) => token.to_string(),
+    }
 }
 
 fn canonical_tokens(text: &str) -> Vec<&str> {
@@ -697,6 +772,35 @@ mod tests {
         assert_eq!(sha256_hex("(a (footprint \"x\" (version 1) (generator \"pcbnew\") (at 0 0)))"), sha256_hex("(a\n\t(footprint \"x\"\n\t\t(at 0 0)\n\t)\n)"));
     }
 
+    /// Pass 33 (board run N1): a board reloaded by KiCad lists its tracks in
+    /// another order and writes `-90` as `270`; it is the same state.
+    #[test]
+    fn a_reloaded_board_hashes_as_the_state_it_is() {
+        let a = "(kicad_pcb (version 1) (footprint \"R\" (at 1 2 -90) (uuid \"f1\") (property \"Reference\" \"R1\" (at 0 1 -90))) (segment (start 0 0) (end 1 0) (net \"A\") (uuid \"s1\")) (segment (start 2 0) (end 3 0) (net \"B\") (uuid \"s2\")))";
+        let b = "(kicad_pcb (version 1) (footprint \"R\" (at 1 2 270) (uuid \"f1\") (property \"Reference\" \"R1\" (at 0 1 270))) (segment (start 2 0) (end 3 0) (net \"B\") (uuid \"s2\")) (segment (start 0 0) (end 1 0) (net \"A\") (uuid \"s1\")))";
+        assert_eq!(sha256_hex(a), sha256_hex(b));
+        assert_ne!(sha256_hex(a), sha256_hex(&b.replace("(end 3 0)", "(end 3.1 0)")));
+        assert_ne!(sha256_hex(a), sha256_hex(&b.replace("(at 1 2 270)", "(at 1 2 90)")));
+        // A duplicated item is another board.
+        assert_ne!(sha256_hex(a), sha256_hex(&a.replace(")))", ")) (segment (start 2 0) (end 3 0) (net \"B\") (uuid \"s2\")))")));
+        // Coordinates are not angles: (start x y) keeps its values.
+        assert_ne!(sha256_hex("(k (segment (start 0 -90)))"), sha256_hex("(k (segment (start 0 270)))"));
+    }
+
+    /// The board run's real pair: a live checkpoint and KiCad's own load and
+    /// save of it (`reviews/pass33-artefacts/boards`, `scripts/roundtrip.py`).
+    #[test]
+    #[ignore = "needs PASS33_BOARDS (reviews/pass33-artefacts/boards)"]
+    fn the_board_runs_reloaded_checkpoint_hashes_as_the_checkpoint() {
+        let dir = std::path::PathBuf::from(std::env::var("PASS33_BOARDS").unwrap());
+        for id in ["20261127-193659-before-autoroute", "20261127-193907-before-reroute-1", "ps"] {
+            let a = std::fs::read_to_string(dir.join(format!("{id}.kicad_pcb"))).unwrap();
+            let b = std::fs::read_to_string(dir.join(format!("{id}.rt.kicad_pcb"))).unwrap();
+            assert_eq!(sha256_hex(&a), sha256_hex(&b), "{id}");
+            assert_eq!(crate::tools::board_history::same_board_difference(&a, &b), None, "{id}");
+        }
+    }
+
     #[test]
     fn state_comes_from_what_happened_since_the_last_precheck() {
         assert!(state_since_last_precheck(&[], "x", "board").is_none());
@@ -824,6 +928,22 @@ mod tests {
 
     fn tool(name: &str, sha: &str) -> Event {
         Event { kind: "tool".into(), tool: Some(name.into()), board_sha256: Some(sha.into()), undo_entries: Some(1), ..Event::default() }
+    }
+
+    /// Pass 33 (P32 L-a): a restore to the pre-import state, then a
+    /// pre-check, is the pre-import stage again; the import's result and a
+    /// later state of it are after the import.
+    #[test]
+    fn a_restore_to_the_pre_import_state_is_not_after_the_import() {
+        let import = Event { kind: "import".into(), board_sha256: Some("C".into()), before_sha256: Some("A".into()), ..Event::default() };
+        let mut log = vec![pre("A", None), import.clone(), pre("C", None), tool("tidy_routes", "D")];
+        assert!(after_import(&log, "C") && after_import(&log, "D"));
+        log.push(pre("A", None));
+        assert!(!after_import(&log, "A"), "logged before the import");
+        // Without an earlier pre-check, the import's own before hash says so.
+        let log = vec![import, pre("A", None)];
+        assert!(!after_import(&log, "A"));
+        assert!(!after_import(&[], "A"));
     }
 
     /// pA, rip X+Y (B), import (C), pC, restore to A, pA again (tried X, Y).

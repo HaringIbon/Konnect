@@ -138,13 +138,16 @@ mod tests {
             "only the writer (its definition and tests) and HeldBoard may name it: {writer_hits:?}"
         );
         assert!(writer_hits.iter().any(|(f, n)| f == "konnect-core/src/tools/held_board.rs" && *n == 1), "{writer_hits:?}");
-        // HeldBoard's definition, and restore_checkpoint's two calls: the
-        // checkpoint before RevertDocument, and the previous bytes back after
-        // a failed reload.
+        // HeldBoard's definition, and restore_checkpoint's calls: the
+        // checkpoint before RevertDocument, the previous bytes back after a
+        // failed reload, and (Pass 33) after a reload that read back
+        // differently, KiCad's pre-restore board before the second
+        // RevertDocument and the checkpoint back if that reload fails. All
+        // inside the one held-board restore, right before or after a reload.
         assert_eq!(
             count(method),
             vec![
-                ("konnect-core/src/tools/board_history.rs".to_string(), 2),
+                ("konnect-core/src/tools/board_history.rs".to_string(), 4),
                 ("konnect-core/src/tools/held_board.rs".to_string(), 1),
             ]
         );

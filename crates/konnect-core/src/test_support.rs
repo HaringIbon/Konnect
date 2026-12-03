@@ -43,14 +43,22 @@ impl MockIpcServer {
         respond: impl Fn(kiapi::common::ApiRequest) -> kiapi::common::ApiResponse + Send + 'static,
     ) -> Self {
         let socket = nng::Socket::new(nng::Protocol::Rep0).expect("mock rep socket");
+        // Pass 33 review L5: an idle gap between two requests (a slow tool
+        // under suite load) must not end the mock. The receive timeout only
+        // lets the worker look again; it stops when Drop closes the socket.
         socket
-            .set_opt::<nng::options::RecvTimeout>(Some(Duration::from_secs(10)))
+            .set_opt::<nng::options::RecvTimeout>(Some(MOCK_IDLE_POLL))
             .expect("mock receive timeout");
         socket.listen(&address).expect("mock listen");
 
         let control = socket.clone();
         let worker = std::thread::spawn(move || {
-            while let Ok(message) = socket.recv() {
+            loop {
+                let message = match socket.recv() {
+                    Ok(message) => message,
+                    Err(nng::Error::TimedOut) => continue,
+                    Err(_) => break,
+                };
                 let Ok(request) = kiapi::common::ApiRequest::decode(message.as_slice()) else {
                     break;
                 };
@@ -74,6 +82,9 @@ impl MockIpcServer {
     }
 }
 
+/// How often an idle mock looks again (it never ends on its own).
+const MOCK_IDLE_POLL: Duration = Duration::from_secs(1);
+
 impl Drop for MockIpcServer {
     fn drop(&mut self) {
         self.control.close();
@@ -87,6 +98,23 @@ impl Drop for MockIpcServer {
 mod tests {
     use super::*;
     use nng::options::Options;
+
+    /// Pass 33 review L5: a mock idle longer than its receive timeout still
+    /// answers (it used to end on the first timeout, so the next request of
+    /// a slow test timed out: the pin-swap test's flaky failure).
+    #[test]
+    fn an_idle_mock_still_answers() {
+        let server = MockIpcServer::spawn("idle", |_| ok_response());
+        let client = nng::Socket::new(nng::Protocol::Req0).unwrap();
+        client.dial(server.address()).unwrap();
+        let request = kiapi::common::ApiRequest::default().encode_to_vec();
+        client.send(nng::Message::from(request.as_slice())).unwrap();
+        client.recv().unwrap();
+        std::thread::sleep(MOCK_IDLE_POLL * 2 + Duration::from_millis(300));
+        client.send(nng::Message::from(request.as_slice())).unwrap();
+        client.set_opt::<nng::options::RecvTimeout>(Some(Duration::from_secs(5))).unwrap();
+        assert!(client.recv().is_ok(), "the mock answered after an idle gap");
+    }
     use std::collections::HashSet;
 
     fn ok_response() -> kiapi::common::ApiResponse {

@@ -283,8 +283,21 @@ where
     T: Send + 'static,
     F: FnOnce(&konnect_ipc::client::KiCadIpcClient) -> anyhow::Result<T> + Send + 'static,
 {
+    let observed = live_board::observe(ctx, board_path, move |client, _| f(client)).await?;
+    // Final check N2/N7: one startup-race rule for every saved-file gate,
+    // asked only where the file path would otherwise be taken (another board
+    // listed wins over a command line when the endpoint's process is known
+    // not to be the one naming this board, or is unknown).
+    let race = match &observed {
+        LiveBoard::NotOpen { .. } => startup_race_refusal(ctx, board_path, what, startup_answer(&observed)),
+        LiveBoard::NeverReached(_) if board_lock_refusal(board_path).is_none() => startup_race_refusal(ctx, board_path, what, KiCadAnswer::NoAnswer),
+        _ => None,
+    };
+    if let Some(refusal) = race {
+        return Ok(BoardWrite::Refused(refusal));
+    }
     Ok(
-        match live_board::observe(ctx, board_path, move |client, _| f(client)).await? {
+        match observed {
             LiveBoard::Answered(value) => BoardWrite::Ipc(value),
             LiveBoard::Recovered(message) => {
                 BoardWrite::Refused(crate::tools::ipc_recovered_result(&message))
@@ -615,8 +628,10 @@ pub(crate) async fn refuse_if_board_open_in_kicad(
     board_path: &std::path::Path,
     what: &str,
 ) -> anyhow::Result<Option<CallToolResult>> {
+    let observed = live_board::observe(ctx, board_path, |_, _| Ok(())).await?;
+    let answer = startup_answer(&observed);
     Ok(
-        match live_board::observe(ctx, board_path, |_, _| Ok(())).await? {
+        match observed {
             LiveBoard::Answered(()) => Some(CallToolResult::error(format!(
                 "KiCAD currently holds this board open, and a {what} written to the file would \
                  be discarded by KiCAD's next save. Close the board in KiCAD (or make the edit \
@@ -630,17 +645,363 @@ pub(crate) async fn refuse_if_board_open_in_kicad(
             // it does in `attempt_ipc_write`: preserved as it was before those
             // cases had names, not decided. These two gates disagree about what
             // it permits, and that disagreement is #577's to settle.
-            LiveBoard::Rejected(_) | LiveBoard::Unserved { .. } | LiveBoard::NotOpen { .. } => None,
+            // Pass 33 and final check N2: KiCad answering without a board for
+            // us is the startup race only while a KiCad process for this
+            // board is starting (or KiCad lists no document at all).
+            LiveBoard::Rejected(_) | LiveBoard::Unserved { .. } | LiveBoard::NotOpen { .. } => startup_race_refusal(ctx, board_path, what, answer),
             LiveBoard::Uncertain(message) => Some(crate::tools::ipc_uncertain_result(&message)),
             LiveBoard::Recovered(message) => Some(crate::tools::ipc_recovered_result(&message)),
             LiveBoard::Unresolved(error) => Some(crate::tools::ipc_target_error_result(&error)),
-            LiveBoard::NeverReached(_) => board_lock_refusal(board_path),
+            LiveBoard::NeverReached(_) => board_lock_refusal(board_path).or_else(|| startup_race_refusal(ctx, board_path, what, answer)),
             LiveBoard::LostAfterObservation {
                 situation,
                 ipc_unreachable,
             } => Some(lost_board_refusal(board_path, situation, ipc_unreachable)),
         },
     )
+}
+
+/// Pass 33 (review follow-up, the startup race): KiCad answers over IPC but
+/// lists no board document at all. Every saved-file write treats it as a
+/// KiCad that may be loading a board (see [`startup_race_refusal`]).
+pub(crate) fn kicad_still_loading(error: &konnect_ipc::BoardTargetError) -> bool {
+    matches!(error, konnect_ipc::BoardTargetError::NoOpenDocuments { .. })
+}
+
+/// Final check N2: how long after a KiCad process starts it counts as
+/// starting. KiCad writes the board's editor lock in
+/// `PCB_EDIT_FRAME::OpenProjectFiles` before it reads the board (KiCad 10.0.8
+/// `pcbnew/files.cpp`, docdb `kicad-10-0-8-files`), and the live checks saw
+/// the lock 0–10 s after pcbnew started and a 474 kB board loaded in 17 s
+/// (Pass 33 report, final check). After this window the lock and KiCad's own
+/// answer decide, as they did before the startup-race guard.
+pub(crate) const KICAD_STARTUP_WINDOW_S: u64 = 60;
+
+/// The longest retry hint of a startup-race refusal.
+const STARTUP_RETRY_S: u64 = 15;
+
+#[cfg(test)]
+static TEST_STARTUP_WINDOW: std::sync::Mutex<Option<std::collections::BTreeMap<std::path::PathBuf, u64>>> = std::sync::Mutex::new(None);
+
+/// Tests: the startup window for one board (by its canonical path), so a
+/// served test can stand for a KiCad that is young (a large window) or old (0).
+#[cfg(test)]
+pub(crate) fn set_startup_window_for_test(board: &std::path::Path, seconds: u64) {
+    let key = board.canonicalize().unwrap_or_else(|_| board.to_path_buf());
+    TEST_STARTUP_WINDOW.lock().unwrap().get_or_insert_with(Default::default).insert(key, seconds);
+}
+
+fn startup_window_s(board: &std::path::Path) -> u64 {
+    #[cfg(test)]
+    {
+        let key = board.canonicalize().unwrap_or_else(|_| board.to_path_buf());
+        if let Some(w) = TEST_STARTUP_WINDOW.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
+            return *w;
+        }
+    }
+    let _ = board;
+    KICAD_STARTUP_WINDOW_S
+}
+
+/// A running `pcbnew` or `kicad` process whose command line names a board or
+/// its project.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct KiCadProcess {
+    pub pid: u32,
+    /// `pcbnew` or `kicad` (the project manager; a PCB editor opened from it
+    /// runs inside this process).
+    pub name: String,
+    /// Seconds since it started (`/proc/<pid>/stat`), when readable.
+    pub age_s: Option<u64>,
+}
+
+/// Pass 33 (the startup race, seen live): for its first seconds pcbnew runs
+/// but serves no IPC and has not written its editor lock, so nothing says
+/// "KiCad holds this board" and a saved-file write races the load. A running
+/// `pcbnew` or `kicad` process whose command line names this board or its
+/// project (`/proc/*/cmdline`, Linux) is that evidence. Elsewhere: none.
+pub(crate) fn kicad_processes_for(board: &std::path::Path) -> Vec<KiCadProcess> {
+    let board = board.canonicalize().unwrap_or_else(|_| board.to_path_buf());
+    let project = board.with_extension("kicad_pro");
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else { continue };
+        let args: Vec<String> = raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).to_string()).collect();
+        let Some(exe) = args.first() else { continue };
+        let name = std::path::Path::new(exe).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !matches!(name, "pcbnew" | "kicad") {
+            continue;
+        }
+        let cwd = std::fs::read_link(entry.path().join("cwd")).ok();
+        let names_it = args.iter().skip(1).any(|a| {
+            let p = std::path::Path::new(a);
+            let p = if p.is_absolute() { p.to_path_buf() } else { cwd.clone().map(|c| c.join(p)).unwrap_or_else(|| p.to_path_buf()) };
+            let p = p.canonicalize().unwrap_or(p);
+            p == board || p == project
+        });
+        if names_it {
+            found.push(KiCadProcess { pid, name: name.to_string(), age_s: process_age_s(pid) });
+        }
+    }
+    found
+}
+
+/// The first KiCad process naming this board, if any.
+#[cfg(test)]
+pub(crate) fn kicad_process_for(board: &std::path::Path) -> Option<u32> {
+    kicad_processes_for(board).first().map(|p| p.pid)
+}
+
+/// Seconds since process `pid` started: `/proc/<pid>/stat` field 22
+/// (start time in clock ticks since boot; Linux exports it in USER_HZ, 100
+/// per second) against `/proc/uptime` (proc(5)).
+pub(crate) fn process_age_s(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name (field 2) may hold spaces; fields restart after ')'.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let start_ticks: f64 = rest.split_whitespace().nth(19)?.parse().ok()?;
+    let uptime: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
+    Some((uptime - start_ticks / 100.0).max(0.0) as u64)
+}
+
+/// Final check N2: the process that serves Konnect's IPC endpoint, so its
+/// own answer can be weighed (a KiCad answering "no PCB editor" proves that
+/// for itself, not for another KiCad process). KiCad binds
+/// `<tmp>/kicad/api.sock`, or `api-<pid>.sock` when that is taken (KiCad
+/// 10.0.8 `common/api/api_server.cpp`, docdb `kicad-10-0-8-api-server`); any
+/// path is looked up in `/proc/net/unix` and the owners' `/proc/<pid>/fd`.
+pub(crate) fn endpoint_owner(address: &str) -> Option<u32> {
+    let address = if address.is_empty() { std::env::var("KICAD_API_SOCKET").unwrap_or_default() } else { address.to_string() };
+    let path = address.strip_prefix("ipc://")?;
+    if path.is_empty() {
+        return None;
+    }
+    let name = std::path::Path::new(path).file_name()?.to_str()?;
+    if let Some(pid) = name.strip_prefix("api-").and_then(|n| n.strip_suffix(".sock")).and_then(|n| n.parse::<u32>().ok()) {
+        if std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            return Some(pid);
+        }
+    }
+    let table = std::fs::read_to_string("/proc/net/unix").ok()?;
+    let inodes: std::collections::BTreeSet<String> = table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            (cols.len() >= 8 && cols[7] == path).then(|| format!("socket:[{}]", cols[6]))
+        })
+        .collect();
+    if inodes.is_empty() {
+        return None;
+    }
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let Ok(fds) = std::fs::read_dir(entry.path().join("fd")) else { continue };
+        for fd in fds.flatten() {
+            if std::fs::read_link(fd.path()).ok().and_then(|l| l.to_str().map(str::to_string)).is_some_and(|l| inodes.contains(&l)) {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+/// What KiCad answered, as far as the startup race is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KiCadAnswer {
+    /// Nothing answered (IPC unreachable, never reached).
+    NoAnswer,
+    /// `AS_UNHANDLED`: no PCB editor at the endpoint (the project manager
+    /// alone). KiCad registers a PCB editor's API handler when the editor
+    /// window is built (`PCB_EDIT_FRAME` constructor, KiCad 10.0.8
+    /// `pcbnew/pcb_edit_frame.cpp`, docdb `kicad-10-0-8-pcb-edit-frame`),
+    /// before it opens a board, so that process is not loading one.
+    NoPcbEditor,
+    /// The endpoint listed board documents, not this one.
+    OtherBoards,
+    /// The endpoint listed no board document at all.
+    NoBoardDocument,
+    /// An answer that proves nothing about the endpoint's editors (a
+    /// rejection, a build without the open-documents command).
+    Inconclusive,
+}
+
+/// What the startup-race rule decides for a saved-file write.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum StartupVerdict {
+    /// Nothing says a KiCad is starting with this board: the write may go on
+    /// (the editor lock and the gate's other checks still apply).
+    Proceed,
+    /// A KiCad process naming the board started under the window ago.
+    Starting { process: KiCadProcess, retry_after_s: u64 },
+    /// KiCad lists no board document and has run under the window.
+    Loading { retry_after_s: u64 },
+    /// KiCad has listed no board document for longer than the window: no
+    /// retry helps; a person has to open the board in KiCad or quit it.
+    NeedsUser { owner_age_s: Option<u64> },
+}
+
+/// Final check N2: the startup-race rule, from the evidence.
+/// - A process naming the board counts only while it is younger than the
+///   window, and not when it is the endpoint that has just answered without
+///   this board (no PCB editor, or other boards open): that process has
+///   proved it is not loading this board. A KiCad project manager naming the
+///   project is not proof the board is open: a PCB editor opened from it runs
+///   inside the `kicad` process and registers its API handler first.
+/// - Other boards listed and the endpoint's owner unknown: the list wins (N7).
+/// - No board document listed: loading while the endpoint's process (or,
+///   unknown, the first such answer this server saw) is younger than the
+///   window; after that a person must act.
+pub(crate) fn startup_verdict(answer: KiCadAnswer, processes: &[KiCadProcess], owner: Option<(u32, Option<u64>)>, first_empty_s: Option<u64>, window_s: u64) -> StartupVerdict {
+    let retry = |age: u64| window_s.saturating_sub(age).clamp(1, STARTUP_RETRY_S);
+    if answer == KiCadAnswer::OtherBoards && owner.is_none() {
+        return StartupVerdict::Proceed;
+    }
+    let answered_for_itself = matches!(answer, KiCadAnswer::NoPcbEditor | KiCadAnswer::OtherBoards);
+    let young = processes
+        .iter()
+        .filter(|p| !(answered_for_itself && owner.is_some_and(|(pid, _)| pid == p.pid)))
+        .filter(|p| p.age_s.is_some_and(|a| a < window_s))
+        .min_by_key(|p| p.age_s);
+    if let Some(p) = young {
+        return StartupVerdict::Starting { process: p.clone(), retry_after_s: retry(p.age_s.unwrap_or(0)) };
+    }
+    if answer == KiCadAnswer::NoBoardDocument {
+        let age = owner.and_then(|(_, a)| a).or(first_empty_s);
+        return match age {
+            Some(a) if a >= window_s => StartupVerdict::NeedsUser { owner_age_s: owner.and_then(|(_, a)| a) },
+            Some(a) => StartupVerdict::Loading { retry_after_s: retry(a) },
+            None => StartupVerdict::Loading { retry_after_s: STARTUP_RETRY_S.min(window_s.max(1)) },
+        };
+    }
+    StartupVerdict::Proceed
+}
+
+/// When this server first saw KiCad list no board document for a board
+/// (the window's clock when the endpoint's process is unknown).
+fn first_empty_answer_s(board: &std::path::Path) -> u64 {
+    static SEEN: std::sync::Mutex<Option<std::collections::BTreeMap<std::path::PathBuf, std::time::Instant>>> = std::sync::Mutex::new(None);
+    let key = board.canonicalize().unwrap_or_else(|_| board.to_path_buf());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.get_or_insert_with(Default::default).entry(key).or_insert_with(std::time::Instant::now).elapsed().as_secs()
+}
+
+/// Final check N2: the saved-file write's startup-race refusal for this
+/// answer, if any (every saved-file gate uses this one rule).
+pub(crate) fn startup_race_refusal(ctx: &ToolContext, board: &std::path::Path, what: &str, answer: KiCadAnswer) -> Option<CallToolResult> {
+    let processes = kicad_processes_for(board);
+    let owner = if answer == KiCadAnswer::NoAnswer { None } else { endpoint_owner(&ctx.config.ipc_address).map(|pid| (pid, process_age_s(pid))) };
+    let first_empty = (answer == KiCadAnswer::NoBoardDocument && owner.and_then(|(_, a)| a).is_none()).then(|| first_empty_answer_s(board));
+    startup_refusal_for(board, what, startup_verdict(answer, &processes, owner, first_empty, startup_window_s(board)))
+}
+
+/// The refusal for a verdict.
+pub(crate) fn startup_refusal_for(board: &std::path::Path, what: &str, verdict: StartupVerdict) -> Option<CallToolResult> {
+    match verdict {
+        StartupVerdict::Proceed => None,
+        StartupVerdict::Starting { process, retry_after_s } => {
+            let who = if process.name == "kicad" { "KiCad's project manager" } else { "pcbnew" };
+            let message = format!(
+                "{who} (process {}, started {} s ago) names this board or its project and may still be opening it: the {what} was not written to the saved file, which KiCad may be reading. Nothing changed; retry in about {retry_after_s} s. If KiCad then has the board open, the call works on KiCad's board live; if it has not, the saved file is written (a KiCad started over {} s ago is no longer taken for one that is starting)",
+                process.pid,
+                process.age_s.unwrap_or(0),
+                startup_window_s(board)
+            );
+            Some(CallToolResult::error_kind(ToolErrorKind::EditorNotReady { retry_after_s: retry_after_s as u32, original_kind: "kicad_starting".into(), reason: message.clone() }, message))
+        }
+        StartupVerdict::Loading { retry_after_s } => {
+            let message = format!(
+                "KiCad is running but lists no board document yet (starting or loading a board): the {what} was not written to the saved file, which KiCad may be reading. Nothing changed; retry in about {retry_after_s} s (once KiCad has the board open the call works on KiCad's board live)"
+            );
+            Some(CallToolResult::error_kind(ToolErrorKind::EditorNotReady { retry_after_s: retry_after_s as u32, original_kind: "no_open_documents".into(), reason: message.clone() }, message))
+        }
+        StartupVerdict::NeedsUser { owner_age_s } => {
+            let message = format!(
+                "KiCad is running{} but lists no board document, and has done so for longer than a start-up takes: the {what} was not written to the saved file, because Konnect cannot tell what that KiCad holds. Retrying will not help. Ask the user to open this board in KiCad's PCB editor (the call then works on KiCad's board live) or to quit KiCad (the call then writes the saved file)",
+                owner_age_s.map(|a| format!(" (for {a} s)")).unwrap_or_default()
+            );
+            let body = serde_json::json!({
+                "message": message,
+                "error": ToolErrorKind::UnsafeFileFallback { path: board.display().to_string(), reason: "kicad_lists_no_document".into() },
+                "retry": false,
+                "needs_action": [{"action": "ask_user", "why": "KiCad answers but holds no board document Konnect can identify", "options": ["open the board in KiCad's PCB editor, then call again (live)", "quit KiCad, then call again (saved file)"]}],
+            });
+            Some(CallToolResult::error(body.to_string()))
+        }
+    }
+}
+
+/// A saved-file write refused because KiCad answered but refused (for
+/// instance `AS_NOT_READY`, KiCad 10.0.8 `common/api/api_server.cpp`: "KiCad
+/// is not ready to reply" until it has started; or busy with a dialog).
+fn rejected_refusal(ctx: &ToolContext, board: &std::path::Path, what: &str, message: &str) -> CallToolResult {
+    let window = startup_window_s(board);
+    let age = endpoint_owner(&ctx.config.ipc_address).and_then(process_age_s);
+    match age {
+        Some(a) if a >= window => {
+            let text = format!("KiCad (running for {a} s) is reachable but refused to answer for this board ({message}): the {what} was not written to the saved file, which KiCad may hold. Retrying soon is unlikely to help. Ask the user to close any dialog open in KiCad (or to quit KiCad), then call again");
+            let body = serde_json::json!({
+                "message": text,
+                "error": ToolErrorKind::UnsafeFileFallback { path: board.display().to_string(), reason: "kicad_refused".into() },
+                "retry": false,
+                "needs_action": [{"action": "ask_user", "why": "KiCad answers but refuses requests", "options": ["close any dialog open in KiCad, then call again", "quit KiCad, then call again (saved file)"]}],
+            });
+            CallToolResult::error(body.to_string())
+        }
+        _ => {
+            let retry = age.map(|a| window.saturating_sub(a)).unwrap_or(STARTUP_RETRY_S).clamp(1, STARTUP_RETRY_S);
+            CallToolResult::error_kind(
+                ToolErrorKind::EditorNotReady { retry_after_s: retry as u32, original_kind: "rejected".into(), reason: message.to_string() },
+                format!("KiCad is reachable but did not answer for this board ({message}): the {what} was not written to the saved file, which KiCad may hold. Nothing changed; retry in about {retry} s"),
+            )
+        }
+    }
+}
+
+/// The answer a [`LiveBoard`] outcome gives the startup-race rule.
+fn startup_answer<T>(observed: &LiveBoard<T>) -> KiCadAnswer {
+    match observed {
+        LiveBoard::NeverReached(_) => KiCadAnswer::NoAnswer,
+        LiveBoard::Unserved { absence: crate::tools::BoardEditorAbsence::NoPcbEditor, .. } => KiCadAnswer::NoPcbEditor,
+        LiveBoard::NotOpen { error, .. } if kicad_still_loading(error) => KiCadAnswer::NoBoardDocument,
+        LiveBoard::NotOpen { .. } => KiCadAnswer::OtherBoards,
+        _ => KiCadAnswer::Inconclusive,
+    }
+}
+
+/// Pass 33 (P31 final check N2): why a saved-file write is refused, so the
+/// refusal names the right remedy.
+pub(crate) enum SavedFileHold {
+    /// KiCad answered over IPC that it holds this board.
+    KiCad,
+    /// No KiCad answered, but its editor lock is there.
+    LockOnly,
+    /// Another IPC outcome (uncertain, recovered, unresolved, lost): its own
+    /// refusal.
+    Other(CallToolResult),
+}
+
+/// As [`refuse_if_board_open_in_kicad`], naming which check fired.
+pub(crate) async fn saved_file_hold(ctx: &ToolContext, board_path: &std::path::Path, what: &str) -> anyhow::Result<Option<SavedFileHold>> {
+    let observed = live_board::observe(ctx, board_path, |_, _| Ok(())).await?;
+    let answer = startup_answer(&observed);
+    Ok(match observed {
+        LiveBoard::Answered(()) => Some(SavedFileHold::KiCad),
+        LiveBoard::NeverReached(_) => match board_lock_refusal(board_path) {
+            Some(_) => Some(SavedFileHold::LockOnly),
+            None => startup_race_refusal(ctx, board_path, what, answer).map(SavedFileHold::Other),
+        },
+        // Pass 33 (the startup race, live): KiCad reachable but refusing
+        // (AS_NOT_READY while it loads) may be holding this board: a
+        // saved-file write never proceeds on it. Final check N2: the retry
+        // hint is bounded by the endpoint's age; an older KiCad that still
+        // refuses needs a person (a dialog open, or KiCad stuck).
+        LiveBoard::Rejected(message) => Some(SavedFileHold::Other(rejected_refusal(ctx, board_path, what, &message))),
+        LiveBoard::Unserved { .. } | LiveBoard::NotOpen { .. } => startup_race_refusal(ctx, board_path, what, answer).map(SavedFileHold::Other),
+        _ => refuse_if_board_open_in_kicad(ctx, board_path, what).await?.map(SavedFileHold::Other),
+    })
 }
 
 // ─── Zone construction, shared by `add_zone` and its `add_copper_pour` alias ──
@@ -3712,16 +4073,18 @@ mod open_document_ambiguity_tests {
         assert!(entered);
     }
 
-    /// The empty list is its own answer and always was: KiCad is running with
-    /// nothing open, which is what a freshly launched editor looks like.
+    /// The empty list is its own answer: KiCad is running with nothing open,
+    /// which is also what pcbnew looks like while it loads the board. Pass 33
+    /// (coordinator decision after the live startup race): a file write then
+    /// races the load, so it is refused as busy, never taken as "closed".
     #[tokio::test]
-    async fn an_empty_open_document_list_edits_the_file() {
+    async fn an_empty_open_document_list_refuses_the_file_write_as_busy() {
         let dir = tempfile::tempdir().unwrap();
         let board = super::mounting_hole_tests::blank_board(dir.path());
 
         let (outcome, entered) = write_against(&board, vec![]).await;
 
-        assert!(matches!(outcome, BoardWrite::File(NoLiveBoard::NotOpen(_))));
+        assert!(matches!(&outcome, BoardWrite::Refused(r) if r.content.iter().any(|c| matches!(c, crate::mcp::protocol::ToolContent::Text { text } if text.contains("lists no board document yet")))));
         assert!(!entered, "there was no board to address over IPC");
     }
 
@@ -4382,10 +4745,11 @@ mod board_session_safety_tests {
         );
     }
 
-    /// The other half: KiCad running with nothing open, which is what a user
-    /// who has just launched it has.
+    /// The other half: KiCad running with nothing open (just launched, or
+    /// pcbnew still loading the board). Pass 33: refused as busy, with a retry
+    /// hint, because the file write would race the load.
     #[tokio::test]
-    async fn a_kicad_with_no_board_open_edits_the_board_file() {
+    async fn a_kicad_with_no_board_open_refuses_the_board_file_write_as_busy() {
         let dir = tempfile::tempdir().unwrap();
         let board = super::mounting_hole_tests::blank_board(dir.path());
         let server = super::board_mock::spawn_kicad_holding_boards(&[], |_| None);
@@ -4396,8 +4760,8 @@ mod board_session_safety_tests {
             .unwrap();
 
         assert!(
-            matches!(write, BoardWrite::File(_)),
-            "an empty document list is not a refusal"
+            matches!(write, BoardWrite::Refused(_)),
+            "an empty document list is KiCad loading, not KiCad closed"
         );
     }
 

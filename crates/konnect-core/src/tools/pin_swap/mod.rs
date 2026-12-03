@@ -1051,6 +1051,20 @@ async fn handle_apply(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToo
                 crate::mcp::protocol::ToolContent::Text { text } => Some(text.clone()),
                 _ => None,
             }).unwrap_or_default();
+            // Final check N6: a typed refusal (editor_not_ready with its
+            // retry hint, a lock, needs_action) keeps its kind; the
+            // schematic goes back and the message says so.
+            if let Ok(mut body) = serde_json::from_str::<serde_json::Value>(&text) {
+                if body.get("error").is_some() && body["message"].is_string() {
+                    let undone = give_up(String::new());
+                    let undone_text = undone.content.iter().find_map(|c| match c {
+                        crate::mcp::protocol::ToolContent::Text { text } => serde_json::from_str::<serde_json::Value>(text).ok().and_then(|b| b["message"].as_str().map(str::to_string)),
+                        _ => None,
+                    }).unwrap_or_default();
+                    body["message"] = json!(format!("apply_pin_swaps: the board write was refused: {}{undone_text}", body["message"].as_str().unwrap_or("")));
+                    return Ok(CallToolResult { content: vec![crate::mcp::protocol::ToolContent::Text { text: body.to_string() }], is_error: true });
+                }
+            }
             return Ok(give_up(format!("the board write was refused ({text})")));
         }
     };
@@ -1063,7 +1077,11 @@ async fn handle_apply(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToo
         let board_restored = match &outcome.checkpoint {
             Some(id) => {
                 let r = crate::tools::board_history::restore_for_recovery(ctx, &board, id).await;
-                format!("{state}; restore_checkpoint '{id}' (board and schematic): {r}")
+                if r.restored {
+                    format!("{state}; restore_checkpoint '{id}' (board and schematic): {}", r.summary)
+                } else {
+                    format!("{state}; restoring checkpoint '{id}' failed ({}): call restore_checkpoint '{id}' once KiCad answers, before anything else", r.summary)
+                }
             }
             None => format!("{state} and no checkpoint was taken: check it with check_routability"),
         };

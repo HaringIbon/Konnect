@@ -3042,3 +3042,70 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
   - never proposes a side with no parts;
   - when that is the only working move, `move_search.only_working_move_adds_a_side` holds it and `text` says so.
 - **Route log `import` events:** `open_nets` now holds every job net (from the DSN manifest) that is still unconnected after the import, including rejected nets and nets with no route. Before, it held only imported nets that were still incomplete.
+
+## Unreleased (fork): restore, routing, the route-quality metric and tidy (Pass 33)
+
+**`restore_checkpoint`:**
+- **Verification:** KiCad's reload is compared with the checkpoint by KIID (item order ignored; angles modulo 360°). Restores that used to fail with "does not match the checkpoint (first difference … `segment > start` …)" now succeed.
+- **After a reload that really differs:** the error message now says "KiCad's board and the board file both hold KiCad's board from before the restore (checkpoint '<pre-restore>')". Before, the file was put back and KiCad kept the reload ("do not save it unchecked"). **The board file can change in this case:** it then holds KiCad's pre-restore board; its previous bytes are checkpoint `pre-restore-saved` (named in the message when they differed).
+- **Read-back failure after a reload:** the file keeps the checkpoint KiCad loaded (was: put back).
+
+**Route log:**
+- **Board hash:** the hash of a board state no longer depends on item order or on how an angle is written (`-90` = `270`). **Logs written before Pass 33** hold hashes in the old form: the first pre-check on such a board finds no logged state and starts fresh (the existing stale path), once.
+- **`import` events:** new `before_sha256` (the board's hash before the import).
+
+**`suggest_pin_swaps` / `check_routability` `stage`:** a board restored to a state logged before the last import is `pre_autoroute` (was `partly_routed`).
+
+**`tidy_routes`:**
+- **What it edits:** whole chains (a run between pads, vias and junctions), not windows. An edit's `segments_removed` can include segments wholly inside a pad (an end moved onto the pad centre). New candidates: the direct pad-to-pad segment at any angle (whole chains between two pads or vias only), then octilinear runs.
+- **Edit rows:** new `defect_score_before`, `defect_score_after`; new `kind` values `stair_steps`, `tiny_steps`, `off_centre_via`.
+- **`rolled_back`:** false when the recovery restore failed; the message then begins "tidy_routes NOT rolled back" and `needs_action` holds `{action: "restore_checkpoint", args: {checkpoint}}`.
+- **`skipped`:** new rows with `kind: "layer_hop"` or `"via_overshoot"` ("reported only").
+- **`rejected`:** new reason "the net's whole-board defect score would not fall".
+- **`quality_before` / `quality_after`:** new keys below.
+
+**Route-quality report** (`tidy_routes`, `apply_specctra_ses` `routing_quality`, `check_design_intent` `routing_quality`):
+- **New totals and per-net counts:** `stair_steps`, `tiny_steps`, `off_centre_vias`, `via_overshoots`, `layer_hops`, `via_returns_at_nearest_site` (information only), `defect_score`.
+- **New per-net locations** under `at`: `stair_steps` `[x, y]`, `tiny_steps` `{x, y, length_mm}`, `off_centre_vias` `{x, y, offset_mm, kind: kink_into_via | via_stub_off_pad_centre}`, `via_overshoots` and `via_returns_at_nearest_site` `{x, y, beyond_nearest_site_mm}`, `layer_hops` `[x, y]`.
+- **Changed counts:** `acute_joints` drops joints within max(1°, rounding) of 90° and joints inside a pad of their net; `back_tracks` drops reversals inside a pad; `short_jogs` no longer counts segments under 0.1 mm (now `tiny_steps`) but counts a first segment that leaves an elongated SMD pad sideways. `nets` rows sort by `defect_score`.
+
+**`route_path`:**
+- **New request field** `independent` (boolean, default `false`). With it and several `routes`: one DRC trial; refused routes are left out and listed in `refused_routes` (`[{net, why, violations, new_unconnected}]`), with `partial` (text); the rest are committed together. When every route is refused: an error with `refused_routes`, nothing committed.
+- **Saved-file refusal** (`board_source: "saved"` while KiCad holds the board): the message now says "KiCad holds this board (it answered over IPC) … call route_path again without board_source 'saved'". Other IPC outcomes return their own refusal. The same applies to `tidy_routes`.
+- **Speed:** DRC reports are cached in-process (16, keyed by the exact inputs), so a call's baseline DRC is often not re-run.
+
+**`route_specctra_dsn`:** the default `job_timeout_seconds` is never under half of `overall_timeout_seconds` (60 → 30 s; 900 → 810 s unchanged).
+
+**`export_specctra_dsn`:** the DSN's placement, library, network and wiring sections are listed in a canonical order (layers unchanged). The text differs from KiCad's own export; the manifest's `dsn_sha256` is that of the canonical text. A DSN and manifest written by an earlier version are not recognised as "own job" for replacement (their recorded hash used the old hash form): remove them or choose a new output path.
+
+**Internal:** `board_history::restore_for_recovery` returns `Recovery {restored, summary}`; `pcb_routing::saved_file_held_refusal` takes a `SavedFileHold`; `RouteTrial` is `Clone`; `route_quality::chain_defects`, `optimise_chain`, `net_scores`, `board_defects` are new.
+
+### Pass 33 review fixes
+
+- **`tidy_routes`:**
+  - new request field `any_angle` (boolean, default `true`);
+  - edit rows gain `shape` (`{form, segments, length_mm, angle_deg, max_off_octilinear_deg}`);
+  - on a score tie the plan now takes the clean octilinear run, not the direct segment (fewer any-angle edits);
+  - nets the previous call on the same board state could not improve are skipped (a `skipped` row says "refused by the last tidy_routes call on this same board"); a second call on an unchanged board plans nothing it already failed on;
+  - nets with a re-layable defect but no edit get a `skipped` row;
+  - new response key `retrial_after_net_check`; `rejected` can hold edits dropped by the per-net check before the DRC trial.
+- **`check_design_intent` `routing_quality`:** `needs_action` is built from every flagged net and lists only re-layable, unlocked, non-pair nets not refused on this board; when nothing is advised but defects remain, `note` says they are reported only. `nets` (ten rows) lists unlocked nets first; each row gains `defect_score`.
+- **Route-quality metric:** fewer `layer_hops` (only with a clear link or the T-stub shape; never a pad's own via) and fewer `off_centre_vias` (no via inside the pad, offsets of 0.3 mm or more are not counted).
+- **`route_path` `independent`:** refusals now follow DRC errors and per-net unconnected counts; a refused route's pair partner and its net's other routes are refused with it, listed as `"<net> (with its pair or net, refused together)"`.
+- **`restore_checkpoint`:** a reload that differs returns an error body with `difference`, `board_state {now, verified, kicad_board_before_restore_checkpoint, board_file_before_restore_checkpoint}`, `retry: false` and `needs_action [{action: "restore_with_kicad_closed"}]`; an item without a KIID in the checkpoint no longer counts as a difference.
+- **New local state:** `.konnect/route-log/<stem>.tidy.json` (ignored by the directory's own `.gitignore`).
+
+### Pass 33 final-check fixes
+
+- **`tidy_routes`:** a refusal is remembered per edit. The `skipped` row for an edit refused on the same board state now reads "this edit was refused by a tidy_routes call on this same board"; the other edits of that net are planned (before, the whole net was skipped). `.konnect/route-log/<stem>.tidy.json` states hold `settled` and `refused_edits` (the old `refused` key is no longer read).
+- **`tidy_routes` `any_angle: false`:** no edit adds an off-octilinear segment; some chains that used to get a skewed end segment are planned with their ends where they are, or not at all.
+- **Saved-file writes (`route_path`, `tidy_routes`, `restore_checkpoint` with KiCad closed, the pin-swap file path, placement and the other file writers, the offline Specctra export):**
+  - `editor_not_ready` refusals from the startup-race guard carry `retry_after_s` of at most 15 and never beyond the end of a 60 s start-up window; `original_kind` is `kicad_starting`, `no_open_documents` or `rejected`.
+  - New final refusal (no `retry_after_s`): kind `unsafe_file_fallback` with reason `kicad_lists_no_document` (KiCad has listed no board for over 60 s) or `kicad_refused` (KiCad refuses requests for over 60 s); the body has `retry: false` and `needs_action [{action: "ask_user", options: […]}]`.
+  - A KiCad project manager open without the PCB editor (it answers `AS_UNHANDLED` for itself) no longer blocks writes; a `pcbnew`/`kicad` process naming the board blocks them only during its first 60 s.
+  - When KiCad lists another board, writes go to the file whatever a command line names, unless the IPC endpoint is known to be another process.
+- **`route_path`:** a write can also be refused by the saved-file hold right before the write (after the DRC trial).
+- **`route_path` `independent`:** a batch that fails with nobody blamed (e.g. a route cuts another net's pour) now names the culprit in `refused_routes` and commits the rest, instead of refusing every route as `"A + B"`.
+- **`apply_pin_swaps`:** a refused board write returns the gate's own error kind (e.g. `editor_not_ready` with `retry_after_s`), its message extended by "schematic restored: …", instead of a plain `handler_error`.
+- **`restore_checkpoint`:** the mismatch's `needs_action[restore_with_kicad_closed].when` is now "after the user has quit KiCad (PCB editor and project manager)".
+- **Per-net connectivity gates:** `route_path` (single route, its live commit), the fan-out and `tidy_routes` (live) now refuse a change that leaves any net with more unconnected items, even when the total is level (one net completed, another cut). `route_path`'s `drc_trial` and `tidy_routes`' `drc_gate` gain `nets_with_more_unconnected`; the refusal message names the nets.

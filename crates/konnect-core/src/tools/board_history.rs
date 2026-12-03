@@ -64,8 +64,14 @@ pub(crate) fn tools() -> Vec<ToolDef> {
              restore them). Every checkpoint also carries the schematic, which is put back with \
              the ordinary writer, and the response's schematic_sync compares KiCad's netlist of the \
              schematic with the board (with the step that resyncs when they disagree; only: \
-             'schematic' restores just the schematic). If KiCad does not reload (busy, an error), the previous board file is \
-             put back and the response says what disk and editor hold. Revision-checked write.",
+             'schematic' restores just the schematic). KiCad's reload is verified item by item by KIID \
+             (KiCad lists tracks in another order after a reload; angles modulo 360°; an item \
+             without a KIID is matched by content). If KiCad does not reload (busy, an error), the \
+             previous board file is put back; if its reload really differs from the checkpoint, \
+             KiCad's board from before the restore is written to the file and reloaded, so the \
+             editor and the file never disagree, and the error names the differing item, gives \
+             board_state, retry false and the way out (restore with the board closed in KiCad). \
+             Revision-checked write.",
             json!({
                 "type": "object",
                 "properties": {
@@ -158,19 +164,28 @@ pub(crate) fn discard_checkpoint(board: &Path, id: &str) {
     }
 }
 
+/// What a recovery restore did (Pass 31 final check N1: the caller's
+/// `rolled_back` must come from this, not be assumed).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Recovery {
+    pub restored: bool,
+    /// The outcome in one line ("failed: …" when not restored).
+    pub summary: String,
+}
+
 /// Restore a checkpoint as `restore_checkpoint` does, from another tool's
-/// failure path (`apply_pin_swaps` after a board commit it could not verify).
-/// Returns the outcome in one line.
-pub(crate) async fn restore_for_recovery(ctx: &ToolContext, board: &Path, id: &str) -> String {
+/// failure path (`apply_pin_swaps` after a board commit it could not verify,
+/// `tidy_routes` after a failed live gate).
+pub(crate) async fn restore_for_recovery(ctx: &ToolContext, board: &Path, id: &str) -> Recovery {
     match handle_restore(&json!({"board": board, "checkpoint": id}), ctx).await {
         Ok(result) => {
             let text = result.content.iter().find_map(|c| match c {
                 crate::mcp::protocol::ToolContent::Text { text } => Some(text.clone()),
                 _ => None,
             }).unwrap_or_default();
-            format!("{}{}", if result.is_error { "failed: " } else { "" }, text.chars().take(400).collect::<String>())
+            Recovery { restored: !result.is_error, summary: format!("{}{}", if result.is_error { "failed: " } else { "" }, text.chars().take(400).collect::<String>()) }
         }
-        Err(e) => format!("failed: {e:#}"),
+        Err(e) => Recovery { restored: false, summary: format!("failed: {e:#}") },
     }
 }
 
@@ -566,6 +581,19 @@ enum PutBack {
     Written,
     /// The file was never changed (it already held the checkpoint's bytes).
     Untouched,
+    /// Pass 33: KiCad had reloaded the checkpoint (which then read back
+    /// differently), so putting the old file back would leave the editor and
+    /// the file disagreeing. Instead KiCad's board from before the restore
+    /// was written to the file and KiCad reloaded it: both hold that board.
+    /// `None` when the second read-back matches it by KIID, else the
+    /// difference (KiCad still shows what the file holds: it read it).
+    EditorBack(Option<String>),
+    /// Pass 33: the second reload failed; the file holds the checkpoint
+    /// again, which is what KiCad loaded the first time.
+    CheckpointKept(String),
+    /// Pass 33: KiCad reloaded but could not be read back; the file keeps
+    /// the checkpoint KiCad loaded (unverified), so they agree.
+    LoadedUnverified,
 }
 
 /// What the board file holds, re-read and hashed (re-review R3).
@@ -632,16 +660,53 @@ fn restore_into_open_board(
             .is_some_and(|s| s.code == konnect_ipc::gen::kiapi::common::ApiStatusCode::AsBusy as i32);
         return finish(LiveOutcome::Failed { stage: FailStage::Reload { busy, failure: konnect_ipc::IpcFailure::from_error(error) }, put_back: put_back(written) });
     }
+    // Pass 33 (board run N1): compared by KIID, not in item order. KiCad 10
+    // writes tracks sorted by net code (`cmp_tracks`, docdb
+    // `kicad-10-0-8-pcb-io-kicad-sexpr`), the file names nets only, and a
+    // reload renumbers them: the same board, another order.
     match client.save_document_to_string_in(held.document()) {
-        Ok(after) => match board_text_difference(&after, restored) {
+        Ok(after) => match same_board_difference_named(&after, restored, ("KiCad's reload", "the checkpoint")) {
             None => finish(LiveOutcome::Restored),
-            Some(diff) => finish(LiveOutcome::Failed { stage: FailStage::Mismatch(diff), put_back: put_back(written) }),
+            Some(diff) => {
+                // KiCad shows its reading of the checkpoint file now. The
+                // editor and the file must not be left disagreeing (Pass 33):
+                // put KiCad's own board from before the restore in the file
+                // and have KiCad reload it.
+                let back = editor_back(client, &held, restored, &live_text);
+                finish(LiveOutcome::Failed { stage: FailStage::Mismatch(diff), put_back: back })
+            }
         },
-        Err(error) => finish(LiveOutcome::Failed { stage: FailStage::Readback(konnect_ipc::IpcFailure::from_error(error)), put_back: put_back(written) }),
+        // KiCad loaded the checkpoint file; it stays in the file (Pass 33).
+        Err(error) => finish(LiveOutcome::Failed { stage: FailStage::Readback(konnect_ipc::IpcFailure::from_error(error)), put_back: Ok(PutBack::LoadedUnverified) }),
     }
 }
 
-/// Where two board texts differ as KiCad reads them, or `None` when they
+/// After a reload that read back differently: write KiCad's pre-restore
+/// board (`live_text`) to the file and reload it, so KiCad and the file
+/// hold the same board again (Pass 33). If that reload fails, the
+/// checkpoint goes back into the file: KiCad still shows its first reload of
+/// it, so they agree on that.
+fn editor_back(client: &konnect_ipc::client::KiCadIpcClient, held: &crate::tools::held_board::HeldBoard, restored: &str, live_text: &str) -> Result<PutBack, PutBackFailed> {
+    let file = held.path();
+    if let Err(e) = held.replace_file_past_lock(restored, live_text) {
+        return Err(PutBackFailed { error: format!("{e:#}"), disk: disk_state(file, live_text, restored) });
+    }
+    match client.revert_document_in(held.document()) {
+        Ok(()) => match client.save_document_to_string_in(held.document()) {
+            Ok(now) => Ok(PutBack::EditorBack(same_board_difference_named(&now, live_text, ("KiCad's second reload", "KiCad's board before the restore")))),
+            Err(e) => Ok(PutBack::EditorBack(Some(format!("not read back: {}", konnect_ipc::IpcFailure::from_error(e).message())))),
+        },
+        Err(e) => {
+            let why = konnect_ipc::IpcFailure::from_error(e).message().to_string();
+            held.replace_file_past_lock(live_text, restored)
+                .map(|()| PutBack::CheckpointKept(why))
+                .map_err(|e| PutBackFailed { error: format!("{e:#}"), disk: disk_state(file, live_text, restored) })
+        }
+    }
+}
+
+/// Where two board texts differ as KiCad reads them in order (kept for the
+/// tests that pin what the KIID comparison adds), or `None` when they
 /// hold the same board. Equal byte for byte, or equal as trees (whitespace
 /// aside; a footprint's own `version`/`generator` ignored, which the editor's
 /// text carries and the file does not) with angles compared modulo 360°
@@ -652,6 +717,7 @@ fn restore_into_open_board(
 /// An offline load and save of the module's checkpoints by KiCad's own
 /// loader differs in nothing else. Angles are the third value of `(at x y a)`
 /// and the value of `(angle a)`.
+#[cfg(test)]
 pub(crate) fn board_text_difference(a: &str, b: &str) -> Option<String> {
     if a == b {
         return None;
@@ -669,6 +735,15 @@ pub(crate) fn board_text_difference(a: &str, b: &str) -> Option<String> {
 /// different order, so the same board read from both differs in item order
 /// only. Items without a KIID (header, layers, setup) are compared in order.
 pub(crate) fn same_board_difference(a: &str, b: &str) -> Option<String> {
+    same_board_difference_named(a, b, ("the first board", "the second board"))
+}
+
+/// As [`same_board_difference`], naming the two sides (`names.0` for `a`).
+/// Review L4: an item without a KIID on one side (KiCad's loader gives one
+/// to an item that had none) is matched to the other side by its content,
+/// not reported as a difference; a real difference names the item (kind,
+/// net, place, KIID) and the side that has it.
+pub(crate) fn same_board_difference_named(a: &str, b: &str, names: (&str, &str)) -> Option<String> {
     if a == b {
         return None;
     }
@@ -680,8 +755,7 @@ pub(crate) fn same_board_difference(a: &str, b: &str) -> Option<String> {
         let mut keyed = BTreeMap::new();
         let mut duplicates = 0;
         for item in t.children().unwrap_or(&[]).iter().skip(1) {
-            let id = item.children().and_then(|c| c.iter().find(|n| n.head() == Some("uuid"))).and_then(|u| u.children().and_then(|c| c.get(1)).and_then(|v| v.as_str().map(str::to_string)));
-            match id {
+            match item_kiid(item) {
                 Some(id) => {
                     if keyed.insert(id, item.clone()).is_some() {
                         duplicates += 1;
@@ -697,21 +771,99 @@ pub(crate) fn same_board_difference(a: &str, b: &str) -> Option<String> {
     if da + db > 0 {
         return Some("a board text repeats a KIID".to_string());
     }
-    let mut path = vec!["kicad_pcb".to_string()];
-    let wrap = |items: Vec<SexpNode>| SexpNode::List(std::iter::once(SexpNode::Atom("items".into())).chain(items).collect());
-    if let Some(diff) = tree_difference(&wrap(pa), &wrap(pb), None, &mut path) {
-        return Some(diff);
-    }
-    if let Some(id) = ka.keys().find(|k| !kb.contains_key(*k)).or_else(|| kb.keys().find(|k| !ka.contains_key(*k))) {
-        return Some(format!("item {id} is on one board only"));
-    }
+    // Items on both sides by KIID: compared field by field.
     for (id, item) in &ka {
-        let mut path = vec![format!("kicad_pcb > {id}")];
-        if let Some(diff) = tree_difference(item, &kb[id], None, &mut path) {
-            return Some(diff);
+        if let Some(other) = kb.get(id) {
+            let mut path = vec![format!("kicad_pcb > {}", describe_item(item))];
+            if let Some(diff) = tree_difference(item, other, None, &mut path) {
+                return Some(diff);
+            }
         }
     }
-    None
+    // The rest (items without a KIID, and KIIDs on one side only): matched
+    // by content without the KIID, as a multiset.
+    let rest_a: Vec<&SexpNode> = pa.iter().chain(ka.iter().filter(|(k, _)| !kb.contains_key(*k)).map(|(_, v)| v)).collect();
+    let mut rest_b: Vec<(String, &SexpNode)> = pb.iter().chain(kb.iter().filter(|(k, _)| !ka.contains_key(*k)).map(|(_, v)| v)).map(|n| (content_key(n, None), n)).collect();
+    for item in rest_a {
+        let key = content_key(item, None);
+        match rest_b.iter().position(|(k, _)| *k == key) {
+            Some(i) => {
+                rest_b.swap_remove(i);
+            }
+            None => return Some(format!("{} is only in {}", describe_item(item), names.0)),
+        }
+    }
+    rest_b.first().map(|(_, item)| format!("{} is only in {}", describe_item(item), names.1))
+}
+
+fn item_kiid(item: &SexpNode) -> Option<String> {
+    item.children().and_then(|c| c.iter().find(|n| n.head() == Some("uuid"))).and_then(|u| u.children().and_then(|c| c.get(1)).and_then(|v| v.as_str().map(str::to_string)))
+}
+
+/// An item's content without its KIID (and a footprint's own
+/// version/generator), angles modulo 360°: the key that matches an item KiCad
+/// gave a KIID to with the same item without one.
+fn content_key(node: &SexpNode, parent: Option<&str>) -> String {
+    use konnect_sexp::SexpNode as N;
+    match node {
+        N::Atom(x) => x.clone(),
+        N::Str(x) => format!("{x:?}"),
+        N::List(xs) => {
+            let head = node.head().unwrap_or("");
+            let mut out = String::from("(");
+            let mut i = 0;
+            for x in xs {
+                if matches!(x.head(), Some("uuid")) || (head == "footprint" && matches!(x.head(), Some("version" | "generator" | "generator_version"))) {
+                    continue;
+                }
+                let angle = (head == "at" && i == 3) || (head == "angle" && i == 1);
+                let text = match (angle, x) {
+                    (true, N::Atom(v)) => v.parse::<f64>().map(|f| { let r = f.rem_euclid(360.0); format!("{:.6}", if (360.0 - r).abs() < 1e-9 { 0.0 } else { r }) }).unwrap_or_else(|_| v.clone()),
+                    _ => content_key(x, Some(head)),
+                };
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&text);
+                i += 1;
+            }
+            let _ = parent;
+            out.push(')');
+            out
+        }
+    }
+}
+
+/// A board item in a few words: kind, reference or net, place, KIID.
+fn describe_item(item: &SexpNode) -> String {
+    let child = |h: &str| item.children().and_then(|c| c.iter().find(|n| n.head() == Some(h)));
+    let atom = |n: &SexpNode, i: usize| n.children().and_then(|c| c.get(i)).and_then(|v| v.as_str()).map(str::to_string);
+    let kind = item.head().unwrap_or("item").to_string();
+    let mut parts = Vec::new();
+    if kind == "footprint" {
+        if let Some(r) = item.children().and_then(|c| c.iter().find(|n| n.head() == Some("property") && atom(n, 1).as_deref() == Some("Reference"))).and_then(|n| atom(n, 2)) {
+            parts.push(r);
+        }
+    }
+    if let Some(net) = child("net").and_then(|n| atom(n, 1)) {
+        parts.push(format!("net {net}"));
+    }
+    for h in ["start", "at"] {
+        if let Some(p) = child(h) {
+            if let (Some(x), Some(y)) = (atom(p, 1), atom(p, 2)) {
+                parts.push(format!("{h} {x} {y}"));
+                break;
+            }
+        }
+    }
+    if let Some(layer) = child("layer").and_then(|n| atom(n, 1)) {
+        parts.push(layer);
+    }
+    match item_kiid(item) {
+        Some(id) => parts.push(format!("KIID {id}")),
+        None => parts.push("no KIID".to_string()),
+    }
+    format!("{kind} ({})", parts.join(", "))
 }
 
 fn angles_equal(a: &str, b: &str) -> bool {
@@ -802,16 +954,62 @@ fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], s
             *busy,
         ),
         FailStage::Readback(failure) => (format!("KiCad reloaded the board, but it could not be read back ({})", failure.message()), "KiCad's board was reloaded from the checkpoint file but is unverified: check it before saving", true, false),
-        FailStage::Mismatch(diff) => (format!("KiCad reloaded the board, but its board does not match the checkpoint (first difference, angles compared modulo 360°: {diff})"), "KiCad shows the reloaded board, which differs from the checkpoint: do not save it unchecked (File > Revert reloads the board file)", false, false),
+        FailStage::Mismatch(diff) => (format!("KiCad reloaded the board, but its board does not match the checkpoint (compared item by item by KIID, angles modulo 360°; first difference: {diff})"), "", false, false),
     };
+    // Review L4: a reload that really differs is decision-ready: what
+    // differs (named), where KiCad and the file now stand (one field), no
+    // retry (KiCad's loader reads the checkpoint the same way each time), and
+    // the way out (the restore with KiCad closed writes the files as they are).
+    if let (FailStage::Mismatch(diff), Ok(back @ (PutBack::EditorBack(_) | PutBack::CheckpointKept(_)))) = (&stage, &put_back) {
+        let (state, verified) = match back {
+            PutBack::EditorBack(None) => ("KiCad's board and the board file both hold KiCad's board from before the restore (reloaded and verified)".to_string(), true),
+            PutBack::EditorBack(Some(d)) => (format!("KiCad's board and the board file both hold KiCad's board from before the restore (KiCad reloaded that file; its read-back differs: {d})"), false),
+            PutBack::CheckpointKept(why) => (format!("KiCad's board and the board file both hold the checkpoint as KiCad's loader reads it (reloading KiCad's earlier board failed: {why})"), false),
+            _ => unreachable!(),
+        };
+        let message = format!(
+            "Checkpoint '{id}' was not restored: KiCad's loader reads it differently from what it holds ({diff}). Calling restore_checkpoint again gives the same result. {state}. To restore the checkpoint exactly, ask the user to quit KiCad (the PCB editor and KiCad's project manager, which holds the project file the restore also writes), then call restore_checkpoint again: with KiCad not running the files are written as they are, with no reload."
+        );
+        let body = json!({
+            "message": message,
+            "error": ToolErrorKind::HandlerError { reason: message.clone() },
+            "difference": diff,
+            "board_state": {
+                "now": state,
+                "verified": verified,
+                "kicad_board_before_restore_checkpoint": live_before,
+                "board_file_before_restore_checkpoint": saved_before,
+            },
+            "retry": false,
+            "needs_action": [{"action": "restore_with_kicad_closed", "tool": "restore_checkpoint", "args": {"board": board, "checkpoint": id}, "when": "after the user has quit KiCad (PCB editor and project manager)", "why": "KiCad's loader reads this checkpoint differently; with KiCad not running the restore writes the files without a reload (final check N3: closing only the board leaves pcbnew's untitled board or the project manager's project lock, and both still refuse the file restore)"}],
+        });
+        return CallToolResult::error(body.to_string());
+    }
     match put_back {
         Ok(back) => {
-            let disk = match back {
-                PutBack::Written => "the board file was put back to what it held before, so the saved board is unchanged",
-                PutBack::Untouched => "the board file was not changed (it already held the checkpoint's bytes)",
+            let (disk, editor) = match back {
+                PutBack::Written => ("the board file was put back to what it held before, so the saved board is unchanged".to_string(), editor.to_string()),
+                PutBack::Untouched => ("the board file was not changed (it already held the checkpoint's bytes)".to_string(), editor.to_string()),
+                PutBack::EditorBack(None) => (
+                    format!("KiCad's board and the board file both hold KiCad's board from before the restore (checkpoint '{live_before}'; KiCad reloaded it and it reads back the same)"),
+                    match &saved_before {
+                        Some(saved) => format!("the board file's bytes before the restore are checkpoint '{saved}'"),
+                        None => "nothing else changed".to_string(),
+                    },
+                ),
+                PutBack::EditorBack(Some(diff)) => (
+                    format!("KiCad's board and the board file both hold KiCad's board from before the restore (checkpoint '{live_before}'): KiCad reloaded that file, but its read-back differs ({diff})"),
+                    "check the board before saving".to_string(),
+                ),
+                PutBack::CheckpointKept(why) => (
+                    format!("KiCad's board and the board file both hold the checkpoint as KiCad loaded it (the reload of KiCad's earlier board failed: {why})"),
+                    "the reload differs from the checkpoint where named: check the board before saving".to_string(),
+                ),
+                PutBack::LoadedUnverified => ("the board file holds the checkpoint, which KiCad reloaded".to_string(), editor.to_string()),
             };
             let retry = if busy { "; KiCad was busy (an interactive tool or a dialog): finish or cancel that in KiCad, then call restore_checkpoint again" } else { "" };
-            let message = format!("Checkpoint '{id}' was not restored: {what}. {}. {}. {}{retry}.", sentence(disk), sentence(editor), sentence(&before));
+            let editor = if editor.is_empty() { String::new() } else { format!(" {}.", sentence(&editor)) };
+            let message = format!("Checkpoint '{id}' was not restored: {what}. {}.{editor} {}{retry}.", sentence(&disk), sentence(&before));
             if uncertain {
                 CallToolResult::error_kind(
                     ToolErrorKind::IpcOutcomeUnknown { board_state: "unknown".into(), retry_safe: false, reason: message.clone() },
@@ -822,6 +1020,7 @@ fn live_restore_result(board: &Path, id: &str, sidecars: &[(PathBuf, String)], s
             }
         }
         Err(PutBackFailed { error, disk }) => {
+            let editor = if editor.is_empty() { "KiCad shows its reload of the checkpoint, which differs from it where named" } else { editor };
             let message = format!(
                 "Checkpoint '{id}' was not restored: {what}. Writing the previous board file back failed ({error}); {disk}. {}. {}: restore_checkpoint with that checkpoint, or File > Save in KiCad, puts a known state back on disk.",
                 sentence(editor),
@@ -1332,6 +1531,16 @@ mod live_restore_tests {
         /// Reads the file the way KiCad's loader does: a text angle the live
         /// board held as `-90` reads back `270` (Pass 31, board run #2).
         NormalisesAngles,
+        /// Reads the file and lists its tracks in another order, as KiCad 10
+        /// does after a reload renumbers the nets (`cmp_tracks` sorts by net
+        /// code; Pass 33, board run N1).
+        ReordersTracks,
+        /// The first reload misreads the file, later ones read it (Pass 33:
+        /// the recovery reload must leave the editor and the file agreeing).
+        MisloadsOnce,
+        /// Reads the file and gives a KIID to every segment without one, as
+        /// KiCad's loader does (Pass 33 review L4).
+        AssignsKiids,
     }
 
     fn status(code: kiapi::common::ApiStatusCode, error: &str) -> kiapi::common::ApiResponse {
@@ -1384,10 +1593,45 @@ mod live_restore_tests {
                         *live.lock().unwrap() = "(kicad_pcb (version 20260206) (generator \"pcbnew\"))\n".into();
                         response(None)
                     }
+                    Revert::ReordersTracks => {
+                        *live.lock().unwrap() = reorder_segments(&std::fs::read_to_string(&path).unwrap());
+                        response(None)
+                    }
+                    Revert::AssignsKiids => {
+                        let text = std::fs::read_to_string(&path).unwrap();
+                        *live.lock().unwrap() = text.replace("(net \"A\"))", "(net \"A\") (uuid \"loader-given\"))");
+                        response(None)
+                    }
+                    Revert::MisloadsOnce => {
+                        let first = !commands.lock().unwrap().iter().filter(|c| c.ends_with("RevertDocument")).nth(1).is_some();
+                        *live.lock().unwrap() = if first { "(kicad_pcb (version 20260206) (generator \"pcbnew\"))\n".into() } else { std::fs::read_to_string(&path).unwrap() };
+                        response(None)
+                    }
                 },
                 other => panic!("unexpected IPC command: {other}"),
             }
         })
+    }
+
+    /// The board text with its top-level `segment` forms in reverse order.
+    fn reorder_segments(text: &str) -> String {
+        let starts = konnect_sexp::writer::find_block_starts(text, "segment");
+        let blocks: Vec<(usize, usize)> = starts.iter().filter_map(|s| konnect_sexp::writer::find_balanced_block(text, *s)).collect();
+        let mut out = String::new();
+        let mut copied = 0;
+        for (a, b) in &blocks {
+            out.push_str(&text[copied..*a]);
+            copied = *b;
+        }
+        let rest = &text[copied..];
+        let close = rest.rfind(')').unwrap();
+        out.push_str(&rest[..close]);
+        for (a, b) in blocks.iter().rev() {
+            out.push(' ');
+            out.push_str(&text[*a..*b]);
+        }
+        out.push_str(&rest[close..]);
+        out
     }
 
     const KICAD_SAVE: &str = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (gr_text \"saved by KiCad\"))\n";
@@ -1480,6 +1724,83 @@ mod live_restore_tests {
         assert_eq!(std::fs::read_to_string(&board).unwrap(), ROTATED, "the file holds the checkpoint");
     }
 
+    /// Pass 33 (board run N1): KiCad 10 lists tracks by net code, and a
+    /// reload renumbers the nets, so the reloaded checkpoint lists the same
+    /// tracks in another order. That is the checkpoint: restored, and the
+    /// file holds it (12 of 15 live restores in the board run failed here).
+    #[tokio::test]
+    async fn a_reload_that_lists_tracks_in_another_order_is_the_checkpoint() {
+        const TWO: &str = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal)) (segment (start 0 0) (end 1 0) (width 0.2) (layer \"F.Cu\") (net \"A\") (uuid \"s1\")) (segment (start 5 0) (end 6 0) (width 0.2) (layer \"F.Cu\") (net \"B\") (uuid \"s2\")))\n";
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, TWO).unwrap();
+        let id = write_checkpoint(&board, TWO, "before-autoroute", "live").unwrap();
+        std::fs::write(&board, AFTER).unwrap();
+        let live = Arc::new(Mutex::new(AFTER.to_string()));
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let server = mock_with(&board, live.clone(), commands.clone(), Revert::ReordersTracks);
+        let handler = handler_at(server.address()).await;
+        let result = restore(&handler, &board, &id).await;
+        assert_ne!(result["isError"], true, "{result}");
+        let body: Value = serde_json::from_str(&text(&result)).unwrap();
+        assert_eq!(body["restored"], id, "{body}");
+        let reloaded = live.lock().unwrap().clone();
+        assert!(reloaded.find("\"s2\"").unwrap() < reloaded.find("\"s1\"").unwrap(), "the reload lists s2 first");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), TWO, "the file holds the checkpoint");
+    }
+
+    /// Pass 33: after a reload that really differs, KiCad's board and the
+    /// board file are never left disagreeing: both go back to KiCad's board
+    /// before the restore (the saved bytes stay in pre-restore-saved).
+    #[tokio::test]
+    async fn a_mismatched_reload_leaves_the_editor_and_the_file_on_the_same_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, BEFORE).unwrap();
+        let id = write_checkpoint(&board, BEFORE, "before-rip-up", "live").unwrap();
+        std::fs::write(&board, AFTER).unwrap();
+        let live = Arc::new(Mutex::new(AFTER.to_string()));
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let server = mock_with(&board, live.clone(), commands.clone(), Revert::MisloadsOnce);
+        let handler = handler_at(server.address()).await;
+        let result = restore(&handler, &board, &id).await;
+        assert_eq!(result["isError"], true, "{result}");
+        let body: Value = serde_json::from_str(&text(&result)).unwrap();
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("KiCad's loader reads it differently"), "{message}");
+        let on_disk = std::fs::read_to_string(&board).unwrap();
+        assert_eq!(*live.lock().unwrap(), on_disk, "KiCad's board and the file agree: {message}");
+        assert_eq!(on_disk, AFTER, "both hold KiCad's board from before the restore");
+        // Review L4: decision-ready: the item, one state field, no retry, the way out.
+        assert!(body["difference"].as_str().unwrap().contains("segment (net A, start 0 0, F.Cu, KIID s1) is only in the checkpoint"), "{body}");
+        assert!(body["board_state"]["now"].as_str().unwrap().contains("both hold KiCad's board from before the restore"), "{body}");
+        assert_eq!(body["board_state"]["verified"], true);
+        assert_eq!(body["retry"], false);
+        assert_eq!(body["needs_action"][0]["action"], "restore_with_kicad_closed");
+        assert!(message.contains("ask the user to quit KiCad") && message.contains("project manager") && !message.contains("close the board in KiCad") && !message.contains("call restore_checkpoint again once"), "{message}");
+    }
+
+    /// Review L4: an item without a KIID in the checkpoint, which KiCad's
+    /// loader gives one, is the same item: restored.
+    #[tokio::test]
+    async fn an_item_kicads_loader_gives_a_kiid_is_the_checkpoints_item() {
+        const KEYLESS: &str = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal)) (segment (start 0 0) (end 1 0) (width 0.2) (layer \"F.Cu\") (net \"A\")))\n";
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, KEYLESS).unwrap();
+        let id = write_checkpoint(&board, KEYLESS, "keyless", "live").unwrap();
+        std::fs::write(&board, AFTER).unwrap();
+        let live = Arc::new(Mutex::new(AFTER.to_string()));
+        let server = mock_with(&board, live.clone(), Arc::new(Mutex::new(Vec::new())), Revert::AssignsKiids);
+        let handler = handler_at(server.address()).await;
+        let result = restore(&handler, &board, &id).await;
+        assert_ne!(result["isError"], true, "{result}");
+        assert!(live.lock().unwrap().contains("loader-given"));
+        // Content still decides: a moved keyless item is a difference, named.
+        let moved = same_board_difference_named(&live.lock().unwrap().replace("(end 1 0)", "(end 2 0)"), KEYLESS, ("KiCad's reload", "the checkpoint")).unwrap();
+        assert!(moved.contains("segment (net A, start 0 0, F.Cu, KIID loader-given) is only in KiCad's reload"), "{moved}");
+    }
+
     /// Review H2: the same board with its items in another order is the
     /// same board; a moved or missing item is not.
     #[test]
@@ -1542,9 +1863,21 @@ mod live_restore_tests {
             let result = restore(&handler, &board, &id).await;
             assert_eq!(result["isError"], true, "{result}");
             let message = text(&result);
-            assert_eq!(std::fs::read_to_string(&board).unwrap(), SAVED, "the saved board is put back");
             assert!(lock_of(&board).exists());
-            assert!(message.contains("was not restored") && message.contains("The board file was put back to what it held before"), "{message}");
+            match revert {
+                // KiCad did not reload: the saved board is put back.
+                Revert::Busy => {
+                    assert_eq!(std::fs::read_to_string(&board).unwrap(), SAVED, "the saved board is put back");
+                    assert!(message.contains("was not restored") && message.contains("The board file was put back to what it held before"), "{message}");
+                }
+                // Pass 33: KiCad reloaded: the editor and the file end on the
+                // same board, KiCad's from before the restore.
+                _ => {
+                    assert_eq!(std::fs::read_to_string(&board).unwrap(), AFTER, "the file holds KiCad's earlier board");
+                    assert!(message.contains("was not restored") && message.contains("both hold KiCad's board from before the restore"), "{message}");
+                    continue;
+                }
+            }
             let ids: Vec<String> = list(&board).into_iter().map(|(i, _)| i).collect();
             let live_cp = ids.iter().find(|i| i.ends_with("pre-restore")).unwrap();
             let saved_cp = ids.iter().find(|i| i.ends_with("pre-restore-saved")).unwrap();
@@ -1556,7 +1889,7 @@ mod live_restore_tests {
                     assert!(message.contains("AS_BUSY") || message.contains("busy"), "{message}");
                     assert!(message.contains("unsaved work in it is still there") && message.contains("call restore_checkpoint again"), "{message}");
                 }
-                _ => assert!(message.contains("does not match the checkpoint") && message.contains("do not save it unchecked"), "{message}"),
+                _ => assert!(message.contains("does not match the checkpoint") && message.to_lowercase().contains("check the board before saving"), "{message}"),
             }
         }
     }
@@ -1648,6 +1981,37 @@ mod live_restore_tests {
             .result
             .unwrap();
         assert_ne!(made["isError"], true, "checkpoint_board reads the saved file: {made}");
+        let result = restore(&handler, &board, &id).await;
+        assert_ne!(result["isError"], true, "{result}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), BEFORE);
+    }
+
+    /// Final check N3: the way out the mismatch names is the real gate. With
+    /// only the board closed, KiCad's project manager still answers (no PCB
+    /// editor) and holds the project lock, and the file restore is refused;
+    /// with KiCad quit (no IPC, no lock) it restores.
+    #[tokio::test]
+    async fn the_offline_restore_needs_kicad_quit_not_only_the_board_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(&board, BEFORE).unwrap();
+        std::fs::write(dir.path().join("b.kicad_pro"), "{}").unwrap();
+        let id = write_checkpoint(&board, BEFORE, "x", "saved file").unwrap();
+        std::fs::write(&board, AFTER).unwrap();
+        let lock = dir.path().join("~b.kicad_pro.lck");
+        std::fs::write(&lock, "{}").unwrap();
+        let server = MockIpcServer::spawn("project-manager-n3", |_| {
+            status(kiapi::common::ApiStatusCode::AsUnhandled, "no handler available for request of type kiapi.common.commands.GetOpenDocuments")
+        });
+        let handler = handler_at(server.address()).await;
+        let result = restore(&handler, &board, &id).await;
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(text(&result).contains("kicad_project_lock_present"), "{result}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), AFTER);
+        // KiCad quit: no endpoint, no lock.
+        drop(server);
+        std::fs::remove_file(&lock).unwrap();
+        let handler = handler_at("ipc:///nonexistent/konnect-n3.sock").await;
         let result = restore(&handler, &board, &id).await;
         assert_ne!(result["isError"], true, "{result}");
         assert_eq!(std::fs::read_to_string(&board).unwrap(), BEFORE);

@@ -1,0 +1,110 @@
+(version 1)
+(rule "fab: jlcpcb hole diameter"
+  (constraint hole_size (min 0.2mm) (max 6.3mm)))
+(rule "fab: jlcpcb track width, outer"
+  (layer outer)
+  (condition "A.Type == 'track'")
+  (constraint track_width (min 0.127mm)))
+(rule "fab: jlcpcb track spacing, outer"
+  (layer outer)
+  (condition "A.Type == 'track' && B.Type == A.Type")
+  (constraint clearance (min 0.127mm)))
+(rule "fab: jlcpcb track width, inner"
+  (layer inner)
+  (condition "A.Type == 'track'")
+  (constraint track_width (min 0.09mm)))
+(rule "fab: jlcpcb track spacing, inner"
+  (layer inner)
+  (condition "A.Type == 'track' && B.Type == A.Type")
+  (constraint clearance (min 0.09mm)))
+(rule "fab: jlcpcb silkscreen text"
+  (layer "?.Silkscreen")
+  (condition "A.Type == 'Text' || A.Type == 'Text Box'")
+  (constraint text_thickness (min 0.15mm))
+  (constraint text_height (min 1mm)))
+(rule "fab: jlcpcb pad to silkscreen"
+  (layer outer)
+  (condition "A.Type == 'pad' && B.Layer == '?.Silkscreen'")
+  (constraint silk_clearance (min 0.15mm)))
+(rule "fab: jlcpcb routed edge to track"
+  (condition "A.Type == 'track'")
+  (constraint edge_clearance (min 0.3mm)))
+(rule "fab: jlcpcb NPTH diameter"
+  (condition "A.Pad_Type == 'NPTH, mechanical'")
+  (constraint hole_size (min 0.5mm)))
+(rule "fab: jlcpcb annular ring, via and PTH"
+  (layer outer)
+  (condition "A.isPlated()")
+  (constraint annular_width (min 0.075mm)))
+(rule "fab: jlcpcb hole to hole, different nets"
+  (layer outer)
+  (condition "A.Net != B.Net")
+  (constraint hole_to_hole (min 0.5mm)))
+(rule "fab: jlcpcb hole to hole, same net"
+  (layer outer)
+  (condition "A.Net == B.Net")
+  (constraint hole_to_hole (min 0.254mm)))
+(rule "fab: jlcpcb track to NPTH"
+  (condition "A.Pad_Type == 'NPTH, mechanical' && B.Type == 'track'")
+  (constraint hole_clearance (min 0.254mm)))
+(rule "fab: jlcpcb track to PTH hole"
+  (condition "A.isPlated() && B.Type == 'track' && A.Net != B.Net")
+  (constraint hole_clearance (min 0.33mm)))
+(rule "fab: jlcpcb track to pad"
+  (condition "A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net")
+  (constraint clearance (min 0.2mm)))
+(rule "fab: jlcpcb pad/via to pad/via"
+  (layer outer)
+  (condition "A.isPlated() && B.isPlated() && A.Net != B.Net")
+  (constraint clearance (min 0.127mm)))
+
+(rule "intent: impedance /USB_D_N//USB_D_P B.Cu"
+  (layer "B.Cu")
+  (condition "A.NetName == '/USB_D_N' || A.NetName == '/USB_D_P'")
+  (constraint track_width (min 0.2507mm) (opt 0.3038mm)))
+
+(rule "intent: impedance /USB_D_N//USB_D_P F.Cu"
+  (layer "F.Cu")
+  (condition "A.NetName == '/USB_D_N' || A.NetName == '/USB_D_P'")
+  (constraint track_width (min 0.2507mm) (opt 0.3038mm)))
+
+(rule "intent: length /USB_C_N"
+  (condition "A.NetName == '/USB_C_N'")
+  (constraint length (max 15mm)))
+
+(rule "intent: length /USB_C_P"
+  (condition "A.NetName == '/USB_C_P'")
+  (constraint length (max 15mm)))
+
+(rule "intent: length /USB_D_N"
+  (condition "A.NetName == '/USB_D_N'")
+  (constraint length (max 50mm)))
+
+(rule "intent: length /USB_D_P"
+  (condition "A.NetName == '/USB_D_P'")
+  (constraint length (max 50mm)))
+
+(rule "intent: pair /USB_D_N//USB_D_P"
+  (condition "A.NetName == '/USB_D_N' || A.NetName == '/USB_D_P'")
+  (constraint diff_pair_gap (min 0.18mm) (opt 0.2mm) (max 0.24mm))
+  (constraint skew (max 1.27mm)))
+
+(rule "intent: width +5V"
+  (condition "A.NetName == '+5V'")
+  (constraint track_width (min 0.15mm)))
+
+(rule "intent: width /VBUS_F"
+  (condition "A.NetName == '/VBUS_F'")
+  (constraint track_width (min 0.15mm)))
+
+(rule "intent: width VBUS"
+  (condition "A.NetName == 'VBUS'")
+  (constraint track_width (min 0.15mm)))
+
+(rule "build: via hole to track (JLCPCB 0.2 mm)"
+  (condition "A.Type == 'via' && B.Type == 'track' && A.Net != B.Net")
+  (constraint hole_clearance (min 0.2mm)))
+
+(rule "build: via hole to via hole (JLCPCB 0.2 mm)"
+  (condition "A.Type == 'via' && B.Type == 'via'")
+  (constraint hole_to_hole (min 0.2mm)))
