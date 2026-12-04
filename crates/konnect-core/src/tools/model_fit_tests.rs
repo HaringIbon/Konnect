@@ -425,3 +425,21 @@ fn outline_and_seat_rules_each_fail_alone() {
     let r = eval(&fp, &Placement { rotation_deg: [0.0, 0.0, 270.0], ..good });
     assert!(!r.pass());
 }
+
+#[test]
+fn stacked_pads_share_their_land_and_legacy_at_is_inches() {
+    // USB-C style: two pad numbers on one land; one model contact serves both.
+    let text = board_text(&[footprint("U1", (20.0, 15.0, 0.0), false, false, None)]);
+    let mut g = geometry_of(&text, "U1").geometry;
+    let mut twin = g.pads.iter().find(|p| p.number == "3").unwrap().clone();
+    twin.number = "B3".into();
+    g.pads.push(twin);
+    let good = Placement { offset: [0.5, 0.25, 0.0], rotation_deg: [0.0, 0.0, 90.0], scale: [1.0; 3] };
+    let r = fit::evaluate(&fixture_shape().transformed(&good.xform()), &g);
+    assert!(r.pass(), "{:?}", r.reasons);
+    assert_eq!(r.matched.len(), 4);
+    // KiCad ≤ 5 wrote (at (xyz …)) in inches; KiCad reads it ×25.4.
+    let legacy = text.replacen("(net \"N3\"))\n", "(net \"N3\"))\n\t\t(model \"x.step\" (at (xyz 0.1 -0.05 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 90)))\n", 1);
+    let m = &geometry_of(&legacy, "U1").models[0];
+    assert!((m.placement.offset[0] - 2.54).abs() < 1e-9 && (m.placement.offset[1] + 1.27).abs() < 1e-9, "{:?}", m.placement.offset);
+}
