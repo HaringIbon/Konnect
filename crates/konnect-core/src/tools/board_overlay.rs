@@ -519,4 +519,18 @@ mod tests {
         let o = parse(&json!({"overlay": {"labels": true, "courtyard": false}})).unwrap().unwrap();
         assert!(o.labels && !o.courtyard && o.fab && o.edge);
     }
+
+    /// Fix round L5: the schema declares what parse accepts, and a
+    /// non-string model_vars value is refused, not read as "".
+    #[test]
+    fn schema_allows_true_and_model_vars_must_be_strings() {
+        let validator = jsonschema::validator_for(&json!({"type": "object", "properties": {"overlay": schema()}})).unwrap();
+        assert!(validator.is_valid(&json!({"overlay": true})));
+        assert!(validator.is_valid(&json!({"overlay": {"fab": false}})));
+        assert!(!validator.is_valid(&json!({"overlay": 3})));
+        assert!(parse(&json!({"overlay": {"model_fit": true, "model_vars": {"KICAD10_3DMODEL_DIR": 1}}})).is_err());
+        assert!(parse(&json!({"overlay": {"model_vars": "dir"}})).is_err());
+        let o = parse(&json!({"overlay": {"model_vars": {"A": "/x"}}})).unwrap().unwrap();
+        assert_eq!(o.model_vars.get("A").map(String::as_str), Some("/x"));
+    }
 }

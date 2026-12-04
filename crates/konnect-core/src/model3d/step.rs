@@ -296,7 +296,8 @@ impl<'a> Lexer<'a> {
                 let name = self.keyword()?;
                 Ok(Param::Typed(name, self.params()?))
             }
-            other => bail!("unexpected {:?} at byte {}", other.map(|b| b as char), self.i),
+            None => bail!("the file ends inside an entity at byte {} (truncated?)", self.i),
+            Some(c) => bail!("unexpected {:?} at byte {}", c as char, self.i),
         }
     }
 }

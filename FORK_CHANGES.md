@@ -2886,6 +2886,30 @@ New tests in `model3d/{step,fit,easyeda}.rs`, `tools/model_fit_tests.rs` and `to
 
 - **Pin geometry from B-rep edges and planar faces only.** Spline edges are read by their end points, so a pin drawn only with splines gives a coarser centre. `body_only` parts (one box over several pads) are checked by their outline only.
 - **Four rotations.** A model needing a tilt (rx, ry) or a non-right-angle z rotation is not solved; it is evaluated as placed.
-- **Symmetric parts:** a 4-pad tactile switch fits at 0° and 180° equally; without an EasyEDA pad match the choice is reported as ambiguous, not guessed.
-- **Declared stand-ins need sidecars.** A stand-in whose pins happen to fit (the TL3342 under XKB, the GCT USB4105 under HRO) passes the geometry; only its sidecar makes it `stand_in`. `libs/3dmodels` has no sidecars yet (open question in the report).
+- **Symmetric parts:** a 4-pad tactile switch fits at 0° and 180° equally. Without an EasyEDA pad match, the tie is applied only when the model looks the same both ways; otherwise the call refuses with `ambiguous_rotation` until `rotation_z` is given. Pin 1 and polarity are not checked by `check_model_fit` on such patterns.
+- **Sources need sidecars.** A stand-in whose pins happen to fit (the TL3342 under XKB, the GCT USB4105 under HRO) passes the geometry; only its sidecar makes it `stand_in`. Since the fix round a model without a sidecar is `undeclared` (not truthful); `libs/3dmodels` needs one sidecar per model (29, listed in the report).
 - **3D render copies the board.** `${KIPRJMOD}` is pinned; other relative model paths in the copy are not rewritten.
+- **Parts with no flat seating face fail (safe direction, review L7).** BGA balls, MELF and other round terminals give no surface contact at the seat (or a high seat), so a correct model of such a part fails. None is on these boards.
+- **Polarity marks that are only colour.** The rotation-tie check compares geometry: a model whose pin-1 or cathode mark is a colour with no shape of its own looks symmetric, and the tie is resolved at 0°.
+
+### Fix round (2026-12-04)
+
+The Opus review (`reviews/pass36-opus-review.md`) was a conditional go. Fixes on `tier3-pass36`:
+
+| Finding | Change |
+|---|---|
+| H1: panics and recursion in the STEP reader | Every slice bounds-checked (truncated enumeration or binary literal, an empty `CLOSED_SHELL()`), list nesting limited to 64, a 20 M-point budget, `read_shape_guarded` (a panic becomes an error). Every STEP read runs off the async runtime; one bad model is one `unreadable` row in `check_model_fit`, the overlay and `render_board_3d`; in `fetch_lcsc_model` it is a `bad_model` refusal. Fuzz tests (truncations and byte damage of the fixture, deep nesting, degenerate entities) and a stdio run with six malformed files: the server answered every call. |
+| M1: plain `SHAPE_REPRESENTATION_RELATIONSHIP(SR, ABSR)` | Representations tied without a transformation are one shape, in either order, drawn wherever the group is placed; representations used by a `MAPPED_ITEM` are not roots. |
+| M2: no sidecar counted as truthful | Verdict `undeclared`; `truthful` needs a declared, non-stand-in source; summary `undeclared`, `headline`; render notes per group. |
+| M3: shifts inside the lands passed | Pin section inside the drill (0.02 mm), terminal at most 0.1 mm past its land (IPC-7351B goals, `kicad-fpgen-ipc-definitions`), mean offset on point-symmetric land pairs within 0.1 mm; `systematic_shift_mm` on every row. The reviewer's SOIC +0.5, 0603 +0.2, LED +0.25 and RJ45 +0.35 now fail; every correct model on both boards still passes. |
+| M4: an unresolved tie applied as 0° | Applied only when the model's shape is the same under the tied rotations (edge points within 0.05 mm), or EasyEDA's hint or the new `rotation_z` decides; else `ambiguous_rotation`. |
+| L1 | Tests for x/y rotation and order, scale, `MAPPED_ITEM`, `ITEM_DEFINED_TRANSFORMATION`, rotated pads, hidden entries, the back-side hint, `refuse`, `stale_board` (plus the reviewer's inch and SRR tests). |
+| L2 | A stale sidecar is `undeclared` with `stale_provenance` and `claimed`. |
+| L3 | `DATA` is found as the section keyword, outside strings and comments. |
+| L4 | Every land of a repeated number needs a contact, except lands under a sibling's contact (thermal vias). |
+| L5 | Overlay schema `boolean | object`; strict overlay `model_vars`; render notes; error kinds in API_MIGRATIONS. |
+| L6 | Streaming 64 MB cap; `refresh` re-solves footprints sharing the file (`shared_with`); attribution in render and fetch replies. |
+| L7 | Documented above (known limits). |
+| Licensing | The sidecar records EasyEDA's terms (`license`); `.gitignore` recommendation `3dmodels/lcsc/*.step` (API_MIGRATIONS). Source: docdb `easyeda-terms-and-conditions-2026-09` and the component records. |
+
+Report: `reviews/pass36-report.md`, section "Fix round (2026-12-04)".

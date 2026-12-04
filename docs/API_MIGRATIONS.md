@@ -3267,3 +3267,27 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **New optional `overlay`:** `true` or `{courtyard, fab, edge, labels, nets, model_fit, model_vars}`. The reply gains `overlay: {legend, model_fit}` (null without an overlay). Unknown overlay keys and more than 8 nets are refused.
 
 **Provenance sidecar (new file convention):** `<model file>.provenance.json`, `{"schema": "konnect.model_provenance/1", "source": "library"|"project"|"fetched"|"stand_in", "sha256", ...}`. `fetch_lcsc_model` writes them; `check_model_fit` reads them.
+
+**Pass 36 fix round (2026-12-04), changes against the first Pass 36 build:**
+- `check_model_fit`:
+  - new verdict `undeclared` (between `stand_in` and `unsupported`): the model fits but has no sidecar, an invalid one, or one whose `sha256` no longer matches the file. `source.kind` is then `undeclared`; a stale sidecar adds `stale_provenance: true` and `claimed`. Only a sidecar or KiCad's installed library declares a source (a model in the board's folder without a sidecar is no longer `project`).
+  - `truthful` = `pass` with a declared source that is not a stand-in. `summary` gains `undeclared` and `headline` (one line with the references per group); `all_models_truthful` is false while any model is undeclared.
+  - `pins` gains `systematic_shift_mm`, `symmetric_shift_mm`, `max_pin_past_drill_wall_mm`, `max_terminal_past_land_mm`; `pins.worst[*]` gains `outline_past_land_mm`; rows gain `warnings`. New rules (`thresholds.rules`): `pin_in_hole`, `land_overhang`, `symmetric_shift`, and a `not_checked` entry. `unmatched_pads` names a repeated pad number with its position (`"4 (at 0.00, 2.00)"`).
+- `fetch_lcsc_model`:
+  - new optional `rotation_z` (0/90/180/270);
+  - new error kind `ambiguous_rotation` (apply), and `status: "ambiguous_rotation"` with `would_apply: false` on a dry run;
+  - `bad_model` also covers a reader or solver failure (never a server error);
+  - reply gains `attribution`, `commit_policy`, `caller_rotation_z`, `solution.rotation_basis` wording, and `shared_with` (other footprints drawing the same file, solved again) when `refresh` is set or the file changed;
+  - sidecar gains `license` (owner, record licence text, attribution requirement, commercial-use scope, terms URL, redistribution) and the `attribution` wording changed;
+  - downloads are capped at 64 MB while streaming.
+- `render_board_3d`: `note` is now the sentences of a new `notes` array, one per verdict group (a missing model is "not in the picture"); `attribution` when a fetched model is present; `hide` hides `fail`, `stand_in` and `unreadable` models and leaves `undeclared` ones (listed). Error kinds: `untruthful_models` (`refuse`), `render_failed` (kicad-cli failed), `invalid_argument` (bad `side`, `untruthful`, `quality`, `output`, `model_vars`).
+- `render_board_png`: the `overlay` schema is `boolean | object` (`true` was accepted before but not declared); a non-string `overlay.model_vars` value is now `invalid_argument` (it was read as ""). With `model_fit`, `overlay` gains `model_fit_headline` and `attribution`, and `legend.model_fit` gains `undeclared_or_unchecked` (light blue) and its references.
+- `check_model_fit`, `fetch_lcsc_model`: `invalid_argument` for a bad `model_vars`, `references`, `reference`, `lcsc`, `apply`, `models_dir`, `model_index` or `rotation_z`.
+
+**Provenance sidecar schema (`konnect.model_provenance/1`):** a JSON object beside the model, named `<model file name>.provenance.json`.
+- `schema`: `"konnect.model_provenance/1"`.
+- `source` (required): `library` (a library's own model for this package), `project` (made or chosen for this board), `fetched` (downloaded by `fetch_lcsc_model`) or `stand_in` (another part's model; never truthful).
+- `sha256` (recommended): hex SHA-256 of the model file. When present and different from the file, the sidecar no longer declares (`undeclared`, `stale_provenance`). When absent, the sidecar is trusted as written.
+- Optional, shown in the row: `stand_in_for`, `actually`, `lcsc`, `manufacturer_part`, `easyeda_uuid`, `fetched_at`, `origin`, `license`, `note`. Other keys are kept in the file and ignored.
+
+**Fetched models and version control:** EasyEDA's models are JLCEDA/EasyEDA's (the record's licence and the Terms & Conditions, docdb `easyeda-terms-and-conditions-2026-09`): attribution required, commercial use granted only inside JLCEDA/EasyEDA, no redistribution granted. Commit the sidecars and records, not the STEPs. Recommended `.gitignore` line in a board repository: `3dmodels/lcsc/*.step`. `fetch_lcsc_model` downloads one part per call, on request.
