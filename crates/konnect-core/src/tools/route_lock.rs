@@ -766,7 +766,13 @@ fn stroke_hw(node: &SexpNode) -> f64 {
 /// fabrication graphics, 3D models, attributes, paths: left out).
 const FOOTPRINT_KEEP: &[&str] = &["layer", "at", "pad", "zone", "net_tie_pad_groups", "clearance", "solder_mask_margin", "zone_connect", "thermal_width", "thermal_gap", "private_layers"];
 const PAD_DROP: &[&str] = &["pinfunction", "pintype"];
-const ZONE_DROP: &[&str] = &["filled_polygon", "fill_segments", "filled_areas_thickness", "locked"];
+/// `hatch` is the outline's display hatching (Pass 37 fix F9); a hatched
+/// fill's own settings sit inside `(fill …)` and stay.
+const ZONE_DROP: &[&str] = &["filled_polygon", "fill_segments", "filled_areas_thickness", "locked", "hatch"];
+
+/// Board Setup keys that shape mask and paste only, never copper (Pass 37
+/// fix F9): a change is reported, and touches no net.
+const MASK_ONLY_SETUP: &[&str] = &["pad_to_mask_clearance", "solder_mask_min_width", "pad_to_paste_clearance", "pad_to_paste_clearance_ratio", "allow_soldermask_bridges_in_footprints", "tenting", "covering", "plugging", "capping", "filling"];
 
 /// A zone's canonical text without its fill (and the `yes` that says it is filled).
 fn zone_canon(z: &SexpNode) -> String {
@@ -1030,8 +1036,14 @@ pub(crate) fn fingerprint(tree: &SexpNode, board: &Path, scope: &str, inputs: &[
     if let Some(l) = tree.find("layers") {
         for entry in l.children().unwrap_or(&[]).iter().skip(1) {
             let name = entry.get(1).and_then(SexpNode::as_str).unwrap_or("").to_string();
-            let text = canon(entry, &[]);
-            layers.push(FpItem { key: name, sha: sha_hex(&text), nets: all(), summary: text.chars().take(80).collect(), shapes: Vec::new() });
+            // The user name (fourth field) is a label: reported, touches no
+            // net (Pass 37 fix F9). Number, name and type touch every net.
+            let SexpNode::List(fields) = entry else { continue };
+            let text = canon(&SexpNode::List(fields.iter().take(3).cloned().collect()), &[]);
+            layers.push(FpItem { key: name.clone(), sha: sha_hex(&text), nets: all(), summary: text.chars().take(80).collect(), shapes: Vec::new() });
+            if let Some(user) = fields.get(3).and_then(SexpNode::as_str) {
+                layers.push(FpItem { key: format!("{name} user name"), sha: sha_hex(user), nets: Vec::new(), summary: format!("{name} is named '{user}' (a label: touches no net)"), shapes: Vec::new() });
+            }
         }
     }
     dedupe_keys(&mut layers);
@@ -1060,6 +1072,10 @@ pub(crate) fn fingerprint(tree: &SexpNode, board: &Path, scope: &str, inputs: &[
                     }
                 }
                 "pcbplotparams" | "aux_axis_origin" | "grid_origin" | "" => {}
+                _ if MASK_ONLY_SETUP.contains(&h) => {
+                    let text = canon(c, &[]);
+                    rules.push(FpItem { key: format!("setup {h}"), sha: sha_hex(&text), nets: Vec::new(), summary: format!("{} (mask or paste only: touches no net)", text.chars().take(70).collect::<String>()), shapes: Vec::new() });
+                }
                 _ => {
                     let text = canon(c, &[]);
                     rules.push(FpItem { key: format!("setup {h}"), sha: sha_hex(&text), nets: all(), summary: text.chars().take(80).collect(), shapes: Vec::new() });

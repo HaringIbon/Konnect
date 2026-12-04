@@ -97,11 +97,39 @@ fn check_silk_3d_fields_comments_do_not_change_the_fingerprint() {
     std::fs::write(dir.path().join("m.kicad_dru"), format!("# review comment\n{dru}")).unwrap();
     assert_eq!(fp_of(&text, &board).sha(), base, "dru comment");
     std::fs::write(dir.path().join("m.kicad_dru"), &dru).unwrap();
-    // Should not matter, but does: zone hatch display style.
+    // F9 (fixed): the zone hatch display style does not matter.
     let h = text.find("(hatch edge 0.508").unwrap();
     let t = format!("{}(hatch full 0.508{}", &text[..h], &text[h + "(hatch edge 0.508".len()..]);
     let parts: Vec<String> = compare(&fp_of(&text, &board), &fp_of(&t, &board)).into_iter().map(|c| format!("{}:{}", c.part, c.key)).collect();
-    eprintln!("REVIEW zone hatch style changes: {parts:?}");
+    assert!(parts.is_empty(), "zone hatch style changes: {parts:?}");
+}
+
+/// F9 (fixed): a mask-only Board Setup value and a layer's user name are
+/// reported as changes but touch no net, so replay_untouched keeps every
+/// lock item. A layer's type still touches every net.
+#[test]
+fn mask_setup_and_layer_names_are_reported_and_touch_no_net() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    let lock = lock_of(&text, &board);
+    let d = clearance_max(&board).0 + TOUCH_MARGIN_MM;
+    let total: usize = lock.items().count();
+    for (what, t) in [
+        ("mask", text.replacen("(pad_to_mask_clearance 0.05)", "(pad_to_mask_clearance 0.1)", 1)),
+        ("user name", text.replacen("(0 \"F.Cu\" signal)", "(0 \"F.Cu\" signal \"Top\")", 1)),
+    ] {
+        assert_ne!(t, text, "{what}: the edit applies");
+        let now = fp_of(&t, &board);
+        let changes = compare(&lock.fingerprint, &now);
+        assert_eq!(changes.len(), 1, "{what}: reported");
+        let tt = touched(&lock, &now, &changes, d);
+        assert!(!tt.all && tt.nets.is_empty(), "{what}: touches {:?}", tt.nets.keys().take(3).collect::<Vec<_>>());
+        assert_eq!(tt.kept.values().map(Vec::len).sum::<usize>(), total, "{what}");
+    }
+    let t = text.replacen("(0 \"F.Cu\" signal)", "(0 \"F.Cu\" power)", 1);
+    let now = fp_of(&t, &board);
+    assert!(touched(&lock, &now, &compare(&lock.fingerprint, &now), d).all, "a layer type change touches every net");
 }
 
 /// Formatting: an unquoted layer atom and a quoted string give different
