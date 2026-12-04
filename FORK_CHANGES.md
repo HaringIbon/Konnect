@@ -2956,7 +2956,7 @@ Report: `reviews/pass36-report.md`, section "Fix round 2 (2026-12-04)".
 
 ### Tests
 
-`crates/konnect-core/src/tools/route_lock_tests.rs` (13; the 6 that need kicad-cli are `#[ignore]`):
+`crates/konnect-core/src/tools/route_lock_tests.rs` (14; the 5 that need kicad-cli are `#[ignore]`: run them with `cargo test -p konnect-core --lib -- --ignored route_lock`):
 - **Requirement 1:** numbers, angles and net codes canonical; permuted boards with new KIIDs and a stripped (unrouted) rebuild give the same fingerprint; zone fills and fields do not count; **KiCad's own save and reload** (`kicad-cli pcb upgrade --force`) gives the same fingerprint (both scopes) and copper digest; each single change (footprint move by 1 µm, rotation, side, pad size, pad net, outline, keep-out, zone outline, zone priority, layer name, stack-up thickness, locked copper in scope `unlocked`, input digest, `.kicad_dru` rule, class clearance) gives a new fingerprint in exactly its part; restored, the same.
 - **Requirement 2:** the lock text is the same for the same board in another order with new KIIDs; it round-trips; a one-character edit is refused.
 - **Touched rule:** a moved part touches its own nets, keeps most nets, keeps most GND islands; kept + dropped = the lock per net; a larger distance drops at least as much; a rule change touches every net; an input naming one net touches only it.
