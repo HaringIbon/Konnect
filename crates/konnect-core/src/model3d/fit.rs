@@ -40,6 +40,8 @@ pub const FAB_INSET_MAX_MM: f64 = 0.5;
 pub const SEAT_FLOAT_MAX_MM: f64 = 0.1;
 
 /// Where the thresholds come from, quoted in every reply.
+// Sources (docdb): klc-f5-2-fab-layer, klc-f5-3-courtyard (the KLC repository's text;
+// klc.kicad.org itself was not reachable), IPC-7351B for the land-pattern principle.
 pub const THRESHOLD_SOURCES: &[(&str, &str)] = &[
     ("pin_on_pad", "Each model contact's centre must lie on its land: inside the pad copper for SMD pads, inside the drilled hole for through-hole and NPTH pads. A footprint is the land pattern for the part's terminals (IPC-7351B builds each land from the terminal plus toe, heel and side fillets), so a terminal centre off its land means model and footprint disagree; a pin outside its hole cannot be inserted. Every numbered copper pad must receive a contact."),
     ("courtyard", "The model's footprint-plane bounding box must stay inside the courtyard (KLC F5.3: the courtyard encloses the component body and its pads with clearance), with 0.05 mm for rounding."),
