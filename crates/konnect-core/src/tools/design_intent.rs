@@ -725,6 +725,12 @@ impl DesignIntent {
             _ => Ok(()),
         };
         for (net, intent) in &self.nets {
+            // Review B-F3: every intent net is written into rule conditions.
+            for name in std::iter::once(net).chain(intent.pair.iter()) {
+                if let Some(why) = unwritable_in_rules(name) {
+                    return Err(format!("net '{}': {why}", name.escape_debug()));
+                }
+            }
             if !ROLES.contains(&intent.role.as_str()) {
                 return Err(format!("net '{net}': role must be one of {ROLES:?}"));
             }
@@ -1231,11 +1237,51 @@ fn mm(value: f64) -> String {
     format!("{}mm", (value * 10_000.0).round() / 10_000.0)
 }
 
+/// A net name as a literal inside a DRC condition's `'…'` string. Review
+/// B-F3: KiCad's expression tokenizer (`TOKENIZER::GetString`,
+/// `kicad-10-0-8-libeval-compiler-cpp`) knows one escape, `\'`; every other
+/// backslash is literal. So only `'` is escaped here (the old code also
+/// doubled `\`, which only worked because the missing outer escaping undid
+/// it). `dru_string` then escapes the whole condition for the rules file.
 fn quoted(name: &str) -> String {
-    name.replace('\\', "\\\\").replace('\'', "\\'")
+    name.replace('\'', "\\'")
 }
 
-/// The `.kicad_dru` rules the intent implies, by rule name.
+/// Text as the inside of a `"…"` string in the `.kicad_dru` s-expression:
+/// `\` and `"` escaped. Review B-F3: a raw `"` in a net name ended the
+/// string early and KiCad dropped the whole rules file (kicad-cli 10.0.8,
+/// `reviews/review-fixes-1-artefacts/bf3-quote`: `"` then `\"` and `\` then
+/// `\\` are read back exactly).
+pub(crate) fn dru_string(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Why a net name cannot be written into a DRC condition exactly, if it
+/// cannot: a backslash right before `'` (or at the end, before the closing
+/// quote) is read by KiCad as an escaped quote, and a line break cannot sit
+/// inside a rules-file string.
+pub(crate) fn unwritable_in_rules(name: &str) -> Option<&'static str> {
+    if name.chars().any(|c| c.is_control()) {
+        Some("it contains a control character (a line break or tab), which a KiCad rules-file string cannot hold")
+    } else if name.contains("\\'") || name.ends_with('\\') {
+        Some("a backslash right before a ' (or at the end) is read by KiCad's rule conditions as an escaped quote, so no condition can name it exactly")
+    } else {
+        None
+    }
+}
+
+/// One managed rule, keyed by its name as written between the quotes in
+/// the file (escaped), so `named_rule_range` and `managed_rule_names` find
+/// it as written.
+fn insert_rule(rules: &mut BTreeMap<String, String>, name: &str, layer: Option<&str>, condition: &str, body: &str) {
+    let key = dru_string(name);
+    let layer = layer.map_or(String::new(), |l| format!("\n  (layer {l})"));
+    let text = format!("(rule \"{key}\"{layer}\n  (condition \"{}\")\n{body})", dru_string(condition));
+    rules.insert(key, text);
+}
+
+/// The `.kicad_dru` rules the intent implies, by rule name (as written in
+/// the file: escaped).
 fn dru_rules(intent: &DesignIntent, reqs: &[NetRequirement]) -> BTreeMap<String, String> {
     let mut rules = BTreeMap::new();
     let mut paired = BTreeSet::new();
@@ -1246,74 +1292,40 @@ fn dru_rules(intent: &DesignIntent, reqs: &[NetRequirement]) -> BTreeMap<String,
             let partner = n.pair.clone().unwrap_or_default();
             let key = if *net < partner { (net.clone(), partner.clone()) } else { (partner.clone(), net.clone()) };
             if paired.insert(key.clone()) {
+                let either = format!("A.NetName == '{}' || A.NetName == '{}'", quoted(&key.0), quoted(&key.1));
                 let mut body = Vec::new();
                 if let Some(g) = r.diff_pair_gap_mm {
                     body.push(format!("  (constraint diff_pair_gap (min {}) (opt {}) (max {}))", mm(g * 0.9), mm(g), mm(g * 1.2)));
                 }
                 for w in &r.impedance_widths {
-                    let name = format!("{RULE_PREFIX}impedance {}/{} {}", key.0, key.1, w.layer);
-                    rules.insert(name.clone(), format!(
-                        "(rule \"{name}\"\n  (layer \"{}\")\n  (condition \"A.NetName == '{}' || A.NetName == '{}'\")\n  (constraint track_width (min {}) (opt {})))",
-                        w.layer, quoted(&key.0), quoted(&key.1), mm(w.min_mm), mm(w.opt_mm)
-                    ));
+                    let layer = format!("\"{}\"", dru_string(&w.layer));
+                    insert_rule(&mut rules, &format!("{RULE_PREFIX}impedance {}/{} {}", key.0, key.1, w.layer), Some(&layer), &either, &format!("  (constraint track_width (min {}) (opt {}))", mm(w.min_mm), mm(w.opt_mm)));
                 }
                 if let Some(skew) = r.max_skew_mm {
                     body.push(format!("  (constraint skew (max {}))", mm(skew)));
                 }
                 if !body.is_empty() {
-                    rules.insert(
-                        format!("{RULE_PREFIX}pair {}/{}", key.0, key.1),
-                        format!(
-                            "(rule \"{RULE_PREFIX}pair {}/{}\"\n  (condition \"A.NetName == '{}' || A.NetName == '{}'\")\n{})",
-                            key.0, key.1, quoted(&key.0), quoted(&key.1), body.join("\n")
-                        ),
-                    );
+                    insert_rule(&mut rules, &format!("{RULE_PREFIX}pair {}/{}", key.0, key.1), None, &either, &body.join("\n"));
                 }
             }
         } else if !r.impedance_widths.is_empty() {
             for w in &r.impedance_widths {
-                let name = format!("{RULE_PREFIX}impedance {net} {}", w.layer);
-                rules.insert(name.clone(), format!(
-                    "(rule \"{name}\"\n  (layer \"{}\")\n  (condition \"A.NetName == '{}'\")\n  (constraint track_width (min {}) (opt {})))",
-                    w.layer, quoted(net), mm(w.min_mm), mm(w.opt_mm)
-                ));
+                let layer = format!("\"{}\"", dru_string(&w.layer));
+                insert_rule(&mut rules, &format!("{RULE_PREFIX}impedance {net} {}", w.layer), Some(&layer), &format!("A.NetName == '{}'", quoted(net)), &format!("  (constraint track_width (min {}) (opt {}))", mm(w.min_mm), mm(w.opt_mm)));
             }
         } else if let (Some(w), true) = (r.current_width_mm, n.role != "plane") {
-            let layer = if r.inner_current_width_mm.is_some() { "\n  (layer outer)" } else { "" };
-            rules.insert(
-                format!("{RULE_PREFIX}width {net}"),
-                format!(
-                    "(rule \"{RULE_PREFIX}width {net}\"{layer}\n  (condition \"A.NetName == '{}'\")\n  (constraint track_width (min {})))",
-                    quoted(net), mm(w)
-                ),
-            );
+            let layer = r.inner_current_width_mm.is_some().then_some("outer");
+            let only = format!("A.NetName == '{}'", quoted(net));
+            insert_rule(&mut rules, &format!("{RULE_PREFIX}width {net}"), layer, &only, &format!("  (constraint track_width (min {}))", mm(w)));
             if let Some(wi) = r.inner_current_width_mm {
-                rules.insert(
-                    format!("{RULE_PREFIX}width {net} inner"),
-                    format!(
-                        "(rule \"{RULE_PREFIX}width {net} inner\"\n  (layer inner)\n  (condition \"A.NetName == '{}'\")\n  (constraint track_width (min {})))",
-                        quoted(net), mm(wi)
-                    ),
-                );
+                insert_rule(&mut rules, &format!("{RULE_PREFIX}width {net} inner"), Some("inner"), &only, &format!("  (constraint track_width (min {}))", mm(wi)));
             }
         }
         if let Some(length) = r.max_length_mm {
-            rules.insert(
-                format!("{RULE_PREFIX}length {net}"),
-                format!(
-                    "(rule \"{RULE_PREFIX}length {net}\"\n  (condition \"A.NetName == '{}'\")\n  (constraint length (max {})))",
-                    quoted(net), mm(length)
-                ),
-            );
+            insert_rule(&mut rules, &format!("{RULE_PREFIX}length {net}"), None, &format!("A.NetName == '{}'", quoted(net)), &format!("  (constraint length (max {}))", mm(length)));
         }
         if let Some(clearance) = r.clearance_mm {
-            rules.insert(
-                format!("{RULE_PREFIX}clearance {net}"),
-                format!(
-                    "(rule \"{RULE_PREFIX}clearance {net}\"\n  (condition \"A.NetName == '{}' && B.NetName != '{}'\")\n  (constraint clearance (min {})))",
-                    quoted(net), quoted(net), mm(clearance)
-                ),
-            );
+            insert_rule(&mut rules, &format!("{RULE_PREFIX}clearance {net}"), None, &format!("A.NetName == '{}' && B.NetName != '{}'", quoted(net), quoted(net)), &format!("  (constraint clearance (min {}))", mm(clearance)));
         }
     }
     rules
@@ -1364,13 +1376,22 @@ fn merge_managed_rules(existing: Option<&str>, rules: &BTreeMap<String, String>,
     content
 }
 
+/// Names of the rules whose names start with `prefix`, as written between
+/// the quotes (escapes kept, so each is the key `named_rule_range` finds).
+/// Review B-F3: the name ends at the first unescaped `"`.
 fn managed_rule_names(content: &str, prefix: &str) -> Vec<String> {
     let needle = format!("(rule \"{prefix}");
     let mut names = Vec::new();
     let mut rest = content;
     while let Some(at) = rest.find(&needle) {
         let after = &rest[at + "(rule \"".len()..];
-        if let Some(end) = after.find('"') {
+        let mut escaped = false;
+        let end = after.char_indices().find(|&(_, c)| {
+            let close = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            close
+        });
+        if let Some((end, _)) = end {
             names.push(after[..end].to_string());
         }
         rest = &rest[at + needle.len()..];
@@ -6038,7 +6059,7 @@ pub fn tools() -> Vec<ToolDef> {
                 },
                 "required": ["project"]
             }),
-            |args, _ctx| async move { handle_apply_design_intent(args) }
+            |args, ctx| async move { handle_apply_design_intent(args, ctx).await }
         ),
         tool!(
             "apply_fab_rules",
@@ -6462,7 +6483,7 @@ fn handle_set_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
     })))
 }
 
-fn handle_apply_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
+async fn handle_apply_design_intent(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
     let stem = match project_arg(args) {
         Ok(s) => s,
         Err(e) => return Ok(e),
@@ -6482,16 +6503,31 @@ fn handle_apply_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
     let classes = merge_netclasses(&mut project, &intent, &reqs)?;
     let dru_text = std::fs::read_to_string(&dru_path).ok();
     let new_dru = arrange_managed(&merge_dru(dru_text.as_deref(), &rules));
-    let warnings: Vec<String> = reqs.iter().flat_map(|r| r.warnings.iter().map(move |w| format!("{}: {w}", r.net))).collect();
-    let plan = json!({
+    let mut warnings: Vec<String> = reqs.iter().flat_map(|r| r.warnings.iter().map(move |w| format!("{}: {w}", r.net))).collect();
+    // Review B-F3: the same proof as apply_fab_rules, so this tool cannot
+    // report success for a rules file KiCad drops whole.
+    let accepted = kicad_accepts_rules(&ctx.config.kicad_cli, &new_dru).await;
+    if accepted.is_none() {
+        warnings.push("kicad-cli is not configured, so the rules file was not proved to load in KiCad; run run_drc after writing".to_string());
+    }
+    let mut plan = json!({
         "dry_run": dry_run,
         "netclasses": classes,
         "dru_rules": rules.keys().collect::<Vec<_>>(),
         "dru_text": if dry_run { Value::String(new_dru.clone()) } else { Value::Null },
+        "kicad_accepts_rules": accepted,
         "requirements": reqs,
         "tie_requirements": tie_requirements(&intent, board_tree.as_ref()),
         "warnings": warnings,
     });
+    if accepted == Some(false) {
+        let message = "KiCad does not accept the resulting .kicad_dru (a sentinel rule after it did not fire, so kicad-cli would drop the whole file, fab and custom rules included): check the rules file's other rules and the intent's net names. Nothing was written.";
+        if dry_run {
+            plan["error"] = json!(message);
+            return Ok(CallToolResult::json(&plan));
+        }
+        return Ok(invalid("project", message));
+    }
     if dry_run {
         return Ok(CallToolResult::json(&plan));
     }
@@ -6760,6 +6796,52 @@ mod tests {
         assert!(fab_first(&again));
         let reversed = merge_dru(Some(&merge_fab_rules(Some(user), &fab)), &dru_rules(&intent, &requirements(&intent)));
         assert!(fab_first(&reversed));
+    }
+
+    /// Review B-F3 (`review_b_quote_in_net_name_breaks_the_rule_text`): a
+    /// `"` in a net name was written raw into the rule name and condition,
+    /// so the rules file no longer parsed as one rule each (KiCad dropped
+    /// it whole).
+    #[test]
+    fn a_quote_in_a_net_name_is_escaped_in_the_rule_text() {
+        for net in ["Q\"R", "A'B", "B\\S", "/X\"Y'Z"] {
+            let mut i = DesignIntent { schema: 1, ..Default::default() };
+            i.nets.insert(net.into(), NetIntent { role: "power".into(), current_a: Some(1.0), max_length_mm: Some(50.0), clearance_mm: Some(0.3), ..Default::default() });
+            assert!(i.validate().is_ok(), "{net}");
+            let reqs = requirements_on(&i, None);
+            let dru = merge_dru(None, &dru_rules(&i, &reqs));
+            let tree = konnect_sexp::parse_sexp(&format!("(root {dru})")).unwrap_or_else(|e| panic!("{net}: {e:?}\n{dru}"));
+            let rules: Vec<_> = tree.children().unwrap_or(&[]).iter().filter(|c| c.head() == Some("rule")).collect();
+            let names: Vec<String> = rules.iter().filter_map(|c| c.children().and_then(|k| k.get(1)).and_then(|a| a.as_str()).map(str::to_string)).collect();
+            for kind in ["width", "length", "clearance"] {
+                assert!(names.iter().any(|n| n == &format!("intent: {kind} {net}")), "{net}: rule names as parsed: {names:?}\n{dru}");
+            }
+            // Each condition, read back, names the net with only ' escaped
+            // (KiCad's expression tokenizer knows `\'` and nothing else).
+            let expected = format!("A.NetName == '{}'", net.replace('\'', "\\'"));
+            let width = rules.iter().find(|r| r.children().and_then(|k| k.get(1)).and_then(|a| a.as_str()) == Some(&format!("intent: width {net}"))).unwrap();
+            assert_eq!(width.find("condition").and_then(|c| c.get(1)).and_then(|a| a.as_str()), Some(expected.as_str()), "{dru}");
+            // Re-merging finds the escaped names: idempotent, and stale ones go.
+            assert_eq!(merge_dru(Some(&dru), &dru_rules(&i, &reqs)), dru);
+            assert_eq!(managed_rule_names(&dru, RULE_PREFIX).len(), 3, "{:?}", managed_rule_names(&dru, RULE_PREFIX));
+            let emptied = merge_dru(Some(&dru), &BTreeMap::new());
+            assert!(managed_rule_names(&emptied, RULE_PREFIX).is_empty(), "{emptied}");
+        }
+    }
+
+    /// Names no condition can spell exactly are refused when the intent is
+    /// set, with the reason.
+    #[test]
+    fn net_names_a_rule_condition_cannot_spell_are_refused() {
+        for (net, why) in [("a\\'b", "escaped quote"), ("X\\", "escaped quote"), ("L1\nL2", "control character")] {
+            let mut i = DesignIntent { schema: 1, ..Default::default() };
+            i.nets.insert(net.into(), NetIntent { role: "signal".into(), ..Default::default() });
+            let e = i.validate().unwrap_err();
+            assert!(e.contains(why), "{net}: {e}");
+        }
+        let mut i = DesignIntent { schema: 1, ..Default::default() };
+        i.nets.insert("D_P".into(), NetIntent { role: "diff_pair".into(), pair: Some("D_N\\".into()), ..Default::default() });
+        assert!(i.validate().unwrap_err().contains("D_N"), "the pair name is checked too");
     }
 
     /// Review B-F2: a `clearance` rule that matches a pair replaces the net
@@ -7466,6 +7548,67 @@ mod drc_oracle {
         assert_eq!(fired(&found, "intent: impedance A F.Cu").len(), 1, "{found:#?}");
         assert!(fired(&found, "intent: width +5V").is_empty(), "outer width is enough on F.Cu: {found:#?}");
         assert_eq!(fired(&found, "intent: width +5V inner").len(), 1, "inner {inner} mm: {found:#?}");
+    }
+
+    /// Review B-F3: rules for nets with `"`, `'` and `\` load in KiCad and
+    /// fire on their own net (with the fab rules and a sentinel in the file).
+    #[test]
+    #[ignore = "needs kicad-cli"]
+    fn rules_for_nets_with_quotes_and_backslashes_load_and_fire() {
+        let nets = ["", "Q\"R", "A'B", "B\\S", "S"];
+        let mut intent = DesignIntent { schema: 1, ..Default::default() };
+        for n in &nets[1..4] {
+            intent.nets.insert(n.to_string(), NetIntent { role: "power".into(), current_a: Some(3.0), ..Default::default() });
+        }
+        let reqs = requirements_on(&intent, None);
+        let dru = merge_dru(Some(&merge_fab_rules(None, &fab_rules("jlcpcb").unwrap())), &dru_rules(&intent, &reqs));
+        let mut b = String::from("(kicad_pcb (version 20241229) (generator \"konnect-test\") (generator_version \"10.0\")\n  (general (thickness 1.6) (legacy_teardrops no))\n  (paper \"A4\")\n  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (44 \"Edge.Cuts\" user))\n  (setup (pad_to_mask_clearance 0))\n");
+        for (i, n) in nets.iter().enumerate() {
+            b += &format!("  (net {i} \"{}\")\n", dru_string(n));
+        }
+        b += "  (gr_rect (start 0 0) (end 50 50) (stroke (width 0.1) (type default)) (fill no) (layer \"Edge.Cuts\"))\n";
+        for i in 1..nets.len() {
+            b += &seg(10.0, 10.0 * i as f64, 30.0, 10.0 * i as f64, 0.3, "F.Cu", i as u32);
+        }
+        b += ")\n";
+        let found = drc(&b, &format!("{dru}(rule \"sentinel\"\n  (condition \"A.NetName == 'S'\")\n  (constraint track_width (min 1000mm)))\n"));
+        assert!(!fired(&found, "sentinel").is_empty(), "the file loaded: {found:#?}");
+        for n in &nets[1..4] {
+            assert_eq!(fired(&found, &format!("intent: width {n}")).len(), 1, "{n}: {found:#?}");
+        }
+    }
+
+    /// Review B-F3: apply_design_intent runs the same KiCad load proof as
+    /// apply_fab_rules; a rules file KiCad would drop is refused, nothing
+    /// written (here an existing user rule with an unknown constraint).
+    #[tokio::test]
+    #[ignore = "needs kicad-cli"]
+    async fn apply_design_intent_refuses_a_rules_file_kicad_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro = dir.path().join("p.kicad_pro");
+        std::fs::write(&pro, r#"{"meta": {"filename": "p.kicad_pro", "version": 3}, "board": {"design_settings": {}}}"#).unwrap();
+        let bad = "(version 1)\n(rule \"user rule\"\n  (constraint no_such_constraint (min 1mm)))\n";
+        std::fs::write(dir.path().join("p.kicad_dru"), bad).unwrap();
+        let mut intent = DesignIntent { schema: 1, ..Default::default() };
+        intent.nets.insert("Q\"R".into(), NetIntent { role: "power".into(), current_a: Some(1.0), ..Default::default() });
+        std::fs::write(dir.path().join("p.intent.json"), serde_json::to_string(&intent).unwrap()).unwrap();
+        let h = crate::mcp::handler::McpHandler::new(crate::tools::ServerConfig { kicad_cli: kicad_cli(), kicad_binary: String::new(), ipc_address: String::new(), project_dir: None, jlcpcb_db_path: None, auto_load_toolsets: true, eager_toolsets: true }).await.unwrap();
+        let call = |id: u64, dry: bool| {
+            let h = &h;
+            let pro = pro.clone();
+            async move { serde_json::to_value(h.handle_message(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "apply_design_intent", "arguments": {"project": pro, "dry_run": dry}}})).await.unwrap()).unwrap() }
+        };
+        let r = call(1, false).await;
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(r.to_string().contains("does not accept"), "{r}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("p.kicad_dru")).unwrap(), bad, "nothing written");
+        // With the bad rule gone, the quoted net's rules are proved and written.
+        std::fs::write(dir.path().join("p.kicad_dru"), "(version 1)\n").unwrap();
+        let r = call(2, false).await;
+        assert_ne!(r["result"]["isError"], true, "{r}");
+        let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["kicad_accepts_rules"], true, "{body}");
+        assert!(std::fs::read_to_string(dir.path().join("p.kicad_dru")).unwrap().contains("(rule \"intent: width Q\\\"R\""));
     }
 
     /// DRC with a `.kicad_pro` beside the board; each violation as
