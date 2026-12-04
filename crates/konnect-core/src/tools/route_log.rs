@@ -631,7 +631,8 @@ fn changes_board(e: &Event) -> bool {
 
 /// Pass 37: the events from the route-lock replay in effect on the board
 /// whose hash is `board_sha256` (the replay event first), and the nets it
-/// replayed. A replay is in effect unless the board is back in a state the
+/// replayed that no later rip-up or import (up to the board's place in the
+/// log) has changed. A replay is in effect unless the board is back in a state the
 /// log saw before it (an earlier event's hash, or the replay's own
 /// `before_sha256`), as `ladder::imports_in_effect` reads an import. With
 /// no replay in effect: every event, no nets. The pre-check reads only
@@ -649,7 +650,21 @@ pub(crate) fn since_replay(events: Vec<Event>, board_sha256: &str) -> (Vec<Event
     });
     match in_effect.map(|(k, _)| k) {
         Some(k) => {
-            let nets = events[k].nets.iter().cloned().collect();
+            // Pass 37 fix F8: a later rip-up or import of a replayed net
+            // ends the replay's effect for that net (its copper is no longer
+            // the lock's). Only the events up to the board's place in the
+            // log count: the last event that left the board as it is now
+            // (none after the replay: the replay's own result, or a state
+            // the log never saw, which every later event explains).
+            let upto = events.iter().rposition(|e| e.board_sha256.as_deref() == Some(h.as_str())).filter(|p| *p >= k).unwrap_or(events.len() - 1);
+            let mut nets: BTreeSet<String> = events[k].nets.iter().cloned().collect();
+            for e in &events[k + 1..=upto] {
+                if matches!(e.kind.as_str(), "rip_up" | "import") {
+                    for n in &e.nets {
+                        nets.remove(n);
+                    }
+                }
+            }
             (events[k..].to_vec(), nets)
         }
         None => (events, BTreeSet::new()),

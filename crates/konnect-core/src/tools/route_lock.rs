@@ -2118,7 +2118,7 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
     }
     let seconds = t0.elapsed().as_secs_f64();
     // The route log: a replay is its own event; the pre-check treats the
-    // replayed nets as routed and protected.
+    // replayed nets as routed (see `PROTECTION` for what that covers).
     let after_sha = crate::tools::route_log::sha256_hex(&after_text);
     let open: Vec<String> = plan.to_route.iter().cloned().collect();
     let log_note = crate::tools::route_log::append(
@@ -2161,10 +2161,16 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
         "next_step": if plan.full {
             "refill_zones, then save_project: the board holds the locked copper; no routing step is needed (check_routability says so)"
         } else {
-            "refill_zones, then route nets_to_route (fan-out for plane nets, then a grouped autoroute of the rest, following check_routability); the replayed nets are protected"
+            "refill_zones, then route nets_to_route (fan-out for plane nets, then a grouped autoroute of the rest, following check_routability); see replayed_nets_protection for what keeps the replayed copper"
         },
+        "replayed_nets_protection": PROTECTION,
     })))
 }
+
+/// What "protected" means for the nets of the replay in effect, as the
+/// code does it (Pass 37 fix F4). Nothing else checks them: a tool not
+/// named here (a hand edit, `route_net`, a fan-out) can change them.
+pub(crate) const PROTECTION: &str = "while this replay is in effect (until the board goes back to a state before it, or a later rip-up or import changes a replayed net): check_routability treats the replayed nets as routed and never offers them for rip-up; apply_specctra_ses imports nothing on them unless the job's routing group (or its nets argument, for a whole-board job) names them, and reports session wires on them that match no copper as anomalies; tidy_routes leaves them alone unless include_replayed is true; rip_up_nets rips them when asked and says so (accepted_copper). Other tools do not check them.";
 
 /// Tests: make a step after the write fail for one board file.
 #[cfg(test)]

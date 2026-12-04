@@ -353,18 +353,26 @@ fn check_a_lock_of_another_board_offers_no_replay() {
 
 // ─── 5. The route log ────────────────────────────────────────────────────────
 
-/// C7: a replay stays in effect for every later board state the log had
-/// not seen before it, including a board rebuilt and routed again from
-/// scratch while the log was kept (reroute_all without a clean rebuild).
+/// C7 (F8, fixed): a later rip-up or import of a replayed net ends the
+/// replay's effect for that net, also on a board routed again while the log
+/// was kept; an undone rip-up (the board back at the replay's result) ends
+/// nothing.
 #[test]
-fn bug_a_replay_stays_in_effect_after_a_reroute_with_the_log_kept() {
+fn a_replay_ends_for_the_nets_a_later_rip_up_or_import_changes() {
     use crate::tools::route_log::{since_replay, Event};
-    let ev = |kind: &str, sha: &str, before: Option<&str>| Event { kind: kind.into(), board_sha256: Some(sha.into()), before_sha256: before.map(str::to_string), nets: vec!["A".into()], job: Some("board".into()), ..Default::default() };
-    // replay (c → d), pre-check on d, then the copper ripped (rip_up e),
-    // a new import (f), a pre-check on f.
-    let events = vec![ev("replay", "d", Some("c")), ev("precheck", "d", None), ev("rip_up", "e", Some("d")), ev("import", "f", Some("e")), ev("precheck", "f", None)];
-    let (_, nets) = since_replay(events, "f");
-    assert_eq!(nets, ["A".to_string()].into_iter().collect(), "the replayed net is still protected on a board routed again");
+    let ev = |kind: &str, sha: &str, before: Option<&str>, nets: &[&str]| Event { kind: kind.into(), board_sha256: Some(sha.into()), before_sha256: before.map(str::to_string), nets: nets.iter().map(|n| n.to_string()).collect(), job: Some("board".into()), ..Default::default() };
+    let set = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<BTreeSet<String>>();
+    // replay (c → d) of A and B, pre-check on d, A ripped (e), A imported
+    // again (f), a pre-check on f.
+    let events = vec![ev("replay", "d", Some("c"), &["A", "B"]), ev("precheck", "d", None, &[]), ev("rip_up", "e", Some("d"), &["A"]), ev("import", "f", Some("e"), &["A"]), ev("precheck", "f", None, &[])];
+    assert_eq!(since_replay(events.clone(), "f").1, set(&["B"]), "A was routed again; B is still the lock's");
+    assert_eq!(since_replay(events.clone(), "e").1, set(&["B"]), "A ripped");
+    assert_eq!(since_replay(events.clone(), "d").1, set(&["A", "B"]), "the rip-up undone: the replay's result");
+    assert_eq!(since_replay(events.clone(), "g").1, set(&["B"]), "a state the log never saw: every event counts");
+    // An import of B too: nothing of the replay is left.
+    let mut both = events;
+    both.push(ev("import", "h", Some("f"), &["B"]));
+    assert!(since_replay(both, "h").1.is_empty());
 }
 
 // ─── 3. apply_args and replace (served, kicad-cli) ──────────────────────────

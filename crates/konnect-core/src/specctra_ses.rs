@@ -43,7 +43,30 @@ pub(crate) struct SesImportPlan {
     pub tracks: Vec<SesTrack>,
     pub arcs: Vec<SesArc>,
     pub vias: Vec<SesVia>,
+    /// Pass 37 fix F4: what the session held outside the job's nets.
+    pub outside_job: OutsideJob,
 }
+
+/// Pass 37 fix F4: session wires and vias on nets outside the routing job
+/// (a grouped export's other nets; with a route-lock replay in effect, the
+/// replayed nets of a whole-board job). They are never imported: a wire
+/// equal to copper already on the board (within [`OUTSIDE_JOB_MATCH_NM`])
+/// is a repeat and dropped; any other is an anomaly, reported.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub(crate) struct OutsideJob {
+    /// The nets routed by this import (the job).
+    pub job: Vec<String>,
+    /// Replayed nets (route lock) left out of a whole-board job.
+    pub replayed_left_out: Vec<String>,
+    /// Session items equal to copper already on the board, dropped.
+    pub repeats_dropped: usize,
+    /// Session items outside the job that match no copper: never imported.
+    pub anomalies: Vec<serde_json::Value>,
+}
+
+/// Two session coordinates match board copper within this (two DSN
+/// resolution steps of 0.1 µm).
+pub(crate) const OUTSIDE_JOB_MATCH_NM: i64 = 200;
 
 /// Session wires shorter than this are dropped at import (10 µm: far below
 /// any track width, so they join nothing a neighbouring segment does not).
@@ -337,7 +360,69 @@ pub(crate) fn parse_import_plan(
         tracks,
         arcs,
         vias,
+        outside_job: OutsideJob::default(),
     })
+}
+
+impl SesImportPlan {
+    /// Pass 37 fix F4: keep only the routes of the job's nets. The job is
+    /// the export's routing group; for a whole-board export, every net but
+    /// those of a route-lock replay in effect (`replayed`), unless `asked`
+    /// (the call's `nets`) names them. Items on other nets are dropped when
+    /// they equal copper on the board (`before`), else reported as
+    /// anomalies; neither is imported.
+    pub(crate) fn restrict_to_job(&mut self, before: &str, asked: Option<&BTreeSet<String>>, replayed: &BTreeSet<String>) -> Result<()> {
+        let all: BTreeSet<String> = self.job_nets.iter().cloned().collect();
+        let (job, left_out): (BTreeSet<String>, Vec<String>) = match &self.routing_group {
+            Some(group) => (group.iter().cloned().collect(), Vec::new()),
+            None => {
+                let asked = asked.cloned().unwrap_or_default();
+                let left: Vec<String> = all.iter().filter(|n| replayed.contains(*n) && !asked.contains(*n)).cloned().collect();
+                (all.iter().filter(|n| !left.contains(*n)).cloned().collect(), left)
+            }
+        };
+        let outside = |net: &str| !job.contains(net);
+        if !self.tracks.iter().any(|t| outside(&t.net_name)) && !self.arcs.iter().any(|a| outside(&a.net_name)) && !self.vias.iter().any(|v| outside(&v.net_name)) {
+            self.outside_job = OutsideJob { job: job.into_iter().collect(), replayed_left_out: left_out, ..OutsideJob::default() };
+            return Ok(());
+        }
+        let tree = parse_sexp(before).context("parse the board before the import")?;
+        let copper = crate::tools::route_lock::copper_items(&tree);
+        let nm = |mm: f64| (mm * 1e6).round() as i64;
+        let close = |a: Option<(i64, i64)>, x: f64, y: f64| a.is_some_and(|(ax, ay)| (ax - nm(x)).abs() <= OUTSIDE_JOB_MATCH_NM && (ay - nm(y)).abs() <= OUTSIDE_JOB_MATCH_NM);
+        let width_ok = |w: Option<i64>, mm: f64| w.is_some_and(|w| (w - nm(mm)).abs() <= OUTSIDE_JOB_MATCH_NM);
+        let mut out = OutsideJob { job: job.iter().cloned().collect(), replayed_left_out: left_out, ..OutsideJob::default() };
+        let mut note = |matched: bool, value: serde_json::Value| {
+            if matched {
+                out.repeats_dropped += 1;
+            } else {
+                out.anomalies.push(value);
+            }
+        };
+        for t in self.tracks.iter().filter(|t| outside(&t.net_name)) {
+            let matched = copper.iter().any(|c| {
+                c.kind == "segment" && c.net == t.net_name && c.layer.as_deref() == Some(t.layer.as_str()) && width_ok(c.width, t.width_mm)
+                    && ((close(c.start, t.x1_mm, t.y1_mm) && close(c.end, t.x2_mm, t.y2_mm)) || (close(c.start, t.x2_mm, t.y2_mm) && close(c.end, t.x1_mm, t.y1_mm)))
+            });
+            note(matched, serde_json::json!({"kind": "segment", "net": t.net_name, "layer": t.layer, "width": t.width_mm, "start": [t.x1_mm, t.y1_mm], "end": [t.x2_mm, t.y2_mm]}));
+        }
+        for a in self.arcs.iter().filter(|a| outside(&a.net_name)) {
+            let matched = copper.iter().any(|c| {
+                c.kind == "arc" && c.net == a.net_name && c.layer.as_deref() == Some(a.layer.as_str()) && width_ok(c.width, a.width_mm) && close(c.mid, a.mid_x_mm, a.mid_y_mm)
+                    && ((close(c.start, a.start_x_mm, a.start_y_mm) && close(c.end, a.end_x_mm, a.end_y_mm)) || (close(c.start, a.end_x_mm, a.end_y_mm) && close(c.end, a.start_x_mm, a.start_y_mm)))
+            });
+            note(matched, serde_json::json!({"kind": "arc", "net": a.net_name, "layer": a.layer, "width": a.width_mm, "start": [a.start_x_mm, a.start_y_mm], "mid": [a.mid_x_mm, a.mid_y_mm], "end": [a.end_x_mm, a.end_y_mm]}));
+        }
+        for v in self.vias.iter().filter(|v| outside(&v.net_name)) {
+            let matched = copper.iter().any(|c| c.kind == "via" && c.net == v.net_name && close(c.at, v.x_mm, v.y_mm));
+            note(matched, serde_json::json!({"kind": "via", "net": v.net_name, "at": [v.x_mm, v.y_mm], "size": v.size_mm, "drill": v.drill_mm}));
+        }
+        self.tracks.retain(|t| !outside(&t.net_name));
+        self.arcs.retain(|a| !outside(&a.net_name));
+        self.vias.retain(|v| !outside(&v.net_name));
+        self.outside_job = out;
+        Ok(())
+    }
 }
 
 fn validate_manifest(board_path: &Path, board_source: &str, manifest: &Manifest) -> Result<()> {

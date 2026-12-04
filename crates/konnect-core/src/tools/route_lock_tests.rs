@@ -588,3 +588,114 @@ async fn a_hand_edited_lock_is_refused() {
     assert!(err, "{r}");
     assert!(r.to_string().contains("edited"), "{r}");
 }
+
+// ─── Fix round F4: replayed nets outside check_routability ─────────────────
+
+fn ses_plan(group: Option<Vec<&str>>, all: &[&str], tracks: Vec<crate::specctra_ses::SesTrack>, vias: Vec<crate::specctra_ses::SesVia>) -> crate::specctra_ses::SesImportPlan {
+    crate::specctra_ses::SesImportPlan {
+        board_path: String::new(),
+        source_sha256: String::new(),
+        session_id: String::new(),
+        locked_track_count: 0,
+        locked_via_count: 0,
+        existing_routing_fixed: group.is_some(),
+        routing_group: group.map(|g| g.into_iter().map(str::to_string).collect()),
+        job_nets: all.iter().map(|n| n.to_string()).collect(),
+        refill_zones: false,
+        duplicate_wires_dropped: 0,
+        degenerate_wires_dropped: 0,
+        tracks,
+        arcs: Vec::new(),
+        vias,
+        outside_job: Default::default(),
+    }
+}
+
+fn ses_track(net: &str, layer: &str, w: f64, a: (f64, f64), b: (f64, f64)) -> crate::specctra_ses::SesTrack {
+    crate::specctra_ses::SesTrack { net_name: net.into(), layer: layer.into(), width_mm: w, x1_mm: a.0, y1_mm: a.1, x2_mm: b.0, y2_mm: b.1 }
+}
+
+/// F4 / open question 1: an import adds copper only to the job's nets. A
+/// session wire on another net that equals board copper (to 0.2 µm, either
+/// direction) is a repeat and dropped; any other is an anomaly, never
+/// imported. A whole-board job leaves the replayed nets out unless the
+/// call's nets name them.
+#[test]
+fn an_import_adds_copper_only_to_the_jobs_nets() {
+    let text = fixture("pass33_module_board_575c5f7.kicad_pcb");
+    let tree = konnect_sexp::parse_sexp(&text).unwrap();
+    let seg = copper_items(&tree).into_iter().find(|i| i.kind == "segment" && i.net != "GND").unwrap();
+    let via = copper_items(&tree).into_iter().find(|i| i.kind == "via" && i.net != seg.net).unwrap();
+    let mm = |p: (i64, i64)| (p.0 as f64 / 1e6, p.1 as f64 / 1e6);
+    let (a, b) = (mm(seg.start.unwrap()), mm(seg.end.unwrap()));
+    let w = seg.width.unwrap() as f64 / 1e6;
+    let layer = seg.layer.clone().unwrap();
+    let job = "JOBNET";
+    let tracks = || {
+        vec![
+            ses_track(job, &layer, 0.2, (1.0, 1.0), (2.0, 1.0)),
+            // A repeat of the board's copper, reversed and 0.1 µm off.
+            ses_track(&seg.net, &layer, w, (b.0 + 0.0001, b.1), a),
+            // New copper on the same non-job net: an anomaly.
+            ses_track(&seg.net, &layer, w, a, (a.0 + 0.24, a.1)),
+            // 0.5 µm off: not a repeat.
+            ses_track(&seg.net, &layer, w, (a.0 + 0.0005, a.1), b),
+        ]
+    };
+    let at = mm(via.at.unwrap());
+    let vias = || vec![crate::specctra_ses::SesVia { net_name: via.net.clone(), padstack_name: "v".into(), x_mm: at.0, y_mm: at.1, drill_mm: 0.3, size_mm: 0.6 }];
+    let all = [job, seg.net.as_str(), via.net.as_str()];
+    let mut plan = ses_plan(Some(vec![job]), &all, tracks(), vias());
+    plan.restrict_to_job(&text, None, &BTreeSet::new()).unwrap();
+    assert_eq!(plan.tracks.len(), 1);
+    assert_eq!(plan.tracks[0].net_name, job);
+    assert!(plan.vias.is_empty());
+    assert_eq!(plan.outside_job.repeats_dropped, 2, "{:?}", plan.outside_job);
+    assert_eq!(plan.outside_job.anomalies.len(), 2, "{:?}", plan.outside_job);
+    assert!(plan.outside_job.anomalies.iter().all(|x| x["net"] == seg.net.as_str() && x["kind"] == "segment"));
+    assert_eq!(plan.outside_job.job, vec![job.to_string()]);
+    // Whole-board job, no replay: every net is the job's.
+    let mut plan = ses_plan(None, &all, tracks(), vias());
+    plan.restrict_to_job(&text, None, &BTreeSet::new()).unwrap();
+    assert_eq!((plan.tracks.len(), plan.vias.len()), (4, 1));
+    assert_eq!(plan.outside_job.repeats_dropped + plan.outside_job.anomalies.len(), 0);
+    // Whole-board job with seg's net replayed: left out, reported.
+    let replayed: BTreeSet<String> = [seg.net.clone()].into_iter().collect();
+    let mut plan = ses_plan(None, &all, tracks(), vias());
+    plan.restrict_to_job(&text, None, &replayed).unwrap();
+    assert_eq!((plan.tracks.len(), plan.vias.len()), (1, 1));
+    assert_eq!(plan.outside_job.replayed_left_out, vec![seg.net.clone()]);
+    assert_eq!((plan.outside_job.repeats_dropped, plan.outside_job.anomalies.len()), (1, 2));
+    // ... unless the call's nets name it.
+    let mut plan = ses_plan(None, &all, tracks(), vias());
+    plan.restrict_to_job(&text, Some(&replayed), &replayed).unwrap();
+    assert_eq!(plan.tracks.len(), 4);
+    assert!(plan.outside_job.replayed_left_out.is_empty());
+}
+
+/// F4 / open question 4: tidy_routes leaves the replayed nets out of its
+/// filter by default and lists them; include_replayed keeps them.
+#[test]
+fn tidy_leaves_the_replayed_nets_alone_unless_asked() {
+    use crate::tools::route_quality::without_replayed;
+    let text = fixture("pass33_module_board_575c5f7.kicad_pcb");
+    let tree = konnect_sexp::parse_sexp(&text).unwrap();
+    let nets: BTreeSet<String> = copper_items(&tree).into_iter().map(|i| i.net).collect();
+    let r: BTreeSet<String> = nets.iter().take(2).cloned().collect();
+    let set = |v: &[&String]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<String>>();
+    // Whole board: every copper net but the replayed ones.
+    let (only, left) = without_replayed(&tree, BTreeSet::new(), &r, false);
+    assert_eq!(left, r.iter().cloned().collect::<Vec<_>>());
+    assert_eq!(only, nets.difference(&r).cloned().collect());
+    // include_replayed, or no replay: the filter as given.
+    assert_eq!(without_replayed(&tree, BTreeSet::new(), &r, true), (BTreeSet::new(), vec![]));
+    assert_eq!(without_replayed(&tree, BTreeSet::new(), &BTreeSet::new(), false), (BTreeSet::new(), vec![]));
+    // Named nets: the replayed ones left out.
+    let other = nets.iter().nth(3).unwrap();
+    let first = r.iter().next().unwrap();
+    assert_eq!(without_replayed(&tree, set(&[first, other]), &r, false), (set(&[other]), vec![first.clone()]));
+    // Only replayed nets named: a filter that names no board net.
+    let (only, left) = without_replayed(&tree, set(&[first]), &r, false);
+    assert_eq!(left, vec![first.clone()]);
+    assert!(only.len() == 1 && !nets.contains(only.iter().next().unwrap()));
+}

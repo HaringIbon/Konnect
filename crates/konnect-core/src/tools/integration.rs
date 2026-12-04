@@ -202,6 +202,7 @@ pub fn tools() -> Vec<ToolDef> {
                 "properties": {
                     "board": { "type": "string" },
                     "nets": { "type": "array", "items": { "type": "string" }, "description": "Only these nets; omit for every eligible net" },
+                    "include_replayed": { "type": "boolean", "default": false, "description": "Also tidy the nets of the route-lock replay in effect (accepted copper). Default: they are left alone and listed in skipped_replayed" },
                     "propose_locked": { "type": "boolean", "default": false, "description": "Also check replacements for locked copper (hand routes) under the same DRC and intent checks and list them in locked_proposals with their paths; never written (dry run only)" },
                     "any_angle": { "type": "boolean", "default": true, "description": "Allow one direct segment at any angle for a whole chain between two pads or vias where no octilinear run reaches the same defect score (user decision Q6). false: octilinear runs only" },
                     "dry_run": { "type": "boolean", "default": true }
