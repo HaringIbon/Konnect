@@ -1541,6 +1541,15 @@ async fn handle_rename_project(
             collisions.join(", ")
         )));
     }
+    // KiCad's project manager, Eeschema and pcbnew each lock the project
+    // file. Renaming under any of them leaves its next save writing the old
+    // name, so the project splits in two (review A-2). A dry run predicts
+    // the refusal.
+    if let Some(refusal) =
+        crate::tools::pcb_board::refuse_if_project_locked_by_kicad(&pro_path, "project rename")
+    {
+        return Ok(refusal);
+    }
 
     // Rewriting content is what keeps annotations attached: each symbol
     // instance in the schematic stores `(project "NAME"`, and the .kicad_pro

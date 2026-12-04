@@ -12,6 +12,8 @@ mod board_source;
 #[cfg(test)]
 mod board_source_contract_tests;
 mod board_stackup;
+#[cfg(test)]
+mod write_safety_tests;
 pub mod cli;
 pub mod config;
 pub(crate) mod cross_probe;
