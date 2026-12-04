@@ -394,7 +394,26 @@ impl McpHandler {
             if let Err(error) = tool_def.input_validator.validate(args) {
                 return schema_argument_error(&error);
             }
-            return match (tool_def.handler)(args, self.ctx.clone()).await {
+            // Review F-PANIC1: a panic in the handler stops here, as an
+            // error naming the tool, instead of ending the server.
+            let outcome = match crate::mcp::panic_guard::CatchUnwind::new((tool_def.handler)(args, self.ctx.clone())).await {
+                Ok(outcome) => outcome,
+                Err(payload) => {
+                    let reason = crate::mcp::panic_guard::describe(payload.as_ref());
+                    warn!(tool = %name, panic = %reason, "tool handler panicked; caught at the tool-call boundary");
+                    return (
+                        CallToolResult::error_kind(
+                            ToolErrorKind::HandlerPanicked { tool: name.to_string(), reason: reason.clone() },
+                            format!(
+                                "Tool '{name}' panicked: {reason}. This is a Konnect bug; the server caught the panic and is still running. Whether '{name}' changed anything before it stopped is unknown: inspect the board, schematic or files it works on (or restore a checkpoint) before retrying."
+                            ),
+                        ),
+                        CallStatus::Error,
+                        Some("handler_panicked".to_string()),
+                    );
+                }
+            };
+            return match outcome {
                 Ok(result) => {
                     let status = call_status(&result);
                     // Structured errors carry their own kind in the body; plain-text
@@ -3548,5 +3567,55 @@ mod rip_up_state_dispatch_tests {
         let note = state["tried_note"].as_str().unwrap();
         assert!(note.contains("may be proposed again") && note.contains("R2 moved"), "{note}");
         assert!(actions(&released).contains(&"rip_up_and_reroute".to_string()), "{:?}", actions(&released));
+    }
+}
+
+#[cfg(test)]
+mod panic_boundary_tests {
+    //! Review F-PANIC1: a panicking tool handler answers with an error
+    //! naming the tool, and the server keeps answering.
+    use super::*;
+    use serde_json::json;
+
+    async fn handler() -> McpHandler {
+        McpHandler::new(crate::tools::ServerConfig { kicad_cli: String::new(), kicad_binary: String::new(), ipc_address: String::new(), project_dir: None, jlcpcb_db_path: None, auto_load_toolsets: true, eager_toolsets: true }).await.unwrap()
+    }
+
+    async fn tool_call(h: &McpHandler, id: u64, name: &str, args: Value) -> Value {
+        let r = h.handle_message(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": args}})).await.expect("a response");
+        serde_json::to_value(r).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_panicking_tool_is_an_error_naming_it_and_the_server_keeps_answering() {
+        let h = handler().await;
+        let boom: crate::tools::ToolHandlerFn = Arc::new(|args, _ctx| {
+            let deep = args["deep"].as_bool().unwrap_or(false);
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                if deep {
+                    let n: u64 = u64::MAX;
+                    let _ = std::hint::black_box(n).checked_add(1).expect("round overflow");
+                }
+                panic!("boom from the test tool");
+            })
+        });
+        h.ctx.router.insert_for_tests(crate::tools::ToolDef::new("panics_for_tests", "test", json!({"type": "object", "properties": {"deep": {"type": "boolean"}}}), boom)).await;
+        for (id, args, needle) in [(1, json!({}), "boom from the test tool"), (2, json!({"deep": true}), "round overflow")] {
+            let r = tool_call(&h, id, "panics_for_tests", args).await;
+            assert_eq!(r["id"], id);
+            assert_eq!(r["result"]["isError"], true, "{r}");
+            let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(body["error"]["kind"], "handler_panicked", "{body}");
+            assert_eq!(body["error"]["tool"], "panics_for_tests");
+            let reason = body["error"]["reason"].as_str().unwrap();
+            assert!(reason.contains(needle) && reason.contains("handler.rs:"), "{reason}");
+            assert!(body["message"].as_str().unwrap().contains("Tool 'panics_for_tests' panicked") && body["message"].as_str().unwrap().contains("still running"), "{body}");
+        }
+        // The same handler keeps serving other calls.
+        let r = tool_call(&h, 3, "engineering_calc", json!({"calculation": "standard_value", "value": 4700.0})).await;
+        assert_ne!(r["result"]["isError"], true, "{r}");
+        let list = serde_json::to_value(h.handle_message(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})).await.unwrap()).unwrap();
+        assert!(list["result"]["tools"].as_array().is_some_and(|t| !t.is_empty()), "{list}");
     }
 }

@@ -113,6 +113,12 @@ impl ToolRouter {
         self.loaded_tools.read().await.get(name).cloned()
     }
 
+    /// Test-only: make `def` callable as if its toolset were loaded.
+    #[cfg(test)]
+    pub(crate) async fn insert_for_tests(&self, def: ToolDef) {
+        self.loaded_tools.write().await.insert(def.name.to_string(), def);
+    }
+
     /// Return all currently active ToolDefs for use in MCP tool listings.
     pub async fn active_tools(&self) -> Vec<ToolDef> {
         self.loaded_tools.read().await.values().cloned().collect()

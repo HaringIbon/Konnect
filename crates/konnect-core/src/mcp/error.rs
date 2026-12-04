@@ -142,6 +142,11 @@ pub enum ToolErrorKind {
     /// Catch-all for handler `anyhow::Error` that hasn't been migrated yet.
     /// Eventually each variant above subsumes a subset of these.
     HandlerError { reason: String },
+    /// Review F-PANIC1: the tool's handler panicked. The server caught the
+    /// panic at the tool-call boundary and keeps serving. Whether the tool
+    /// changed anything before it stopped is unknown, so the result is not
+    /// retry-safe: inspect what the tool works on first.
+    HandlerPanicked { tool: String, reason: String },
     /// A delivered IPC request has no confirmed outcome. Retrying may duplicate work.
     IpcBatchRecovered {
         board_state: String,
@@ -183,6 +188,7 @@ impl ToolErrorKind {
             Self::AmbiguousOpenBoard { .. } => "ambiguous_open_board",
             Self::InvalidConfiguration { .. } => "invalid_configuration",
             Self::HandlerError { .. } => "handler_error",
+            Self::HandlerPanicked { .. } => "handler_panicked",
             Self::IpcOutcomeUnknown { .. } => "ipc_outcome_unknown",
             Self::IpcBatchRecovered { .. } => "ipc_batch_recovered",
         }
@@ -416,6 +422,7 @@ mod tests {
             },
             ToolErrorKind::AmbiguousOpenBoard { path: "p".into() },
             ToolErrorKind::HandlerError { reason: "r".into() },
+            ToolErrorKind::HandlerPanicked { tool: "t".into(), reason: "r".into() },
         ];
         for kind in kinds {
             let code = kind.short_code();

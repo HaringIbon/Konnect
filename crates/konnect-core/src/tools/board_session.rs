@@ -29,7 +29,7 @@ impl BoardSessionMemory {
     pub(crate) fn observe_live(&self, board: &Path) {
         self.observed_live
             .lock()
-            .expect("board-session memory poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(
                 board_key(board),
                 matches!(editor_lock(board), EditorLock::Present(_)),
@@ -44,7 +44,7 @@ impl BoardSessionMemory {
     pub(crate) fn was_observed_live(&self, board: &Path) -> bool {
         self.observed_live
             .lock()
-            .expect("board-session memory poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key(&board_key(board))
     }
 
@@ -69,7 +69,7 @@ impl BoardSessionMemory {
         let mut observed = self
             .observed_live
             .lock()
-            .expect("board-session memory poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(lock_was_present) = observed.get(&key).copied() else {
             return true;
         };

@@ -484,3 +484,23 @@ mod recheck2 {
         assert!(plain_held(&run(Mid::LockRouting, true).await));
     }
 }
+
+/// Review F-PANIC1 (`review_f_previous_state_round_u64_max_overflows`):
+/// `previous_state.round` is schema-checked only for `minimum: 0`; the next
+/// round is now a saturating add, so u64::MAX neither panics (debug) nor
+/// wraps to 0 (release).
+#[tokio::test]
+async fn previous_state_round_u64_max_saturates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    std::fs::write(dir.path().join(".konnect"), "not a dir").unwrap();
+    B::new().write(&path);
+    let h = handler().await;
+    let p0 = call(&h, 1, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    let mut state = p0["rip_up_state"].clone();
+    state["round"] = json!(u64::MAX);
+    state["rerouted"] = json!(true);
+    let p1 = call(&h, 2, "check_routability", json!({"board": path, "airwires": "mst", "previous_state": state})).await;
+    assert_eq!(p1["rip_up_state"]["round"], json!(u64::MAX), "{}", p1["rip_up_state"]);
+}
