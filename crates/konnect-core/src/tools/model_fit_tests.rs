@@ -478,6 +478,8 @@ fn review_a_panicking_download_is_a_refusal_not_a_panic() {
     let r = r.unwrap().unwrap();
     assert!(r.is_error);
     assert_eq!(body(&r)["error"]["kind"], "bad_model", "{:?}", body(&r));
+    // Refused before anything was stored.
+    assert!(!board.parent().unwrap().join("3dmodels/lcsc/C999001.step").exists());
 }
 
 /// A model shifted along its lands must not pass (M3). The model is
@@ -497,6 +499,8 @@ fn review_a_shift_within_the_lands_is_truthful() {
     let good = at(0.5);
     assert!(good.truthful, "{}", good.json);
     assert_eq!(good.json["pins"]["systematic_shift_mm"], json!({"x": 0.0, "y": 0.0}));
+    // Pads 1 and 2 mirror each other in y only, not about the centre: no symmetric pair.
+    assert!(good.json["pins"]["symmetric_shift_mm"].is_null(), "{}", good.json["pins"]);
     // The solved placement is x 0.5; 0.4 mm along x puts the feet 0.2 mm off their lands.
     let shifted = at(0.9);
     assert!(!shifted.truthful, "a model 0.4 mm off its solved place is reported truthful: {}", shifted.json["pins"]);

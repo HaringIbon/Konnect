@@ -504,6 +504,7 @@ struct Reader<'a> {
     /// Points emitted so far, bounded (a small file can instance a large
     /// part many times).
     points: usize,
+    max_points: usize,
 }
 
 /// Most points a model may expand to (about 1 GB of edges at the cap).
@@ -713,8 +714,8 @@ impl<'a> Reader<'a> {
         let mut idx = Vec::with_capacity(polys.len());
         for poly in polys {
             self.points += poly.len();
-            if self.points > MAX_POINTS {
-                bail!("the model expands to more than {MAX_POINTS} edge points");
+            if self.points > self.max_points {
+                bail!("the model expands to more than {} edge points", self.max_points);
             }
             idx.push(shape.edges.len());
             shape.edges.push(poly.into_iter().map(|q| x.apply(q)).collect());
@@ -880,6 +881,10 @@ pub fn read_shape_guarded(text: &str) -> Result<Shape> {
 /// Read a STEP model's shape: every root representation and, through the
 /// assembly relationships, every instance of its components, in mm.
 pub fn read_shape(text: &str) -> Result<Shape> {
+    read_shape_within(text, MAX_POINTS)
+}
+
+fn read_shape_within(text: &str, max_points: usize) -> Result<Shape> {
     let f = parse(text)?;
     let mut reps: Vec<u64> = f
         .entities
@@ -896,7 +901,7 @@ pub fn read_shape(text: &str) -> Result<Shape> {
     //   joined into one group, drawn wherever any member is placed (Pass 36
     //   fix round, M1: reading SRR(SR, ABSR) as child → parent dropped the
     //   assembly placement of the B-rep).
-    let mut rd = Reader { f: &f, edge_cache: HashMap::new(), warnings: HashSet::new(), points: 0 };
+    let mut rd = Reader { f: &f, edge_cache: HashMap::new(), warnings: HashSet::new(), points: 0, max_points };
     let mut parent: HashMap<u64, u64> = reps.iter().map(|r| (*r, *r)).collect();
     fn root_of(parent: &mut HashMap<u64, u64>, mut x: u64) -> u64 {
         let mut hops = 0;
@@ -1191,6 +1196,14 @@ mod robustness_tests {
             let r = std::panic::catch_unwind(|| read_shape(&text));
             assert!(matches!(r, Ok(Err(_))), "{body:?} must be a clean error");
         }
+    }
+
+    #[test]
+    fn the_point_budget_stops_an_expanding_model() {
+        let n = read_shape(FIXTURE).unwrap().edges.iter().map(Vec::len).sum::<usize>();
+        assert!(read_shape_within(FIXTURE, n).is_ok());
+        let e = read_shape_within(FIXTURE, n - 1).unwrap_err().to_string();
+        assert!(e.contains("more than"), "{e}");
     }
 
     #[test]
