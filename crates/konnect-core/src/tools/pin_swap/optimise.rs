@@ -682,7 +682,7 @@ pub(crate) fn verify(model: &mut BoardModel, rules: &NetRules, changes: &Changes
 /// The metrics of the model as it is (spanning-tree airwires).
 pub(crate) fn metrics_of(model: &BoardModel, rules: &NetRules) -> Result<Metrics, String> {
     let airwires = routability::mst_airwires(model);
-    let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: routability::DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None, power_nets: Default::default(), lock_routing_nets: Default::default(), ladder: Default::default() };
+    let options = Options { signal_layers: None, cell_mm: 1.0, efficiency: routability::DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None, power_nets: Default::default(), lock_routing_nets: Default::default(), ladder: Default::default(), replayed: Default::default() };
     let report = routability::analyse(model, rules, &airwires, None, &options)?;
     let planes = routability::planes(model);
     let demand: Vec<Airwire> = airwires.into_iter().filter(|w| !planes.nets.contains_key(&w.net)).collect();

@@ -294,7 +294,15 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
             format!("group:nets={};classes={}", sorted(n), sorted(c))
         }
     };
-    let previous = override_state.or_else(|| crate::tools::route_log::state_since_last_precheck(&crate::tools::route_log::read(&board_path), &board_sha, &scope));
+    // Pass 37: from a route-lock replay in effect, only the events since it
+    // count, and its nets are routed and protected.
+    let (route_events, mut replayed) = crate::tools::route_log::since_replay(crate::tools::route_log::read(&board_path), &board_sha);
+    if !crate::tools::route_log::exists(&board_path) {
+        if let Some(prev) = &override_state {
+            replayed.extend(prev["replayed"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)));
+        }
+    }
+    let previous = override_state.or_else(|| crate::tools::route_log::state_since_last_precheck(&route_events, &board_sha, &scope));
     let project = std::fs::read_to_string(board_path.with_extension("kicad_pro"))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok());
@@ -345,7 +353,7 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
     canonical_airwires(&mut airwires);
     // Final check N4: without a route log, the caller's previous_state.
     let mut ladder_memory = ladder::memory(
-        &crate::tools::route_log::read(&board_path),
+        &route_events,
         &model,
         &board_sha,
         previous.as_ref().filter(|p| p["source"] == "previous_state"),
@@ -353,7 +361,7 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
     );
     // Pass 35: the whole-board samples this board descends from (needs the
     // route log: the start state and its checkpoint are logged there).
-    ladder_memory.resample = ladder::board_resample(&crate::tools::route_log::read(&board_path), &board_sha, &board_path);
+    ladder_memory.resample = ladder::board_resample(&route_events, &board_sha, &board_path);
     let options = Options {
         signal_layers,
         cell_mm,
@@ -365,7 +373,8 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
         power_nets: intent.nets.iter().filter(|(_, n)| n.role == "power").map(|(k, _)| k.clone()).collect(),
         // Review M3b: locks lock_routing put on import-created copper, by
         // the imports still in effect (not undone by a restore).
-        lock_routing_nets: ladder::lock_routing_nets(&crate::tools::route_log::read(&board_path), &board_path, &board_sha),
+        lock_routing_nets: ladder::lock_routing_nets(&route_events, &board_path, &board_sha),
+        replayed: replayed.clone(),
         ladder: ladder_memory,
     };
     let mut report = match analyse(&model, &rules, &airwires, group.as_ref(), &options) {
@@ -543,7 +552,7 @@ fn pin_swap_alternative(report: &mut Value, model: &mut BoardModel, rules: &NetR
 /// The `previous_state` input: the `rip_up_state` fields (closed, so every
 /// field is declared; Pass 27 review P1).
 fn previous_state_schema() -> Value {
-    json!({
+    let mut schema = json!({
                     "type": "object",
                     "description": "Optional override of the rip-up memory: the rip_up_state object a previous call returned. Normally omitted: the pre-check reads what rip_up_nets and apply_specctra_ses actually did from the board's route log (.konnect/route-log/<board stem>.json beside the board) and reports it in rip_up_state.source",
                     "properties": {
@@ -574,7 +583,10 @@ fn previous_state_schema() -> Value {
                         "log": { "type": "string" },
                         "calls_since": { "type": "array", "items": { "type": "object", "properties": { "call": { "type": "string" }, "undo_entries": { "type": ["integer", "null"] }, "last_entry": { "type": ["string", "null"] }, "checkpoint": { "type": ["string", "null"] } } } }
                     }
-                })
+                });
+    // Pass 37 (kept outside the macro: its recursion limit).
+    schema["properties"]["replayed"] = json!({ "type": "array", "items": { "type": "string" }, "description": "Pass 37: nets a route-lock replay wrote (read only when the board has no route log): routed and protected, never ripped" });
+    schema
 }
 
 fn read_saved(board: &std::path::Path) -> anyhow::Result<Result<String, CallToolResult>> {
@@ -1307,6 +1319,9 @@ pub(crate) struct Options {
     pub lock_routing_nets: BTreeSet<String>,
     /// Pass 34 review M1/M2: the tiebreak ladder's memory (`ladder`).
     pub ladder: ladder::Memory,
+    /// Pass 37: nets a route-lock replay in effect wrote (accepted copper):
+    /// routed and protected, never ripped or put in a rip set.
+    pub replayed: BTreeSet<String>,
 }
 
 /// Pads listed per `needs_action` entry unless `verbosity: "full"`.
@@ -1746,7 +1761,9 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     // since the last call (`previous_state`), the pre-check says stop.
     let pair_nets: BTreeSet<String> = crate::tools::route_verdict::name_pairs(&model.nets).into_iter().flatten().collect();
     let protected = |net: &str| -> Option<&'static str> {
-        if locked(net) {
+        if options.replayed.contains(net) {
+            Some("replayed")
+        } else if locked(net) {
             Some("locked")
         } else if pair_nets.contains(net) || net.to_ascii_uppercase().contains("USB") {
             Some("pair")
@@ -2508,7 +2525,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
                     && t.bases.contains(&ladder::basis_after_rip(model, &ladder::basis_nets(&t.rung.kind, &t.rung.nets, &t.rung.rip), rip))
             })
         };
-        let ctx = lone::LoneContext { pair: &pair, locked: &locked, supply: &supply_net, lock_routing: &options.lock_routing_nets, tried: &tried_neighbours, same_job: &same_job };
+        let ctx = lone::LoneContext { pair: &pair, locked: &locked, supply: &supply_net, lock_routing: &options.lock_routing_nets, tried: &tried_neighbours, same_job: &same_job, replayed: &options.replayed };
         lone::actions(model, rules, &open, &layers, &ctx)
     };
     needs_action.extend(lone_actions.iter().cloned());
@@ -2971,6 +2988,9 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         // Pass 34 review M1/M2: the ladder memory (tried rungs that hold,
         // rungs offered and not run, records released and why).
         "ladder": ladder_json,
+        // Pass 37: nets a route-lock replay in effect wrote: routed and
+        // protected (never ripped, never in a rip set).
+        "replayed": options.replayed,
         // Internal (recorded in the route log, removed from the reply).
         "rungs_offered": rungs_offered,
         "rung_bases": rung_bases,
