@@ -851,6 +851,9 @@ pub(crate) fn fingerprint(tree: &SexpNode, board: &Path, scope: &str, inputs: &[
             net: p.net.clone(),
         });
     }
+    for list in pad_shapes.values_mut() {
+        list.sort_by_cached_key(|s| s.json().to_string());
+    }
     let mut footprints = Vec::new();
     let mut by_net: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for fp in tree.find_all("footprint") {

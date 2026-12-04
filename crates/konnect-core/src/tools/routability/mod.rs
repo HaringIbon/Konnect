@@ -2950,6 +2950,18 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
             }).collect::<Vec<_>>().join("; ")
         )
     };
+    // Pass 37: no open airwire and nothing to do: say so (a board whose
+    // copper a route-lock replay wrote is routed; "autoroute" would invite a
+    // job that changes the reviewed copper).
+    let recommendation = if demand.is_empty() && needs_action.is_empty() && tiebreak.is_none() {
+        if options.replayed.is_empty() {
+            "Nothing to route: no airwire is open. Do not autoroute this board again.".to_string()
+        } else {
+            format!("Nothing to route: no airwire is open, and the copper of {} net(s) was replayed from the route lock (rip_up_state.replayed: accepted copper, never ripped). No routing step is needed.", options.replayed.len())
+        }
+    } else {
+        recommendation
+    };
     let group_json = group.map(|g| {
         let plane_in_group: Vec<Value> = g.nets.iter().filter_map(|n| planes.get(n).map(|r| json!({ "net": n, "reason": r }))).collect();
         // `job_nets`: what export_specctra_dsn puts in the job for this group

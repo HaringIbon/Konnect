@@ -1,2 +1,511 @@
-//! Pass 37 tests (route lock).
+//! Pass 37 tests: the route lock (fingerprint, save, replay, the touched-net
+//! rule, the route log and the pre-check). Tests that need kicad-cli are
+//! ignored by default: `cargo test -p konnect-core --lib -- --ignored route_lock`.
+
 use super::*;
+use crate::tools::pass31_tests::{call, handler_with, kicad_cli};
+use std::path::{Path, PathBuf};
+
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap()
+}
+
+/// The routed module board (575c5f7) with its project, rules and intent, as
+/// `m.*` in `dir`.
+fn module_board(dir: &Path) -> PathBuf {
+    let board = dir.join("m.kicad_pcb");
+    std::fs::write(&board, fixture("pass33_module_board_575c5f7.kicad_pcb")).unwrap();
+    for (from, to) in [("pass33_module.intent.json", "m.intent.json"), ("pass33_module.kicad_pro", "m.kicad_pro"), ("pass33_module.kicad_dru", "m.kicad_dru")] {
+        std::fs::write(dir.join(to), fixture(from)).unwrap();
+    }
+    board
+}
+
+fn fp_of(text: &str, board: &Path, scope: &str, inputs: &[Input]) -> Fingerprint {
+    fingerprint(&konnect_sexp::parse_sexp(text).unwrap(), board, scope, inputs)
+}
+
+/// The board as a clean rebuild leaves it before routing: no track, arc or
+/// via, every KIID new, the items in another order (`seed`).
+fn stripped(text: &str, seed: u64) -> String {
+    let shuffled = crate::tools::canonical::permuted(text, seed, true);
+    let tree = konnect_sexp::parse_sexp(&shuffled).unwrap();
+    let SexpNode::List(items) = tree else { panic!() };
+    let kept = SexpNode::List(items.into_iter().filter(|c| !matches!(c.head(), Some("segment" | "arc" | "via"))).collect());
+    let mut out = String::new();
+    crate::tools::canonical::write_text(&kept, &mut out);
+    out
+}
+
+fn first_footprint_at(text: &str, reference: &str) -> (usize, usize) {
+    let i = text.find(&format!("\"Reference\" \"{reference}\"")).unwrap();
+    let j = text[..i].rfind("(footprint").unwrap();
+    let k = j + text[j..].find("(at ").unwrap();
+    let e = k + text[k..].find(')').unwrap();
+    (k, e + 1)
+}
+
+/// The footprint moved by `dx` mm in x.
+fn moved(text: &str, reference: &str, dx: f64) -> String {
+    let (s, e) = first_footprint_at(text, reference);
+    let words: Vec<&str> = text[s + 4..e - 1].split_whitespace().collect();
+    let x: f64 = words[0].parse().unwrap();
+    let rest = words[1..].join(" ");
+    format!("{}(at {} {}){}", &text[..s], x + dx, rest, &text[e..])
+}
+
+// ─── Canonical numbers and text ─────────────────────────────────────────────
+
+#[test]
+fn numbers_angles_and_net_codes_are_canonical() {
+    assert_eq!(fmt_nm(nm(0.10)), "0.1");
+    assert_eq!(fmt_nm(nm(-0.0000004)), "0");
+    assert_eq!(fmt_nm(nm(123.456789)), "123.456789");
+    assert_eq!(fmt_nm(-1_500_000), "-1.5");
+    let a = konnect_sexp::parse_sexp("(fp (at 1.0 2 -90) (pad \"1\" smd (at 0 0) (net 3 \"GND\") (uuid \"x\")))").unwrap();
+    let b = konnect_sexp::parse_sexp("(fp (at 1 2.000 270) (pad \"1\" smd (at 0 0 0) (net \"GND\") (uuid \"y\")))").unwrap();
+    assert_eq!(canon(&a, &[]), canon(&b, &[]));
+    let c = konnect_sexp::parse_sexp("(fp (at 1 2.001 270))").unwrap();
+    assert_ne!(canon(&a, &[]), canon(&c, &[]));
+}
+
+// ─── Requirement 1: the fingerprint ─────────────────────────────────────────
+
+#[test]
+fn the_fingerprint_ignores_kiids_item_order_and_formatting() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    let base = fp_of(&text, &board, "all", &[]);
+    assert!(base.parts["footprints"].len() > 30 && base.parts["nets"].len() > 50, "{:?}", base.parts.keys());
+    for seed in [1, 7, 42] {
+        let shuffled = crate::tools::canonical::permuted(&text, seed, true);
+        assert_ne!(shuffled, text);
+        assert_eq!(fp_of(&shuffled, &board, "all", &[]).sha(), base.sha(), "seed {seed}");
+        // A clean rebuild before routing (no copper) has the same fingerprint
+        // in scope 'all'.
+        assert_eq!(fp_of(&stripped(&text, seed), &board, "all", &[]).sha(), base.sha(), "stripped, seed {seed}");
+    }
+    // Zone fills, silkscreen text and footprint fields do not count.
+    let unfilled = regex_lite_remove(&text, "(filled_polygon");
+    assert_ne!(unfilled, text);
+    assert_eq!(fp_of(&unfilled, &board, "all", &[]).sha(), base.sha());
+    let (s, _) = first_footprint_at(&text, "C1");
+    let value = s + text[s..].find("(property \"Value\" \"").unwrap() + "(property \"Value\" \"".len();
+    let changed_value = format!("{}X{}", &text[..value], &text[value..]);
+    assert_eq!(fp_of(&changed_value, &board, "all", &[]).sha(), base.sha(), "a footprint field is not routing");
+}
+
+/// Every `(head …)` block starting with `head` removed (test helper).
+fn regex_lite_remove(text: &str, head: &str) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    while let Some(i) = text[at..].find(head) {
+        let s = at + i;
+        let (_, e) = konnect_sexp::writer::find_balanced_block(text, s).unwrap();
+        out.push_str(&text[at..s]);
+        at = e;
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// KiCad's own load and save of the board (kicad-cli pcb upgrade --force)
+/// gives the same fingerprint and the same copper digest.
+#[test]
+#[ignore = "needs kicad-cli"]
+fn a_kicad_save_and_reload_gives_the_same_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    let copy = dir.path().join("rt").join("m.kicad_pcb");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(&copy, &text).unwrap();
+    let out = std::process::Command::new(kicad_cli()).args(["pcb", "upgrade", "--force"]).arg(&copy).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let reloaded = std::fs::read_to_string(&copy).unwrap();
+    assert_ne!(reloaded, text, "KiCad rewrote the file");
+    assert_eq!(fp_of(&reloaded, &board, "all", &[]).sha(), fp_of(&text, &board, "all", &[]).sha());
+    assert_eq!(fp_of(&reloaded, &board, "unlocked", &[]).sha(), fp_of(&text, &board, "unlocked", &[]).sha());
+    let items = |t: &str| copper_items(&konnect_sexp::parse_sexp(t).unwrap());
+    assert_eq!(copper_sha(items(&reloaded).iter()), copper_sha(items(&text).iter()));
+}
+
+/// Any single change of what shapes routing gives a new fingerprint, and
+/// the part that changed names it.
+#[test]
+fn every_single_change_gives_a_new_fingerprint_in_its_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    let base = fp_of(&text, &board, "unlocked", &[]);
+    let case = std::cell::Cell::new(0);
+    let part_of = |t: &str, scope: &str, inputs: &[Input]| -> Vec<String> {
+        case.set(case.get() + 1);
+        let now = fp_of(t, &board, scope, inputs);
+        assert_ne!(now.sha(), base.sha(), "change number {}", case.get());
+        compare(&base, &now).into_iter().map(|c| c.part).collect::<BTreeSet<_>>().into_iter().collect()
+    };
+    // Footprint: position, rotation, side.
+    assert_eq!(part_of(&moved(&text, "C1", 0.001), "unlocked", &[]), ["footprints"]);
+    let (s, e) = first_footprint_at(&text, "C1");
+    let words: Vec<&str> = text[s + 4..e - 1].split_whitespace().collect();
+    let angle: f64 = words.get(2).map(|a| a.parse().unwrap()).unwrap_or(0.0);
+    let rotated = format!("{}(at {} {} {}){}", &text[..s], words[0], words[1], angle + 45.0, &text[e..]);
+    assert!(part_of(&rotated, "unlocked", &[]).contains(&"footprints".to_string()));
+    let fp_start = text[..s].rfind("(footprint").unwrap();
+    let layer = fp_start + text[fp_start..].find("(layer \"").unwrap();
+    let side = if text[layer..].starts_with("(layer \"F.Cu\"") { text[..layer].to_string() + "(layer \"B.Cu\"" + &text[layer + "(layer \"F.Cu\"".len()..] } else { text[..layer].to_string() + "(layer \"F.Cu\"" + &text[layer + "(layer \"B.Cu\"".len()..] };
+    assert_eq!(part_of(&side, "unlocked", &[]), ["footprints"]);
+    // A pad's size, and a pad's net (the pad-to-net assignment).
+    let pad_at = fp_start + text[fp_start..].find("(pad ").unwrap();
+    let pad = pad_at + text[pad_at..].find("(size ").unwrap();
+    let pad_size = format!("{}(size 9.99 {}", &text[..pad], &text[pad + "(size ".len()..]);
+    assert_eq!(part_of(&pad_size, "unlocked", &[]), ["footprints"]);
+    let net = pad_at + text[pad_at..].find("(net \"").unwrap() + "(net \"".len();
+    let pad_net = format!("{}Z{}", &text[..net], &text[net..]);
+    let parts = part_of(&pad_net, "unlocked", &[]);
+    assert!(parts.contains(&"footprints".to_string()) && parts.contains(&"nets".to_string()), "{parts:?}");
+    // The outline.
+    let edge = text.find("(layer \"Edge.Cuts\")").unwrap();
+    let gr = text[..edge].rfind("(start ").unwrap();
+    let outline = format!("{}(start 0.5 {}", &text[..gr], &text[gr + "(start ".len()..]);
+    assert_eq!(part_of(&outline, "unlocked", &[]), ["outline"]);
+    // A keep-out and a zone outline; a zone's priority.
+    // A board-level keep-out (the first may sit in a footprint).
+    let kz = text.match_indices("\n\t(zone").map(|(i, _)| i).find(|&i| konnect_sexp::writer::find_balanced_block(&text, i + 2).is_some_and(|(_, e)| text[i..e].contains("(keepout"))).unwrap();
+    let xy = kz + text[kz..].find("(xy ").unwrap();
+    let keepout = format!("{}(xy 1{}", &text[..xy], &text[xy + "(xy ".len()..]);
+    assert_eq!(part_of(&keepout, "unlocked", &[]), ["keepouts"]);
+    let zone = text.find("(name \"GND plane\")").unwrap();
+    let zs = text[..zone].rfind("(zone").unwrap();
+    let zxy = zs + text[zs..].find("(xy ").unwrap();
+    let zone_outline = format!("{}(xy 2{}", &text[..zxy], &text[zxy + "(xy ".len()..]);
+    assert_eq!(part_of(&zone_outline, "unlocked", &[]), ["zones"]);
+    let hatch = zs + text[zs..].find("(hatch").unwrap();
+    let zone_setting = format!("{}(priority 7)\n{}", &text[..hatch], &text[hatch..]);
+    assert_eq!(part_of(&zone_setting, "unlocked", &[]), ["zones"]);
+    // Layers and stack-up.
+    let layers = text.find("(layers").unwrap();
+    let user = layers + text[layers..].find("\"F.Cu\"").unwrap();
+    let renamed = format!("{}\"F.Cu\" signal \"Top\"{}", &text[..user], &text[user + "\"F.Cu\" signal".len()..]);
+    assert_eq!(part_of(&renamed, "unlocked", &[]), ["layers"]);
+    let thick = text.find("(thickness ").unwrap();
+    let stack = format!("{}(thickness 1.2{}", &text[..thick], &text[thick + "(thickness ".len() + text[thick + "(thickness ".len()..].find(')').unwrap()..]);
+    assert_eq!(part_of(&stack, "unlocked", &[]), ["stackup"]);
+    // Locked copper (scope 'unlocked'); in scope 'all' copper is the lock's.
+    let lk = text.find("(locked yes)").unwrap();
+    let seg = text[..lk].rfind("(start ").unwrap();
+    let locked_moved = format!("{}(start 0.25 {}", &text[..seg], &text[seg + "(start ".len()..]);
+    assert_eq!(part_of(&locked_moved, "unlocked", &[]), ["locked_copper"]);
+    assert_eq!(fp_of(&locked_moved, &board, "all", &[]).sha(), fp_of(&text, &board, "all", &[]).sha());
+    // Inputs.
+    let i1 = [Input { name: "hand".into(), digest: "a".into(), nets: vec![] }];
+    let i2 = [Input { name: "hand".into(), digest: "b".into(), nets: vec![] }];
+    assert_ne!(fp_of(&text, &board, "all", &i1).sha(), fp_of(&text, &board, "all", &i2).sha());
+    // Rules: the .kicad_dru, a net class, a net's class.
+    let dru = std::fs::read_to_string(dir.path().join("m.kicad_dru")).unwrap();
+    std::fs::write(dir.path().join("m.kicad_dru"), dru.replacen("(min ", "(min 0.0001+", 1).replacen("0.0001+", "", 0) + "\n(rule \"extra\" (constraint clearance (min 0.3mm)) (condition \"A.NetName == 'GND'\"))\n").unwrap();
+    assert_eq!(part_of(&text, "unlocked", &[]), ["rules"]);
+    std::fs::write(dir.path().join("m.kicad_dru"), &dru).unwrap();
+    let pro = std::fs::read_to_string(dir.path().join("m.kicad_pro")).unwrap();
+    let mut v: Value = serde_json::from_str(&pro).unwrap();
+    let c0 = v["net_settings"]["classes"][0]["clearance"].as_f64().unwrap();
+    v["net_settings"]["classes"][0]["clearance"] = json!(c0 + 0.05);
+    std::fs::write(dir.path().join("m.kicad_pro"), serde_json::to_string(&v).unwrap()).unwrap();
+    assert_eq!(part_of(&text, "unlocked", &[]), ["rules"]);
+    std::fs::write(dir.path().join("m.kicad_pro"), &pro).unwrap();
+    assert_eq!(fp_of(&text, &board, "unlocked", &[]).sha(), base.sha(), "restored");
+}
+
+// ─── The lock file ───────────────────────────────────────────────────────────
+
+fn lock_of(text: &str, board: &Path) -> Lock {
+    let tree = konnect_sexp::parse_sexp(text).unwrap();
+    let mut nets: BTreeMap<String, Vec<CopperItem>> = BTreeMap::new();
+    for mut i in copper_items(&tree) {
+        i.uuid = None;
+        nets.entry(i.net.clone()).or_default().push(i);
+    }
+    for l in nets.values_mut() {
+        l.sort_by_cached_key(|i| (i.kind.clone(), i.sha()));
+    }
+    Lock { scope: "all".into(), fingerprint: fingerprint(&tree, board, "all", &[]), copper_sha: copper_sha(nets.values().flatten()), nets, drc: json!({"seconds": 1.0}), provenance: json!({}), inputs: vec![], clearance_mm: 0.2 }
+}
+
+#[test]
+fn the_lock_text_is_deterministic_round_trips_and_refuses_hand_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    let a = lock_of(&text, &board).to_text("m.kicad_pcb");
+    let b = lock_of(&crate::tools::canonical::permuted(&text, 9, true), &board).to_text("m.kicad_pcb");
+    assert_eq!(a, b, "the same board in another order and with new KIIDs gives the same lock text");
+    let path = dir.path().join("m.routelock.json");
+    std::fs::write(&path, &a).unwrap();
+    let read = Lock::read(&path).unwrap();
+    assert_eq!(read.to_text("m.kicad_pcb"), a);
+    assert_eq!(read.items().count(), copper_items(&konnect_sexp::parse_sexp(&text).unwrap()).len());
+    // One coordinate edited by hand: refused.
+    let i = a.find("\"start\":[").unwrap() + "\"start\":[".len();
+    std::fs::write(&path, format!("{}1{}", &a[..i], &a[i..])).unwrap();
+    let e = Lock::read(&path).unwrap_err().to_string();
+    assert!(e.contains("edited"), "{e}");
+    // An item's text: each item on one line.
+    assert!(a.lines().filter(|l| l.contains("\"kind\":\"segment\"")).count() > 100);
+}
+
+// ─── The touched-net rule ───────────────────────────────────────────────────
+
+#[test]
+fn a_moved_part_touches_its_own_nets_and_neighbours_only_and_pour_nets_per_island() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    let lock = lock_of(&text, &board);
+    let ref_ = "C1";
+    let after = moved(&stripped(&text, 3), ref_, 0.5);
+    let now = fp_of(&after, &board, "all", &[]);
+    let changes = compare(&lock.fingerprint, &now);
+    assert_eq!(changes.len(), 1, "{:?}", changes.iter().map(|c| &c.key).collect::<Vec<_>>());
+    let t = touched(&lock, &now, &changes, 0.21);
+    assert!(!t.all);
+    let own: BTreeSet<String> = changes[0].now.as_ref().unwrap().nets.iter().cloned().collect();
+    for n in &own {
+        assert!(t.nets.contains_key(n), "{n} has a pad on the moved part");
+    }
+    // Most nets are kept whole.
+    assert!(t.kept.len() > lock.nets.len() / 2, "{} of {}", t.kept.len(), lock.nets.len());
+    // A pour net (GND) keeps most of its islands.
+    let gnd_kept = t.kept.get("GND").map(Vec::len).unwrap_or(0);
+    assert!(gnd_kept > 0 && gnd_kept < lock.nets["GND"].len(), "GND kept {gnd_kept} of {}", lock.nets["GND"].len());
+    // Kept + dropped = the lock, per net.
+    for (net, items) in &lock.nets {
+        assert_eq!(t.kept.get(net).map(Vec::len).unwrap_or(0) + t.dropped.get(net).copied().unwrap_or(0), items.len(), "{net}");
+    }
+    // A bigger distance touches at least as much.
+    let wide = touched(&lock, &now, &changes, 2.0);
+    assert!(wide.dropped.values().sum::<usize>() >= t.dropped.values().sum::<usize>());
+    // A rule change touches every net.
+    let mut ruled = now.clone();
+    ruled.parts.get_mut("rules").unwrap()[0].sha = "x".into();
+    let changes = compare(&lock.fingerprint, &ruled);
+    let all = touched(&lock, &ruled, &changes, 0.21);
+    assert!(all.all && all.kept.is_empty());
+}
+
+#[test]
+fn an_input_naming_its_nets_touches_only_those() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    let mut lock = lock_of(&text, &board);
+    let net = lock.nets.keys().find(|n| !n.contains("GND") && !n.contains("3V3")).unwrap().clone();
+    let tree = konnect_sexp::parse_sexp(&text).unwrap();
+    lock.fingerprint = fingerprint(&tree, &board, "all", &[Input { name: "hand".into(), digest: "a".into(), nets: vec![net.clone()] }]);
+    let now = fingerprint(&tree, &board, "all", &[Input { name: "hand".into(), digest: "b".into(), nets: vec![net.clone()] }]);
+    let changes = compare(&lock.fingerprint, &now);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].part, "inputs");
+    let t = touched(&lock, &now, &changes, 0.2);
+    assert_eq!(t.dropped.keys().cloned().collect::<Vec<_>>(), vec![net]);
+}
+
+// ─── The route log ───────────────────────────────────────────────────────────
+
+#[test]
+fn the_precheck_reads_only_the_events_since_the_replay_in_effect() {
+    use crate::tools::route_log::{since_replay, Event};
+    let ev = |kind: &str, sha: &str, before: Option<&str>| Event { kind: kind.into(), board_sha256: Some(sha.into()), before_sha256: before.map(str::to_string), nets: vec!["A".into()], job: Some("board".into()), ..Default::default() };
+    let events = vec![ev("import", "b", Some("a")), ev("tool", "c", None), ev("replay", "d", Some("c")), ev("tool", "e", None)];
+    let (since, nets) = since_replay(events.clone(), "e");
+    assert_eq!(since.len(), 2);
+    assert_eq!(since[0].kind, "replay");
+    assert_eq!(nets, ["A".to_string()].into_iter().collect());
+    // The board back before the replay (a restore): the replay is undone.
+    let (all, none) = since_replay(events.clone(), "c");
+    assert_eq!(all.len(), 4);
+    assert!(none.is_empty());
+    // A board the log does not know: the last logged state decides.
+    assert_eq!(since_replay(events, "zzz").0.len(), 2);
+}
+
+// ─── Served, with kicad-cli ─────────────────────────────────────────────────
+
+async fn served() -> crate::mcp::handler::McpHandler {
+    handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-pass37.sock").await
+}
+
+fn copper_digest(path: &Path) -> String {
+    let t = std::fs::read_to_string(path).unwrap();
+    copper_sha(copper_items(&konnect_sexp::parse_sexp(&t).unwrap()).iter())
+}
+
+/// The standing rule's chained test: save → a clean rebuild (no copper, new
+/// KIIDs, another order) → replay → the same copper digest → the pre-check
+/// has nothing to do and offers no rung, rip-up or resample.
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn save_then_clean_rebuild_then_replay_gives_the_same_copper_and_nothing_to_do() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let handler = served().await;
+    let copper = copper_digest(&board);
+    let (err, saved) = call(&handler, "save_route_lock", json!({"board": board, "note": "test", "accept_drc_findings": true})).await;
+    assert!(!err, "{saved}");
+    assert_eq!(saved["copper"]["sha256"], copper.as_str());
+    let lock_text = std::fs::read_to_string(dir.path().join("m.routelock.json")).unwrap();
+    let text = std::fs::read_to_string(&board).unwrap();
+    std::fs::write(&board, stripped(&text, 5)).unwrap();
+    // The rebuild's route log is gone too.
+    let _ = std::fs::remove_dir_all(dir.path().join(".konnect/route-log"));
+    let (err, check) = call(&handler, "replay_route_lock", json!({"board": board, "mode": "check"})).await;
+    assert!(!err && check["status"] == "would_replay", "{check}");
+    let (err, done) = call(&handler, "replay_route_lock", json!({"board": board})).await;
+    assert!(!err, "{done}");
+    assert_eq!(done["status"], "replayed");
+    assert_eq!(done["copper"]["board_sha256"], copper.as_str());
+    assert_eq!(copper_digest(&board), copper, "the board's copper equals the lock");
+    assert_eq!(done["drc"]["new_errors"], 0);
+    assert_eq!(std::fs::read_to_string(dir.path().join("m.routelock.json")).unwrap(), lock_text, "the lock is not rewritten");
+    let log = crate::tools::route_log::read(&board);
+    assert_eq!(log.last().map(|e| e.kind.as_str()), Some("replay"));
+    let (err, pre) = call(&handler, "check_routability", json!({"board": board})).await;
+    assert!(!err, "{pre}");
+    assert!(pre["needs_action"].as_array().is_none_or(|a| a.is_empty()), "{}", pre["needs_action"]);
+    assert!(pre["tiebreak"].is_null(), "{}", pre["tiebreak"]);
+    assert!(pre["recommendation"].as_str().unwrap().starts_with("Nothing to route"), "{}", pre["recommendation"]);
+    assert!(!pre["rip_up_state"]["replayed"].as_array().unwrap().is_empty());
+    // The state echoes back through the (closed) previous_state schema.
+    let (err, echoed) = call(&handler, "check_routability", json!({"board": board, "previous_state": pre["rip_up_state"].clone()})).await;
+    assert!(!err, "{echoed}");
+    // Replayed again on the same board: every item is already there.
+    let (err, again) = call(&handler, "replay_route_lock", json!({"board": board})).await;
+    assert!(!err, "{again}");
+    assert_eq!((again["items_written"].as_u64(), again["items_already_present"].as_u64()), (Some(0), Some(saved["copper"]["items"].as_u64().unwrap())));
+    assert_eq!(copper_digest(&board), copper);
+}
+
+/// The changed-board case: a part moved 0.5 mm. Nothing is written, the
+/// report names the part and the touched nets with options; the option's
+/// apply_args replay the rest, and the pre-check routes only what is left.
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn a_moved_part_is_reported_and_replay_untouched_keeps_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let handler = served().await;
+    let (err, saved) = call(&handler, "save_route_lock", json!({"board": board, "accept_drc_findings": true, "route_seconds": 100})).await;
+    assert!(!err, "{saved}");
+    let text = std::fs::read_to_string(&board).unwrap();
+    let rebuilt = moved(&stripped(&text, 11), "C1", 0.5);
+    std::fs::write(&board, &rebuilt).unwrap();
+    let (err, report) = call(&handler, "replay_route_lock", json!({"board": board})).await;
+    assert!(err, "a mismatch is not a replay: {report}");
+    assert_eq!(report["status"], "fingerprint_mismatch");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), rebuilt, "nothing written");
+    assert_eq!(report["changed_parts"][0]["part"], "footprints");
+    assert_eq!(report["changed_parts"][0]["items"][0]["key"], "C1");
+    let options = report["options"].as_array().unwrap();
+    let untouched = options.iter().find(|o| o["option"] == "replay_untouched").unwrap();
+    assert!(options.iter().any(|o| o["option"] == "reroute_all"));
+    assert!(untouched["available"] == true && untouched["estimate_s"].as_f64().is_some(), "{untouched}");
+    let to_route: BTreeSet<String> = untouched["nets_to_route"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect();
+    assert!(!to_route.is_empty());
+    // A stale expect_fingerprint is refused.
+    let mut stale = untouched["apply_args"].clone();
+    stale["expect_fingerprint"] = json!("0000");
+    let (err, refused) = call(&handler, "replay_route_lock", stale).await;
+    assert!(err, "{refused}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), rebuilt);
+    // mode check reports without an error.
+    let (err, checked) = call(&handler, "replay_route_lock", json!({"board": board, "mode": "check"})).await;
+    assert!(!err && checked["status"] == "fingerprint_mismatch", "{checked}");
+    let (err, done) = call(&handler, "replay_route_lock", untouched["apply_args"].clone()).await;
+    assert!(!err, "{done}");
+    assert_eq!(done["status"], "replayed_untouched");
+    assert_eq!(done["items_written"], untouched["items_kept"]);
+    let (err, pre) = call(&handler, "check_routability", json!({"board": board})).await;
+    assert!(!err, "{pre}");
+    let open: BTreeSet<String> = pre["rip_up_state"]["open_nets"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect();
+    assert!(open.is_subset(&to_route), "open {open:?} beyond {to_route:?}");
+    // No replayed net is proposed for a rip-up.
+    let replayed: BTreeSet<String> = pre["rip_up_state"]["replayed"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect();
+    for a in pre["needs_action"].as_array().unwrap() {
+        for n in a["rip_up_args"]["nets"].as_array().into_iter().flatten().chain(a["args"]["nets"].as_array().into_iter().flatten()) {
+            assert!(!replayed.contains(n.as_str().unwrap()) || to_route.contains(n.as_str().unwrap()), "{a}");
+        }
+    }
+}
+
+/// Copper already on the board that the lock does not hold: refused, and
+/// `replace` rips it first.
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn copper_on_the_board_is_refused_unless_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let handler = served().await;
+    let copper = copper_digest(&board);
+    let (err, saved) = call(&handler, "save_route_lock", json!({"board": board, "accept_drc_findings": true})).await;
+    assert!(!err, "{saved}");
+    // One unlocked track moved by 1 µm: another item on its net.
+    let text = std::fs::read_to_string(&board).unwrap();
+    let seg = text.find("(segment").unwrap();
+    let start = seg + text[seg..].find("(start ").unwrap() + "(start ".len();
+    let num_end = start + text[start..].find(' ').unwrap();
+    let x: f64 = text[start..num_end].parse().unwrap();
+    let edited = format!("{}{}{}", &text[..start], x + 0.001, &text[num_end..]);
+    std::fs::write(&board, &edited).unwrap();
+    let (err, refused) = call(&handler, "replay_route_lock", json!({"board": board})).await;
+    assert!(err, "{refused}");
+    assert_eq!(refused["existing_copper"]["items"], 1, "{refused}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), edited);
+    let (err, done) = call(&handler, "replay_route_lock", json!({"board": board, "replace": true})).await;
+    assert!(!err, "{done}");
+    assert_eq!((done["items_removed"].as_u64(), done["items_written"].as_u64()), (Some(1), Some(1)));
+    assert_eq!(copper_digest(&board), copper);
+    assert!(done["checkpoint_before"].as_str().is_some());
+}
+
+/// A replay whose copper fails the DRC gate writes nothing.
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn a_replay_that_fails_drc_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let handler = served().await;
+    // The accepted board has a short: a GND track across the whole board.
+    let text = std::fs::read_to_string(&board).unwrap();
+    let close = text.rfind(')').unwrap();
+    let short = format!("{}\t(segment (start 100 100) (end 140 100) (width 0.3) (layer \"F.Cu\") (net \"GND\") (uuid \"aaaaaaaa-0000-0000-0000-000000000001\"))\n{}", &text[..close], &text[close..]);
+    std::fs::write(&board, &short).unwrap();
+    let (err, refused) = call(&handler, "save_route_lock", json!({"board": board})).await;
+    assert!(err, "DRC findings refuse a save: {refused}");
+    let (err, saved) = call(&handler, "save_route_lock", json!({"board": board, "accept_drc_findings": true})).await;
+    assert!(!err, "{saved}");
+    // The rebuild: no copper, and a part moved into... nothing: the same
+    // board, but the accepted errors are the lock's; a board with fewer
+    // errors before the replay sees them as new.
+    let rebuilt = stripped(&short, 2);
+    std::fs::write(&board, &rebuilt).unwrap();
+    let (err, r) = call(&handler, "replay_route_lock", json!({"board": board})).await;
+    assert!(err, "{r}");
+    assert!(r["drc_trial"]["new_drc_errors"].as_u64().unwrap() > 0, "{r}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), rebuilt, "nothing written");
+}
+
+/// A hand-edited lock is refused before anything is read from the board.
+#[tokio::test]
+async fn a_hand_edited_lock_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    let lock = lock_of(&text, &board).to_text("m.kicad_pcb");
+    let i = lock.find("\"width\":").unwrap() + "\"width\":".len();
+    std::fs::write(dir.path().join("m.routelock.json"), format!("{}1{}", &lock[..i], &lock[i..])).unwrap();
+    let handler = handler_with("kicad-cli-not-needed", "ipc:///nonexistent/konnect-pass37.sock").await;
+    let (err, r) = call(&handler, "replay_route_lock", json!({"board": board})).await;
+    assert!(err, "{r}");
+    assert!(r.to_string().contains("edited"), "{r}");
+}
