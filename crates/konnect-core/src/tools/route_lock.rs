@@ -2117,3 +2117,7 @@ pub fn tools() -> Vec<ToolDef> {
 #[cfg(test)]
 #[path = "route_lock_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "route_lock_review_tests.rs"]
+mod review;
