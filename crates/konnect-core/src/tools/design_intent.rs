@@ -137,6 +137,11 @@ pub struct DesignIntent {
 /// The kinds of [`SwapGroup`].
 pub(crate) const SWAP_KINDS: &[&str] = &["gpio", "connector", "peripheral", "esd_channels"];
 
+/// Review E-H1: the most channels an `esd_channels` group may have. Eight
+/// covers 8-line TVS arrays; the search over their orders is bounded in
+/// `pin_swap::groups::resolve_esd` whatever the count.
+pub(crate) const MAX_ESD_CHANNELS: usize = 8;
+
 /// A set of interchangeable pins of one part (Pass 29), declared with its
 /// source, as Altium's swap groups are declared on the part
 /// (`altium-pin-pair-part-swapping`):
@@ -257,6 +262,16 @@ impl SwapGroup {
             _ => {
                 if self.channels.len() < 2 || self.channels.iter().any(|c| c.is_empty() || c.len() != self.channels[0].len()) {
                     return Err("channels must list at least two channels of the same number of pads".into());
+                }
+                // Review E-H1: the channel orders grow as k! (times 2^k when
+                // reversible); past this many channels the alternatives
+                // cannot be searched in a bounded time, so the group is
+                // refused (a saved one is disabled when it is resolved).
+                if self.channels.len() > MAX_ESD_CHANNELS {
+                    return Err(format!(
+                        "an esd_channels group may have at most {MAX_ESD_CHANNELS} channels ({} given): the channel orders grow as k! (x 2^k reversible) and cannot be searched in bounded time; split the part's channels into groups of at most {MAX_ESD_CHANNELS} that may trade places among themselves",
+                        self.channels.len()
+                    ));
                 }
                 let all: Vec<String> = self.channels.iter().flatten().cloned().collect();
                 if !distinct(&all) {
@@ -5815,7 +5830,7 @@ pub(crate) fn swap_groups_schema() -> Value {
             "signals": { "type": "object", "additionalProperties": { "type": "string" }, "description": "peripheral: net -> MCU signal it needs, e.g. {\"/NRF_RX\": \"USART1_TX\"}" },
             "instances": { "type": "array", "items": { "type": "string" }, "description": "peripheral: instances the signals may move to, e.g. [\"USART1\", \"USART2\"] (default: only the one named)" },
             "pin_data": { "type": "object", "properties": { "mcu": { "type": "string" }, "gpio": { "type": "string" }, "datasheet": { "type": "string", "description": "The datasheet's text (its pin table's I/O structure column: FT, FTf, TTa…)" } }, "required": ["mcu"], "description": "peripheral: ST STM32_open_pin_data files, relative to the project directory: mcu/<RefName>.xml and (for AF numbers) mcu/IP/GPIO-<version>_Modes.xml" },
-            "channels": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "esd_channels: pads that move together, e.g. [[\"1\",\"6\"],[\"3\",\"4\"]]" },
+            "channels": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "esd_channels: pads that move together, e.g. [[\"1\",\"6\"],[\"3\",\"4\"]]; 2 to 8 channels" },
             "reversible": { "type": "boolean", "description": "esd_channels: the pads of one channel are one internal node per the part's datasheet (may trade places); both channels of a differential pair always flip and move together" },
             "signal_level_v": { "type": "number", "description": "The nets' logic level, V: needed to move a net off a 5 V-tolerant (FT) pin to one that is not (checked when pin_data.datasheet is given)" },
             "device": { "type": "string", "enum": SWAP_DEVICES, "description": "nRF52840: low-frequency-only pins (PS §4.1 Table 2) take only slow_nets" },
