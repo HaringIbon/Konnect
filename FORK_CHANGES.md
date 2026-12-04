@@ -2964,6 +2964,13 @@ Report: `reviews/pass36-report.md`, section "Fix round 2 (2026-12-04)".
 - **Route log:** `since_replay` (the replay in effect, a restore before it, an unknown board).
 - **Mutation round additions:** lock digests checked separately (an item deleted: the copper digest refuses it; an item edited with the copper digest made to fit: its own digest refuses it); the touch distance counts (0 mm drops less, 2 mm more); a replayed blocker is protected like a locked one (`review_h3…`); a replayed net is never in a neighbour's rip set (`final34_tests::p37_…`); live coordinates land on the exact nm (`live_coordinates_land_on_the_locks_exact_nanometre`).
 
+### Measured (scratch copies, live pcbnew; `reviews/pass37-report.md` §2–§4)
+
+- **eth:** two clean rebuilds with replay give the routed board's copper_sha (47677cc3) both times; 174 s per rebuild (535 s quiet / 1292 s loaded before; 105 s of the 174 is pcbnew's start); replay 938 items in 7.3 s; DRC 0/0; intent 266 pass, 0 fail.
+- **module:** both replay rebuilds give fcf9311b; 145 s (239 s before); replay 377 items in 6.5 s; DRC 0/0.
+- **Changed board (eth, C13 moved 0.5 mm):** 3 of 78 nets touched (+3V3 3 items, /VDDA 13, GND 2); `replay_untouched` wrote 920 items in 7.1 s; the rest routed in 76 s; DRC 0/0; 246 s in all. One untouched net (/I2C_SDA) gained a 1 µm-rounded copy of a wire from the later SES import (an importer issue, open question 1 of the report).
+- **Mutations:** 17 of 18 caught.
+
 ### Known limits
 
 - **The build must recreate everything that shapes routing before the replay.** Zones the build adds after routing (eth: the VDDA_PHY mini-plane, the U9 spreader) and plane exceptions must be in place first, or the fingerprint differs (by design: those zones shape the copper).
