@@ -2005,8 +2005,8 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
                     }
                 };
                 let locked = if i.locked { LockedState::LsLocked } else { LockedState::LsUnlocked } as i32;
-                // The IPC builders take mm and truncate to nm (`mm_to_nm`):
-                // half a nm towards the sign lands on the lock's exact nm.
+                // The IPC builders take mm and round to the nearest nm
+                // (`mm_to_nm`): n / 1e6 lands on the lock's exact nm.
                 let mm = ipc_mm;
                 let f = |o: Option<(i64, i64)>| o.map(|(x, y)| (mm(x), mm(y))).unwrap_or_default();
                 let w = mm(i.width.unwrap_or(0));
@@ -2252,10 +2252,10 @@ async fn after_commit_failure(ctx: &ToolContext, c: &Committed<'_>, step: &str, 
 
 // ─── Tools ───────────────────────────────────────────────────────────────────
 
-/// The mm value the IPC builders (which truncate, `mm_to_nm`) turn into
-/// exactly `n` nm: half a nm towards the sign.
+/// The mm value the IPC builders (which round, `mm_to_nm`) turn into
+/// exactly `n` nm.
 pub(crate) fn ipc_mm(n: i64) -> f64 {
-    (n as f64 + 0.5f64.copysign(n as f64)) / 1e6
+    n as f64 / 1e6
 }
 
 pub fn tools() -> Vec<ToolDef> {

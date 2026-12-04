@@ -69,16 +69,19 @@ fn numbers_angles_and_net_codes_are_canonical() {
     assert_ne!(canon(&a, &[]), canon(&c, &[]));
 }
 
-/// The live path hands mm to KiCad's builders, which truncate to nm: every
-/// lock value must come back as the same nm (a live replay on the eth board
-/// was 1 nm off on 17 nets before this).
+/// The live path hands mm to KiCad's builders, which round to nm: every
+/// lock value comes back as the same nm (a live replay on the eth board was
+/// 1 nm off on 17 nets when they truncated). A half-nm nudge on top of the
+/// rounding would land 1 nm high: that is checked too.
 #[test]
 fn live_coordinates_land_on_the_locks_exact_nanometre() {
-    for n in [0i64, 1, -1, 130_449_999, 133_074_999, 129_220_600, -129_220_601, 150_000, 999_999_999] {
+    for n in [0i64, 1, -1, 130_449_999, 130_450_000, 133_074_999, 129_220_600, -129_220_601, 150_000, 999_999_999] {
         assert_eq!(konnect_ipc::builders::mm_to_nm(ipc_mm(n)), n, "{n}");
     }
-    // The naive division loses a nanometre.
-    assert_ne!(konnect_ipc::builders::mm_to_nm(130_449_999f64 / 1e6), 130_449_999);
+    for n in (0..100_000i64).map(|k| 90_000_000 + k * 1_237) {
+        assert_eq!(konnect_ipc::builders::mm_to_nm(ipc_mm(n)), n, "{n}");
+        assert_eq!(konnect_ipc::builders::mm_to_nm(ipc_mm(-n)), -n, "{n}");
+    }
 }
 
 // ─── Requirement 1: the fingerprint ─────────────────────────────────────────

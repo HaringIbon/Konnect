@@ -5,14 +5,37 @@
 
 use crate::gen::kiapi;
 
-/// Converts millimeters to KiCAD nanometers.
+/// Converts millimeters to KiCAD nanometers, rounded to the nearest nm
+/// (Pass 37: truncation turned 130.45 mm, stored as 130.449999…, into
+/// 130 449 999 nm; a board's own nm values must come back exact).
 pub fn mm_to_nm(mm: f64) -> i64 {
-    (mm * 1_000_000.0) as i64
+    (mm * 1_000_000.0).round() as i64
 }
 
 /// Converts KiCAD nanometers to millimeters.
 pub fn nm_to_mm(nm: i64) -> f64 {
     nm as f64 / 1_000_000.0
+}
+
+#[cfg(test)]
+mod mm_to_nm_tests {
+    use super::*;
+
+    /// Every nm value of a board (here a sweep and the values that
+    /// truncation got wrong) survives nm → mm → nm exactly.
+    #[test]
+    fn mm_to_nm_rounds_to_the_nearest_nanometre() {
+        for n in [130_450_000i64, -130_450_000, 101_600_000, 1, -1, 0, 999_999, 123_456_789, 4_294_967_297] {
+            assert_eq!(mm_to_nm(n as f64 / 1e6), n, "{n}");
+        }
+        for n in (0..200_000i64).map(|k| k * 7_919 - 700_000_000) {
+            assert_eq!(mm_to_nm(n as f64 / 1e6), n, "{n}");
+            assert_eq!(mm_to_nm(nm_to_mm(n)), n, "{n}");
+        }
+        assert_eq!(mm_to_nm(0.0000004), 0);
+        assert_eq!(mm_to_nm(0.0000006), 1);
+        assert_eq!(mm_to_nm(-0.0000006), -1);
+    }
 }
 
 /// Build a Vector2 in nanometers from mm coordinates.
