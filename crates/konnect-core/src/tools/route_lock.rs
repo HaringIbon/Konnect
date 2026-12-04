@@ -1874,13 +1874,16 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
                     }
                 };
                 let locked = if i.locked { LockedState::LsLocked } else { LockedState::LsUnlocked } as i32;
-                let f = |o: Option<(i64, i64)>| o.map(|(x, y)| (x as f64 / 1e6, y as f64 / 1e6)).unwrap_or_default();
-                let w = i.width.unwrap_or(0) as f64 / 1e6;
+                // The IPC builders take mm and truncate to nm (`mm_to_nm`):
+                // half a nm towards the sign lands on the lock's exact nm.
+                let mm = ipc_mm;
+                let f = |o: Option<(i64, i64)>| o.map(|(x, y)| (mm(x), mm(y))).unwrap_or_default();
+                let w = mm(i.width.unwrap_or(0));
                 match i.kind.as_str() {
                     "via" => {
                         let (s, e, k) = crate::tools::pcb_routing::via_span(&i.layers[0], &i.layers[1], i.via_type.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
                         let at = f(i.at);
-                        let mut v = konnect_ipc::builders::build_via_span(&i.net, code, at.0, at.1, i.drill.unwrap_or(0) as f64 / 1e6, i.size.unwrap_or(0) as f64 / 1e6, s, e, k);
+                        let mut v = konnect_ipc::builders::build_via_span(&i.net, code, at.0, at.1, mm(i.drill.unwrap_or(0)), mm(i.size.unwrap_or(0)), s, e, k);
                         v.locked = locked;
                         items.push(konnect_ipc::builders::pack_any(&v, "kiapi.board.types.Via"));
                     }
@@ -1959,7 +1962,24 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
                 Err(e) => crate::tools::board_history::Recovery { restored: false, summary: format!("failed: {e}") },
             }
         };
+        // A sample of the difference, per mismatched net: lock items not on
+        // the board, board items not in the lock (what KiCad made of them).
+        let mut differences = Vec::new();
+        for net in mismatched.iter().filter(|n| plan.replay.contains_key(*n)).take(4) {
+            let got: Vec<&CopperItem> = after_items.iter().filter(|i| &i.net == net).collect();
+            let want = &plan.replay[net];
+            let got_sha: BTreeSet<String> = got.iter().map(|i| i.sha()).collect();
+            let want_sha: BTreeSet<String> = want.iter().map(CopperItem::sha).collect();
+            differences.push(json!({
+                "net": net,
+                "lock_items": want.len(),
+                "board_items": got.len(),
+                "missing_on_board": want.iter().filter(|i| !got_sha.contains(&i.sha())).take(3).map(CopperItem::json).collect::<Vec<_>>(),
+                "not_in_lock": got.iter().filter(|i| !want_sha.contains(&i.sha())).take(3).map(|i| i.json()).collect::<Vec<_>>(),
+            }));
+        }
         return Ok(error_body(json!({
+            "differences": differences,
             "message": format!("replay_route_lock {}: {why}; {}", if recovery.restored { "rolled back" } else { "NOT rolled back" }, recovery.summary),
             "error": ToolErrorKind::HandlerError { reason: why.clone() },
             "rolled_back": recovery.restored,
@@ -2020,6 +2040,12 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
 }
 
 // ─── Tools ───────────────────────────────────────────────────────────────────
+
+/// The mm value the IPC builders (which truncate, `mm_to_nm`) turn into
+/// exactly `n` nm: half a nm towards the sign.
+pub(crate) fn ipc_mm(n: i64) -> f64 {
+    (n as f64 + 0.5f64.copysign(n as f64)) / 1e6
+}
 
 pub fn tools() -> Vec<ToolDef> {
     vec![
