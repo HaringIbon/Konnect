@@ -14,6 +14,20 @@ use std::path::{Path, PathBuf};
 /// At most this many alternative configurations per peripheral or ESD group.
 const MAX_CONFIGS: usize = 256;
 
+/// Review E-H1: at most this many (channel order, flip) pairs are visited
+/// while resolving one `esd_channels` group, whatever its size.
+const MAX_ESD_VISITS: usize = 200_000;
+
+/// The next lexicographic permutation in place; false (and unchanged) at
+/// the last one.
+fn next_permutation(p: &mut [usize]) -> bool {
+    let Some(i) = p.windows(2).rposition(|w| w[0] < w[1]) else { return false };
+    let j = p.iter().rposition(|&x| x > p[i]).expect("p[i + 1] > p[i]");
+    p.swap(i, j);
+    p[i + 1..].reverse();
+    true
+}
+
 /// The nRF52840 pins Nordic recommends for "Standard drive, low frequency I/O
 /// only" (`nordic-nrf52840-ops-v0-5`, §4.1 Table 2, QIAA pin assignments):
 /// no UART, SPI or other fast signal on them.
@@ -579,27 +593,28 @@ fn resolve_esd(d: &mut Domain, intent: &DesignIntent, model: &BoardModel) {
     d.linked_channels = linked_channels(&nets, intent, model);
     // Permutations of channels, each optionally reversed. D3 (user): both
     // channels of a differential pair flip and move together.
+    //
+    // Review E-H1: the orders are walked one at a time (lexicographic, the
+    // order the old up-front list had, so the same alternatives come first,
+    // the current assignment among them), never listed up front, and the
+    // walk stops when MAX_CONFIGS alternatives are stored or after
+    // MAX_ESD_VISITS (order, flip) pairs. Before, all k! orders were built
+    // first and all k! x 2^k pairs visited: 8 channels hung the server.
     let k = channels.len();
-    let mut perms: Vec<Vec<usize>> = vec![Vec::new()];
-    for _ in 0..k {
-        let mut next = Vec::new();
-        for p in &perms {
-            for i in 0..k {
-                if !p.contains(&i) {
-                    let mut q = p.clone();
-                    q.push(i);
-                    next.push(q);
-                }
-            }
-        }
-        perms = next;
-    }
-    let flips: usize = if d.group.reversible { 1 << k } else { 1 };
+    let flips: usize = if d.group.reversible { 1 << k.min(usize::BITS as usize - 1) } else { 1 };
     let mut half_pair = 0usize;
-    for perm in perms {
+    let mut visits = 0usize;
+    let mut stopped = false;
+    let mut perm: Vec<usize> = (0..k).collect();
+    'orders: loop {
         // perm[slot] = source channel; flip bit per source channel.
         let moved = |c: usize| perm.iter().position(|&s| s == c) != Some(c);
         for mask in 0..flips {
+            if d.configs.len() >= MAX_CONFIGS || visits >= MAX_ESD_VISITS {
+                stopped = true;
+                break 'orders;
+            }
+            visits += 1;
             let flipped = |c: usize| mask & (1 << c) != 0;
             // Re-review Low: on 4 or more channels the pair also stays on
             // adjacent channels (the listed order).
@@ -619,10 +634,19 @@ fn resolve_esd(d: &mut Domain, intent: &DesignIntent, model: &BoardModel) {
                     c.insert(pad.clone(), net);
                 }
             }
-            if d.configs.len() < MAX_CONFIGS && !d.configs.contains(&c) {
+            if !d.configs.contains(&c) {
                 d.configs.push(c);
             }
         }
+        if !next_permutation(&mut perm) {
+            break;
+        }
+    }
+    if stopped {
+        d.refused.push(json!({
+            "search_stopped": {"visited": visits, "configurations_kept": d.configs.len(), "max_configurations": MAX_CONFIGS, "max_visits": MAX_ESD_VISITS},
+            "reason": "the channel orders were searched one at a time and the search stopped at the limit: further alternatives may exist and are not offered (and refusal counts are of the orders searched)",
+        }));
     }
     if half_pair > 0 {
         d.refused.push(json!({"configurations_refused": half_pair, "reason": "they flip or move one channel of a differential pair without the other, or (4+ channels) put its two channels apart (D3: both halves move together and stay adjacent)"}));

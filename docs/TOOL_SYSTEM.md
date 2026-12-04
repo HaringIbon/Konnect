@@ -91,7 +91,9 @@ content while setting `is_error`.
 
 Common error kinds include `toolset_not_loaded`, `unknown_tool`,
 `invalid_argument`, `file_not_found`, `conflict`, `stale_target`,
-`mutation_outcome_uncertain`, and `handler_error`. The uncertain-mutation kind
+`mutation_outcome_uncertain`, `handler_error` and `handler_panicked` (the handler
+panicked; the server caught it at the tool-call boundary and keeps serving, but
+whether the tool changed anything is unknown). The uncertain-mutation kind
 means a commit occurred but readback did not prove its result, so the caller
 must reload and inspect the named file before retrying. Add a new kind in
 `mcp/error.rs` only when callers need a stable new classification; use

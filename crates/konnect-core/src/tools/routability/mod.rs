@@ -2958,7 +2958,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let rip_up_state = json!({
         "source": state_source,
         // Once per reroute (re-review Low): the log gives the last round.
-        "round": if prev.is_none() || stale { 1 } else if rerouted { prev_round + 1 } else { prev_round.max(1) },
+        "round": if prev.is_none() || stale { 1 } else if rerouted { prev_round.saturating_add(1) } else { prev_round.max(1) },
         "open_nets": open_now,
         "blocked_nets": blocked_nets,
         "ripped": prev_ripped,

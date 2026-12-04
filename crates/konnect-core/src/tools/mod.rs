@@ -373,7 +373,9 @@ impl QueryCache {
 
     /// Returns a cached value for `key` if present and not yet expired.
     pub fn get(&self, key: &str) -> Option<Value> {
-        let entries = self.entries.lock().unwrap();
+        // Review F-PANIC1: a caught panic elsewhere must not break the cache
+        // for the rest of the session; one insert or lookup leaves the map whole.
+        let entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         entries.get(key).and_then(|(value, inserted_at)| {
             if inserted_at.elapsed() < self.ttl {
                 Some(value.clone())
@@ -385,7 +387,7 @@ impl QueryCache {
 
     /// Stores `value` under `key`, overwriting any existing (possibly expired) entry.
     pub fn put(&self, key: String, value: Value) {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         entries.insert(key, (value, std::time::Instant::now()));
     }
 }
@@ -3084,5 +3086,28 @@ mod closed_empty_object_audit {
             }
         }
         assert!(bad.is_empty(), "closed object inputs with no declared fields (they accept only {{}}): {bad:#?}");
+    }
+}
+
+#[cfg(test)]
+mod query_cache_poison_tests {
+    use super::QueryCache;
+
+    /// Review F-PANIC1: a panic while the cache lock is held (caught at the
+    /// tool-call boundary) must not make every later cache use panic.
+    #[test]
+    fn a_poisoned_cache_lock_is_recovered() {
+        let cache = std::sync::Arc::new(QueryCache::default());
+        cache.put("a".into(), serde_json::json!(1));
+        let c = cache.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = c.entries.lock().unwrap();
+            panic!("poison the cache lock");
+        })
+        .join();
+        assert!(cache.entries.is_poisoned());
+        assert_eq!(cache.get("a"), Some(serde_json::json!(1)));
+        cache.put("b".into(), serde_json::json!(2));
+        assert_eq!(cache.get("b"), Some(serde_json::json!(2)));
     }
 }

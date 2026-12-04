@@ -1305,3 +1305,134 @@ async fn pass32_review_l1_the_stage_after_an_import_is_partly_routed_even_when_l
     let after = call(&h, 2, "suggest_pin_swaps", json!({"board": board})).await;
     assert_eq!(after["stage"]["stage"], "partly_routed", "{}", after["stage"]);
 }
+
+// ─── Review E-H1: ESD group resolution is bounded ───────────────────────────
+
+/// One part U9 with `n` pads in a row; pad i carries net /S<i>.
+fn row_board(n: usize) -> String {
+    let pads: String = (1..=n).map(|i| format!("(pad \"{i}\" smd rect (at {} 0) (size 0.4 1) (layers \"F.Cu\") (net \"/S{i}\") (uuid \"p{i}\"))", i as f64 * 0.8)).collect();
+    format!("(kicad_pcb (version 20260206) (generator \"pcbnew\") {LAYERS} (gr_rect (start -5 -5) (end 30 5) (layer \"Edge.Cuts\")) (footprint \"Row\" (layer \"F.Cu\") (at 0 0) (property \"Reference\" \"U9\") {pads}))")
+}
+
+/// k two-pad channels on U9: channel c = pads 2c+1, 2c+2.
+fn esd_group(k: usize, reversible: bool) -> SwapGroup {
+    SwapGroup {
+        id: "esd".into(),
+        kind: "esd_channels".into(),
+        part: "U9".into(),
+        channels: (0..k).map(|c| vec![(2 * c + 1).to_string(), (2 * c + 2).to_string()]).collect(),
+        reversible,
+        source: "review".into(),
+        ..Default::default()
+    }
+}
+
+/// Resolves a k-channel group on its own thread; fails after `secs`.
+fn resolve_within(k: usize, secs: u64) -> (super::groups::Domain, std::time::Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let intent = intent_with(vec![esd_group(k, true)]);
+        let model = model_of(&row_board(2 * k), &intent);
+        let t = std::time::Instant::now();
+        let p = prepare(&intent, &model, Path::new("."), None);
+        let _ = tx.send((p.domains.into_iter().next().unwrap(), t.elapsed()));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(secs)).unwrap_or_else(|_| panic!("a {k}-channel ESD group did not resolve within {secs} s"))
+}
+
+/// Review E-H1 (`review_e_esd_group_resolution_grows_factorially`): every
+/// order of every channel was listed up front (k!) and every flip visited
+/// (2^k): 8 channels hung the server. Now each group up to the limit
+/// resolves at once, with the configuration cap reached.
+#[test]
+fn esd_groups_up_to_the_limit_resolve_in_bounded_time() {
+    for k in 4..=crate::tools::design_intent::MAX_ESD_CHANNELS {
+        let (d, took) = resolve_within(k, 20);
+        assert!(d.error.is_none(), "k={k}: {:?}", d.error);
+        assert!(took < std::time::Duration::from_secs(5), "k={k} took {took:?}");
+        assert_eq!(d.configs.len(), 256, "k={k}: the configuration cap");
+        assert!(d.refused.iter().any(|r| r.get("search_stopped").is_some()), "k={k}: the stop is reported: {:?}", d.refused);
+    }
+}
+
+/// Over the limit: `set_design_intent` refuses the group with a reason, and
+/// a group already saved in an intent is disabled when it is resolved,
+/// without searching.
+#[tokio::test]
+async fn an_esd_group_over_the_channel_limit_is_refused_and_a_saved_one_is_disabled() {
+    let k = crate::tools::design_intent::MAX_ESD_CHANNELS + 1;
+    let e = esd_group(k, true).validate().unwrap_err();
+    assert!(e.contains("at most 8 channels") && e.contains("9 given"), "{e}");
+    let (d, took) = resolve_within(k, 20);
+    assert!(took < std::time::Duration::from_secs(1), "{took:?}");
+    assert!(d.error.as_deref().is_some_and(|m| m.contains("at most 8 channels")), "{:?}", d.error);
+    assert!(d.configs.is_empty());
+    // Through the tool: refused, nothing written.
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("b.kicad_pcb");
+    std::fs::write(&board, row_board(2 * k)).unwrap();
+    let h = handler().await;
+    let r = raw(&h, 1, "set_design_intent", json!({"project": board, "swap_groups": [serde_json::to_value(esd_group(k, true)).unwrap()]})).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("at most 8"), "{r}");
+    assert!(!dir.path().join("b.intent.json").exists());
+    // A saved intent with such a group (an older file): the swap tool
+    // answers at once, the group disabled with the reason.
+    let mut saved = intent_with(vec![esd_group(k, true)]);
+    saved.swap_groups[0].id = "big".into();
+    std::fs::write(dir.path().join("b.intent.json"), serde_json::to_string(&saved).unwrap()).unwrap();
+    let t = std::time::Instant::now();
+    let r = tokio::time::timeout(std::time::Duration::from_secs(20), raw(&h, 2, "suggest_pin_swaps", json!({"board": board}))).await.expect("suggest_pin_swaps answers");
+    assert!(t.elapsed() < std::time::Duration::from_secs(5), "{:?}", t.elapsed());
+    assert!(r.to_string().contains("at most 8"), "{r}");
+}
+
+/// The walk visits orders in the order the old up-front list had
+/// (lexicographic, flips inner), so the alternatives kept are the same:
+/// all 48 for 3 reversible channels, the first 256 for 5.
+#[test]
+fn esd_orders_are_walked_in_the_old_order() {
+    fn old_configs(k: usize, reversible: bool) -> Vec<super::groups::Config> {
+        let mut perms: Vec<Vec<usize>> = vec![Vec::new()];
+        for _ in 0..k {
+            let mut next = Vec::new();
+            for p in &perms {
+                for i in 0..k {
+                    if !p.contains(&i) {
+                        let mut q = p.clone();
+                        q.push(i);
+                        next.push(q);
+                    }
+                }
+            }
+            perms = next;
+        }
+        let nets: Vec<Vec<Option<String>>> = (0..k).map(|c| vec![Some(format!("/S{}", 2 * c + 1)), Some(format!("/S{}", 2 * c + 2))]).collect();
+        let channels = esd_group(k, reversible).channels;
+        let mut out: Vec<super::groups::Config> = Vec::new();
+        for perm in perms {
+            for mask in 0..(if reversible { 1usize << k } else { 1 }) {
+                let mut c = super::groups::Config::new();
+                for (slot, &source) in perm.iter().enumerate() {
+                    let mut row = nets[source].clone();
+                    if mask & (1 << source) != 0 {
+                        row.reverse();
+                    }
+                    for (pad, net) in channels[slot].iter().zip(row) {
+                        c.insert(pad.clone(), net);
+                    }
+                }
+                if out.len() < 256 && !out.contains(&c) {
+                    out.push(c);
+                }
+            }
+        }
+        out
+    }
+    for (k, reversible) in [(3, true), (3, false), (5, true), (5, false)] {
+        let intent = intent_with(vec![esd_group(k, reversible)]);
+        let model = model_of(&row_board(2 * k), &intent);
+        let d = prepare(&intent, &model, Path::new("."), None).domains.into_iter().next().unwrap();
+        assert_eq!(d.configs, old_configs(k, reversible), "k={k} reversible={reversible}");
+    }
+}

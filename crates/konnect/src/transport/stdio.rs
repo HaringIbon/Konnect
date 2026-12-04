@@ -51,7 +51,30 @@ pub async fn run_stdio(handler: McpHandler) -> Result<StdioExit> {
         debug!("STDIO recv: {}", trimmed);
 
         let response = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => handler.handle_message(msg).await,
+            // Review F-PANIC1: tool handlers are guarded at the tool-call
+            // boundary (`McpHandler`); this is the net beneath it, so a panic
+            // anywhere else in message handling answers the request with an
+            // internal error and the server keeps reading.
+            Ok(msg) => {
+                let id = msg.get("id").cloned();
+                match konnect_core::mcp::panic_guard::CatchUnwind::new(Box::pin(handler.handle_message(msg))).await {
+                    Ok(response) => response,
+                    Err(payload) => {
+                        let reason = konnect_core::mcp::panic_guard::describe(payload.as_ref());
+                        error!("message handling panicked: {}", reason);
+                        id.map(|id| {
+                            JsonRpcResponse::error(
+                                id,
+                                JsonRpcError {
+                                    code: INTERNAL_ERROR,
+                                    message: format!("Internal error: the server panicked while handling this request ({reason}); it is still running"),
+                                    data: None,
+                                },
+                            )
+                        })
+                    }
+                }
+            }
             Err(e) => {
                 error!("Failed to parse JSON: {}", e);
                 Some(JsonRpcResponse::error(

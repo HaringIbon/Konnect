@@ -137,6 +137,11 @@ pub struct DesignIntent {
 /// The kinds of [`SwapGroup`].
 pub(crate) const SWAP_KINDS: &[&str] = &["gpio", "connector", "peripheral", "esd_channels"];
 
+/// Review E-H1: the most channels an `esd_channels` group may have. Eight
+/// covers 8-line TVS arrays; the search over their orders is bounded in
+/// `pin_swap::groups::resolve_esd` whatever the count.
+pub(crate) const MAX_ESD_CHANNELS: usize = 8;
+
 /// A set of interchangeable pins of one part (Pass 29), declared with its
 /// source, as Altium's swap groups are declared on the part
 /// (`altium-pin-pair-part-swapping`):
@@ -257,6 +262,16 @@ impl SwapGroup {
             _ => {
                 if self.channels.len() < 2 || self.channels.iter().any(|c| c.is_empty() || c.len() != self.channels[0].len()) {
                     return Err("channels must list at least two channels of the same number of pads".into());
+                }
+                // Review E-H1: the channel orders grow as k! (times 2^k when
+                // reversible); past this many channels the alternatives
+                // cannot be searched in a bounded time, so the group is
+                // refused (a saved one is disabled when it is resolved).
+                if self.channels.len() > MAX_ESD_CHANNELS {
+                    return Err(format!(
+                        "an esd_channels group may have at most {MAX_ESD_CHANNELS} channels ({} given): the channel orders grow as k! (x 2^k reversible) and cannot be searched in bounded time; split the part's channels into groups of at most {MAX_ESD_CHANNELS} that may trade places among themselves",
+                        self.channels.len()
+                    ));
                 }
                 let all: Vec<String> = self.channels.iter().flatten().cloned().collect();
                 if !distinct(&all) {
@@ -710,6 +725,12 @@ impl DesignIntent {
             _ => Ok(()),
         };
         for (net, intent) in &self.nets {
+            // Review B-F3: every intent net is written into rule conditions.
+            for name in std::iter::once(net).chain(intent.pair.iter()) {
+                if let Some(why) = unwritable_in_rules(name) {
+                    return Err(format!("net '{}': {why}", name.escape_debug()));
+                }
+            }
             if !ROLES.contains(&intent.role.as_str()) {
                 return Err(format!("net '{net}': role must be one of {ROLES:?}"));
             }
@@ -1216,11 +1237,51 @@ fn mm(value: f64) -> String {
     format!("{}mm", (value * 10_000.0).round() / 10_000.0)
 }
 
+/// A net name as a literal inside a DRC condition's `'…'` string. Review
+/// B-F3: KiCad's expression tokenizer (`TOKENIZER::GetString`,
+/// `kicad-10-0-8-libeval-compiler-cpp`) knows one escape, `\'`; every other
+/// backslash is literal. So only `'` is escaped here (the old code also
+/// doubled `\`, which only worked because the missing outer escaping undid
+/// it). `dru_string` then escapes the whole condition for the rules file.
 fn quoted(name: &str) -> String {
-    name.replace('\\', "\\\\").replace('\'', "\\'")
+    name.replace('\'', "\\'")
 }
 
-/// The `.kicad_dru` rules the intent implies, by rule name.
+/// Text as the inside of a `"…"` string in the `.kicad_dru` s-expression:
+/// `\` and `"` escaped. Review B-F3: a raw `"` in a net name ended the
+/// string early and KiCad dropped the whole rules file (kicad-cli 10.0.8,
+/// `reviews/review-fixes-1-artefacts/bf3-quote`: `"` then `\"` and `\` then
+/// `\\` are read back exactly).
+pub(crate) fn dru_string(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Why a net name cannot be written into a DRC condition exactly, if it
+/// cannot: a backslash right before `'` (or at the end, before the closing
+/// quote) is read by KiCad as an escaped quote, and a line break cannot sit
+/// inside a rules-file string.
+pub(crate) fn unwritable_in_rules(name: &str) -> Option<&'static str> {
+    if name.chars().any(|c| c.is_control()) {
+        Some("it contains a control character (a line break or tab), which a KiCad rules-file string cannot hold")
+    } else if name.contains("\\'") || name.ends_with('\\') {
+        Some("a backslash right before a ' (or at the end) is read by KiCad's rule conditions as an escaped quote, so no condition can name it exactly")
+    } else {
+        None
+    }
+}
+
+/// One managed rule, keyed by its name as written between the quotes in
+/// the file (escaped), so `named_rule_range` and `managed_rule_names` find
+/// it as written.
+fn insert_rule(rules: &mut BTreeMap<String, String>, name: &str, layer: Option<&str>, condition: &str, body: &str) {
+    let key = dru_string(name);
+    let layer = layer.map_or(String::new(), |l| format!("\n  (layer {l})"));
+    let text = format!("(rule \"{key}\"{layer}\n  (condition \"{}\")\n{body})", dru_string(condition));
+    rules.insert(key, text);
+}
+
+/// The `.kicad_dru` rules the intent implies, by rule name (as written in
+/// the file: escaped).
 fn dru_rules(intent: &DesignIntent, reqs: &[NetRequirement]) -> BTreeMap<String, String> {
     let mut rules = BTreeMap::new();
     let mut paired = BTreeSet::new();
@@ -1231,74 +1292,40 @@ fn dru_rules(intent: &DesignIntent, reqs: &[NetRequirement]) -> BTreeMap<String,
             let partner = n.pair.clone().unwrap_or_default();
             let key = if *net < partner { (net.clone(), partner.clone()) } else { (partner.clone(), net.clone()) };
             if paired.insert(key.clone()) {
+                let either = format!("A.NetName == '{}' || A.NetName == '{}'", quoted(&key.0), quoted(&key.1));
                 let mut body = Vec::new();
                 if let Some(g) = r.diff_pair_gap_mm {
                     body.push(format!("  (constraint diff_pair_gap (min {}) (opt {}) (max {}))", mm(g * 0.9), mm(g), mm(g * 1.2)));
                 }
                 for w in &r.impedance_widths {
-                    let name = format!("{RULE_PREFIX}impedance {}/{} {}", key.0, key.1, w.layer);
-                    rules.insert(name.clone(), format!(
-                        "(rule \"{name}\"\n  (layer \"{}\")\n  (condition \"A.NetName == '{}' || A.NetName == '{}'\")\n  (constraint track_width (min {}) (opt {})))",
-                        w.layer, quoted(&key.0), quoted(&key.1), mm(w.min_mm), mm(w.opt_mm)
-                    ));
+                    let layer = format!("\"{}\"", dru_string(&w.layer));
+                    insert_rule(&mut rules, &format!("{RULE_PREFIX}impedance {}/{} {}", key.0, key.1, w.layer), Some(&layer), &either, &format!("  (constraint track_width (min {}) (opt {}))", mm(w.min_mm), mm(w.opt_mm)));
                 }
                 if let Some(skew) = r.max_skew_mm {
                     body.push(format!("  (constraint skew (max {}))", mm(skew)));
                 }
                 if !body.is_empty() {
-                    rules.insert(
-                        format!("{RULE_PREFIX}pair {}/{}", key.0, key.1),
-                        format!(
-                            "(rule \"{RULE_PREFIX}pair {}/{}\"\n  (condition \"A.NetName == '{}' || A.NetName == '{}'\")\n{})",
-                            key.0, key.1, quoted(&key.0), quoted(&key.1), body.join("\n")
-                        ),
-                    );
+                    insert_rule(&mut rules, &format!("{RULE_PREFIX}pair {}/{}", key.0, key.1), None, &either, &body.join("\n"));
                 }
             }
         } else if !r.impedance_widths.is_empty() {
             for w in &r.impedance_widths {
-                let name = format!("{RULE_PREFIX}impedance {net} {}", w.layer);
-                rules.insert(name.clone(), format!(
-                    "(rule \"{name}\"\n  (layer \"{}\")\n  (condition \"A.NetName == '{}'\")\n  (constraint track_width (min {}) (opt {})))",
-                    w.layer, quoted(net), mm(w.min_mm), mm(w.opt_mm)
-                ));
+                let layer = format!("\"{}\"", dru_string(&w.layer));
+                insert_rule(&mut rules, &format!("{RULE_PREFIX}impedance {net} {}", w.layer), Some(&layer), &format!("A.NetName == '{}'", quoted(net)), &format!("  (constraint track_width (min {}) (opt {}))", mm(w.min_mm), mm(w.opt_mm)));
             }
         } else if let (Some(w), true) = (r.current_width_mm, n.role != "plane") {
-            let layer = if r.inner_current_width_mm.is_some() { "\n  (layer outer)" } else { "" };
-            rules.insert(
-                format!("{RULE_PREFIX}width {net}"),
-                format!(
-                    "(rule \"{RULE_PREFIX}width {net}\"{layer}\n  (condition \"A.NetName == '{}'\")\n  (constraint track_width (min {})))",
-                    quoted(net), mm(w)
-                ),
-            );
+            let layer = r.inner_current_width_mm.is_some().then_some("outer");
+            let only = format!("A.NetName == '{}'", quoted(net));
+            insert_rule(&mut rules, &format!("{RULE_PREFIX}width {net}"), layer, &only, &format!("  (constraint track_width (min {}))", mm(w)));
             if let Some(wi) = r.inner_current_width_mm {
-                rules.insert(
-                    format!("{RULE_PREFIX}width {net} inner"),
-                    format!(
-                        "(rule \"{RULE_PREFIX}width {net} inner\"\n  (layer inner)\n  (condition \"A.NetName == '{}'\")\n  (constraint track_width (min {})))",
-                        quoted(net), mm(wi)
-                    ),
-                );
+                insert_rule(&mut rules, &format!("{RULE_PREFIX}width {net} inner"), Some("inner"), &only, &format!("  (constraint track_width (min {}))", mm(wi)));
             }
         }
         if let Some(length) = r.max_length_mm {
-            rules.insert(
-                format!("{RULE_PREFIX}length {net}"),
-                format!(
-                    "(rule \"{RULE_PREFIX}length {net}\"\n  (condition \"A.NetName == '{}'\")\n  (constraint length (max {})))",
-                    quoted(net), mm(length)
-                ),
-            );
+            insert_rule(&mut rules, &format!("{RULE_PREFIX}length {net}"), None, &format!("A.NetName == '{}'", quoted(net)), &format!("  (constraint length (max {}))", mm(length)));
         }
         if let Some(clearance) = r.clearance_mm {
-            rules.insert(
-                format!("{RULE_PREFIX}clearance {net}"),
-                format!(
-                    "(rule \"{RULE_PREFIX}clearance {net}\"\n  (condition \"A.NetName == '{}' && B.NetName != '{}'\")\n  (constraint clearance (min {})))",
-                    quoted(net), quoted(net), mm(clearance)
-                ),
-            );
+            insert_rule(&mut rules, &format!("{RULE_PREFIX}clearance {net}"), None, &format!("A.NetName == '{}' && B.NetName != '{}'", quoted(net), quoted(net)), &format!("  (constraint clearance (min {}))", mm(clearance)));
         }
     }
     rules
@@ -1349,13 +1376,22 @@ fn merge_managed_rules(existing: Option<&str>, rules: &BTreeMap<String, String>,
     content
 }
 
+/// Names of the rules whose names start with `prefix`, as written between
+/// the quotes (escapes kept, so each is the key `named_rule_range` finds).
+/// Review B-F3: the name ends at the first unescaped `"`.
 fn managed_rule_names(content: &str, prefix: &str) -> Vec<String> {
     let needle = format!("(rule \"{prefix}");
     let mut names = Vec::new();
     let mut rest = content;
     while let Some(at) = rest.find(&needle) {
         let after = &rest[at + "(rule \"".len()..];
-        if let Some(end) = after.find('"') {
+        let mut escaped = false;
+        let end = after.char_indices().find(|&(_, c)| {
+            let close = c == '"' && !escaped;
+            escaped = c == '\\' && !escaped;
+            close
+        });
+        if let Some((end, _)) = end {
             names.push(after[..end].to_string());
         }
         rest = &rest[at + needle.len()..];
@@ -5116,9 +5152,20 @@ fn jlcpcb_rules() -> Vec<(&'static str, &'static str)> {
         // The board-wide hole range first: the NPTH rule below must override it.
         ("hole diameter", "(constraint hole_size (min 0.2mm) (max 6.3mm))"),
         ("track width, outer", "(layer outer)\n  (condition \"A.Type == 'track'\")\n  (constraint track_width (min 0.127mm))"),
-        ("track spacing, outer", "(layer outer)\n  (condition \"A.Type == 'track' && B.Type == A.Type\")\n  (constraint clearance (min 0.127mm))"),
+        // Review B-F2: the copper spacing limits are `physical_clearance`
+        // floors, not `clearance` rules. KiCad takes one matching rule for
+        // `clearance` (the last in the file) and skips the net-class
+        // clearance when a custom rule matches (`drc_engine.cpp` EvalRules,
+        // KiCad 10.0.8), so a `clearance` floor here switched every class's
+        // clearance off (an HV class at 1.0 mm, the Default 0.2 mm between
+        // outer tracks). KiCad checks `physical_clearance` on its own, beside
+        // the class clearance, so both hold and the larger one bites
+        // (kicad-cli: reviews/review-fixes-1-artefacts/bf2-precedence).
+        // Different nets only: physical clearance applies to any two items,
+        // so a net's own touching copper would otherwise be flagged.
+        ("track spacing, outer", "(layer outer)\n  (condition \"A.Type == 'track' && B.Type == A.Type && A.Net != B.Net\")\n  (constraint physical_clearance (min 0.127mm))"),
         ("track width, inner", "(layer inner)\n  (condition \"A.Type == 'track'\")\n  (constraint track_width (min 0.09mm))"),
-        ("track spacing, inner", "(layer inner)\n  (condition \"A.Type == 'track' && B.Type == A.Type\")\n  (constraint clearance (min 0.09mm))"),
+        ("track spacing, inner", "(layer inner)\n  (condition \"A.Type == 'track' && B.Type == A.Type && A.Net != B.Net\")\n  (constraint physical_clearance (min 0.09mm))"),
         ("silkscreen text", "(layer \"?.Silkscreen\")\n  (condition \"A.Type == 'Text' || A.Type == 'Text Box'\")\n  (constraint text_thickness (min 0.15mm))\n  (constraint text_height (min 1mm))"),
         ("pad to silkscreen", "(layer outer)\n  (condition \"A.Type == 'pad' && B.Layer == '?.Silkscreen'\")\n  (constraint silk_clearance (min 0.15mm))"),
         ("routed edge to track", "(condition \"A.Type == 'track'\")\n  (constraint edge_clearance (min 0.3mm))"),
@@ -5149,8 +5196,9 @@ fn jlcpcb_rules() -> Vec<(&'static str, &'static str)> {
         ("track to PTH hole", "(condition \"A.Type == 'pad' && A.isPlated() && B.Type == 'track' && A.Net != B.Net\")\n  (constraint hole_clearance (min 0.28mm))"),
         // JLCPCB "Via hole to Track 0.2mm" (jlcpcb-pcb-capabilities-2026-11).
         ("via hole to track", "(condition \"A.Type == 'via' && B.Type == 'track' && A.Net != B.Net\")\n  (constraint hole_clearance (min 0.2mm))"),
-        ("track to pad", "(condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\")\n  (constraint clearance (min 0.2mm))"),
-        ("pad/via to pad/via", "(layer outer)\n  (condition \"A.isPlated() && B.isPlated() && A.Net != B.Net\")\n  (constraint clearance (min 0.127mm))"),
+        // Floors like the track spacing above (review B-F2).
+        ("track to pad", "(condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\")\n  (constraint physical_clearance (min 0.2mm))"),
+        ("pad/via to pad/via", "(layer outer)\n  (condition \"A.isPlated() && B.isPlated() && A.Net != B.Net\")\n  (constraint physical_clearance (min 0.127mm))"),
     ]
 }
 
@@ -5264,6 +5312,21 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
     }
     if !broad.is_empty() {
         warnings.push(format!("{} custom rule(s) have no net, class, part or area condition and override the fab and intent rules they share a constraint with in every DRC gate (broad_custom_rules); for a board-wide minimum use board_minimums", broad.len()));
+    }
+    // Review B-F2: name every rule that replaces net-class clearances where
+    // its condition matches (KiCad uses a matching `clearance` rule instead
+    // of the class value, looser or stricter); the fab floors are
+    // `physical_clearance` and replace nothing.
+    let over_classes: Vec<Value> = crate::tools::fanout::constraint_rules(&merged, "clearance")
+        .into_iter()
+        .map(|(name, condition, min)| json!({"rule": name, "condition": condition, "min_mm": min}))
+        .collect();
+    if !over_classes.is_empty() {
+        plan["clearance_rules_over_net_classes"] = json!(over_classes);
+        warnings.push(format!(
+            "{} rule(s) set a copper clearance (clearance_rules_over_net_classes): where a rule's condition matches, KiCad checks its value instead of either net's class clearance, even a larger one (an HV class); the fab floors are physical_clearance and leave the classes in force. For a floor that keeps the classes, write physical_clearance",
+            over_classes.len()
+        ));
     }
     if accepted.is_none() {
         warnings.push("kicad-cli is not configured, so the rules file was not proved to load in KiCad; run run_drc after writing".to_string());
@@ -5788,7 +5851,7 @@ pub(crate) fn swap_groups_schema() -> Value {
             "signals": { "type": "object", "additionalProperties": { "type": "string" }, "description": "peripheral: net -> MCU signal it needs, e.g. {\"/NRF_RX\": \"USART1_TX\"}" },
             "instances": { "type": "array", "items": { "type": "string" }, "description": "peripheral: instances the signals may move to, e.g. [\"USART1\", \"USART2\"] (default: only the one named)" },
             "pin_data": { "type": "object", "properties": { "mcu": { "type": "string" }, "gpio": { "type": "string" }, "datasheet": { "type": "string", "description": "The datasheet's text (its pin table's I/O structure column: FT, FTf, TTa…)" } }, "required": ["mcu"], "description": "peripheral: ST STM32_open_pin_data files, relative to the project directory: mcu/<RefName>.xml and (for AF numbers) mcu/IP/GPIO-<version>_Modes.xml" },
-            "channels": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "esd_channels: pads that move together, e.g. [[\"1\",\"6\"],[\"3\",\"4\"]]" },
+            "channels": { "type": "array", "items": { "type": "array", "items": { "type": "string" } }, "description": "esd_channels: pads that move together, e.g. [[\"1\",\"6\"],[\"3\",\"4\"]]; 2 to 8 channels" },
             "reversible": { "type": "boolean", "description": "esd_channels: the pads of one channel are one internal node per the part's datasheet (may trade places); both channels of a differential pair always flip and move together" },
             "signal_level_v": { "type": "number", "description": "The nets' logic level, V: needed to move a net off a 5 V-tolerant (FT) pin to one that is not (checked when pin_data.datasheet is given)" },
             "device": { "type": "string", "enum": SWAP_DEVICES, "description": "nRF52840: low-frequency-only pins (PS §4.1 Table 2) take only slow_nets" },
@@ -5858,12 +5921,12 @@ pub fn tools() -> Vec<ToolDef> {
                     "er": { "type": "number", "description": "Relative permittivity" },
                     "gap_mm": { "type": "number", "description": "Differential pair edge-to-edge gap; omit for single-ended" },
                     "target_ohm": { "type": "number" },
-                    "value": { "type": "number", "description": "standard_value: the wanted value" },
+                    "value": { "type": "number", "minimum": 1e-15, "maximum": 1e15, "description": "standard_value: the wanted value (1e-15 to 1e15)" },
                     "series": { "type": "string", "enum": ["E12", "E24", "E96"], "default": "E24" },
                     "ratio": { "type": "number", "description": "divider: Vout/Vin (or give vin_v and vout_v)" },
                     "vin_v": { "type": "number" },
                     "vout_v": { "type": "number" },
-                    "total_ohm": { "type": "number", "default": 100000, "description": "divider: target Rtop + Rbottom" }
+                    "total_ohm": { "type": "number", "default": 100000, "minimum": 0.001, "maximum": 1e12, "description": "divider: target Rtop + Rbottom (0.001 to 1e12)" }
                 },
                 "required": ["calculation"]
             }),
@@ -5996,14 +6059,18 @@ pub fn tools() -> Vec<ToolDef> {
                 },
                 "required": ["project"]
             }),
-            |args, _ctx| async move { handle_apply_design_intent(args) }
+            |args, ctx| async move { handle_apply_design_intent(args, ctx).await }
         ),
         tool!(
             "apply_fab_rules",
             "Write a fab house's manufacturing limits into the project's .kicad_dru as named \
              'fab: <fab> …' rules (track width/space outer and inner, edge clearance, hole sizes, \
              annular ring, plated-pad hole-to-hole and hole clearance, via hole-to-hole and via \
-             hole to track, pad clearances, silkscreen) so KiCad's DRC checks them, plus optional \
+             hole to track, pad clearances, silkscreen) so KiCad's DRC checks them (the copper \
+             spacing limits are physical_clearance floors: KiCad still checks each net class's own \
+             clearance beside them, and a custom rule goes below a floor only with a \
+             physical_clearance of its own; rules that replace class clearances are listed in \
+             clearance_rules_over_net_classes), plus optional \
              cited custom rules ('custom: <name>', each under a '# source:' line, kept last in the \
              file so they override the fab and intent rules; a custom rule with no net, \
              class, part or area condition is flagged in broad_custom_rules, since it switches \
@@ -6134,18 +6201,22 @@ fn handle_engineering_calc(args: &Value) -> anyhow::Result<CallToolResult> {
     let need = |key: &str| num(key).ok_or_else(|| invalid(key, "required for this calculation"));
     let calc = args["calculation"].as_str().unwrap_or("");
     // Physical inputs must be finite and in range: the formulas otherwise
-    // return infinities or NaN that read like answers.
-    for (key, lower, inclusive) in [
-        ("current_a", 0.0, false), ("temp_rise_c", 0.0, false), ("copper_oz", 0.0, false),
-        ("length_mm", 0.0, false), ("width_mm", 0.0, false), ("height_mm", 0.0, false),
-        ("thickness_mm", 0.0, true), ("er", 1.0, true), ("gap_mm", 0.0, false),
-        ("target_ohm", 0.0, false), ("total_ohm", 0.0, false), ("temp_c", -273.15, false),
+    // return infinities or NaN that read like answers. Review B-F1: every
+    // numeric input also has an upper bound far beyond any board (and
+    // `value` and `total_ohm` a lower one), so no formula or search sees a
+    // number whose decade, product or square overflows.
+    for (key, lower, inclusive, upper) in [
+        ("current_a", 0.0, false, 1e4), ("temp_rise_c", 0.0, false, 1e3), ("copper_oz", 0.0, false, 100.0),
+        ("length_mm", 0.0, false, 1e6), ("width_mm", 0.0, false, 1e4), ("height_mm", 0.0, false, 1e3),
+        ("thickness_mm", 0.0, true, 1e3), ("er", 1.0, true, 1e4), ("gap_mm", 0.0, false, 1e4),
+        ("target_ohm", 0.0, false, 1e6), ("total_ohm", 1e-3, true, 1e12), ("temp_c", -273.15, false, 1e4),
+        ("value", 1e-15, true, 1e15), ("ratio", 0.0, false, 1.0), ("vin_v", -1e6, true, 1e6), ("vout_v", -1e6, true, 1e6),
     ] {
         if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
-            let ok = v.as_f64().is_some_and(|x| x.is_finite() && if inclusive { x >= lower } else { x > lower });
+            let ok = v.as_f64().is_some_and(|x| x.is_finite() && (if inclusive { x >= lower } else { x > lower }) && x <= upper);
             if !ok {
                 let bound = if inclusive { "≥" } else { ">" };
-                return Ok(invalid(key, &format!("must be a finite number {bound} {lower}")));
+                return Ok(invalid(key, &format!("must be a finite number {bound} {lower} and ≤ {upper}")));
             }
         }
     }
@@ -6412,7 +6483,7 @@ fn handle_set_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
     })))
 }
 
-fn handle_apply_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
+async fn handle_apply_design_intent(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
     let stem = match project_arg(args) {
         Ok(s) => s,
         Err(e) => return Ok(e),
@@ -6432,16 +6503,31 @@ fn handle_apply_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
     let classes = merge_netclasses(&mut project, &intent, &reqs)?;
     let dru_text = std::fs::read_to_string(&dru_path).ok();
     let new_dru = arrange_managed(&merge_dru(dru_text.as_deref(), &rules));
-    let warnings: Vec<String> = reqs.iter().flat_map(|r| r.warnings.iter().map(move |w| format!("{}: {w}", r.net))).collect();
-    let plan = json!({
+    let mut warnings: Vec<String> = reqs.iter().flat_map(|r| r.warnings.iter().map(move |w| format!("{}: {w}", r.net))).collect();
+    // Review B-F3: the same proof as apply_fab_rules, so this tool cannot
+    // report success for a rules file KiCad drops whole.
+    let accepted = kicad_accepts_rules(&ctx.config.kicad_cli, &new_dru).await;
+    if accepted.is_none() {
+        warnings.push("kicad-cli is not configured, so the rules file was not proved to load in KiCad; run run_drc after writing".to_string());
+    }
+    let mut plan = json!({
         "dry_run": dry_run,
         "netclasses": classes,
         "dru_rules": rules.keys().collect::<Vec<_>>(),
         "dru_text": if dry_run { Value::String(new_dru.clone()) } else { Value::Null },
+        "kicad_accepts_rules": accepted,
         "requirements": reqs,
         "tie_requirements": tie_requirements(&intent, board_tree.as_ref()),
         "warnings": warnings,
     });
+    if accepted == Some(false) {
+        let message = "KiCad does not accept the resulting .kicad_dru (a sentinel rule after it did not fire, so kicad-cli would drop the whole file, fab and custom rules included): check the rules file's other rules and the intent's net names. Nothing was written.";
+        if dry_run {
+            plan["error"] = json!(message);
+            return Ok(CallToolResult::json(&plan));
+        }
+        return Ok(invalid("project", message));
+    }
     if dry_run {
         return Ok(CallToolResult::json(&plan));
     }
@@ -6710,6 +6796,72 @@ mod tests {
         assert!(fab_first(&again));
         let reversed = merge_dru(Some(&merge_fab_rules(Some(user), &fab)), &dru_rules(&intent, &requirements(&intent)));
         assert!(fab_first(&reversed));
+    }
+
+    /// Review B-F3 (`review_b_quote_in_net_name_breaks_the_rule_text`): a
+    /// `"` in a net name was written raw into the rule name and condition,
+    /// so the rules file no longer parsed as one rule each (KiCad dropped
+    /// it whole).
+    #[test]
+    fn a_quote_in_a_net_name_is_escaped_in_the_rule_text() {
+        for net in ["Q\"R", "A'B", "B\\S", "/X\"Y'Z"] {
+            let mut i = DesignIntent { schema: 1, ..Default::default() };
+            i.nets.insert(net.into(), NetIntent { role: "power".into(), current_a: Some(1.0), max_length_mm: Some(50.0), clearance_mm: Some(0.3), ..Default::default() });
+            assert!(i.validate().is_ok(), "{net}");
+            let reqs = requirements_on(&i, None);
+            let dru = merge_dru(None, &dru_rules(&i, &reqs));
+            let tree = konnect_sexp::parse_sexp(&format!("(root {dru})")).unwrap_or_else(|e| panic!("{net}: {e:?}\n{dru}"));
+            let rules: Vec<_> = tree.children().unwrap_or(&[]).iter().filter(|c| c.head() == Some("rule")).collect();
+            let names: Vec<String> = rules.iter().filter_map(|c| c.children().and_then(|k| k.get(1)).and_then(|a| a.as_str()).map(str::to_string)).collect();
+            for kind in ["width", "length", "clearance"] {
+                assert!(names.iter().any(|n| n == &format!("intent: {kind} {net}")), "{net}: rule names as parsed: {names:?}\n{dru}");
+            }
+            // Each condition, read back, names the net with only ' escaped
+            // (KiCad's expression tokenizer knows `\'` and nothing else).
+            let expected = format!("A.NetName == '{}'", net.replace('\'', "\\'"));
+            let width = rules.iter().find(|r| r.children().and_then(|k| k.get(1)).and_then(|a| a.as_str()) == Some(&format!("intent: width {net}"))).unwrap();
+            assert_eq!(width.find("condition").and_then(|c| c.get(1)).and_then(|a| a.as_str()), Some(expected.as_str()), "{dru}");
+            // Re-merging finds the escaped names: idempotent, and stale ones go.
+            assert_eq!(merge_dru(Some(&dru), &dru_rules(&i, &reqs)), dru);
+            assert_eq!(managed_rule_names(&dru, RULE_PREFIX).len(), 3, "{:?}", managed_rule_names(&dru, RULE_PREFIX));
+            let emptied = merge_dru(Some(&dru), &BTreeMap::new());
+            assert!(managed_rule_names(&emptied, RULE_PREFIX).is_empty(), "{emptied}");
+        }
+    }
+
+    /// Names no condition can spell exactly are refused when the intent is
+    /// set, with the reason.
+    #[test]
+    fn net_names_a_rule_condition_cannot_spell_are_refused() {
+        for (net, why) in [("a\\'b", "escaped quote"), ("X\\", "escaped quote"), ("L1\nL2", "control character")] {
+            let mut i = DesignIntent { schema: 1, ..Default::default() };
+            i.nets.insert(net.into(), NetIntent { role: "signal".into(), ..Default::default() });
+            let e = i.validate().unwrap_err();
+            assert!(e.contains(why), "{net}: {e}");
+        }
+        let mut i = DesignIntent { schema: 1, ..Default::default() };
+        i.nets.insert("D_P".into(), NetIntent { role: "diff_pair".into(), pair: Some("D_N\\".into()), ..Default::default() });
+        assert!(i.validate().unwrap_err().contains("D_N"), "the pair name is checked too");
+    }
+
+    /// Review B-F2: a `clearance` rule that matches a pair replaces the net
+    /// class clearance in KiCad (winner takes all, `drc_engine.cpp`
+    /// EvalRules), so the fab's copper spacing limits are written as
+    /// `physical_clearance`, which KiCad checks on its own, beside the class
+    /// clearance (`fab_floors_keep_net_class_clearances` proves it with
+    /// kicad-cli). Different nets only: physical clearance would otherwise
+    /// flag a net's own touching copper.
+    #[test]
+    fn fab_copper_spacing_is_a_physical_clearance_floor_between_nets() {
+        let fab = fab_rules("jlcpcb").unwrap();
+        for (name, text) in &fab {
+            assert!(!constraint_names(text).iter().any(|c| c == "clearance"), "'{name}' would replace the net-class clearance: {text}");
+        }
+        for name in ["track spacing, outer", "track spacing, inner", "track to pad", "pad/via to pad/via"] {
+            let (_, text) = fab.iter().find(|(n, _)| n == &format!("{FAB_PREFIX}jlcpcb {name}")).unwrap();
+            assert!(text.contains("(constraint physical_clearance (min "), "{text}");
+            assert!(text.contains("A.Net != B.Net"), "'{name}' must leave a net's own copper alone: {text}");
+        }
     }
 
     #[test]
@@ -7038,6 +7190,57 @@ mod calc_input_tests {
         }
         assert!(!handle_engineering_calc(&json!({"calculation": "impedance", "width_mm": 0.2, "height_mm": 0.2, "er": 4.4})).unwrap().is_error);
     }
+
+    /// Runs the call on its own thread and fails after `secs` instead of
+    /// hanging the test run (the spinning thread is left behind).
+    fn within(secs: u64, args: serde_json::Value) -> crate::mcp::protocol::CallToolResult {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shown = args.to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(handle_engineering_calc(&args).unwrap());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs)).unwrap_or_else(|_| panic!("engineering_calc {shown} did not return within {secs} s"))
+    }
+
+    /// Review B-F1 (`review_b_standard_value_huge_hangs`,
+    /// `_subnormal_hangs`, `review_b_divider_huge_total_hangs`): extreme but
+    /// finite inputs used to loop forever or abort on allocation. Now they are
+    /// refused at once.
+    #[test]
+    fn extreme_series_inputs_are_refused_at_once() {
+        for args in [
+            json!({"calculation": "standard_value", "value": 1e308, "series": "E24"}),
+            json!({"calculation": "standard_value", "value": 5e-324, "series": "E24"}),
+            json!({"calculation": "divider", "ratio": 0.5, "total_ohm": 1e308, "series": "E24"}),
+            json!({"calculation": "divider", "ratio": 0.5, "total_ohm": 1e-300}),
+            json!({"calculation": "width_for_current", "current_a": 1e300}),
+            json!({"calculation": "trace_resistance", "length_mm": 1e300, "width_mm": 0.2}),
+            json!({"calculation": "divider", "vin_v": 1e300, "vout_v": 1.0}),
+        ] {
+            let r = within(10, args.clone());
+            assert!(r.is_error, "{args} must be refused: {:?}", r.content);
+        }
+    }
+
+    /// The bounds themselves are usable and fast.
+    #[test]
+    fn series_searches_at_the_range_ends_answer() {
+        for args in [
+            json!({"calculation": "standard_value", "value": 1e15, "series": "E96"}),
+            json!({"calculation": "standard_value", "value": 1e-15, "series": "E96"}),
+            json!({"calculation": "standard_value", "value": 4.7e3}),
+            json!({"calculation": "divider", "ratio": 0.5, "total_ohm": 1e12, "series": "E96"}),
+            json!({"calculation": "divider", "ratio": 0.25, "total_ohm": 0.001}),
+        ] {
+            let r = within(10, args.clone());
+            assert!(!r.is_error, "{args}: {:?}", r.content);
+            let crate::mcp::protocol::ToolContent::Text { text } = &r.content[0] else { panic!() };
+            let v: serde_json::Value = serde_json::from_str(text).unwrap();
+            let out = &v["output"]["result"];
+            let picked = out["nearest"].as_f64().or(out["r_top"].as_f64()).unwrap_or(f64::NAN);
+            assert!(picked.is_finite() && picked > 0.0, "{args}: {v}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7345,6 +7548,157 @@ mod drc_oracle {
         assert_eq!(fired(&found, "intent: impedance A F.Cu").len(), 1, "{found:#?}");
         assert!(fired(&found, "intent: width +5V").is_empty(), "outer width is enough on F.Cu: {found:#?}");
         assert_eq!(fired(&found, "intent: width +5V inner").len(), 1, "inner {inner} mm: {found:#?}");
+    }
+
+    /// Review B-F3: rules for nets with `"`, `'` and `\` load in KiCad and
+    /// fire on their own net (with the fab rules and a sentinel in the file).
+    #[test]
+    #[ignore = "needs kicad-cli"]
+    fn rules_for_nets_with_quotes_and_backslashes_load_and_fire() {
+        let nets = ["", "Q\"R", "A'B", "B\\S", "S"];
+        let mut intent = DesignIntent { schema: 1, ..Default::default() };
+        for n in &nets[1..4] {
+            intent.nets.insert(n.to_string(), NetIntent { role: "power".into(), current_a: Some(3.0), ..Default::default() });
+        }
+        let reqs = requirements_on(&intent, None);
+        let dru = merge_dru(Some(&merge_fab_rules(None, &fab_rules("jlcpcb").unwrap())), &dru_rules(&intent, &reqs));
+        let mut b = String::from("(kicad_pcb (version 20241229) (generator \"konnect-test\") (generator_version \"10.0\")\n  (general (thickness 1.6) (legacy_teardrops no))\n  (paper \"A4\")\n  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (44 \"Edge.Cuts\" user))\n  (setup (pad_to_mask_clearance 0))\n");
+        for (i, n) in nets.iter().enumerate() {
+            b += &format!("  (net {i} \"{}\")\n", dru_string(n));
+        }
+        b += "  (gr_rect (start 0 0) (end 50 50) (stroke (width 0.1) (type default)) (fill no) (layer \"Edge.Cuts\"))\n";
+        for i in 1..nets.len() {
+            b += &seg(10.0, 10.0 * i as f64, 30.0, 10.0 * i as f64, 0.3, "F.Cu", i as u32);
+        }
+        b += ")\n";
+        let found = drc(&b, &format!("{dru}(rule \"sentinel\"\n  (condition \"A.NetName == 'S'\")\n  (constraint track_width (min 1000mm)))\n"));
+        assert!(!fired(&found, "sentinel").is_empty(), "the file loaded: {found:#?}");
+        for n in &nets[1..4] {
+            assert_eq!(fired(&found, &format!("intent: width {n}")).len(), 1, "{n}: {found:#?}");
+        }
+    }
+
+    /// Review B-F3: apply_design_intent runs the same KiCad load proof as
+    /// apply_fab_rules; a rules file KiCad would drop is refused, nothing
+    /// written (here an existing user rule with an unknown constraint).
+    #[tokio::test]
+    #[ignore = "needs kicad-cli"]
+    async fn apply_design_intent_refuses_a_rules_file_kicad_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let pro = dir.path().join("p.kicad_pro");
+        std::fs::write(&pro, r#"{"meta": {"filename": "p.kicad_pro", "version": 3}, "board": {"design_settings": {}}}"#).unwrap();
+        let bad = "(version 1)\n(rule \"user rule\"\n  (constraint no_such_constraint (min 1mm)))\n";
+        std::fs::write(dir.path().join("p.kicad_dru"), bad).unwrap();
+        let mut intent = DesignIntent { schema: 1, ..Default::default() };
+        intent.nets.insert("Q\"R".into(), NetIntent { role: "power".into(), current_a: Some(1.0), ..Default::default() });
+        std::fs::write(dir.path().join("p.intent.json"), serde_json::to_string(&intent).unwrap()).unwrap();
+        let h = crate::mcp::handler::McpHandler::new(crate::tools::ServerConfig { kicad_cli: kicad_cli(), kicad_binary: String::new(), ipc_address: String::new(), project_dir: None, jlcpcb_db_path: None, auto_load_toolsets: true, eager_toolsets: true }).await.unwrap();
+        let call = |id: u64, dry: bool| {
+            let h = &h;
+            let pro = pro.clone();
+            async move { serde_json::to_value(h.handle_message(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "apply_design_intent", "arguments": {"project": pro, "dry_run": dry}}})).await.unwrap()).unwrap() }
+        };
+        let r = call(1, false).await;
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert!(r.to_string().contains("does not accept"), "{r}");
+        assert_eq!(std::fs::read_to_string(dir.path().join("p.kicad_dru")).unwrap(), bad, "nothing written");
+        // With the bad rule gone, the quoted net's rules are proved and written.
+        std::fs::write(dir.path().join("p.kicad_dru"), "(version 1)\n").unwrap();
+        let r = call(2, false).await;
+        assert_ne!(r["result"]["isError"], true, "{r}");
+        let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["kicad_accepts_rules"], true, "{body}");
+        assert!(std::fs::read_to_string(dir.path().join("p.kicad_dru")).unwrap().contains("(rule \"intent: width Q\\\"R\""));
+    }
+
+    /// DRC with a `.kicad_pro` beside the board; each violation as
+    /// (description, y of its first item), so probes on separate rows can be
+    /// told apart.
+    fn drc_rows(board: &str, dru: &str, project: &Value) -> Vec<(String, f64)> {
+        let _one_at_a_time = KICAD_CLI.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let pcb = dir.path().join("o.kicad_pcb");
+        std::fs::write(&pcb, board).unwrap();
+        std::fs::write(dir.path().join("o.kicad_dru"), dru).unwrap();
+        std::fs::write(dir.path().join("o.kicad_pro"), project.to_string()).unwrap();
+        let out = dir.path().join("o.json");
+        let run = std::process::Command::new(kicad_cli())
+            .args(["pcb", "drc", "--format", "json", "--units", "mm", "-o"])
+            .arg(&out)
+            .arg(&pcb)
+            .output()
+            .expect("kicad-cli");
+        assert!(out.exists(), "kicad-cli wrote no report: {}", String::from_utf8_lossy(&run.stderr));
+        let report: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["type"] == "clearance")
+            .map(|v| (v["description"].as_str().unwrap_or("").to_string(), v["items"][0]["pos"]["y"].as_f64().unwrap_or(f64::NAN)))
+            .collect()
+    }
+
+    /// Review B-F2: the fab clearance limits are floors. KiCad still checks
+    /// every net class's own clearance (a: HV 1.0 mm, b: Default 0.2 mm on
+    /// outer tracks, pads and vias), the fab floor still catches a gap a
+    /// looser class would allow (c), and intent and custom rules still
+    /// override as documented (d: the intent clearance governs its net; a
+    /// custom rule that also gives physical_clearance goes below the floor).
+    #[test]
+    #[ignore = "needs kicad-cli"]
+    fn fab_floors_keep_net_class_clearances() {
+        let class = |name: &str, clearance: f64, priority: i64| json!({"name": name, "clearance": clearance, "track_width": 0.2, "via_diameter": 0.6, "via_drill": 0.3, "priority": priority, "diff_pair_gap": 0.25, "diff_pair_width": 0.2, "diff_pair_via_gap": 0.25, "bus_width": 12, "line_style": 0, "microvia_diameter": 0.3, "microvia_drill": 0.1, "pcb_color": "rgba(0, 0, 0, 0.000)", "schematic_color": "rgba(0, 0, 0, 0.000)", "wire_width": 6, "tuning_profile": ""});
+        let mut project = json!({
+            "board": {"design_settings": {"rules": {}}},
+            "meta": {"filename": "o.kicad_pro", "version": 3},
+            "net_settings": {"classes": [class("Default", 0.2, 2147483647), class("HV", 1.0, 0), class("LOW", 0.1, 1)],
+                "meta": {"version": 5}, "net_colors": {}, "netclass_assignments": {},
+                "netclass_patterns": [{"netclass": "HV", "pattern": "HV*"}, {"netclass": "LOW", "pattern": "LOW*"}]}
+        });
+        let mut intent = DesignIntent { schema: 1, ..Default::default() };
+        intent.nets.insert("I".into(), NetIntent { role: "signal".into(), clearance_mm: Some(0.5), ..Default::default() });
+        let reqs = requirements_on(&intent, None);
+        merge_netclasses(&mut project, &intent, &reqs).unwrap();
+        let custom = vec![CustomRule {
+            name: "C below the floor".into(),
+            body: "(condition \"A.NetName == 'C'\")\n  (constraint clearance (min 0.05mm))\n  (constraint physical_clearance (min 0.05mm))".into(),
+            source: "test".into(),
+            prefix: CUSTOM_PREFIX,
+        }];
+        let dru = merge_custom_rules(&merge_dru(Some(&merge_fab_rules(None, &fab_rules("jlcpcb").unwrap())), &dru_rules(&intent, &reqs)), &custom, false);
+        let nets = ["", "A", "B", "HV1", "LOW1", "LOW2", "I", "C", "HV2", "D1", "D2", "S"];
+        let id = |n: &str| nets.iter().position(|x| *x == n).unwrap();
+        let t = |net: &str, y: f64, layer: &str| seg(10.0, y, 30.0, y, 0.2, layer, id(net) as u32);
+        let mut b = String::from("(kicad_pcb (version 20241229) (generator \"konnect-test\") (generator_version \"10.0\")\n  (general (thickness 1.6) (legacy_teardrops no))\n  (paper \"A4\")\n  (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user) (1 \"F.Mask\" user))\n  (setup (pad_to_mask_clearance 0))\n");
+        for (i, n) in nets.iter().enumerate() {
+            b += &format!("  (net {i} \"{n}\")\n");
+        }
+        b += "  (gr_rect (start 0 0) (end 50 100) (stroke (width 0.1) (type default)) (fill no) (layer \"Edge.Cuts\"))\n";
+        // Rows 10 mm apart; centre spacing = 0.2 mm track + gap.
+        b += &(t("HV1", 10.0, "F.Cu") + &t("A", 10.5, "F.Cu")); // (a) gap 0.30 < HV 1.0
+        b += &(t("A", 20.0, "F.Cu") + &t("B", 20.35, "F.Cu")); // (b) gap 0.15 < Default 0.2
+        b += &(t("LOW1", 30.0, "F.Cu") + &t("LOW2", 30.31, "F.Cu")); // (c) gap 0.11 < fab 0.127, > LOW 0.1
+        b += &(t("I", 40.0, "F.Cu") + &t("B", 40.6, "F.Cu")); // (d) gap 0.40 < intent 0.5
+        b += &(t("C", 50.0, "F.Cu") + &t("B", 50.3, "F.Cu")); // (d) gap 0.10: the custom rule allows it
+        b += &footprint("U1", 20.0, 60.0, &format!("(pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\" \"F.Mask\") (net {} \"HV2\"))", id("HV2")));
+        b += &t("A", 61.1, "F.Cu"); // (a) pad gap 0.50 < HV 1.0
+        b += &(via(20.0, 70.0, 0.6, 0.3, id("D1") as u32) + &via(20.75, 70.0, 0.6, 0.3, id("D2") as u32)); // (b) vias gap 0.15
+        b += &(t("S", 80.0, "F.Cu") + &seg(20.0, 80.0, 20.0, 83.0, 0.2, "F.Cu", id("S") as u32)); // one net: nothing
+        b += ")\n";
+        let found = drc_rows(&b, &dru, &project);
+        let at = |y: f64| -> Vec<&String> { found.iter().filter(|(_, fy)| (fy - y).abs() < 4.0).map(|(d, _)| d).collect() };
+        let has = |y: f64, needle: &str| at(y).iter().any(|d| d.contains(needle));
+        assert!(has(10.0, "netclass 'HV'"), "(a) HV 1.0 mm between tracks: {:?}", at(10.0));
+        assert!(has(60.0, "netclass 'HV'"), "(a) HV 1.0 mm pad to track: {:?}", at(60.0));
+        assert!(has(20.0, "netclass 'Default'"), "(b) Default 0.2 mm between outer tracks: {:?}", at(20.0));
+        // Through vias meet on all four layers; the old outer-layer fab rule
+        // left only the two inner ones to the class.
+        assert_eq!(at(70.0).iter().filter(|d| d.contains("netclass 'Default'")).count(), 4, "(b) Default 0.2 mm between vias on every layer: {:?}", at(70.0));
+        assert!(has(30.0, "rule 'fab: jlcpcb track spacing, outer'"), "(c) the fab floor under a looser class: {:?}", at(30.0));
+        assert!(has(40.0, "rule 'intent: clearance I'"), "(d) the intent clearance: {:?}", at(40.0));
+        assert!(at(50.0).is_empty(), "(d) the custom rule overrides class and floor: {:?}", at(50.0));
+        assert!(at(80.0).is_empty(), "one net touching itself: {:?}", at(80.0));
     }
 }
 
