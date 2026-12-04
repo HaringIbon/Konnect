@@ -22,19 +22,20 @@ const FAB: &str = "#8fb3d9";
 const EDGE: &str = "#f2d544";
 const FIT_FAIL: &str = "#ff3030";
 const FIT_STAND_IN: &str = "#ff9f1c";
+const FIT_UNVERIFIED: &str = "#4fc3f7";
 const LABEL: &str = "#f4f4f4";
 
 pub(crate) fn schema() -> Value {
     json!({
-        "type": "object",
-        "description": "Draw outlines over the copper. Any key turns the overlay on; omitted keys use their defaults.",
+        "type": ["boolean", "object"],
+        "description": "Draw outlines over the copper. true = the default outlines (courtyard, fab, edge); an object picks them, any key turns the overlay on and omitted keys use their defaults.",
         "properties": {
             "courtyard": { "type": "boolean", "default": true, "description": "Footprint courtyards" },
             "fab": { "type": "boolean", "default": true, "description": "Footprint fab outlines (the part's body)" },
             "edge": { "type": "boolean", "default": true, "description": "Edge.Cuts" },
             "labels": { "type": "boolean", "default": false, "description": "Reference designators at each footprint" },
             "nets": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "Highlight these nets' tracks, vias, pads and zone fills in distinct colours; everything else is dimmed" },
-            "model_fit": { "type": "boolean", "default": false, "description": "Run check_model_fit and colour courtyards: red = the model does not fit or is missing/unreadable, orange = a declared stand-in" },
+            "model_fit": { "type": "boolean", "default": false, "description": "Run check_model_fit and colour courtyards: red = the model does not fit or is missing/unreadable, orange = a declared stand-in, light blue = fits but its source is not declared (undeclared) or it has no STEP to check (unsupported)" },
             "model_vars": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Path variables for model_fit, as check_model_fit's model_vars" }
         },
         "additionalProperties": false
@@ -74,10 +75,17 @@ pub(crate) fn parse(args: &Value) -> Result<Option<Options>, CallToolResult> {
         return Err(invalid_arg("overlay", &format!("at most {} nets can be told apart", NET_COLOURS.len())));
     }
     let mut model_vars = BTreeMap::new();
-    if let Some(Value::Object(m)) = o.get("model_vars") {
-        for (k, v) in m {
-            model_vars.insert(k.clone(), v.as_str().unwrap_or_default().to_string());
+    match o.get("model_vars") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(m)) => {
+            for (k, v) in m {
+                let Some(s) = v.as_str() else {
+                    return Err(invalid_arg("overlay", &format!("model_vars.{k} must be a string (a directory)")));
+                };
+                model_vars.insert(k.clone(), s.to_string());
+            }
         }
+        Some(_) => return Err(invalid_arg("overlay", "model_vars must be an object of variable -> directory")),
     }
     Ok(Some(Options {
         courtyard: flag("courtyard", true),
@@ -374,7 +382,7 @@ pub(crate) fn build(
     }
 
     // Footprint outlines and labels.
-    let (mut fails, mut stand_ins) = (Vec::new(), Vec::new());
+    let (mut fails, mut stand_ins, mut unverified) = (Vec::new(), Vec::new(), Vec::new());
     let mut labels = String::new();
     for fp in konnect_sexp::board::footprints(tree) {
         let Some(at) = fp.find("at") else { continue };
@@ -414,6 +422,10 @@ pub(crate) fn build(
                 stand_ins.push(reference.clone());
                 (FIT_STAND_IN, 2.2)
             }
+            Some(Verdict::Undeclared | Verdict::Unsupported) => {
+                unverified.push(reference.clone());
+                (FIT_UNVERIFIED, 1.8)
+            }
             _ => (COURTYARD, 1.0),
         };
         let back_dash = if back { format!(" stroke-dasharray=\"{:.4} {:.4}\"", line(5.0, 0.2), line(3.0, 0.12)) } else { String::new() };
@@ -448,7 +460,7 @@ pub(crate) fn build(
     }
     legend.insert("back_side".into(), json!("dashed outlines"));
     if opts.model_fit {
-        legend.insert("model_fit".into(), json!({"fail_or_missing": FIT_FAIL, "stand_in": FIT_STAND_IN, "failing": fails, "stand_ins": stand_ins}));
+        legend.insert("model_fit".into(), json!({"fail_or_missing": FIT_FAIL, "stand_in": FIT_STAND_IN, "undeclared_or_unchecked": FIT_UNVERIFIED, "failing": fails, "stand_ins": stand_ins, "undeclared_or_unchecked_refs": unverified}));
     }
     (out, Value::Object(legend))
 }

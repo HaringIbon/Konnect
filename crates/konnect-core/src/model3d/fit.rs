@@ -38,6 +38,21 @@ pub const FAB_INSET_MAX_MM: f64 = 0.5;
 /// An SMD-only part's lowest face may float above or sink below the board by
 /// this much, mm.
 pub const SEAT_FLOAT_MAX_MM: f64 = 0.1;
+/// A through-hole pin's section may pass its drill wall by this much
+/// (facetting and rounding), mm.
+pub const PIN_IN_HOLE_TOL_MM: f64 = 0.02;
+/// An SMD terminal's seating face may pass its land by this much, mm.
+/// IPC-7351B's most negative fillet goal is −0.05 mm (flat no-lead
+/// pull-back side/heel; gull-wing ≤ 0.625 mm pitch side −0.04) and lands are
+/// rounded to 0.05 mm (docdb `kicad-fpgen-ipc-definitions`): 0.05 + 0.05.
+pub const LAND_OVERHANG_MAX_MM: f64 = 0.1;
+/// On point-symmetric land pairs the mean terminal-to-land offset of a
+/// correctly placed model is zero (IPC-7351B applies the same toe, heel and
+/// side goals to opposite terminals); allowed: the 0.05 mm land rounding
+/// twice, mm.
+pub const SYMMETRIC_SHIFT_MAX_MM: f64 = 0.1;
+/// Tied rotations count as one when the model's points match within this, mm.
+pub const SYMMETRY_TOL_MM: f64 = 0.05;
 
 /// Where the thresholds come from, quoted in every reply.
 // Sources (docdb): klc-f5-2-fab-layer, klc-f5-3-courtyard (the KLC repository's text;
@@ -47,6 +62,10 @@ pub const THRESHOLD_SOURCES: &[(&str, &str)] = &[
     ("courtyard", "The model's footprint-plane bounding box must stay inside the courtyard (KLC F5.3: the courtyard encloses the component body and its pads with clearance), with 0.05 mm for rounding."),
     ("fab_inset", "No side of the model may sit more than 0.5 mm inside the fab outline (KLC F5.2: the fab outline is the nominal body outline). 0.5 mm is above typical body tolerances (±0.1–0.3 mm on connectors). Leads may extend past the fab outline: that is checked by the courtyard."),
     ("seating", "An SMD-only part's lowest horizontal face must be within 0.1 mm of the board surface (a floating or sunk model misleads a render as much as a shifted one)."),
+    ("pin_in_hole", "A through-hole pin must fit inside its drill by its whole section below the board, not only by its centre (it could not be inserted otherwise), with 0.02 mm for facetting."),
+    ("land_overhang", "An SMD terminal's seating face may pass its land by at most 0.1 mm on any side: IPC-7351B's most negative toe/heel/side goal is -0.05 mm and lands are rounded to 0.05 mm (KiCad footprint generator's IPC-7351B table, docdb kicad-fpgen-ipc-definitions)."),
+    ("symmetric_shift", "Where lands come in point-symmetric pairs (chips, SOIC, QFP, QFN), the mean terminal-to-land offset over those pairs must be within 0.1 mm: IPC-7351B applies the same goals to opposite terminals, so a correctly placed model has none. Other patterns (one-sided connectors, SOT-23) only report systematic_shift_mm."),
+    ("not_checked", "Pin 1 and polarity are NOT checked on a symmetric pad pattern: a model turned 180 degrees on a 0603 LED, or 90 degrees on a QFN, fits the same lands (pick the rotation with the part's source data; fetch_lcsc_model refuses an unresolved tie). A body_only row (one underside face over several pads: a box model, an LGA module) checks the outline only, no pins."),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +195,35 @@ impl Pad {
     }
 }
 
+impl Pad {
+    /// How far (x, y) lies outside this pad's land (negative inside): the
+    /// drill wall for drilled pads, else the copper outline.
+    pub fn excess(&self, x: f64, y: f64) -> f64 {
+        let (dx, dy) = (x - self.at.0, y - self.at.1);
+        let (u, v) = konnect_sexp::geometry::transform_pad(dx, dy, 0.0, 0.0, -self.angle_deg);
+        if self.has_hole() {
+            let (w, h) = self.drill.unwrap_or(self.size);
+            return stadium_excess(u, v, w, h);
+        }
+        let (w, h) = self.size;
+        match self.shape {
+            PadShape::Circle => u.hypot(v) - w / 2.0,
+            PadShape::Oval => stadium_excess(u, v, w, h),
+            _ => (u.abs() - w / 2.0).max(v.abs() - h / 2.0),
+        }
+    }
+}
+
+fn stadium_excess(u: f64, v: f64, w: f64, h: f64) -> f64 {
+    if w >= h {
+        let half = (w - h) / 2.0;
+        (u.abs() - u.abs().min(half)).hypot(v) - h / 2.0
+    } else {
+        let half = (h - w) / 2.0;
+        u.hypot(v.abs() - v.abs().min(half)) - w / 2.0
+    }
+}
+
 fn in_stadium(u: f64, v: f64, w: f64, h: f64, eps: f64) -> bool {
     if (w - h).abs() < 1e-9 {
         return u.hypot(v) <= w / 2.0 + eps;
@@ -255,6 +303,9 @@ pub enum ContactKind {
 pub struct Contact {
     pub kind: ContactKind,
     pub bbox: Rect,
+    /// The contact's outline points (a pin's section below the board, a
+    /// terminal's seating faces), local coordinates.
+    pub pts: Vec<(f64, f64)>,
 }
 
 /// Contacts of a shape already in the footprint 3D frame, in local coords,
@@ -322,15 +373,14 @@ pub fn contacts(shape: &Shape, side: Side) -> (Vec<Contact>, Option<f64>) {
         groups.entry(r).or_default().push(to_local(pts[i], side));
     }
     let mut through: Vec<Contact> = groups
-        .values()
-        .filter_map(|g| Rect::of_points(g.iter()))
-        .map(|bbox| Contact { kind: ContactKind::Through, bbox })
+        .into_values()
+        .filter_map(|g| Rect::of_points(g.iter()).map(|bbox| Contact { kind: ContactKind::Through, bbox, pts: g }))
         .collect();
     through.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0).then(a.bbox.y0.total_cmp(&b.bbox.y0)));
     out.extend(through);
 
     // Surface contacts: horizontal planar faces at the seating level.
-    let mut horizontal: Vec<(f64, Rect)> = Vec::new();
+    let mut horizontal: Vec<(f64, Rect, Vec<(f64, f64)>)> = Vec::new();
     for f in &shape.faces {
         let Some(n) = f.plane_normal else { continue };
         if (n[2].abs() - 1.0).abs() > 1e-6 {
@@ -346,12 +396,13 @@ pub fn contacts(shape: &Shape, side: Side) -> (Vec<Contact>, Option<f64>) {
         }
         let local: Vec<(f64, f64)> = ps.iter().map(|p| to_local(**p, side)).collect();
         if let Some(r) = Rect::of_points(local.iter()) {
-            horizontal.push((zmin, r));
+            horizontal.push((zmin, r, local));
         }
     }
-    let seat = horizontal.iter().map(|(z, _)| *z).fold(None, |a: Option<f64>, z| Some(a.map_or(z, |a| a.min(z))));
+    let seat = horizontal.iter().map(|(z, _, _)| *z).fold(None, |a: Option<f64>, z| Some(a.map_or(z, |a| a.min(z))));
     if let Some(seat) = seat {
-        let boxes: Vec<Rect> = horizontal.iter().filter(|(z, _)| *z <= seat + SEAT_LEVEL_TOL_MM).map(|(_, r)| *r).collect();
+        let level: Vec<&(f64, Rect, Vec<(f64, f64)>)> = horizontal.iter().filter(|(z, _, _)| *z <= seat + SEAT_LEVEL_TOL_MM).collect();
+        let boxes: Vec<Rect> = level.iter().map(|(_, r, _)| *r).collect();
         let mut par: Vec<usize> = (0..boxes.len()).collect();
         for i in 0..boxes.len() {
             for j in (i + 1)..boxes.len() {
@@ -363,20 +414,22 @@ pub fn contacts(shape: &Shape, side: Side) -> (Vec<Contact>, Option<f64>) {
                 }
             }
         }
-        let mut merged: HashMap<usize, Rect> = HashMap::new();
+        let mut merged: HashMap<usize, (Rect, Vec<(f64, f64)>)> = HashMap::new();
         for (i, b) in boxes.iter().enumerate() {
             let r = root(&mut par, i);
-            merged.entry(r).and_modify(|a| *a = a.union(b)).or_insert(*b);
+            let e = merged.entry(r).or_insert((*b, Vec::new()));
+            e.0 = e.0.union(b);
+            e.1.extend(level[i].2.iter().copied());
         }
-        let mut list: Vec<Rect> = merged.into_values().collect();
-        list.sort_by(|a, b| a.x0.total_cmp(&b.x0).then(a.y0.total_cmp(&b.y0)));
-        let centres: Vec<(f64, f64)> = list.iter().map(Rect::centre).collect();
-        for (i, r) in list.iter().enumerate() {
+        let mut list: Vec<(Rect, Vec<(f64, f64)>)> = merged.into_values().collect();
+        list.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0).then(a.0.y0.total_cmp(&b.0.y0)));
+        let centres: Vec<(f64, f64)> = list.iter().map(|(r, _)| r.centre()).collect();
+        for (i, (r, pts)) in list.into_iter().enumerate() {
             // A face around another contact is the package's underside.
             if centres.iter().enumerate().any(|(j, c)| j != i && r.strictly_contains(*c)) {
                 continue;
             }
-            out.push(Contact { kind: ContactKind::Surface, bbox: *r });
+            out.push(Contact { kind: ContactKind::Surface, bbox: r, pts });
         }
     }
     (out, seat)
@@ -414,6 +467,10 @@ pub struct PadMatch {
     pub residual_mm: f64,
     pub pad_at: (f64, f64),
     pub contact_at: (f64, f64),
+    /// How far the contact's outline passes the land (drill wall for a pin,
+    /// copper for a terminal); negative = inside with that margin.
+    pub excess_mm: f64,
+    pub through: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -431,6 +488,11 @@ pub enum PinGeometry {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FitReport {
     pub pin_geometry: PinGeometry,
+    /// Mean pad − contact vector over matched pads (drilled pads only when
+    /// there are any), local mm.
+    pub systematic_shift: Option<(f64, f64)>,
+    /// The same over point-symmetric land pairs only (None when there are none).
+    pub symmetric_shift: Option<(f64, f64)>,
     /// Matched pads, worst residual first.
     pub matched: Vec<PadMatch>,
     pub unmatched_pads: Vec<String>,
@@ -474,7 +536,10 @@ pub fn evaluate(shape: &Shape, fp: &FootprintGeometry) -> FitReport {
 
 fn evaluate_contacts(shape: &Shape, contacts: &[Contact], seat: Option<f64>, fp: &FootprintGeometry, shift: (f64, f64)) -> FitReport {
     let mv = |r: &Rect| Rect { x0: r.x0 + shift.0, y0: r.y0 + shift.1, x1: r.x1 + shift.0, y1: r.y1 + shift.1 };
-    let contacts: Vec<Contact> = contacts.iter().map(|c| Contact { kind: c.kind, bbox: mv(&c.bbox) }).collect();
+    let contacts: Vec<Contact> = contacts
+        .iter()
+        .map(|c| Contact { kind: c.kind, bbox: mv(&c.bbox), pts: c.pts.iter().map(|p| (p.0 + shift.0, p.1 + shift.1)).collect() })
+        .collect();
     let smd_pads: Vec<usize> = (0..fp.pads.len()).filter(|&i| !fp.pads[i].has_hole() && fp.pads[i].copper).collect();
     // A single underside face over several pads: no pins to tell apart.
     // Stacked pads (USB-C A1/B12 share one land) count once.
@@ -488,11 +553,12 @@ fn evaluate_contacts(shape: &Shape, contacts: &[Contact], seat: Option<f64>, fp:
         }
         sites.len() >= 2
     });
-    let mut assigned: HashMap<usize, Rect> = HashMap::new();
+    // Pad → (union of its contacts' boxes, the contacts).
+    let mut assigned: HashMap<usize, (Rect, Vec<usize>)> = HashMap::new();
     let mut unmatched_through = Vec::new();
     let mut unmatched_surface = 0usize;
     if !body_only {
-        for c in &contacts {
+        for (ci, c) in contacts.iter().enumerate() {
             let centre = c.bbox.centre();
             let fits = |p: &Pad| match c.kind {
                 ContactKind::Through => p.has_hole(),
@@ -514,7 +580,9 @@ fn evaluate_contacts(shape: &Shape, contacts: &[Contact], seat: Option<f64>, fp:
                     let at = fp.pads[i].at;
                     for (j, q) in fp.pads.iter().enumerate() {
                         if j == i || (fits(q) && (q.at.0 - at.0).hypot(q.at.1 - at.1) < 0.01) {
-                            assigned.entry(j).and_modify(|r| *r = r.union(&c.bbox)).or_insert(c.bbox);
+                            let e = assigned.entry(j).or_insert((c.bbox, Vec::new()));
+                            e.0 = e.0.union(&c.bbox);
+                            e.1.push(ci);
                         }
                     }
                 }
@@ -527,27 +595,96 @@ fn evaluate_contacts(shape: &Shape, contacts: &[Contact], seat: Option<f64>, fp:
     }
     let mut matched = Vec::new();
     let mut unmatched_pads = Vec::new();
+    // (pad index, pad − contact vector) for the shift statistics.
+    let mut offsets: Vec<(usize, (f64, f64))> = Vec::new();
     for (i, p) in fp.pads.iter().enumerate() {
         match assigned.get(&i) {
-            Some(r) => {
+            Some((r, cis)) => {
                 let c = r.centre();
+                // The contact outline's worst point against the land: the
+                // drill wall for a pin, the copper for a terminal.
+                let excess = cis
+                    .iter()
+                    .flat_map(|&ci| contacts[ci].pts.iter())
+                    .map(|q| p.excess(q.0, q.1))
+                    .fold(f64::MIN, f64::max);
                 matched.push(PadMatch {
                     pad: if p.number.is_empty() { "(npth)".to_string() } else { p.number.clone() },
                     residual_mm: r4((c.0 - p.at.0).hypot(c.1 - p.at.1)),
                     pad_at: (r4(p.at.0), r4(p.at.1)),
                     contact_at: (r4(c.0), r4(c.1)),
+                    excess_mm: if excess == f64::MIN { 0.0 } else { r4(excess) },
+                    through: p.has_hole(),
                 });
+                offsets.push((i, (p.at.0 - c.0, p.at.1 - c.1)));
             }
+            // L4: every copper pad needs a contact, a second pad with the same
+            // number too (KiCad joins same-number pads into one net, but each
+            // is its own land: a shield's tabs, a regulator's two GND lands).
+            // The exception is a pad lying under a same-number sibling's
+            // contact: thermal vias and split pads inside an exposed pad.
+            // Stacked pads (same place) share one contact above.
+            None if p.required()
+                && !body_only
+                && fp.pads.iter().enumerate().any(|(j, q)| {
+                    j != i
+                        && q.number == p.number
+                        && assigned.get(&j).is_some_and(|(_, cis)| cis.iter().any(|&ci| contacts[ci].bbox.x0 - 1e-6 <= p.at.0 && p.at.0 <= contacts[ci].bbox.x1 + 1e-6 && contacts[ci].bbox.y0 - 1e-6 <= p.at.1 && p.at.1 <= contacts[ci].bbox.y1 + 1e-6))
+                }) => {}
             None if p.required() && !body_only => {
-                // A pad another contact of the same number reached is covered.
-                let sibling = fp.pads.iter().enumerate().any(|(j, q)| j != i && q.number == p.number && assigned.contains_key(&j));
-                if !sibling && !unmatched_pads.contains(&p.number) {
-                    unmatched_pads.push(p.number.clone());
+                let label = if fp.pads.iter().filter(|q| q.number == p.number && q.required()).count() > 1 {
+                    format!("{} (at {:.2}, {:.2})", p.number, p.at.0, p.at.1)
+                } else {
+                    p.number.clone()
+                };
+                if !unmatched_pads.contains(&label) {
+                    unmatched_pads.push(label);
                 }
             }
             None => {}
         }
     }
+    // Systematic shift: mean pad − contact over matched pads, drilled pads
+    // only when there are any. Symmetric shift: the same over lands whose
+    // point mirror about the pattern centre is a matched land of the same
+    // size (there toe and heel offsets cancel on a correct model).
+    let any_hole = offsets.iter().any(|(i, _)| fp.pads[*i].has_hole());
+    let mean = |v: &[(f64, f64)]| -> Option<(f64, f64)> {
+        (!v.is_empty()).then(|| {
+            let n = v.len() as f64;
+            (r4(v.iter().map(|d| d.0).sum::<f64>() / n), r4(v.iter().map(|d| d.1).sum::<f64>() / n))
+        })
+    };
+    let sys_set: Vec<(f64, f64)> = offsets.iter().filter(|(i, _)| !any_hole || fp.pads[*i].has_hole()).map(|(_, d)| *d).collect();
+    let systematic_shift = mean(&sys_set);
+    let symmetric_shift = if any_hole {
+        None
+    } else {
+        let sites: Vec<(f64, f64)> = fp.pads.iter().filter(|p| p.copper && !p.has_hole()).map(|p| p.at).collect();
+        let centre = Rect::of_points(sites.iter()).map(|r| r.centre());
+        centre.and_then(|c| {
+            let size = |p: &Pad| {
+                let a = p.angle_deg.rem_euclid(180.0);
+                if (a - 90.0).abs() < 1e-6 { (p.size.1, p.size.0) } else { p.size }
+            };
+            let set: Vec<(f64, f64)> = offsets
+                .iter()
+                .filter(|(i, _)| {
+                    let p = &fp.pads[*i];
+                    offsets.iter().any(|(j, _)| {
+                        let q = &fp.pads[*j];
+                        let (sp, sq) = (size(p), size(q));
+                        (p.at.0 + q.at.0 - 2.0 * c.0).abs() < 0.01
+                            && (p.at.1 + q.at.1 - 2.0 * c.1).abs() < 0.01
+                            && (sp.0 - sq.0).abs() < 0.01
+                            && (sp.1 - sq.1).abs() < 0.01
+                    })
+                })
+                .map(|(_, d)| *d)
+                .collect();
+            mean(&set)
+        })
+    };
     matched.sort_by(|a, b| b.residual_mm.total_cmp(&a.residual_mm).then(a.pad.cmp(&b.pad)));
     // Body box in local coordinates, shifted like the contacts.
     let local: Vec<(f64, f64)> = shape.edges.iter().flatten().map(|p| to_local(*p, fp.side)).collect();
@@ -569,6 +706,21 @@ fn evaluate_contacts(shape: &Shape, contacts: &[Contact], seat: Option<f64>, fp:
     }
     if !unmatched_through.is_empty() {
         reasons.push(format!("{} model pin(s) through the board outside every hole", unmatched_through.len()));
+    }
+    let worst = |through: bool| matched.iter().filter(|m| m.through == through).max_by(|a, b| a.excess_mm.total_cmp(&b.excess_mm));
+    if let Some(m) = worst(true).filter(|m| m.excess_mm > PIN_IN_HOLE_TOL_MM) {
+        let n = matched.iter().filter(|m| m.through && m.excess_mm > PIN_IN_HOLE_TOL_MM).count();
+        reasons.push(format!("{n} pin(s) do not fit their drill: pin {} passes the hole wall by {:.3} mm", m.pad, m.excess_mm));
+    }
+    if let Some(m) = worst(false).filter(|m| m.excess_mm > LAND_OVERHANG_MAX_MM) {
+        let n = matched.iter().filter(|m| !m.through && m.excess_mm > LAND_OVERHANG_MAX_MM).count();
+        reasons.push(format!("{n} terminal(s) pass their land by more than {LAND_OVERHANG_MAX_MM} mm: pad {} by {:.3} mm", m.pad, m.excess_mm));
+    }
+    if let Some(s) = symmetric_shift {
+        let d = s.0.hypot(s.1);
+        if d > SYMMETRIC_SHIFT_MAX_MM {
+            reasons.push(format!("the model sits {d:.3} mm off its symmetric lands (mean pad - pin ({:.3}, {:.3}) mm)", s.0, s.1));
+        }
     }
     if pin_geometry == PinGeometry::None && fp.pads.iter().any(Pad::required) {
         reasons.push("the model has no contact faces at the seating plane and nothing below it".to_string());
@@ -592,6 +744,8 @@ fn evaluate_contacts(shape: &Shape, contacts: &[Contact], seat: Option<f64>, fp:
     }
     FitReport {
         pin_geometry,
+        systematic_shift,
+        symmetric_shift,
         matched,
         unmatched_pads,
         unmatched_through,
@@ -647,6 +801,54 @@ pub struct Solution {
     pub ambiguous_rotations: Vec<f64>,
     /// How the rotation was chosen.
     pub rotation_basis: String,
+    /// False when the geometry ties between rotations under which the
+    /// model is not symmetric and nothing decided: `best` must not be applied.
+    pub resolved: bool,
+}
+
+/// Is the shape the same (within `tol` mm) under each of these placements?
+/// Every edge point of one must have a point of the other nearby. A pin-1
+/// dimple or a polarity bevel breaks it; a mark that is only a colour does not.
+pub fn same_under(model: &Shape, placements: &[Placement], tol: f64) -> bool {
+    if placements.len() < 2 {
+        return true;
+    }
+    let cell = |p: &[f64; 3]| ((p[0] / tol).floor() as i64, (p[1] / tol).floor() as i64, (p[2] / tol).floor() as i64);
+    let clouds: Vec<Vec<[f64; 3]>> = placements
+        .iter()
+        .map(|pl| {
+            let x = pl.xform();
+            // Densified so two samplings of one arc (seams at other angles)
+            // still meet within the tolerance.
+            let mut out = Vec::new();
+            for e in &model.edges {
+                for w in e.windows(2) {
+                    let (a, b) = (x.apply(w[0]), x.apply(w[1]));
+                    let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+                    let n = ((len / tol).ceil() as usize).clamp(1, 100_000);
+                    for k in 0..n {
+                        let t = k as f64 / n as f64;
+                        out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]);
+                    }
+                }
+                if let Some(l) = e.last() {
+                    out.push(x.apply(*l));
+                }
+            }
+            out
+        })
+        .collect();
+    let covered = |a: &[[f64; 3]], b: &[[f64; 3]]| -> bool {
+        let mut grid: std::collections::HashSet<(i64, i64, i64)> = std::collections::HashSet::with_capacity(b.len());
+        for p in b {
+            grid.insert(cell(p));
+        }
+        a.iter().all(|p| {
+            let (i, j, k) = cell(p);
+            (-1..=1).any(|di| (-1..=1).any(|dj| (-1..=1).any(|dk| grid.contains(&(i + di, j + dj, k + dk)))))
+        })
+    };
+    clouds.iter().skip(1).all(|c| covered(&clouds[0], c) && covered(c, &clouds[0]))
 }
 
 /// Solver ranking: fewer unmatched pads and pins, fewer failed rules, more
@@ -662,9 +864,15 @@ fn score_with(r: &FitReport, fp: &FootprintGeometry) -> (usize, usize, usize) {
 }
 
 /// Find the rotation (0/90/180/270 about z) and offset that put the model's
-/// contacts on the footprint's pads. `hint_rz` breaks ties between rotations
-/// a symmetric pin pattern cannot tell apart.
-pub fn solve(model: &Shape, fp: &FootprintGeometry, hint_rz: Option<f64>) -> Solution {
+/// contacts on the footprint's pads.
+///
+/// - `caller_rz`: the caller's rotation; it wins (its fit still decides).
+/// - `hint_rz`: the source's declared orientation (EasyEDA), used to break
+///   a tie between rotations a symmetric pin pattern cannot tell apart.
+/// - A tie nothing breaks is resolved only when the model's shape is the
+///   same under the tied rotations (then the choice does not show);
+///   otherwise `resolved` is false (M4: never silently 0°).
+pub fn solve(model: &Shape, fp: &FootprintGeometry, hint_rz: Option<f64>, caller_rz: Option<f64>) -> Solution {
     let mut candidates = Vec::new();
     for rz in [0.0, 90.0, 180.0, 270.0] {
         let rotated = model.transformed(&Placement { rotation_deg: [0.0, 0.0, rz], ..Placement::default() }.xform());
@@ -760,19 +968,35 @@ pub fn solve(model: &Shape, fp: &FootprintGeometry, hint_rz: Option<f64>) -> Sol
         })
         .map(|c| c.rotation_z)
         .collect();
-    let (best, basis) = if ties.len() <= 1 {
+    let norm = |a: f64| a.rem_euclid(360.0);
+    let mut resolved = true;
+    let (best, basis) = if let Some(c) = caller_rz.and_then(|h| candidates.iter().find(|c| (norm(c.rotation_z) - norm(h)).abs() < 1e-6)) {
+        let how = if ties.len() > 1 && ties.contains(&c.rotation_z) {
+            format!("geometry ties {ties:?}; the caller's rotation_z picks {}", c.rotation_z)
+        } else if c.rotation_z == top.rotation_z {
+            format!("the caller's rotation_z {} (also the best fit)", c.rotation_z)
+        } else {
+            format!("the caller's rotation_z {} (the geometry alone prefers {})", c.rotation_z, top.rotation_z)
+        };
+        (c.clone(), how)
+    } else if ties.len() <= 1 {
         (top, "geometry: one rotation fits best".to_string())
     } else {
-        let norm = |a: f64| a.rem_euclid(360.0);
         match hint_rz.and_then(|h| candidates.iter().find(|c| ties.contains(&c.rotation_z) && (norm(c.rotation_z) - norm(h)).abs() < 1e-6)) {
             Some(c) => (c.clone(), format!("geometry ties {ties:?}; the source's declared orientation picks {}", c.rotation_z)),
             None => {
                 let pick = candidates.iter().find(|c| c.rotation_z == 0.0 && ties.contains(&0.0)).unwrap_or(&candidates[0]).clone();
-                (pick.clone(), format!("geometry ties {ties:?} and no orientation hint applies; {} chosen (pin 1 may face another way)", pick.rotation_z))
+                let tied: Vec<Placement> = candidates.iter().filter(|c| ties.contains(&c.rotation_z)).map(|c| c.placement).collect();
+                if same_under(model, &tied, SYMMETRY_TOL_MM) {
+                    (pick.clone(), format!("geometry ties {ties:?} and the model's shape is the same under those rotations (within {SYMMETRY_TOL_MM} mm), so {} is used: the choice does not show", pick.rotation_z))
+                } else {
+                    resolved = false;
+                    (pick.clone(), format!("geometry ties {ties:?}, the model's shape differs between them (pin 1 or a polarity mark would move) and no orientation hint applies: pass rotation_z"))
+                }
             }
         }
     };
-    Solution { best, candidates, ambiguous_rotations: if ties.len() > 1 { ties } else { Vec::new() }, rotation_basis: basis }
+    Solution { best, candidates, ambiguous_rotations: if ties.len() > 1 { ties } else { Vec::new() }, rotation_basis: basis, resolved }
 }
 
 #[cfg(test)]
@@ -810,6 +1034,23 @@ mod tests {
         let x = Placement { offset: [1.0, 2.0, 3.0], rotation_deg: [0.0, 0.0, 90.0], ..Placement::default() }.xform();
         let p = x.apply([1.0, 0.0, 0.0]);
         assert!((p[0] - 1.0).abs() < 1e-12 && (p[1] - 1.0).abs() < 1e-12 && (p[2] - 3.0).abs() < 1e-12);
+    }
+
+    /// KiCad's model transform Rz(−z)·Ry(−y)·Rx(−x)·S (L1: x/y rotation,
+    /// their order and the scale had no test).
+    #[test]
+    fn placement_applies_scale_then_x_then_y_then_z() {
+        let near = |p: [f64; 3], q: [f64; 3]| (0..3).all(|k| (p[k] - q[k]).abs() < 1e-12);
+        let x = Placement { rotation_deg: [90.0, 0.0, 0.0], ..Placement::default() }.xform();
+        assert!(near(x.apply([0.0, 1.0, 0.0]), [0.0, 0.0, -1.0]));
+        let x = Placement { rotation_deg: [0.0, 90.0, 0.0], ..Placement::default() }.xform();
+        assert!(near(x.apply([1.0, 0.0, 0.0]), [0.0, 0.0, 1.0]));
+        // x first, then y: (0, 1, 0) → (0, 0, −1) → (1, 0, 0).
+        let x = Placement { rotation_deg: [90.0, 90.0, 0.0], ..Placement::default() }.xform();
+        assert!(near(x.apply([0.0, 1.0, 0.0]), [1.0, 0.0, 0.0]), "{:?}", x.apply([0.0, 1.0, 0.0]));
+        // Scale before rotation: (1, 1, 1) scaled (2, 3, 4), then z +90 (clockwise from above).
+        let x = Placement { rotation_deg: [0.0, 0.0, 90.0], scale: [2.0, 3.0, 4.0], ..Placement::default() }.xform();
+        assert!(near(x.apply([1.0, 1.0, 1.0]), [3.0, -2.0, 4.0]), "{:?}", x.apply([1.0, 1.0, 1.0]));
     }
 
     #[test]

@@ -1726,6 +1726,8 @@ async fn handle_render_board_png(
     if let Some(opts) = &overlay {
         let mut verdicts = std::collections::HashMap::new();
         let mut fit_summary = serde_json::Value::Null;
+        let mut fit_notes = serde_json::Value::Null;
+        let mut attribution = serde_json::Value::Null;
         if opts.model_fit {
             let footprints = super::model_fit::read_footprints(&tree);
             let board_dir = board.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
@@ -1740,11 +1742,22 @@ async fn handle_render_board_png(
                 verdicts.entry(r.reference.clone()).or_insert(r.verdict);
             }
             fit_summary = super::model_fit::summary_json(&rows);
+            fit_notes = json!(super::model_fit::headline(&rows));
+            let a = super::model_fit::attribution_of(&rows);
+            if !a.is_empty() {
+                attribution = json!(a);
+            }
         }
         let px_per_mm = width_px as f64 / vb.2;
         let (fragment, legend) = super::board_overlay::build(&tree, origin, vb, px_per_mm, opts, &verdicts);
         framed = super::board_overlay::insert(&framed, &fragment);
         overlay_meta = json!({ "legend": legend, "model_fit": fit_summary });
+        if !fit_notes.is_null() {
+            overlay_meta["model_fit_headline"] = fit_notes;
+        }
+        if !attribution.is_null() {
+            overlay_meta["attribution"] = attribution;
+        }
     }
     let rendered = match konnect_render::svg_to_png(framed.as_bytes(), width_px) {
         Ok(r) => r,

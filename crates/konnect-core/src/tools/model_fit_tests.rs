@@ -97,7 +97,7 @@ fn solver_finds_the_fixture_rotation_and_offset_on_both_sides() {
     let shape = fixture_shape();
     for r in ["U1", "U2"] {
         let fp = geometry_of(&text, r);
-        let s = fit::solve(&shape, &fp.geometry, None);
+        let s = fit::solve(&shape, &fp.geometry, None, None);
         assert_eq!(s.best.rotation_z, 90.0, "{r}");
         let o = s.best.placement.offset;
         assert!((o[0] - 0.5).abs() < 1e-6 && (o[1] - 0.25).abs() < 1e-6 && o[2].abs() < 1e-6, "{r}: {o:?}");
@@ -129,7 +129,7 @@ fn zero_placement_fails_with_unmatched_pads_and_rows_sort_worst_first() {
     let u1 = &rows[1].json;
     assert_eq!(u1["truthful"], false);
     assert!(!u1["pins"]["unmatched_pads"].as_array().unwrap().is_empty(), "{u1}");
-    assert_eq!(u1["source"]["kind"], "project", "inside the board folder, no sidecar");
+    assert_eq!(u1["source"]["kind"], "undeclared", "inside the board folder, no sidecar: not declared (M2)");
     assert_eq!(u1["next_step"]["tool"], "fetch_lcsc_model");
 }
 
@@ -148,11 +148,30 @@ fn sidecars_declare_the_source_and_a_stand_in_is_never_truthful() {
     assert_eq!(rows[0].verdict, Verdict::StandIn);
     assert!(!rows[0].truthful);
     assert_eq!(rows[0].json["source"]["sha256_matches"], true);
-    // A sidecar whose sha256 no longer matches says so.
+    // A sidecar whose sha256 no longer matches no longer declares (L2).
     std::fs::write(sidecar_path(&model), json!({"schema": SIDECAR_SCHEMA, "source": "fetched", "sha256": "00"}).to_string()).unwrap();
     let rows = fit_rows(&read_footprints(&tree), dir.path(), &BTreeMap::new(), None, &mut ShapeCache::new());
-    assert_eq!(rows[0].verdict, Verdict::Pass);
-    assert_eq!(rows[0].json["source"]["sha256_matches"], false);
+    assert_eq!(rows[0].verdict, Verdict::Undeclared);
+    assert!(!rows[0].truthful);
+    let src = &rows[0].json["source"];
+    assert_eq!((src["kind"].as_str(), src["claimed"].as_str(), src["stale_provenance"].as_bool(), src["sha256_matches"].as_bool()), (Some("undeclared"), Some("fetched"), Some(true), Some(false)));
+    // A declared project model with a matching sha256 is truthful; with no
+    // sidecar at all the same fit is undeclared (M2).
+    std::fs::write(sidecar_path(&model), json!({"schema": SIDECAR_SCHEMA, "source": "project", "sha256": sha}).to_string()).unwrap();
+    let rows = fit_rows(&read_footprints(&tree), dir.path(), &BTreeMap::new(), None, &mut ShapeCache::new());
+    assert_eq!((rows[0].verdict, rows[0].truthful), (Verdict::Pass, true));
+    std::fs::remove_file(sidecar_path(&model)).unwrap();
+    let rows = fit_rows(&read_footprints(&tree), dir.path(), &BTreeMap::new(), None, &mut ShapeCache::new());
+    assert_eq!((rows[0].verdict, rows[0].truthful), (Verdict::Undeclared, false));
+    let s = summary_json(&rows);
+    assert_eq!((s["undeclared"].as_u64(), s["all_models_truthful"].as_bool()), (Some(1), Some(false)));
+    assert_eq!(s["by_verdict"]["undeclared"], json!(["U1"]));
+    assert!(s["headline"].as_str().unwrap().contains("1 undeclared"), "{s}");
+    // An invalid source names the problem.
+    std::fs::write(sidecar_path(&model), json!({"source": "vendor"}).to_string()).unwrap();
+    let rows = fit_rows(&read_footprints(&tree), dir.path(), &BTreeMap::new(), None, &mut ShapeCache::new());
+    assert_eq!(rows[0].verdict, Verdict::Undeclared);
+    assert!(rows[0].json["source"]["sidecar_error"].as_str().unwrap().contains("vendor"));
 }
 
 #[test]
@@ -360,7 +379,7 @@ fn hr911105a_known_answer() {
         tree = konnect_sexp::parse_sexp(&text).unwrap();
     }
     let fp = read_footprint(&tree).expect("footprint");
-    let s = fit::solve(&shape, &fp.geometry, Some(0.0));
+    let s = fit::solve(&shape, &fp.geometry, Some(0.0), None);
     assert_eq!(s.best.rotation_z, 0.0);
     let o = s.best.placement.offset;
     assert!((o[0] - 4.445).abs() < 0.01 && (o[1] + 6.555).abs() < 0.01 && o[2].abs() < 1e-6, "{o:?}");
@@ -442,4 +461,371 @@ fn stacked_pads_share_their_land_and_legacy_at_is_inches() {
     let legacy = text.replacen("(net \"N3\"))\n", "(net \"N3\"))\n\t\t(model \"x.step\" (at (xyz 0.1 -0.05 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 90)))\n", 1);
     let m = &geometry_of(&legacy, "U1").models[0];
     assert!((m.placement.offset[0] - 2.54).abs() < 1e-9 && (m.placement.offset[1] + 1.27).abs() < 1e-9, "{:?}", m.placement.offset);
+}
+
+// ─── Pass 36 independent review (imported in the fix round) ─────────────────
+
+/// A STEP download that makes the reader panic must not take the server down.
+#[test]
+fn review_a_panicking_download_is_a_refusal_not_a_panic() {
+    let (_dir, board) = project(&[footprint("U1", (20.0, 15.0, 0.0), false, false, Some("${KIPRJMOD}/standin.step"))]);
+    let bad = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1=SHAPE_REPRESENTATION('',(#2),$);\n#2=MANIFOLD_SOLID_BREP('',#3);\n#3=CLOSED_SHELL();\nENDSEC;\n";
+    let (http, _) = fixed_http(vec![(easyeda::step_url(FIXTURE_UUID), Ok(bad.as_bytes().to_vec()))]);
+    let ctx = test_ctx();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(fetch_with(&json!({"board": board, "reference": "U1"}), &ctx, &http))));
+    assert!(r.is_ok(), "fetch_lcsc_model panicked on a malformed STEP download");
+    let r = r.unwrap().unwrap();
+    assert!(r.is_error);
+    assert_eq!(body(&r)["error"]["kind"], "bad_model", "{:?}", body(&r));
+}
+
+/// A model shifted along its lands must not pass (M3). The model is
+/// declared (a matching project sidecar), so only the fit decides.
+#[test]
+fn review_a_shift_within_the_lands_is_truthful() {
+    let (dir, board) = project(&[footprint("U1", (20.0, 15.0, 0.0), false, false, Some("${KIPRJMOD}/standin.step"))]);
+    let model = dir.path().join("standin.step");
+    std::fs::write(sidecar_path(&model), json!({"schema": SIDECAR_SCHEMA, "source": "project", "sha256": sha256_file(&model).unwrap()}).to_string()).unwrap();
+    let text = std::fs::read_to_string(&board).unwrap();
+    let at = |x: f64| {
+        let p = Placement { offset: [x, 0.25, 0.0], rotation_deg: [0.0, 0.0, 90.0], scale: [1.0; 3] };
+        let t = edit_model_in_text(&text, "U1", 0, "${KIPRJMOD}/standin.step", &p).unwrap();
+        let tree = konnect_sexp::parse_sexp(&t).unwrap();
+        fit_rows(&read_footprints(&tree), dir.path(), &BTreeMap::new(), None, &mut ShapeCache::new()).remove(0)
+    };
+    let good = at(0.5);
+    assert!(good.truthful, "{}", good.json);
+    assert_eq!(good.json["pins"]["systematic_shift_mm"], json!({"x": 0.0, "y": 0.0}));
+    // The solved placement is x 0.5; 0.4 mm along x puts the feet 0.2 mm off their lands.
+    let shifted = at(0.9);
+    assert!(!shifted.truthful, "a model 0.4 mm off its solved place is reported truthful: {}", shifted.json["pins"]);
+    assert!(shifted.json["reasons"].to_string().contains("pass their land"), "{}", shifted.json["reasons"]);
+    assert_eq!(shifted.json["pins"]["systematic_shift_mm"]["x"], -0.4);
+}
+
+/// A sidecar whose sha256 does not match the file no longer declares (L2).
+#[test]
+fn review_a_stale_sidecar_does_not_keep_its_claim() {
+    let (dir, board) = project(&[footprint("U1", (20.0, 15.0, 0.0), false, false, Some("${KIPRJMOD}/standin.step"))]);
+    let model = dir.path().join("standin.step");
+    std::fs::write(sidecar_path(&model), json!({"schema": SIDECAR_SCHEMA, "source": "fetched", "lcsc": "C1", "sha256": "00"}).to_string()).unwrap();
+    let text = std::fs::read_to_string(&board).unwrap();
+    let tree = konnect_sexp::parse_sexp(&text).unwrap();
+    let rows = fit_rows(&read_footprints(&tree), dir.path(), &BTreeMap::new(), None, &mut ShapeCache::new());
+    assert_ne!(rows[0].json["source"]["kind"], "fetched", "{}", rows[0].json["source"]);
+}
+
+// ─── Fix round (2026-12-04): synthetic models and the untested paths (L1) ───
+
+/// A STEP of axis-aligned boxes (mm), one B-rep each, with plane faces.
+fn boxes_step(boxes: &[([f64; 3], [f64; 3])]) -> String {
+    let mut out = String::from("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n#2=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#1)) REPRESENTATION_CONTEXT('','') );\n");
+    let mut n = 10u64;
+    let mut next = || {
+        n += 1;
+        n
+    };
+    let mut breps = Vec::new();
+    for (lo, hi) in boxes {
+        let c = |i: usize| [if i & 1 == 0 { lo[0] } else { hi[0] }, if i & 2 == 0 { lo[1] } else { hi[1] }, if i & 4 == 0 { lo[2] } else { hi[2] }];
+        let mut pts = Vec::new();
+        for i in 0..8 {
+            let id = next();
+            let p = c(i);
+            out.push_str(&format!("#{id}=CARTESIAN_POINT('',({:.6},{:.6},{:.6}));\n", p[0], p[1], p[2]));
+            pts.push(id);
+        }
+        // (corners, outward normal)
+        let quads: [([usize; 4], [f64; 3]); 6] = [
+            ([0, 2, 3, 1], [0.0, 0.0, -1.0]),
+            ([4, 5, 7, 6], [0.0, 0.0, 1.0]),
+            ([0, 1, 5, 4], [0.0, -1.0, 0.0]),
+            ([2, 6, 7, 3], [0.0, 1.0, 0.0]),
+            ([0, 4, 6, 2], [-1.0, 0.0, 0.0]),
+            ([1, 3, 7, 5], [1.0, 0.0, 0.0]),
+        ];
+        let mut faces = Vec::new();
+        for (q, nrm) in quads {
+            let (lp, b, d, ax, pl, f) = (next(), next(), next(), next(), next(), next());
+            out.push_str(&format!("#{lp}=POLY_LOOP('',(#{},#{},#{},#{}));\n#{b}=FACE_OUTER_BOUND('',#{lp},.T.);\n", pts[q[0]], pts[q[1]], pts[q[2]], pts[q[3]]));
+            out.push_str(&format!("#{d}=DIRECTION('',({:.1},{:.1},{:.1}));\n#{ax}=AXIS2_PLACEMENT_3D('',#{},#{d},$);\n#{pl}=PLANE('',#{ax});\n#{f}=ADVANCED_FACE('',(#{b}),#{pl},.T.);\n", nrm[0], nrm[1], nrm[2], pts[q[0]]));
+            faces.push(format!("#{f}"));
+        }
+        let (sh, br) = (next(), next());
+        out.push_str(&format!("#{sh}=CLOSED_SHELL('',({}));\n#{br}=MANIFOLD_SOLID_BREP('',#{sh});\n", faces.join(",")));
+        breps.push(format!("#{br}"));
+    }
+    out.push_str(&format!("#5=ADVANCED_BREP_SHAPE_REPRESENTATION('',({}),#2);\nENDSEC;\nEND-ISO-10303-21;\n", breps.join(",")));
+    out
+}
+
+/// Feet 0.6 × 0.5 at the four-pad footprint's lands (model frame: y up, so
+/// local y is −model y), a 3 × 2.9 body, and optionally a pin-1 dimple.
+fn four_foot_model(dimple: bool) -> String {
+    let mut b: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    for (x, y) in [(-2.0, -1.5), (-2.0, 1.5), (2.0, 1.5), (2.0, -1.5)] {
+        b.push(([x - 0.3, y - 0.25, 0.0], [x + 0.3, y + 0.25, 0.2]));
+    }
+    b.push(([-1.5, -1.45, 0.2], [1.5, 1.45, 1.0]));
+    if dimple {
+        b.push(([-1.2, 0.8, 1.0], [-0.8, 1.2, 1.1]));
+    }
+    boxes_step(&b)
+}
+
+fn rows_for(dir: &Path, text: &str) -> Vec<Row> {
+    let tree = konnect_sexp::parse_sexp(text).unwrap();
+    fit_rows(&read_footprints(&tree), dir, &BTreeMap::new(), None, &mut ShapeCache::new())
+}
+
+fn declare(model: &Path, source: &str) {
+    std::fs::write(sidecar_path(model), json!({"schema": SIDECAR_SCHEMA, "source": source, "sha256": sha256_file(model).unwrap()}).to_string()).unwrap();
+}
+
+/// Symmetric lands: a 0.15 mm shift keeps every foot on its land but is
+/// caught as a shift off the symmetric pattern (M3).
+#[test]
+fn a_shift_off_symmetric_lands_fails_and_is_reported() {
+    let (dir, board) = project(&[footprint("U3", (20.0, 15.0, 0.0), false, true, Some("${KIPRJMOD}/four.step"))]);
+    let model = dir.path().join("four.step");
+    std::fs::write(&model, four_foot_model(false)).unwrap();
+    declare(&model, "project");
+    let text = std::fs::read_to_string(&board).unwrap();
+    let at = |x: f64, y: f64| {
+        let p = Placement { offset: [x, y, 0.0], ..Placement::default() };
+        rows_for(dir.path(), &edit_model_in_text(&text, "U3", 0, "${KIPRJMOD}/four.step", &p).unwrap()).remove(0)
+    };
+    let good = at(0.0, 0.0);
+    assert!(good.truthful, "{}", good.json);
+    assert_eq!(good.json["pins"]["symmetric_shift_mm"], json!({"x": 0.0, "y": 0.0}));
+    let off = at(0.15, 0.0);
+    assert!(!off.truthful);
+    let reasons = off.json["reasons"].to_string();
+    assert!(reasons.contains("off its symmetric lands") && !reasons.contains("pass their land"), "{reasons}");
+    assert_eq!(off.json["pins"]["symmetric_shift_mm"]["x"], -0.15);
+    // The offset's y is the model's y: local −y on the front.
+    let off_y = at(0.0, 0.15);
+    assert_eq!(off_y.json["pins"]["symmetric_shift_mm"]["y"], 0.15, "{}", off_y.json["pins"]);
+}
+
+/// Through-hole: the pin's section must fit the drill, not only its centre.
+#[test]
+fn a_through_pin_must_fit_its_drill_by_its_outline() {
+    let fp = "\t(footprint \"Test:THT2\"\n\t\t(layer \"F.Cu\")\n\t\t(uuid \"00000000-0000-0000-0000-000000000009\")\n\t\t(at 20 15 0)\n\t\t(property \"Reference\" \"J1\" (at 0 -3 0) (layer \"F.SilkS\"))\n\t\t(fp_rect (start -2 -1) (end 2 1) (stroke (width 0.1) (type solid)) (fill no) (layer \"F.Fab\"))\n\t\t(fp_rect (start -2.5 -1.5) (end 2.5 1.5) (stroke (width 0.05) (type solid)) (fill no) (layer \"F.CrtYd\"))\n\t\t(pad \"1\" thru_hole rect (at -1.27 0) (size 1.5 1.5) (drill 0.9) (layers \"*.Cu\" \"*.Mask\"))\n\t\t(pad \"2\" thru_hole circle (at 1.27 0) (size 1.5 1.5) (drill 0.9) (layers \"*.Cu\" \"*.Mask\"))\n\t\t(model \"${KIPRJMOD}/tht.step\" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))\n\t)\n".to_string();
+    let (dir, board) = project(&[fp]);
+    let model = dir.path().join("tht.step");
+    // 0.5 mm square pins 3 mm through the board, under a 4 × 2 body.
+    std::fs::write(&model, boxes_step(&[([-1.52, -0.25, -3.0], [-1.02, 0.25, 0.0]), ([1.02, -0.25, -3.0], [1.52, 0.25, 0.0]), ([-2.0, -1.0, 0.0], [2.0, 1.0, 2.0])])).unwrap();
+    declare(&model, "project");
+    let text = std::fs::read_to_string(&board).unwrap();
+    let at = |x: f64| {
+        let p = Placement { offset: [x, 0.0, 0.0], ..Placement::default() };
+        rows_for(dir.path(), &edit_model_in_text(&text, "J1", 0, "${KIPRJMOD}/tht.step", &p).unwrap()).remove(0)
+    };
+    let good = at(0.0);
+    assert!(good.truthful, "{}", good.json);
+    // Corner of a 0.5 mm square pin: 0.354 mm from the centre, the wall at 0.45.
+    assert!((good.json["pins"]["max_pin_past_drill_wall_mm"].as_f64().unwrap() + 0.0964).abs() < 1e-3, "{}", good.json["pins"]);
+    // 0.2 mm off: the centre is still in the hole, the pin is not.
+    let off = at(0.2);
+    assert!(!off.truthful);
+    assert!(off.json["reasons"].to_string().contains("do not fit their drill"), "{}", off.json["reasons"]);
+    assert!(off.json["pins"]["unmatched_pads"].as_array().unwrap().is_empty(), "centres still land: {}", off.json["pins"]);
+}
+
+/// Every land of a repeated number needs its own contact, except lands
+/// under a sibling's contact (thermal vias in an exposed pad) (L4).
+#[test]
+fn every_land_of_a_repeated_number_needs_a_contact() {
+    let fp = |pads: &str| format!("\t(footprint \"Test:EP\"\n\t\t(layer \"F.Cu\")\n\t\t(uuid \"00000000-0000-0000-0000-000000000008\")\n\t\t(at 20 15 0)\n\t\t(property \"Reference\" \"U9\" (at 0 -3 0) (layer \"F.SilkS\"))\n\t\t(fp_rect (start -1.5 -1.45) (end 1.5 1.45) (stroke (width 0.1) (type solid)) (fill no) (layer \"F.Fab\"))\n\t\t(fp_rect (start -2.8 -2.4) (end 2.8 2.4) (stroke (width 0.05) (type solid)) (fill no) (layer \"F.CrtYd\"))\n{pads}\t\t(model \"${{KIPRJMOD}}/four.step\" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))\n\t)\n");
+    let four = "\t\t(pad \"1\" smd rect (at -2 -1.5) (size 1 0.8) (layers \"F.Cu\"))\n\t\t(pad \"2\" smd rect (at -2 1.5) (size 1 0.8) (layers \"F.Cu\"))\n\t\t(pad \"3\" smd rect (at 2 1.5) (size 1 0.8) (layers \"F.Cu\"))\n\t\t(pad \"4\" smd rect (at 2 -1.5) (size 1 0.8) (layers \"F.Cu\"))\n";
+    // A fifth land numbered 4 where the model has no foot.
+    let (dir, board) = project(&[fp(&format!("{four}\t\t(pad \"4\" smd rect (at 0 2.0) (size 1 0.6) (layers \"F.Cu\"))\n"))]);
+    let model = dir.path().join("four.step");
+    std::fs::write(&model, four_foot_model(false)).unwrap();
+    declare(&model, "project");
+    let row = rows_for(dir.path(), &std::fs::read_to_string(&board).unwrap()).remove(0);
+    assert_eq!(row.verdict, Verdict::Fail);
+    assert_eq!(row.json["pins"]["unmatched_pads"], json!(["4 (at 0.00, 2.00)"]), "{}", row.json["pins"]);
+    // A drilled via numbered 4 under foot 4's contact is covered by it.
+    std::fs::write(&board, board_text(&[fp(&format!("{four}\t\t(pad \"4\" thru_hole circle (at 2 -1.5) (size 0.4 0.4) (drill 0.2) (layers \"*.Cu\"))\n"))])).unwrap();
+    let row = rows_for(dir.path(), &std::fs::read_to_string(&board).unwrap()).remove(0);
+    assert!(row.truthful, "{}", row.json);
+}
+
+/// Pads rotated inside the footprint are compared in their own frame (L1).
+#[test]
+fn locally_rotated_pads_are_read_in_their_own_frame() {
+    let (dir, board) = project(&[footprint("U3", (20.0, 15.0, 0.0), false, true, Some("${KIPRJMOD}/four.step"))]);
+    let model = dir.path().join("four.step");
+    std::fs::write(&model, four_foot_model(false)).unwrap();
+    declare(&model, "project");
+    let plain = rows_for(dir.path(), &std::fs::read_to_string(&board).unwrap()).remove(0);
+    // The same lands written as 0.8 × 1 turned 90° (KiCad stores the absolute angle).
+    let text = std::fs::read_to_string(&board).unwrap().replace("(size 1 0.8)", "(size 0.8 1)").replace(" 0) (size 0.8 1)", " 90) (size 0.8 1)");
+    assert_eq!(text.matches(" 90) (size 0.8 1)").count(), 4, "{text}");
+    let turned = rows_for(dir.path(), &text).remove(0);
+    assert!(plain.truthful && turned.truthful, "{} {}", plain.json, turned.json);
+    assert_eq!(plain.json["pins"]["max_terminal_past_land_mm"], turned.json["pins"]["max_terminal_past_land_mm"]);
+    assert_eq!(plain.json["pins"]["max_terminal_past_land_mm"], -0.15);
+    // A footprint turned 90° with its pads: the local angle is 0 again.
+    let rotated = std::fs::read_to_string(&board).unwrap().replace("(at 20 15 0)", "(at 20 15 90)").replace(" 0) (size 1 0.8)", " 90) (size 1 0.8)");
+    let r = rows_for(dir.path(), &rotated).remove(0);
+    assert_eq!(r.json["pins"]["max_terminal_past_land_mm"], -0.15, "{}", r.json["pins"]);
+}
+
+/// A hidden model entry is not checked; every entry hidden = no model (L1).
+#[test]
+fn hidden_model_entries_are_skipped() {
+    let (dir, board) = project(&[footprint("U1", (20.0, 15.0, 0.0), false, false, Some("${KIPRJMOD}/missing.step"))]);
+    let text = std::fs::read_to_string(&board).unwrap().replace("(model \"${KIPRJMOD}/missing.step\"", "(model \"${KIPRJMOD}/missing.step\"\n\t\t\t(hide yes)");
+    let rows = rows_for(dir.path(), &text);
+    assert_eq!(rows[0].verdict, Verdict::NoModel, "{}", rows[0].json);
+    assert_eq!(rows[0].json["note"], "every model entry is hidden");
+}
+
+/// The EasyEDA hint is the same for a footprint and its flipped copy (L1).
+#[test]
+fn rotation_hint_mirrors_back_side_pads() {
+    let text = board_text(&[footprint("U1", (20.0, 15.0, 0.0), false, false, None), footprint("U2", (40.0, 15.0, 0.0), true, false, None)]);
+    let record: Value = serde_json::from_str(FIXTURE_RECORD).unwrap();
+    let c = easyeda::parse_component(&record, "C999001").unwrap();
+    let (front, fj) = rotation_hint(&c, &geometry_of(&text, "U1").geometry);
+    let (back, bj) = rotation_hint(&c, &geometry_of(&text, "U2").geometry);
+    assert!(front.is_some(), "{fj}");
+    assert_eq!(front, back, "{fj} {bj}");
+    assert_eq!(fj["footprint_turn_ccw"], bj["footprint_turn_ccw"]);
+}
+
+/// A tie between rotations is applied only when the model is the same under
+/// them; otherwise rotation_z must decide (M4).
+#[tokio::test]
+async fn a_rotation_tie_on_an_asymmetric_model_is_refused() {
+    let (dir, board) = project(&[footprint("U3", (20.0, 15.0, 0.0), false, true, Some("${KIPRJMOD}/standin.step"))]);
+    let ctx = test_ctx();
+    let fp = geometry_of(&std::fs::read_to_string(&board).unwrap(), "U3");
+    // Symmetric body: 0 and 180 tie and the choice does not show.
+    let plain = step::read_shape(&four_foot_model(false)).unwrap();
+    let s = fit::solve(&plain, &fp.geometry, None, None);
+    assert_eq!(s.ambiguous_rotations, vec![0.0, 180.0]);
+    assert!(s.resolved && s.best.rotation_z == 0.0, "{}", s.rotation_basis);
+    // A pin-1 dimple: the tie no longer resolves itself.
+    let marked = step::read_shape(&four_foot_model(true)).unwrap();
+    let s = fit::solve(&marked, &fp.geometry, None, None);
+    assert!(!s.resolved, "{}", s.rotation_basis);
+    assert!(s.best.report.pass());
+    let s = fit::solve(&marked, &fp.geometry, None, Some(180.0));
+    assert!(s.resolved && s.best.rotation_z == 180.0, "{}", s.rotation_basis);
+    let s = fit::solve(&marked, &fp.geometry, Some(180.0), None);
+    assert!(s.resolved && s.best.rotation_z == 180.0, "{}", s.rotation_basis);
+    // Through the tool: dry run says so, apply refuses and names the candidates.
+    let (http, _) = fixed_http(vec![(easyeda::step_url(FIXTURE_UUID), Ok(four_foot_model(true).into_bytes()))]);
+    let original = std::fs::read_to_string(&board).unwrap();
+    let r = fetch_with(&json!({"board": board, "reference": "U3"}), &ctx, &http).await.unwrap();
+    let b = body(&r);
+    assert!(b["orientation_hint"]["kicad_rotation_z"].is_null(), "the fixture record must not decide: {}", b["orientation_hint"]);
+    assert_eq!((b["status"].as_str(), b["would_apply"].as_bool()), (Some("ambiguous_rotation"), Some(false)), "{b}");
+    let r = fetch_with(&json!({"board": board, "reference": "U3", "apply": "apply"}), &ctx, &http).await.unwrap();
+    assert!(r.is_error);
+    let b = body(&r);
+    assert_eq!(b["error"]["kind"], "ambiguous_rotation");
+    assert!(b["message"].as_str().unwrap().contains("0, 180"), "{}", b["message"]);
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), original);
+    let r = fetch_with(&json!({"board": board, "reference": "U3", "apply": "apply", "rotation_z": 180}), &ctx, &http).await.unwrap();
+    assert!(!r.is_error, "{:?}", body(&r));
+    assert_eq!(body(&r)["solution"]["rotation_z"], 180.0);
+    let r = fetch_with(&json!({"board": board, "reference": "U3", "rotation_z": 45}), &ctx, &http).await.unwrap();
+    assert!(r.is_error);
+    drop(dir);
+}
+
+/// The saved-file apply refuses when the board changed during the fetch (L1).
+#[tokio::test]
+async fn apply_refuses_a_board_that_changed_during_the_fetch() {
+    let (_dir, board) = project(&[footprint("U1", (20.0, 15.0, 0.0), false, false, Some("${KIPRJMOD}/standin.step"))]);
+    let (inner, _) = fixed_http(vec![]);
+    let http = Http::Touch(Box::new(inner), board.clone());
+    let r = fetch_with(&json!({"board": board, "reference": "U1", "apply": "apply"}), &test_ctx(), &http).await.unwrap();
+    assert!(r.is_error);
+    assert_eq!(body(&r)["error"]["kind"], "stale_board", "{:?}", body(&r));
+    assert!(!std::fs::read_to_string(&board).unwrap().contains("lcsc/C999001.step"), "nothing was written");
+}
+
+/// `untruthful: refuse` renders nothing while any model is untruthful, and
+/// the notes name what a picture shows (L1, L5).
+#[tokio::test]
+async fn render_3d_refuses_untruthful_models_and_notes_say_what_is_drawn() {
+    let (dir, board) = project(&[
+        footprint("U1", (20.0, 15.0, 0.0), false, false, Some("${KIPRJMOD}/standin.step")),
+        footprint("U3", (50.0, 15.0, 0.0), false, false, Some("${KIPRJMOD}/missing.step")),
+    ]);
+    let r = handle_render_board_3d(&json!({"board": board, "untruthful": "refuse", "board_source": "saved"}), &test_ctx()).await.unwrap();
+    assert!(r.is_error);
+    let b = body(&r);
+    assert_eq!(b["error"]["kind"], "untruthful_models", "{b}");
+    assert_eq!(b["untruthful_models"].as_array().unwrap().len(), 2);
+    let rows = rows_for(dir.path(), &std::fs::read_to_string(&board).unwrap());
+    let notes = render_notes(&rows, false).join(" ");
+    assert!(notes.contains("Not in the picture (model file not found): U3"), "{notes}");
+    assert!(notes.contains("not where the part is") && notes.contains("U1"), "{notes}");
+    assert!(!notes.contains("U3;") && !notes.contains("stand-in"), "{notes}");
+    let hidden = render_notes(&rows, true).join(" ");
+    assert!(hidden.contains("Hidden in this picture") && hidden.contains("U1"), "{hidden}");
+    assert!(hidden_by_hide(Verdict::Fail) && !hidden_by_hide(Verdict::Undeclared) && !hidden_by_hide(Verdict::Missing));
+}
+
+/// A refresh that brings a different STEP solves the other footprints that
+/// draw the same file again, and the reply carries the licence (L6).
+#[tokio::test]
+async fn refresh_resolves_footprints_sharing_the_step_and_carries_the_licence() {
+    let (_dir, board) = project(&[footprint("U1", (20.0, 15.0, 0.0), false, false, None), footprint("U2", (40.0, 15.0, 0.0), false, false, None)]);
+    let ctx = test_ctx();
+    let (http, _) = fixed_http(vec![]);
+    for r in ["U1", "U2"] {
+        let res = fetch_with(&json!({"board": board, "reference": r, "apply": "apply"}), &ctx, &http).await.unwrap();
+        assert!(!res.is_error, "{:?}", body(&res));
+    }
+    let b = body(&fetch_with(&json!({"board": board, "reference": "U1"}), &ctx, &http).await.unwrap());
+    assert!(b.get("shared_with").is_none(), "no refresh, no re-solve: {b}");
+    assert!(b["attribution"].as_str().unwrap().contains("JLCEDA/EasyEDA Official Library"));
+    let lic = &b["model"]["provenance"]["license"];
+    assert!(lic["redistribution"].as_str().unwrap().contains(".gitignore"), "{lic}");
+    assert!(lic["terms"].as_str().unwrap().contains("easyeda.com/page/legal"), "{lic}");
+    // EasyEDA now serves other bytes for the same model.
+    let v2 = format!("{FIXTURE_STEP}/* v2 */\n");
+    let (http2, _) = fixed_http(vec![(easyeda::step_url(FIXTURE_UUID), Ok(v2.into_bytes()))]);
+    let b = body(&fetch_with(&json!({"board": board, "reference": "U1", "refresh": true}), &ctx, &http2).await.unwrap());
+    let shared = b["shared_with"].as_array().expect("shared_with");
+    assert_eq!(shared.len(), 1, "{b}");
+    assert_eq!(shared[0]["reference"], "U2");
+    assert_eq!(shared[0]["solution_passes"], true);
+    assert_eq!(shared[0]["solution"]["rotation_z"], 90.0);
+    assert!(b["model"]["provenance"]["replaced_sha256"].is_string());
+}
+
+/// Downloads stop at the cap while streaming (L6).
+#[tokio::test]
+async fn downloads_stop_at_the_size_cap() {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for declared in [true, false, false] {
+            let Ok((mut s, _)) = listener.accept().await else { return };
+            let mut req = [0u8; 1024];
+            let _ = tokio::io::AsyncReadExt::read(&mut s, &mut req).await;
+            let head = if declared { "HTTP/1.1 200 OK\r\nContent-Length: 5000000\r\nConnection: close\r\n\r\n" } else { "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" };
+            let _ = s.write_all(head.as_bytes()).await;
+            let _ = s.write_all(&vec![b'x'; 300_000]).await;
+            let _ = s.shutdown().await;
+        }
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{addr}/x");
+    let e = download(&client, &url, 1_000_000).await.unwrap_err();
+    assert!(e.contains("over the 1000000-byte cap"), "{e}");
+    let e = download(&client, &url, 100_000).await.unwrap_err();
+    assert!(e.contains("passed the 100000-byte cap"), "{e}");
+    assert_eq!(download(&client, &url, 1_000_000).await.unwrap().len(), 300_000);
 }

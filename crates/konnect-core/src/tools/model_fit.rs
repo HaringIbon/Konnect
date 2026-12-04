@@ -33,16 +33,22 @@ pub(crate) fn tools() -> Vec<ToolDef> {
     vec![
         tool!(
             "check_model_fit",
-            "Read-only: does each footprint's 3D model sit where the footprint says the part is? Per \
-             footprint: the model path and whether it resolves; its source (library, project, fetched \
-             or stand_in, declared by a '<model file>.provenance.json' sidecar, never guessed from \
-             names); the model's pin tips (STEP geometry below the seating plane, and contact faces \
-             at it) against the pad centres, as residuals in mm with the pads and pins left \
-             unmatched; and the model body's bounding box against the fab outline and courtyard, \
-             per side in mm. Rotation and back-side flip follow KiCad's own 3D transform. Verdict \
-             pass/fail per model against stated thresholds, worst first; 'truthful' = passes and \
-             is not a declared stand-in. STEP (AP214/AP203) is read; a .wrl is checked through \
-             the .step beside it.",
+            "Read-only: does each footprint's 3D model sit where the footprint says the part is, and \
+             is it the part's own model? Per footprint: the model path and whether it resolves; its \
+             source (library, project, fetched or stand_in), declared by a '<model file>.provenance.json' \
+             sidecar (schema konnect.model_provenance/1, with the file's sha256) or by lying in \
+             KiCad's installed library, never guessed from names; the model's pins (geometry below \
+             the seating plane, contact faces at it) against the pads: residuals, how far each pin's \
+             section passes its drill wall and each terminal its land, and the mean pad - pin shift; \
+             and the body's bounding box against the fab outline and courtyard, per side in mm. \
+             Rotation and back-side flip follow KiCad's own 3D transform. Verdicts, worst first: \
+             missing, unreadable, fail, stand_in (declared another part's model), undeclared (fits, \
+             but no sidecar or a stale one: identity unknown), unsupported (no STEP to check), \
+             no_model, pass. 'truthful' = pass with a declared source that is not a stand-in; \
+             every other verdict is untruthful, and all_models_truthful is false while any is. \
+             Not checked: pin 1 and polarity on a symmetric pad pattern (a 180-degree LED fits the \
+             same lands), and a body_only row (one underside face over several pads) checks only \
+             the outline. STEP (AP214/AP203) is read; a .wrl is checked through the .step beside it.",
             json!({
                 "type": "object",
                 "properties": {
@@ -67,8 +73,11 @@ pub(crate) fn tools() -> Vec<ToolDef> {
              the network (sha256-checked). 'apply': 'dry_run' (default) downloads into models_dir \
              but leaves the board unchanged; 'apply' \
              replaces the footprint's model entry live in KiCad (one undo step) or in the saved file \
-             when KiCad does not hold the board, and only when the fit passes; the board is checked \
-             again afterwards.",
+             when KiCad does not hold the board, and only when the fit passes and the rotation is \
+             decided (a tie between rotations the model is not symmetric under needs a hint or \
+             'rotation_z'); the board is checked again afterwards. Licence: EasyEDA's models are \
+             theirs (attribution required, no redistribution granted): the reply and sidecar carry \
+             the terms; commit the sidecar, not the .step ('3dmodels/lcsc/*.step' in .gitignore).",
             json!({
                 "type": "object",
                 "properties": {
@@ -78,7 +87,8 @@ pub(crate) fn tools() -> Vec<ToolDef> {
                     "apply": { "type": "string", "enum": ["dry_run", "apply"], "default": "dry_run" },
                     "models_dir": { "type": "string", "description": "Where to store the STEP and its sidecar (absolute). Default <board folder>/3dmodels/lcsc." },
                     "model_index": { "type": "integer", "minimum": 0, "default": 0, "description": "Which model entry of the footprint to replace (appended when the footprint has none)" },
-                    "refresh": { "type": "boolean", "default": false, "description": "Download again even when a cached copy is in place" },
+                    "refresh": { "type": "boolean", "default": false, "description": "Download again even when a cached copy is in place. Other footprints drawing the same file are solved again and reported in 'shared_with' (not changed)." },
+                    "rotation_z": { "type": "number", "enum": [0, 90, 180, 270], "description": "The model's rotation about z, from the part's drawing (pin 1). Needed when rotations tie on a symmetric pad pattern, the model's shape differs between them and EasyEDA's record does not decide (the call refuses with 'ambiguous_rotation' and names the candidates)." },
                     "model_vars": model_vars_schema()
                 },
                 "required": ["board", "reference"]
@@ -369,22 +379,45 @@ pub(crate) fn sidecar_path(model: &Path) -> PathBuf {
 }
 
 /// Where a model came from: its sidecar's declaration, or where it lies.
+///
+/// `declared` is true only for a sidecar whose sha256 (when recorded)
+/// matches the file, or for a file inside KiCad's installed library. A model
+/// with no sidecar, an unreadable sidecar or a stale one (the file changed
+/// since the sidecar was written) is `undeclared`: its geometry can fit, but
+/// whether it is the real part is not known (Pass 36 fix round, M2 and L2).
 pub(crate) fn model_source(model: &Path, board_dir: &Path) -> Value {
     let side = sidecar_path(model);
+    let _ = board_dir;
     if let Ok(text) = std::fs::read_to_string(&side) {
         return match serde_json::from_str::<Value>(&text) {
             Ok(v) => {
-                let kind = v["source"].as_str().unwrap_or("");
-                let kind = if matches!(kind, "library" | "project" | "fetched" | "stand_in") { kind } else { "undeclared" };
-                let mut out = json!({ "kind": kind, "declared": kind != "undeclared", "sidecar": side });
-                for k in ["stand_in_for", "actually", "lcsc", "manufacturer_part", "easyeda_uuid", "fetched_at", "note"] {
+                let claimed = v["source"].as_str().unwrap_or("");
+                let valid = matches!(claimed, "library" | "project" | "fetched" | "stand_in");
+                let mut out = json!({ "kind": if valid { claimed } else { "undeclared" }, "declared": valid, "sidecar": side });
+                if !valid {
+                    out["sidecar_error"] = json!(format!("\"source\" must be one of library, project, fetched, stand_in (found {:?})", v["source"]));
+                }
+                for k in ["stand_in_for", "actually", "lcsc", "manufacturer_part", "easyeda_uuid", "fetched_at", "origin", "license", "note"] {
                     if !v[k].is_null() {
                         out[k] = v[k].clone();
                     }
                 }
-                if let Some(want) = v["sha256"].as_str() {
-                    let ok = sha256_file(model).map(|h| h == want).unwrap_or(false);
-                    out["sha256_matches"] = json!(ok);
+                match v["sha256"].as_str() {
+                    Some(want) => {
+                        let ok = sha256_file(model).map(|h| h.eq_ignore_ascii_case(want)).unwrap_or(false);
+                        out["sha256_matches"] = json!(ok);
+                        if !ok && valid {
+                            out["kind"] = json!("undeclared");
+                            out["declared"] = json!(false);
+                            out["stale_provenance"] = json!(true);
+                            out["claimed"] = json!(claimed);
+                            out["basis"] = json!("the sidecar's sha256 does not match the file: the model changed after it was declared, so the declaration no longer applies");
+                        }
+                    }
+                    None => {
+                        out["sha256_matches"] = Value::Null;
+                        out["basis"] = json!("the sidecar records no sha256, so it is trusted as written");
+                    }
                 }
                 out
             }
@@ -393,9 +426,7 @@ pub(crate) fn model_source(model: &Path, board_dir: &Path) -> Value {
     }
     let in_install = crate::kicad_install::share_roots().iter().any(|r| model.starts_with(r));
     if in_install {
-        json!({ "kind": "library", "declared": false, "basis": "inside KiCad's installed library" })
-    } else if model.starts_with(board_dir) {
-        json!({ "kind": "project", "declared": false, "basis": "inside the board's folder, no sidecar" })
+        json!({ "kind": "library", "declared": true, "basis": "inside KiCad's installed library" })
     } else {
         json!({ "kind": "undeclared", "declared": false, "basis": format!("no {} beside the model: whether it is the real part, a stand-in or a fetched copy is not declared", side.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()) })
     }
@@ -409,6 +440,7 @@ pub(crate) enum Verdict {
     Unreadable,
     Fail,
     StandIn,
+    Undeclared,
     Unsupported,
     NoModel,
     Pass,
@@ -421,6 +453,7 @@ impl Verdict {
             Verdict::Unreadable => "unreadable",
             Verdict::Fail => "fail",
             Verdict::StandIn => "stand_in",
+            Verdict::Undeclared => "undeclared",
             Verdict::Unsupported => "unsupported",
             Verdict::NoModel => "no_model",
             Verdict::Pass => "pass",
@@ -445,13 +478,21 @@ pub(crate) fn load_shape(cache: &mut ShapeCache, p: &Path) -> std::result::Resul
         .or_insert_with(|| {
             let bytes = std::fs::read(p).map_err(|e| format!("read {}: {e}", p.display()))?;
             let text = String::from_utf8_lossy(&bytes);
-            step::read_shape(&text).map(Arc::new).map_err(|e| format!("{e:#}"))
+            step::read_shape_guarded(&text).map(Arc::new).map_err(|e| format!("{e:#}"))
         })
         .clone()
 }
 
 pub(crate) fn report_json(r: &FitReport) -> Value {
-    let worst: Vec<Value> = r.matched.iter().take(5).map(|m| json!({"pad": m.pad, "residual_mm": m.residual_mm, "pad_at": [m.pad_at.0, m.pad_at.1], "pin_at": [m.contact_at.0, m.contact_at.1]})).collect();
+    let worst: Vec<Value> = r.matched.iter().take(5).map(|m| json!({"pad": m.pad, "residual_mm": m.residual_mm, "pad_at": [m.pad_at.0, m.pad_at.1], "pin_at": [m.contact_at.0, m.contact_at.1], "outline_past_land_mm": m.excess_mm})).collect();
+    let past = |through: bool| r.matched.iter().filter(|m| m.through == through).map(|m| m.excess_mm).fold(None, |a: Option<f64>, x| Some(a.map_or(x, |a| a.max(x))));
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(s) = r.systematic_shift {
+        let d = s.0.hypot(s.1);
+        if r.symmetric_shift.is_none() && d > fit::SYMMETRIC_SHIFT_MAX_MM && r.matched.iter().all(|m| !m.through) {
+            warnings.push(format!("mean pad - pin offset is {d:.3} mm; this land pattern is not point-symmetric, so a toe/heel imbalance can explain it (not a failure); compare with the part's drawing"));
+        }
+    }
     json!({
         "pins": {
             "geometry": r.pin_geometry,
@@ -459,6 +500,10 @@ pub(crate) fn report_json(r: &FitReport) -> Value {
             "matched_pads": r.matched.len(),
             "max_residual_mm": r.max_residual(),
             "mean_residual_mm": r.mean_residual().map(fit::r4),
+            "systematic_shift_mm": r.systematic_shift.map(|s| json!({"x": s.0, "y": s.1})),
+            "symmetric_shift_mm": r.symmetric_shift.map(|s| json!({"x": s.0, "y": s.1})),
+            "max_pin_past_drill_wall_mm": past(true),
+            "max_terminal_past_land_mm": past(false),
             "worst": worst,
             "unmatched_pads": r.unmatched_pads,
             "unmatched_through_pins": r.unmatched_through.iter().map(|p| [p.0, p.1]).collect::<Vec<_>>(),
@@ -472,6 +517,7 @@ pub(crate) fn report_json(r: &FitReport) -> Value {
             "vs_courtyard_mm": r.vs_courtyard,
         },
         "reasons": r.reasons,
+        "warnings": warnings,
     })
 }
 
@@ -546,15 +592,24 @@ pub(crate) fn fit_rows(
                 (Some(p), Some(g)) => {
                     let source = model_source(p, board_dir);
                     let stand_in = source["kind"] == "stand_in";
+                    let declared = source["declared"] == true;
                     j["source"] = source;
-                    match load_shape(cache, g) {
+                    // One bad model is one row: a reader or fit failure
+                    // (even a panic) never takes the other rows with it.
+                    let fitted = load_shape(cache, g).and_then(|shape| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let placed = shape.transformed(&m.placement.xform());
+                            fit::evaluate(&placed, &fp.geometry)
+                        }))
+                        .map(|r| (shape, r))
+                        .map_err(|_| "the fit check failed on this model (internal error)".to_string())
+                    });
+                    match fitted {
                         Err(e) => {
                             j["reasons"] = json!([format!("STEP not readable: {e}")]);
                             (Verdict::Unreadable, false, (usize::MAX - 1, 0, 0.0))
                         }
-                        Ok(shape) => {
-                            let placed = shape.transformed(&m.placement.xform());
-                            let r = fit::evaluate(&placed, &fp.geometry);
+                        Ok((shape, r)) => {
                             let rj = report_json(&r);
                             for (k, v) in rj.as_object().into_iter().flatten() {
                                 j[k] = v.clone();
@@ -567,17 +622,25 @@ pub(crate) fn fit_rows(
                                 Verdict::Fail
                             } else if stand_in {
                                 Verdict::StandIn
+                            } else if !declared {
+                                Verdict::Undeclared
                             } else {
                                 Verdict::Pass
                             };
-                            (verdict, pass && !stand_in, r.severity())
+                            if verdict == Verdict::Undeclared {
+                                j["next_step"] = json!(format!(
+                                    "declare where this model comes from: write {} (schema {SIDECAR_SCHEMA}: source library | project | fetched | stand_in, and the file's sha256)",
+                                    sidecar_path(p).display()
+                                ));
+                            }
+                            (verdict, pass && declared && !stand_in, r.severity())
                         }
                     }
                 }
             };
             j["verdict"] = json!(verdict.name());
             j["truthful"] = json!(truthful);
-            if !truthful && verdict != Verdict::Unsupported {
+            if !truthful && !matches!(verdict, Verdict::Unsupported | Verdict::Undeclared) {
                 if let Some(c) = &fp.lcsc {
                     j["next_step"] = json!({"tool": "fetch_lcsc_model", "args": {"reference": fp.reference, "lcsc": c, "model_index": m.index}});
                 }
@@ -646,12 +709,16 @@ pub(crate) fn summary_json(rows: &[Row]) -> Value {
     for r in rows {
         refs.entry(r.verdict.name()).or_default().push(&r.reference);
     }
+    let checked = rows.iter().filter(|r| r.verdict != Verdict::NoModel).count();
+    let truthful = rows.iter().filter(|r| r.truthful).count();
     json!({
-        "models_checked": rows.iter().filter(|r| r.verdict != Verdict::NoModel).count(),
-        "truthful": rows.iter().filter(|r| r.truthful).count(),
+        "headline": headline(rows),
+        "models_checked": checked,
+        "truthful": truthful,
         "pass": count(Verdict::Pass),
         "fail": count(Verdict::Fail),
         "stand_in": count(Verdict::StandIn),
+        "undeclared": count(Verdict::Undeclared),
         "missing": count(Verdict::Missing),
         "unreadable": count(Verdict::Unreadable),
         "unsupported": count(Verdict::Unsupported),
@@ -659,6 +726,33 @@ pub(crate) fn summary_json(rows: &[Row]) -> Value {
         "by_verdict": refs,
         "all_models_truthful": rows.iter().filter(|r| r.verdict != Verdict::NoModel).all(|r| r.truthful),
     })
+}
+
+/// One decision-ready line: how many models are truthful and what each
+/// other group means, with the references.
+pub(crate) fn headline(rows: &[Row]) -> String {
+    let checked = rows.iter().filter(|r| r.verdict != Verdict::NoModel).count();
+    let truthful = rows.iter().filter(|r| r.truthful).count();
+    let mut parts = vec![format!("{truthful} of {checked} models truthful")];
+    for (v, what) in [
+        (Verdict::Missing, "model file missing"),
+        (Verdict::Unreadable, "STEP unreadable"),
+        (Verdict::Fail, "misplaced or wrong model"),
+        (Verdict::StandIn, "declared stand-ins (another part's model)"),
+        (Verdict::Undeclared, "fit OK but source not declared (no or stale sidecar)"),
+        (Verdict::Unsupported, "no STEP to check"),
+        (Verdict::NoModel, "no model (nothing drawn)"),
+    ] {
+        let r: Vec<&str> = rows.iter().filter(|r| r.verdict == v).map(|r| r.reference.as_str()).collect();
+        if !r.is_empty() {
+            let mut names = r.iter().take(8).copied().collect::<Vec<_>>().join(", ");
+            if r.len() > 8 {
+                names.push_str(&format!(" +{}", r.len() - 8));
+            }
+            parts.push(format!("{} {} {what} ({names})", r.len(), v.name()));
+        }
+    }
+    parts.join("; ")
 }
 
 async fn handle_check_model_fit(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
@@ -715,6 +809,35 @@ pub(crate) enum Http {
     Real,
     #[cfg(test)]
     Fixed(std::collections::HashMap<String, std::result::Result<Vec<u8>, String>>, std::sync::Arc<std::sync::atomic::AtomicUsize>),
+    /// (tests) As the inner one, but the file is appended to when a STEP is
+    /// downloaded: the board changes while the model is fetched.
+    #[cfg(test)]
+    Touch(Box<Http>, PathBuf),
+}
+
+/// Largest download accepted (component record or STEP), bytes.
+pub(crate) const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Stream a response into memory, stopping at `cap` bytes (L6: the size is
+/// checked before and while buffering, not after).
+pub(crate) async fn download(client: &reqwest::Client, url: &str, cap: usize) -> std::result::Result<Vec<u8>, String> {
+    let mut resp = client.get(url).send().await.map_err(|e| format!("{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    if let Some(n) = resp.content_length() {
+        if n > cap as u64 {
+            return Err(format!("the response is {n} bytes, over the {cap}-byte cap; not downloaded"));
+        }
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len() + chunk.len() > cap {
+            return Err(format!("the response passed the {cap}-byte cap; download stopped"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 impl Http {
@@ -726,20 +849,21 @@ impl Http {
                     .user_agent("konnect-model-fetch")
                     .build()
                     .map_err(|e| e.to_string())?;
-                let resp = client.get(url).send().await.map_err(|e| format!("{e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("HTTP {}", resp.status()));
-                }
-                let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-                if bytes.len() > 64 * 1024 * 1024 {
-                    return Err("response over 64 MB".into());
-                }
-                Ok(bytes.to_vec())
+                download(&client, url, MAX_DOWNLOAD_BYTES).await
             }
             #[cfg(test)]
             Http::Fixed(map, count) => {
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 map.get(url).cloned().unwrap_or_else(|| Err(format!("no route to {url}")))
+            }
+            #[cfg(test)]
+            Http::Touch(inner, file) => {
+                if url.contains("modules.easyeda.com") {
+                    use std::io::Write;
+                    let mut f = std::fs::OpenOptions::new().append(true).open(file).map_err(|e| e.to_string())?;
+                    let _ = f.write_all(b"\n");
+                }
+                Box::pin(inner.get(url)).await
             }
         }
     }
@@ -826,9 +950,18 @@ pub(crate) async fn fetch_into(http: &Http, lcsc: &str, dir: &Path, refresh: boo
     let component = easyeda::parse_component(&recj, lcsc).map_err(|e| refusal("no_model", format!("{e:#}"), json!({"url": curl})))?;
     let surl = easyeda::step_url(&component.model_uuid);
     let step_bytes = http.get(&surl).await.map_err(|e| refusal("network_error", format!("the STEP for {lcsc} (model {}) could not be fetched from {surl}: {e}", component.model_uuid), json!({"url": surl})))?;
-    // Prove it is a readable STEP before anything is stored.
-    let text = String::from_utf8_lossy(&step_bytes);
-    if let Err(e) = step::read_shape(&text) {
+    // Prove it is a readable STEP before anything is stored: off the async
+    // runtime, and a reader failure (even a panic) is a refusal (H1).
+    let check = tokio::task::spawn_blocking({
+        let b = step_bytes.clone();
+        move || step::read_shape_guarded(&String::from_utf8_lossy(&b)).map(|_| ())
+    })
+    .await;
+    let check = match check {
+        Ok(r) => r,
+        Err(e) => Err(anyhow::anyhow!("the STEP check stopped: {e}")),
+    };
+    if let Err(e) = check {
         return Err(refusal("bad_model", format!("the download for {lcsc} is not a readable STEP: {e:#}"), json!({"url": surl, "bytes": step_bytes.len()})));
     }
     let sha = sha256_hex(&step_bytes);
@@ -854,12 +987,36 @@ pub(crate) async fn fetch_into(http: &Http, lcsc: &str, dir: &Path, refresh: boo
         "fetched_at": now,
         "sha256": sha,
         "bytes": step_bytes.len(),
-        "attribution": "JLCEDA/EasyEDA Official Library (https://lceda.cn/, https://easyeda.com); its licence text is in the component record",
+        "attribution": EASYEDA_ATTRIBUTION,
+        "license": license_json(component.license.as_deref()),
         "replaced_sha256": previous.filter(|p| *p != sha),
     });
     let sc_text = serde_json::to_string_pretty(&sidecar).unwrap_or_default();
     write_new_or_same(&side, sc_text.as_bytes()).map_err(|e| refusal("io_error", format!("{e:#}"), json!({})))?;
     Ok(Fetched { file, sidecar, component, cached: false, downloads: 2 })
+}
+
+/// Credit line the EasyEDA record's licence asks for, carried into every
+/// reply that shows a fetched model.
+pub(crate) const EASYEDA_ATTRIBUTION: &str = "3D model from the JLCEDA/EasyEDA Official Library (https://lceda.cn/, https://easyeda.com)";
+
+/// The licence terms that come with a fetched model (docdb
+/// `easyeda-terms-and-conditions-2026-09` and the component record's own
+/// `dataStr.head.license`, e.g. `easyeda-c165948-component`).
+pub(crate) fn license_json(record_text: Option<&str>) -> Value {
+    json!({
+        "owner": "JLCEDA/EasyEDA (copyright and related rights of the Official Library, 3D models included)",
+        "record_license": record_text,
+        "attribution_required": "declare the source as 'JLCEDA/EasyEDA Official Library' with https://lceda.cn/ and https://easyeda.com; do not remove or obscure it",
+        "commercial_use": "granted by the record only when used in JLCEDA/EasyEDA; use in KiCad is not expressly granted",
+        "terms": "https://easyeda.com/page/legal (Terms & Conditions, effective 2026-09-21, section VII: content may be downloaded for personal, informational and noncommercial purposes; it may not be copied, distributed or republished; no bulk or automated collection)",
+        "redistribution": "not granted: keep the .step out of version control and out of published packages. Commit this sidecar; .gitignore '3dmodels/lcsc/*.step' and fetch again where needed (one part at a time).",
+    })
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    canon(a) == canon(b)
 }
 
 /// UTC timestamp without a date crate: seconds since the epoch, formatted.
@@ -1050,6 +1207,13 @@ pub(crate) async fn fetch_with(args: &Value, ctx: &ToolContext, http: &Http) -> 
         _ => return Ok(invalid_arg("apply", "must be 'dry_run' or 'apply'")),
     };
     let refresh = args.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+    let caller_rz = match args.get("rotation_z") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_f64() {
+            Some(r) if (r.rem_euclid(90.0)).abs() < 1e-9 => Some(r.rem_euclid(360.0)),
+            _ => return Ok(invalid_arg("rotation_z", "must be 0, 90, 180 or 270 (degrees, KiCad's model rotate z)")),
+        },
+    };
     let model_index = args.get("model_index").and_then(Value::as_u64).unwrap_or(0) as usize;
     let vars = match vars_arg(args) {
         Ok(v) => v,
@@ -1089,26 +1253,80 @@ pub(crate) async fn fetch_with(args: &Value, ctx: &ToolContext, http: &Http) -> 
     if model_index > fp.models.len() || (model_index == fp.models.len() && !fp.models.is_empty()) {
         return Ok(invalid_arg("model_index", &format!("{reference} has {} model entries", fp.models.len())));
     }
-    let before = {
-        let mut cache = ShapeCache::new();
-        fit_rows(std::slice::from_ref(&fp), &board_dir, &vars, None, &mut cache)
-    };
+    // The current model's row, off the async runtime (it reads a STEP).
+    let before = tokio::task::spawn_blocking({
+        let (fp, board_dir, vars) = (fp.clone(), board_dir.clone(), vars.clone());
+        move || {
+            let mut cache = ShapeCache::new();
+            fit_rows(std::slice::from_ref(&fp), &board_dir, &vars, None, &mut cache)
+        }
+    })
+    .await
+    .unwrap_or_default();
     let fetched = match fetch_into(http, &lcsc, &models_dir, refresh).await {
         Ok(f) => f,
         Err(r) => return Ok(r),
     };
-    let shape = match tokio::task::spawn_blocking({
+    let (hint, hint_json) = rotation_hint(&fetched.component, &fp.geometry);
+    // Read and solve off the runtime; a reader or solver failure (even a
+    // panic) is a refusal, never a dead server (H1).
+    let solved = tokio::task::spawn_blocking({
         let f = fetched.file.clone();
-        move || -> Result<Shape> { step::read_shape(&String::from_utf8_lossy(&std::fs::read(&f)?)) }
+        let geometry = fp.geometry.clone();
+        move || -> Result<(Arc<Shape>, fit::Solution)> {
+            let shape = Arc::new(step::read_shape_guarded(&String::from_utf8_lossy(&std::fs::read(&f)?))?);
+            let sol = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fit::solve(&shape, &geometry, hint, caller_rz)))
+                .map_err(|_| anyhow::anyhow!("the placement solver failed on this model"))?;
+            Ok((shape, sol))
+        }
     })
-    .await?
-    {
-        Ok(s) => s,
+    .await
+    .map_err(|e| anyhow::anyhow!("the model check stopped: {e}"))
+    .and_then(|r| r);
+    let (shape, solution) = match solved {
+        Ok(x) => x,
         Err(e) => return Ok(refusal("bad_model", format!("{} is not readable: {e:#}", fetched.file.display()), json!({}))),
     };
-    let (hint, hint_json) = rotation_hint(&fetched.component, &fp.geometry);
-    let geometry = fp.geometry.clone();
-    let solution = tokio::task::spawn_blocking(move || fit::solve(&shape, &geometry, hint)).await?;
+    // Other footprints that draw this same file: after a refresh their
+    // placement was solved for the old file, so solve them again (L6).
+    let shared_with = if refresh || fetched.sidecar["replaced_sha256"].is_string() {
+        let others: Vec<FootprintInfo> = footprints
+            .iter()
+            .filter(|f| f.reference != reference)
+            .filter(|f| {
+                f.models.iter().filter(|m| !m.hidden).any(|m| {
+                    let r = resolve_model(&m.path, &board_dir, &vars);
+                    r.geometry.or(r.path).is_some_and(|p| same_file(&p, &fetched.file))
+                })
+            })
+            .cloned()
+            .collect();
+        let component = fetched.component.clone();
+        let (shape, board_dir, vars, lcsc2) = (shape.clone(), board_dir.clone(), vars.clone(), lcsc.clone());
+        tokio::task::spawn_blocking(move || {
+            others
+                .iter()
+                .map(|o| {
+                    let mut cache = ShapeCache::new();
+                    let now = fit_rows(std::slice::from_ref(o), &board_dir, &vars, None, &mut cache);
+                    let (h, _) = rotation_hint(&component, &o.geometry);
+                    let sol = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fit::solve(&shape, &o.geometry, h, None))).ok();
+                    let index = o.models.iter().position(|m| !m.hidden).unwrap_or(0);
+                    json!({
+                        "reference": o.reference,
+                        "fit_now": now.first().map(|r| json!({"verdict": r.verdict.name(), "truthful": r.truthful, "reasons": r.json["reasons"].clone()})),
+                        "solution": sol.as_ref().map(solution_json),
+                        "solution_passes": sol.as_ref().map(|s| s.best.report.pass() && s.resolved),
+                        "next_step": {"tool": "fetch_lcsc_model", "args": {"reference": o.reference, "lcsc": lcsc2, "model_index": index, "apply": "apply"}},
+                    })
+                })
+                .collect::<Vec<Value>>()
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let path_written = written_path(&fetched.file, &board_dir);
     let fit_json = report_json(&solution.best.report);
     let passes = solution.best.report.pass();
@@ -1140,7 +1358,10 @@ pub(crate) async fn fetch_with(args: &Value, ctx: &ToolContext, http: &Http) -> 
             "provenance": fetched.sidecar,
         },
         "orientation_hint": hint_json,
+        "caller_rotation_z": caller_rz,
         "solution": solution_json(&solution),
+        "attribution": EASYEDA_ATTRIBUTION,
+        "commit_policy": "do not commit the fetched .step (EasyEDA's terms grant no redistribution; see model.provenance.license): commit the sidecar, and add '3dmodels/lcsc/*.step' to .gitignore",
         "fit": fit_json,
         "fit_passes": passes,
         "before": before.first().map(|r| json!({"verdict": r.verdict.name(), "truthful": r.truthful, "reasons": r.json["reasons"].clone(), "model": r.json["model"]["path"].clone()})),
@@ -1152,17 +1373,31 @@ pub(crate) async fn fetch_with(args: &Value, ctx: &ToolContext, http: &Http) -> 
             "model": {"path": path_written, "offset_mm": {"x": solution.best.placement.offset[0], "y": solution.best.placement.offset[1], "z": solution.best.placement.offset[2]}, "rotation_degrees": {"x": 0.0, "y": 0.0, "z": solution.best.rotation_z}},
         },
     });
+    if refresh || !shared_with.is_empty() {
+        out["shared_with"] = json!(shared_with);
+    }
+    let candidates_named = || solution.ambiguous_rotations.iter().map(|r| format!("{r}")).collect::<Vec<_>>().join(", ");
     if !apply {
-        out["status"] = json!(if same { "unchanged" } else { "dry_run" });
-        out["would_apply"] = json!(passes && !same);
+        out["status"] = json!(if passes && !solution.resolved { "ambiguous_rotation" } else if same { "unchanged" } else { "dry_run" });
+        out["would_apply"] = json!(passes && !same && solution.resolved);
         if !passes {
             out["refusal_if_applied"] = json!("the fit fails; nothing would be written");
+        } else if !solution.resolved {
+            out["refusal_if_applied"] = json!(format!("rotations {} fit equally and the model differs between them; pass rotation_z", candidates_named()));
         }
         return Ok(CallToolResult::json(&out));
     }
     if !passes {
         out["status"] = json!("refused");
         return Ok(refusal("fit_failed", format!("{lcsc}'s model does not fit {reference}: {}", solution.best.report.reasons.join("; ")), out));
+    }
+    if !solution.resolved {
+        out["status"] = json!("refused");
+        return Ok(refusal(
+            "ambiguous_rotation",
+            format!("{lcsc}'s model fits {reference} equally at rotations {} and its shape differs between them (pin 1 or polarity would move); no orientation hint decides. Pass rotation_z (one of {}) from the part's drawing.", candidates_named(), candidates_named()),
+            out,
+        ));
     }
     if same {
         out["status"] = json!("unchanged");
@@ -1224,10 +1459,15 @@ pub(crate) async fn fetch_with(args: &Value, ctx: &ToolContext, http: &Http) -> 
     // Check again on what the board now holds.
     let tree = konnect_sexp::parse_sexp(&after_text).context("parse the board after the edit")?;
     let after_fps = read_footprints(&tree);
-    let after = {
-        let mut cache = ShapeCache::new();
-        fit_rows(&after_fps, &board_dir, &vars, Some(std::slice::from_ref(&reference)), &mut cache)
-    };
+    let after = tokio::task::spawn_blocking({
+        let (board_dir, vars, reference) = (board_dir.clone(), vars.clone(), reference.clone());
+        move || {
+            let mut cache = ShapeCache::new();
+            fit_rows(&after_fps, &board_dir, &vars, Some(std::slice::from_ref(&reference)), &mut cache)
+        }
+    })
+    .await
+    .unwrap_or_default();
     let after_row = after.into_iter().find(|r| r.json["model"]["index"] == json!(model_index) || r.json["model"].is_null());
     out["status"] = json!("applied");
     out["method"] = json!(method);
@@ -1245,10 +1485,13 @@ pub(crate) fn render_3d_tool() -> ToolDef {
         "render_board_3d",
         "Render the board in 3D with kicad-cli's renderer (the real models, as KiCad's 3D viewer \
          draws them) and say beside the picture which models can be trusted: every model is \
-         fit-checked first (as check_model_fit). 'untruthful': 'flag' (default) renders all and \
-         lists the untruthful ones; 'hide' hides models that do not fit or are declared stand-ins \
-         in the render copy (the board is not changed); 'refuse' renders nothing while any model \
-         is untruthful. model_vars are passed to kicad-cli as --define-var.",
+         fit-checked first (as check_model_fit). Untruthful = any verdict but pass: fail, \
+         stand_in, undeclared (fits, source not declared), missing, unreadable, unsupported. \
+         'untruthful': 'flag' (default) renders all and lists them; 'hide' hides, in the render \
+         copy only (the board is not changed), the drawn models whose place or identity is known \
+         wrong (fail, stand_in, unreadable) and lists the undeclared ones, which stay; 'refuse' \
+         renders nothing while any model is untruthful. A reply with fetched models carries \
+         their attribution. model_vars are passed to kicad-cli as --define-var.",
         json!({
             "type": "object",
             "properties": {
@@ -1316,6 +1559,8 @@ async fn handle_render_board_3d(args: &Value, ctx: &ToolContext) -> anyhow::Resu
     })
     .await?;
     let bad: Vec<&Row> = rows.iter().filter(|r| r.verdict != Verdict::NoModel && !r.truthful).collect();
+    let notes = render_notes(&rows, untruthful == "hide");
+    let attribution = attribution_of(&rows);
     let bad_json: Vec<Value> = bad
         .iter()
         .map(|r| json!({"reference": r.reference, "verdict": r.verdict.name(), "model": r.json["model"]["path"], "reasons": r.json["reasons"]}))
@@ -1323,8 +1568,8 @@ async fn handle_render_board_3d(args: &Value, ctx: &ToolContext) -> anyhow::Resu
     if untruthful == "refuse" && !bad.is_empty() {
         return Ok(refusal(
             "untruthful_models",
-            format!("{} model(s) do not fit or are stand-ins: {}", bad.len(), bad.iter().map(|r| r.reference.as_str()).collect::<Vec<_>>().join(", ")),
-            json!({"untruthful_models": bad_json, "next_step": "fetch_lcsc_model for parts with an LCSC number, or render with untruthful='hide' or 'flag'"}),
+            format!("{} model(s) are untruthful: {}", bad.len(), headline(&rows)),
+            json!({"untruthful_models": bad_json, "next_step": "fetch_lcsc_model for parts with an LCSC number, a provenance sidecar for undeclared models, or render with untruthful='hide' or 'flag'"}),
         ));
     }
     // A render-only copy: ${KIPRJMOD} pinned to the board's folder, and the
@@ -1334,6 +1579,7 @@ async fn handle_render_board_3d(args: &Value, ctx: &ToolContext) -> anyhow::Resu
     if untruthful == "hide" {
         let targets: Vec<(String, usize)> = bad
             .iter()
+            .filter(|r| hidden_by_hide(r.verdict))
             .filter_map(|r| Some((r.reference.clone(), r.json["model"]["index"].as_u64()? as usize)))
             .collect();
         copy_text = hide_models_in_text(&copy_text, &targets)?;
@@ -1384,8 +1630,13 @@ async fn handle_render_board_3d(args: &Value, ctx: &ToolContext) -> anyhow::Resu
         "model_fit": summary_json(&rows),
         "untruthful_models": bad_json,
         "hidden_in_render": hidden,
-        "note": if bad.is_empty() { "every model in the picture fits its footprint and none is a declared stand-in".to_string() } else if untruthful == "hide" { format!("{} untruthful model(s) are hidden in this picture", hidden.len()) } else { format!("{} model(s) in this picture are not where the part is, or are stand-ins: do not judge those parts from it", bad.len()) },
+        "note": notes.join(" "),
+        "notes": notes,
     });
+    let mut meta = meta;
+    if !attribution.is_empty() {
+        meta["attribution"] = json!(attribution);
+    }
     Ok(CallToolResult {
         content: vec![
             ToolContent::Text { text: meta.to_string() },
@@ -1393,6 +1644,79 @@ async fn handle_render_board_3d(args: &Value, ctx: &ToolContext) -> anyhow::Resu
         ],
         is_error: false,
     })
+}
+
+/// `untruthful: hide` hides drawn models whose place or identity is known
+/// wrong; an undeclared model fits and stays (it is listed).
+pub(crate) fn hidden_by_hide(v: Verdict) -> bool {
+    matches!(v, Verdict::Fail | Verdict::StandIn | Verdict::Unreadable)
+}
+
+/// What a picture of these rows can and cannot be trusted for, one
+/// sentence per group (L5: a missing model is not "in the picture").
+pub(crate) fn render_notes(rows: &[Row], hide: bool) -> Vec<String> {
+    let refs = |v: Verdict| -> Vec<&str> { rows.iter().filter(|r| r.verdict == v).map(|r| r.reference.as_str()).collect() };
+    let list = |r: &[&str]| {
+        let mut s = r.iter().take(10).copied().collect::<Vec<_>>().join(", ");
+        if r.len() > 10 {
+            s.push_str(&format!(" +{}", r.len() - 10));
+        }
+        s
+    };
+    let mut out = Vec::new();
+    let checked = rows.iter().filter(|r| r.verdict != Verdict::NoModel).count();
+    let truthful = rows.iter().filter(|r| r.truthful).count();
+    if truthful == checked {
+        out.push(format!("All {checked} models fit their footprints and have a declared source that is the part's own."));
+    } else {
+        out.push(format!("{truthful} of {checked} models are truthful."));
+    }
+    let wrong: Vec<&str> = [Verdict::Fail, Verdict::StandIn, Verdict::Unreadable].iter().flat_map(|v| refs(*v)).collect();
+    if !wrong.is_empty() {
+        if hide {
+            out.push(format!("Hidden in this picture (misplaced, stand-in or unreadable): {}.", list(&wrong)));
+        } else {
+            let fail = refs(Verdict::Fail);
+            let stand = refs(Verdict::StandIn);
+            if !fail.is_empty() {
+                out.push(format!("Drawn but not where the part is (or not its shape): {}; do not judge those parts from this picture.", list(&fail)));
+            }
+            if !stand.is_empty() {
+                out.push(format!("Drawn with another part's model (declared stand-ins): {}.", list(&stand)));
+            }
+            let unr = refs(Verdict::Unreadable);
+            if !unr.is_empty() {
+                out.push(format!("Unreadable STEP, so unchecked (kicad-cli may still draw it): {}.", list(&unr)));
+            }
+        }
+    }
+    let und = refs(Verdict::Undeclared);
+    if !und.is_empty() {
+        out.push(format!("Drawn and fitting, but with no declared source (no or stale provenance sidecar), so not known to be the real part: {}.", list(&und)));
+    }
+    let missing = refs(Verdict::Missing);
+    if !missing.is_empty() {
+        out.push(format!("Not in the picture (model file not found): {}.", list(&missing)));
+    }
+    let uns = refs(Verdict::Unsupported);
+    if !uns.is_empty() {
+        out.push(format!("Drawn but not checked (no STEP beside the model): {}.", list(&uns)));
+    }
+    let none = refs(Verdict::NoModel);
+    if !none.is_empty() {
+        out.push(format!("No model, nothing drawn: {}.", list(&none)));
+    }
+    out
+}
+
+/// Attribution lines for fetched models among the rows (L6).
+pub(crate) fn attribution_of(rows: &[Row]) -> Vec<String> {
+    let fetched: Vec<&str> = rows.iter().filter(|r| r.json["source"]["kind"] == "fetched" || r.json["source"]["claimed"] == "fetched").map(|r| r.reference.as_str()).collect();
+    if fetched.is_empty() {
+        Vec::new()
+    } else {
+        vec![format!("{EASYEDA_ATTRIBUTION}: {}", fetched.join(", "))]
+    }
 }
 
 #[cfg(test)]
