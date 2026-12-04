@@ -64,7 +64,8 @@ pub(crate) fn tools() -> Vec<ToolDef> {
              and its provenance sidecar (C#, model uuid, URLs, date, sha256) go into 'models_dir' \
              (default '<board folder>/3dmodels/lcsc', written as ${KIPRJMOD}/…); the KiCad library \
              is never written. A second call with the file and sidecar in place uses them without \
-             the network (sha256-checked). 'apply': 'dry_run' (default) changes nothing; 'apply' \
+             the network (sha256-checked). 'apply': 'dry_run' (default) downloads into models_dir \
+             but leaves the board unchanged; 'apply' \
              replaces the footprint's model entry live in KiCad (one undo step) or in the saved file \
              when KiCad does not hold the board, and only when the fit passes; the board is checked \
              again afterwards.",
