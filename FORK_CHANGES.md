@@ -2930,3 +2930,33 @@ The re-check (`reviews/pass36-opus-review.md`, "Re-check") was a conditional go.
 | RL3 | Tests for the surviving mutations R4, R8, R9, R10, R20, R24 and N9. |
 
 Report: `reviews/pass36-report.md`, section "Fix round 2 (2026-12-04)".
+
+## Whole-fork review fixes, round 1 (2026-12-04)
+
+**Problem:** the whole-fork Rust review (`reviews/rust-full-review/SUMMARY.md`) found three Highs and two Mediums fixed here: the JLCPCB fab rules switched off net-class clearances (B-F2), `engineering_calc` could hang or abort the server (B-F1), an ESD swap group of 8+ channels hung it (E-H1), any handler panic ended it (F-PANIC1), and a `"` in a net name made KiCad drop the whole rules file while the tool reported success (B-F3).
+- **Branch:** `review-fixes-1` in `Konnect-fix1`, from `safe-writes` cdc3b72.
+- **Report:** `reviews/review-fixes-1-report.md`; experiments and logs in `reviews/review-fixes-1-artefacts/`.
+
+### What changed
+
+| Item | Change |
+|---|---|
+| `apply_fab_rules` (B-F2) | The four copper spacing rules (track spacing outer/inner, track to pad, pad/via to pad/via) are `physical_clearance` floors (track spacing with `A.Net != B.Net`). KiCad 10.0.8 takes one matching `clearance` rule and skips net-class clearances when a custom rule matches (`drc_engine.cpp` EvalRules, read from source); `physical_clearance` is checked by its own provider beside the class clearance. Proved with kicad-cli (`bf2-precedence/`): HV 1.0 mm and Default 0.2 mm (tracks, pads, vias) now enforced, the fab floor still catches a gap a looser class allows, intent clearance rules still govern their net, a custom rule goes below a floor only with its own `physical_clearance`. New reply field `clearance_rules_over_net_classes`. Re-check of the three boards with the corrected rules: no new violation (smallest different-net gap 0.200 mm on each). |
+| `engineering_calc` (B-F1) | Finite range for every numeric input (`value` 1e-15…1e15, `total_ohm` 0.001…1e12, upper bounds on the rest). `eecalc::series_values` walks at most 40 decades by integer exponent; non-finite or non-positive bounds give no values. |
+| `pin_swap::groups::resolve_esd` (E-H1) | Channel orders walked lazily (`next_permutation`, the old lexicographic order), stopping at 256 configurations or 200,000 visits (`search_stopped` reported). `SwapGroup::validate` refuses more than `MAX_ESD_CHANNELS` (8); a saved group over it is disabled at resolve time. |
+| `mcp::panic_guard` (new, F-PANIC1) | `CatchUnwind` future adapter and a panic-location hook. `McpHandler` answers a handler panic with `handler_panicked` naming the tool; the stdio loop answers any other panic with JSON-RPC -32603 and keeps reading. `QueryCache` and `BoardSessionMemory` recover a poisoned lock. `routability/mod.rs:2961` round is a saturating add. |
+| Design-intent rules (B-F3) | `dru_string` escapes `\` and `"` for the file; `quoted` escapes only `'` (KiCad's condition tokenizer knows `\'` only, `kicad-10-0-8-libeval-compiler-cpp`); rule names keyed as written; `managed_rule_names` escape-aware; unspellable names refused by `DesignIntent::validate`. `apply_design_intent` runs `kicad_accepts_rules` and refuses a file KiCad would drop. |
+
+### Tests
+- B-F2: `design_intent::tests::fab_copper_spacing_is_a_physical_clearance_floor_between_nets`; `drc_oracle::fab_floors_keep_net_class_clearances` (kicad-cli).
+- B-F1: `calc_input_tests::extreme_series_inputs_are_refused_at_once` (the review's three hang cases and more, each with a 10 s guard), `calc_input_tests::series_searches_at_the_range_ends_answer`, `eecalc::tests::series_values_is_bounded_by_construction`.
+- E-H1: `pin_swap::tests::esd_groups_up_to_the_limit_resolve_in_bounded_time`, `an_esd_group_over_the_channel_limit_is_refused_and_a_saved_one_is_disabled`, `esd_orders_are_walked_in_the_old_order`.
+- F-PANIC1: `mcp::handler::panic_boundary_tests::a_panicking_tool_is_an_error_naming_it_and_the_server_keeps_answering`, `mcp::panic_guard::tests::*`, `tools::query_cache_poison_tests::a_poisoned_cache_lock_is_recovered`, `recheck34_tests::previous_state_round_u64_max_saturates`.
+- B-F3: `design_intent::tests::a_quote_in_a_net_name_is_escaped_in_the_rule_text`, `net_names_a_rule_condition_cannot_spell_are_refused`; `drc_oracle::rules_for_nets_with_quotes_and_backslashes_load_and_fire`, `drc_oracle::apply_design_intent_refuses_a_rules_file_kicad_drops` (kicad-cli).
+- Mutations for each fix are listed in the report; every one made its tests fail.
+
+### Known limits
+- An intent `clearance` rule (`intent: clearance <net>`) still replaces the *other* net's class clearance where it matches (intent 0.5 mm next to an HV 1.0 mm net checks 0.5; kicad-cli, `bf2-precedence` P13). The `intent_<net>` class already carries the intent clearance, so the rule could go; not changed in this round.
+- Where a class clearance and a fab floor are both broken, KiCad reports two markers for one gap.
+- Out-of-memory aborts cannot be caught (F-PANIC1); a tool that panics part-way through a multi-step change may leave some of it done (the reply says so).
+- Intent rule-name collisions (`X inner` vs `X`'s inner rule; pair keys joined by `/`) and `specctra/native.rs`'s reading of escaped intent rule names are not addressed.

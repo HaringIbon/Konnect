@@ -3296,3 +3296,28 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - Optional, shown in the row: `stand_in_for`, `actually`, `lcsc`, `manufacturer_part`, `easyeda_uuid`, `fetched_at`, `origin`, `license`, `note`. Other keys are kept in the file and ignored.
 
 **Fetched models and version control:** EasyEDA's models are JLCEDA/EasyEDA's (the record's licence and the Terms & Conditions, docdb `easyeda-terms-and-conditions-2026-09`): attribution required, commercial use granted only inside JLCEDA/EasyEDA, no redistribution granted. Commit the sidecars and records, not the STEPs. Recommended `.gitignore` line in a board repository: `3dmodels/lcsc/*.step`. `fetch_lcsc_model` downloads one part per call, on request.
+
+## Unreleased (fork): whole-fork review fixes, round 1 (B-F2, B-F1, E-H1, F-PANIC1, B-F3)
+
+**`apply_fab_rules` (JLCPCB): the copper spacing limits are floors (B-F2).**
+- `fab: jlcpcb track spacing, outer`, `… track spacing, inner`, `… track to pad` and `… pad/via to pad/via` now use `(constraint physical_clearance (min …))`, and the two track-spacing rules gained `A.Net != B.Net`. Before, they were `clearance` rules, and KiCad 10 uses a matching `clearance` rule instead of either net's class clearance (`drc_engine.cpp` EvalRules), so every net class's clearance was switched off (an HV class at 1.0 mm passed at 0.3 mm; the Default 0.2 mm between outer tracks was checked at 0.127 mm). Now KiCad checks the class clearance and the fab floor side by side; where both are broken, DRC shows two markers for one gap.
+- Re-run `apply_fab_rules` (`dry_run: false`) to rewrite the four rules in place.
+- **Custom rules:** a custom `clearance` rule still replaces class clearances where it matches, but no longer goes below a fab floor. To go below one (a cited fab exception), give the custom rule its own `physical_clearance` too.
+- **New reply field `clearance_rules_over_net_classes`** (`[{rule, condition, min_mm}]`, with a warning): every rule left in the file that sets a `clearance` and so replaces class clearances where it matches (custom, board-min, intent and user rules).
+- Tool description updated.
+
+**`engineering_calc`: input ranges (B-F1).** Every numeric input must be finite and within a range; outside it the call is `invalid_argument` naming the field: `value` 1e-15…1e15, `total_ohm` 0.001…1e12, `ratio` (0, 1], `vin_v`/`vout_v` ±1e6, `current_a` ≤ 1e4, `temp_rise_c` ≤ 1000, `copper_oz` ≤ 100, `length_mm` ≤ 1e6, `width_mm`/`gap_mm` ≤ 1e4, `height_mm`/`thickness_mm` ≤ 1000, `er` 1…1e4, `target_ohm` ≤ 1e6, `temp_c` ≤ 1e4. Before, `value: 1e308`, `value: 5e-324` or `total_ohm: 1e308` hung the server or aborted it on memory. The schema gives `minimum`/`maximum` for `value` and `total_ohm`.
+
+**`esd_channels` swap groups: at most 8 channels (E-H1).**
+- `set_design_intent` refuses a group with more than 8 channels (`invalid_argument` on `swap_groups`: "at most 8 channels (N given) …"). A group already saved with more is disabled when resolved (its `error` gives the reason) instead of hanging every `check_routability`, `suggest_pin_swaps` and `apply_pin_swaps`.
+- Resolution walks the channel orders one at a time and stops at 256 configurations or 200,000 visited (order, flip) pairs; when it stops early, the group's `refused` gains `{"search_stopped": {visited, configurations_kept, max_configurations, max_visits}, "reason"}`, and `configurations_refused` counts only the orders searched. The configurations kept are the same as before (same order).
+
+**All tools: a panic is an error, not a dead server (F-PANIC1).**
+- New error kind `handler_panicked` (`{"kind": "handler_panicked", "tool", "reason"}`, reason = panic message and source location). The message says the server is still running and that whether the tool changed anything is unknown: inspect before retrying. Before, any panic in a handler ended the stdio server.
+- A panic in message handling outside a tool answers that request with JSON-RPC error -32603.
+- `check_routability`: `previous_state.round` u64::MAX now saturates (it overflowed: a panic in debug builds, a wrap to 0 in release).
+
+**Design-intent rule text (B-F3).**
+- Net names with `"` or `\` are now escaped in `intent: …` rule names and conditions (`"` → `\"`, `\` → `\\` in the file; `'` → `\'` in the condition). Before, a `"` made KiCad drop the whole rules file. `dru_rules` keys in `apply_design_intent`'s reply are the names as written in the file (escaped). Rule text for other names is unchanged.
+- `set_design_intent` (and loading a saved intent) refuses a net or pair name with a control character, a backslash right before `'`, or a trailing backslash: no KiCad condition can name it exactly.
+- `apply_design_intent` now proves the merged `.kicad_dru` loads in KiCad (as `apply_fab_rules` does). New reply field `kicad_accepts_rules` (true/false/null). False: refused with `invalid_argument`, nothing written (dry run: `error` in the plan). Null (no kicad-cli): a warning.
