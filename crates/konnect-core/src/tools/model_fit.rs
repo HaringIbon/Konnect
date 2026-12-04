@@ -501,6 +501,7 @@ pub(crate) fn fit_rows(
             "reference": fp.reference,
             "footprint": fp.lib_id,
             "side": if fp.geometry.side == Side::Front { "front" } else { "back" },
+            "at_mm": [fp.at.0, fp.at.1],
             "rotation_deg": fp.rotation,
             "lcsc": fp.lcsc,
         });
@@ -916,9 +917,9 @@ pub(crate) fn solution_json(s: &fit::Solution) -> Value {
     })
 }
 
-/// Replace (or append) one model entry in a board text.
-pub(crate) fn edit_model_in_text(text: &str, reference: &str, index: usize, path: &str, p: &Placement) -> Result<String> {
-    use konnect_sexp::writer::{apply_edits, find_balanced_block, find_block_starts, SexpEdit};
+/// The byte range of footprint `reference` in a board text.
+fn footprint_block(text: &str, reference: &str) -> Result<(usize, usize)> {
+    use konnect_sexp::writer::{find_balanced_block, find_block_starts};
     let mut target = None;
     for start in find_block_starts(text, "footprint") {
         let Some((s, e)) = find_balanced_block(text, start) else { continue };
@@ -937,14 +938,52 @@ pub(crate) fn edit_model_in_text(text: &str, reference: &str, index: usize, path
             target = Some((s, e));
         }
     }
-    let (s, e) = target.with_context(|| format!("no footprint {reference} in the board"))?;
-    let block = &text[s..e];
-    // Direct-child model blocks of this footprint.
-    let models: Vec<(usize, usize)> = find_block_starts(block, "model")
+    target.with_context(|| format!("no footprint {reference} in the board"))
+}
+
+/// Direct-child `(model …)` blocks of a footprint block, relative to it.
+fn model_blocks(block: &str) -> Vec<(usize, usize)> {
+    use konnect_sexp::writer::{find_balanced_block, find_block_starts};
+    find_block_starts(block, "model")
         .into_iter()
         .filter_map(|m| find_balanced_block(block, m))
         .filter(|&(ms, _)| depth_at(block, ms) == 1)
-        .collect();
+        .collect()
+}
+
+/// Hide the named model entries (a render-only copy: `render_board_3d`).
+pub(crate) fn hide_models_in_text(text: &str, targets: &[(String, usize)]) -> Result<String> {
+    use konnect_sexp::writer::{apply_edits, SexpEdit};
+    let mut edits = Vec::new();
+    for (reference, index) in targets {
+        let (s, e) = footprint_block(text, reference)?;
+        let block = &text[s..e];
+        let Some(&(ms, me)) = model_blocks(block).get(*index) else { continue };
+        let m = &block[ms..me];
+        if m.contains("(hide yes)") {
+            continue;
+        }
+        // After `(model "path"`.
+        let q0 = m.find('"').context("model without a quoted path")?;
+        let mut q1 = q0 + 1;
+        let b = m.as_bytes();
+        while q1 < b.len() && !(b[q1] == b'"' && b[q1 - 1] != b'\\') {
+            q1 += 1;
+        }
+        let at = s + ms + q1 + 1;
+        edits.push(SexpEdit { start: at, end: at, replacement: " (hide yes)".into() });
+    }
+    let out = apply_edits(text.to_string(), edits);
+    konnect_sexp::parse_sexp(&out).context("the render copy does not parse")?;
+    Ok(out)
+}
+
+/// Replace (or append) one model entry in a board text.
+pub(crate) fn edit_model_in_text(text: &str, reference: &str, index: usize, path: &str, p: &Placement) -> Result<String> {
+    use konnect_sexp::writer::{apply_edits, SexpEdit};
+    let (s, e) = footprint_block(text, reference)?;
+    let block = &text[s..e];
+    let models = model_blocks(block);
     let indent = {
         let line_start = block[..models.first().map(|m| m.0).unwrap_or(block.len() - 1)].rfind('\n').map(|i| i + 1).unwrap_or(0);
         let ws: String = block[line_start..].chars().take_while(|c| *c == '\t' || *c == ' ').collect();
@@ -1196,6 +1235,163 @@ pub(crate) async fn fetch_with(args: &Value, ctx: &ToolContext, http: &Http) -> 
         return Ok(refusal("readback_mismatch", format!("the model was written but the board's fit check of {reference} does not pass"), out));
     }
     Ok(CallToolResult::json(&out))
+}
+
+// ─── 3D render ──────────────────────────────────────────────────────────────
+
+pub(crate) fn render_3d_tool() -> ToolDef {
+    tool!(
+        "render_board_3d",
+        "Render the board in 3D with kicad-cli's renderer (the real models, as KiCad's 3D viewer \
+         draws them) and say beside the picture which models can be trusted: every model is \
+         fit-checked first (as check_model_fit). 'untruthful': 'flag' (default) renders all and \
+         lists the untruthful ones; 'hide' hides models that do not fit or are declared stand-ins \
+         in the render copy (the board is not changed); 'refuse' renders nothing while any model \
+         is untruthful. model_vars are passed to kicad-cli as --define-var.",
+        json!({
+            "type": "object",
+            "properties": {
+                "board": { "type": "string" },
+                "side": { "type": "string", "enum": ["top", "bottom", "left", "right", "front", "back"], "default": "top" },
+                "rotate": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "z": { "type": "number" } }, "additionalProperties": false, "description": "Board rotation in degrees, e.g. {x: -45, z: 45} for isometric" },
+                "zoom": { "type": "number", "minimum": 0.1, "maximum": 20, "default": 1 },
+                "perspective": { "type": "boolean", "default": false },
+                "quality": { "type": "string", "enum": ["basic", "high"], "default": "basic", "description": "'high' ray-traces (slower)" },
+                "width_px": { "type": "integer", "minimum": 100, "maximum": 4000, "default": 1200 },
+                "height_px": { "type": "integer", "minimum": 100, "maximum": 4000, "default": 900 },
+                "untruthful": { "type": "string", "enum": ["flag", "hide", "refuse"], "default": "flag" },
+                "output": { "type": "string", "description": "Also write the PNG here (absolute path)" },
+                "model_vars": model_vars_schema(),
+                "board_source": crate::tools::board_source::board_source_schema()
+            },
+            "required": ["board"]
+        }),
+        |args, ctx| async move { handle_render_board_3d(args, ctx).await }
+    )
+}
+
+async fn handle_render_board_3d(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
+    use base64::Engine;
+    let board = get_path(args, "board")?;
+    let vars = match vars_arg(args) {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let side = args.get("side").and_then(Value::as_str).unwrap_or("top").to_string();
+    if !["top", "bottom", "left", "right", "front", "back"].contains(&side.as_str()) {
+        return Ok(invalid_arg("side", "must be top, bottom, left, right, front or back"));
+    }
+    let untruthful = args.get("untruthful").and_then(Value::as_str).unwrap_or("flag");
+    if !["flag", "hide", "refuse"].contains(&untruthful) {
+        return Ok(invalid_arg("untruthful", "must be flag, hide or refuse"));
+    }
+    let quality = args.get("quality").and_then(Value::as_str).unwrap_or("basic");
+    if !["basic", "high"].contains(&quality) {
+        return Ok(invalid_arg("quality", "must be basic or high"));
+    }
+    let width = args.get("width_px").and_then(Value::as_u64).unwrap_or(1200).clamp(100, 4000);
+    let height = args.get("height_px").and_then(Value::as_u64).unwrap_or(900).clamp(100, 4000);
+    let zoom = args.get("zoom").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.1, 20.0);
+    let perspective = args.get("perspective").and_then(Value::as_bool).unwrap_or(false);
+    let rotate = args.get("rotate").filter(|v| v.is_object()).map(|r| {
+        let g = |k: &str| r.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+        format!("{},{},{}", g("x"), g("y"), g("z"))
+    });
+    let output = match args.get("output").and_then(Value::as_str) {
+        Some(o) if !Path::new(o).is_absolute() => return Ok(invalid_arg("output", "must be an absolute path")),
+        Some(o) => Some(PathBuf::from(o)),
+        None => None,
+    };
+    let (text, from) = match board_text(ctx, &board, args, "3D render").await? {
+        Ok(t) => t,
+        Err(r) => return Ok(r),
+    };
+    let board_dir = board.parent().map(Path::to_path_buf).unwrap_or_default();
+    let tree = konnect_sexp::parse_sexp(&text).context("parse board")?;
+    let footprints = read_footprints(&tree);
+    let rows = tokio::task::spawn_blocking({
+        let (vars, board_dir) = (vars.clone(), board_dir.clone());
+        move || fit_rows(&footprints, &board_dir, &vars, None, &mut ShapeCache::new())
+    })
+    .await?;
+    let bad: Vec<&Row> = rows.iter().filter(|r| r.verdict != Verdict::NoModel && !r.truthful).collect();
+    let bad_json: Vec<Value> = bad
+        .iter()
+        .map(|r| json!({"reference": r.reference, "verdict": r.verdict.name(), "model": r.json["model"]["path"], "reasons": r.json["reasons"]}))
+        .collect();
+    if untruthful == "refuse" && !bad.is_empty() {
+        return Ok(refusal(
+            "untruthful_models",
+            format!("{} model(s) do not fit or are stand-ins: {}", bad.len(), bad.iter().map(|r| r.reference.as_str()).collect::<Vec<_>>().join(", ")),
+            json!({"untruthful_models": bad_json, "next_step": "fetch_lcsc_model for parts with an LCSC number, or render with untruthful='hide' or 'flag'"}),
+        ));
+    }
+    // A render-only copy: ${KIPRJMOD} pinned to the board's folder, and the
+    // untruthful models hidden when asked.
+    let mut copy_text = text.replace("${KIPRJMOD}", &board_dir.to_string_lossy());
+    let mut hidden = Vec::new();
+    if untruthful == "hide" {
+        let targets: Vec<(String, usize)> = bad
+            .iter()
+            .filter_map(|r| Some((r.reference.clone(), r.json["model"]["index"].as_u64()? as usize)))
+            .collect();
+        copy_text = hide_models_in_text(&copy_text, &targets)?;
+        hidden = targets.iter().map(|t| t.0.clone()).collect();
+    }
+    let dir = tempfile::tempdir()?;
+    let stem = board.file_stem().context("board has no name")?;
+    let copy = dir.path().join(stem).with_extension("kicad_pcb");
+    std::fs::write(&copy, &copy_text)?;
+    if board.with_extension("kicad_pro").is_file() {
+        std::fs::copy(board.with_extension("kicad_pro"), copy.with_extension("kicad_pro"))?;
+    }
+    let png = dir.path().join("render.png");
+    let mut cmd: Vec<String> = vec![
+        "pcb".into(), "render".into(), "--output".into(), png.to_string_lossy().into_owned(),
+        "--width".into(), width.to_string(), "--height".into(), height.to_string(),
+        "--side".into(), side.clone(), "--quality".into(), quality.into(), "--background".into(), "opaque".into(),
+        "--zoom".into(), zoom.to_string(),
+    ];
+    if perspective {
+        cmd.push("--perspective".into());
+    }
+    if let Some(r) = &rotate {
+        cmd.push("--rotate".into());
+        cmd.push(r.clone());
+    }
+    for (k, v) in &vars {
+        cmd.push("--define-var".into());
+        cmd.push(format!("{k}={v}"));
+    }
+    cmd.push(copy.to_string_lossy().into_owned());
+    let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
+    if let Err(e) = crate::tools::cli::run_cli_public(&ctx.config.kicad_cli, &refs).await {
+        return Ok(refusal("render_failed", format!("kicad-cli pcb render failed: {e:#}"), json!({"hint": "the 3D renderer needs OpenGL (Mesa's software renderer works headless); see kicad-cli pcb render --help"})));
+    }
+    let bytes = std::fs::read(&png).context("kicad-cli wrote no image")?;
+    if let Some(o) = &output {
+        std::fs::write(o, &bytes).with_context(|| format!("write {}", o.display()))?;
+    }
+    let meta = json!({
+        "board": board,
+        "source": from,
+        "side": side,
+        "rotate": rotate,
+        "quality": quality,
+        "output": output,
+        "untruthful_mode": untruthful,
+        "model_fit": summary_json(&rows),
+        "untruthful_models": bad_json,
+        "hidden_in_render": hidden,
+        "note": if bad.is_empty() { "every model in the picture fits its footprint and none is a declared stand-in".to_string() } else if untruthful == "hide" { format!("{} untruthful model(s) are hidden in this picture", hidden.len()) } else { format!("{} model(s) in this picture are not where the part is, or are stand-ins: do not judge those parts from it", bad.len()) },
+    });
+    Ok(CallToolResult {
+        content: vec![
+            ToolContent::Text { text: meta.to_string() },
+            ToolContent::Image { data: base64::engine::general_purpose::STANDARD.encode(&bytes), mime_type: "image/png".into() },
+        ],
+        is_error: false,
+    })
 }
 
 #[cfg(test)]
