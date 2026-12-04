@@ -295,38 +295,56 @@ fn a_class_clearance_change_touches_the_neighbours() {
 
 // ─── 4. The lock file ────────────────────────────────────────────────────────
 
-/// C6: lock fields outside every digest are read as they are: the `drc`
-/// block (the gate uses its `errors` and `unconnected_by_net`), `scope`, `board`.
-/// Also a coordinate of 1e300 with its digests recomputed: no range check.
+/// C6 (F7, fixed): every lock field is under the whole-body digest: an
+/// edit of the `drc` block, `scope`, `board`, or a fingerprint item's nets
+/// or shapes is refused. A coordinate of 1e300 with every digest made to
+/// fit is refused by the range check.
 #[test]
-fn bug_lock_fields_outside_the_digests_are_accepted() {
+fn lock_fields_outside_the_item_digests_are_refused_when_edited() {
     let dir = tempfile::tempdir().unwrap();
     let board = module_board(dir.path());
     let text = std::fs::read_to_string(&board).unwrap();
     let a = lock_of(&text, &board).to_text("m.kicad_pcb");
     let path = dir.path().join("m.routelock.json");
-    let mut v: Value = serde_json::from_str(&a).unwrap();
-    v["drc"] = json!({"errors": 999, "unconnected_by_net": {"GND": 500}, "seconds": 1.0});
-    v["scope"] = json!("bogus");
-    v["board"] = json!("some_other_board.kicad_pcb");
-    std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
-    let l = Lock::read(&path).expect("accepted");
-    assert_eq!(l.drc["errors"], 999);
-    assert_eq!(l.scope, "bogus");
-    // Hostile number with digests made to fit.
+    std::fs::write(&path, &a).unwrap();
+    Lock::read(&path).expect("the lock as written reads");
+    let edit = |f: &dyn Fn(&mut Value)| {
+        let mut v: Value = serde_json::from_str(&a).unwrap();
+        f(&mut v);
+        std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+        Lock::read(&path).err().map(|e| e.to_string())
+    };
+    assert_eq!(edit(&|_| {}), None, "reformatting (compact JSON, same values) is not an edit");
+    let edits: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+        ("drc", Box::new(|v| v["drc"] = json!({"errors": 999, "unconnected_by_net": {"GND": 500}, "seconds": 1.0}))),
+        ("scope", Box::new(|v| v["scope"] = json!("bogus"))),
+        ("board", Box::new(|v| v["board"] = json!("some_other_board.kicad_pcb"))),
+        ("clearance", Box::new(|v| v["clearance_mm"] = json!(0.01))),
+        ("fp nets", Box::new(|v| v["fingerprint_items"]["footprints"][0]["nets"] = json!([]))),
+        ("fp shapes", Box::new(|v| v["fingerprint_items"]["footprints"][0]["shapes"] = json!([]))),
+        ("no digest", Box::new(|v| { v.as_object_mut().unwrap().remove("lock_sha256"); })),
+    ];
+    for (what, f) in &edits {
+        let e = edit(f.as_ref()).unwrap_or_else(|| panic!("{what}: an edit was accepted"));
+        assert!(e.contains("lock_sha256") || e.contains("digest"), "{what}: {e}");
+    }
+    // Hostile number with every digest made to fit (the item's, the
+    // copper's and the whole body's): refused by the range check.
     let mut h: Value = serde_json::from_str(&a).unwrap();
     let net = h["nets"].as_object().unwrap().keys().next().unwrap().clone();
     let it = &mut h["nets"][&net][0];
     let key = if it["start"].is_array() { "start" } else { "at" };
     it[key][0] = json!(1e300);
-    let item = CopperItem::from_json(&net, it).unwrap();
-    it["sha"] = json!(item.sha());
-    let items: Vec<CopperItem> = h["nets"].as_object().unwrap().iter().flat_map(|(n, l)| l.as_array().unwrap().iter().map(move |i| CopperItem::from_json(n, i).unwrap())).collect();
-    h["copper"]["sha256"] = json!(copper_sha(items.iter()));
+    h["lock_sha256"] = json!(body_sha(&h));
     std::fs::write(&path, serde_json::to_string(&h).unwrap()).unwrap();
-    let l = Lock::read(&path).expect("a 1e300 mm coordinate is accepted");
-    let x = l.nets[&net].iter().find_map(|i| i.start.or(i.at)).unwrap();
-    eprintln!("REVIEW 1e300 mm reads as {} nm (i64::MAX = {})", x.0.max(0), i64::MAX);
+    let e = Lock::read(&path).unwrap_err().to_string();
+    assert!(e.contains("outside"), "{e}");
+    // A scope other than all / unlocked, digest made to fit: refused.
+    let mut sc: Value = serde_json::from_str(&a).unwrap();
+    sc["scope"] = json!("bogus");
+    sc["lock_sha256"] = json!(body_sha(&sc));
+    std::fs::write(&path, serde_json::to_string(&sc).unwrap()).unwrap();
+    assert!(Lock::read(&path).unwrap_err().to_string().contains("scope"));
     // A truncated lock and a wrong format are refused.
     std::fs::write(&path, &a[..a.len() / 2]).unwrap();
     assert!(Lock::read(&path).unwrap_err().to_string().contains("not JSON"));

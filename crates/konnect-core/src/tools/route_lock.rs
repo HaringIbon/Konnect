@@ -270,6 +270,20 @@ impl CopperItem {
     }
 
     fn from_json(net: &str, v: &Value) -> anyhow::Result<Self> {
+        // Coordinates and sizes stay within 10 m (a hostile 1e300 would read
+        // as i64::MAX nm).
+        for k in ["start", "mid", "end", "at"] {
+            for x in v[k].as_array().into_iter().flatten() {
+                if !x.as_f64().is_some_and(|x| x.abs() < MAX_MM) {
+                    anyhow::bail!("the lock's item of {net} has {k} {x} outside ±{MAX_MM} mm");
+                }
+            }
+        }
+        for k in ["width", "size", "drill"] {
+            if !v[k].is_null() && !v[k].as_f64().is_some_and(|x| (0.0..MAX_MM).contains(&x)) {
+                anyhow::bail!("the lock's item of {net} has {k} {} outside 0..{MAX_MM} mm", v[k]);
+            }
+        }
         let pt = |k: &str| -> Option<(i64, i64)> { v[k].as_array().filter(|a| a.len() == 2).and_then(|a| Some((nm(a[0].as_f64()?), nm(a[1].as_f64()?)))) };
         let mm = |k: &str| v[k].as_f64().map(nm);
         let item = CopperItem {
@@ -1238,6 +1252,13 @@ impl Lock {
             "fingerprint_items": fp_items,
             "nets": nets,
         });
+        // The whole-body digest (Pass 37 fix F7): over the lock as written
+        // and read back, every field but the digest itself.
+        let mut body = String::new();
+        write_json(&v, 0, 3, &mut body);
+        let digest = body_sha(&serde_json::from_str(&body).expect("the lock text is JSON"));
+        let mut v = v;
+        v["lock_sha256"] = json!(digest);
         let mut out = String::new();
         write_json(&v, 0, 3, &mut out);
         out.push('\n');
@@ -1251,6 +1272,17 @@ impl Lock {
         let v: Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", path.display()))?;
         if v["format"] != FORMAT {
             anyhow::bail!("{} is not a route lock of format {FORMAT} (format: {})", path.display(), v["format"]);
+        }
+        // Every field is under one digest (Pass 37 fix F7): drc, scope,
+        // board, inputs, provenance and the fingerprint items' nets and
+        // shapes too, not only the copper and the part digests.
+        match v["lock_sha256"].as_str() {
+            Some(d) if d == body_sha(&v) => {}
+            Some(_) => anyhow::bail!("the lock {} does not match its own digest (lock_sha256): the file was edited; save the lock again", path.display()),
+            None => anyhow::bail!("the lock {} has no lock_sha256 (saved before the Pass 37 fix round, or edited): save the lock again", path.display()),
+        }
+        if !matches!(v["scope"].as_str(), Some("all" | "unlocked")) {
+            anyhow::bail!("the lock {} has scope {}: only all or unlocked", path.display(), v["scope"]);
         }
         let mut nets = BTreeMap::new();
         for (net, items) in v["nets"].as_object().context("the lock has no 'nets'")? {
@@ -1290,6 +1322,49 @@ impl Lock {
         }
         Ok(lock)
     }
+}
+
+/// Lock coordinates and sizes stay below this (10 m).
+const MAX_MM: f64 = 10_000.0;
+
+/// The digest of a lock's JSON without its `lock_sha256` field: keys
+/// sorted at every level, numbers and strings as serde_json writes them.
+fn body_sha(v: &Value) -> String {
+    fn exact(v: &Value, out: &mut String) {
+        match v {
+            Value::Object(m) => {
+                let mut keys: Vec<&String> = m.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (k, key) in keys.iter().enumerate() {
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&Value::String((*key).clone()).to_string());
+                    out.push(':');
+                    exact(&m[*key], out);
+                }
+                out.push('}');
+            }
+            Value::Array(a) => {
+                out.push('[');
+                for (k, x) in a.iter().enumerate() {
+                    if k > 0 {
+                        out.push(',');
+                    }
+                    exact(x, out);
+                }
+                out.push(']');
+            }
+            other => out.push_str(&other.to_string()),
+        }
+    }
+    let mut out = String::new();
+    match v {
+        Value::Object(m) => exact(&Value::Object(m.iter().filter(|(k, _)| k.as_str() != "lock_sha256").map(|(k, x)| (k.clone(), x.clone())).collect()), &mut out),
+        other => exact(other, &mut out),
+    }
+    sha_hex(&out)
 }
 
 /// Copper in the lock's scope: everything (`all`) or the unlocked items.

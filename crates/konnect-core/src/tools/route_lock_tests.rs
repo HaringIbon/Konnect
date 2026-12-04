@@ -266,12 +266,13 @@ fn the_lock_text_is_deterministic_round_trips_and_refuses_hand_edits() {
     std::fs::write(&path, format!("{}1{}", &a[..i], &a[i..])).unwrap();
     let e = Lock::read(&path).unwrap_err().to_string();
     assert!(e.contains("edited"), "{e}");
-    // An item deleted (every other digest still right): the copper digest
-    // refuses it.
+    // An item deleted (every other digest still right, the whole-body one
+    // made to fit): the copper digest refuses it.
     let v: Value = serde_json::from_str(&a).unwrap();
     let mut dropped = v.clone();
     let first_net = dropped["nets"].as_object().unwrap().keys().next().unwrap().clone();
     dropped["nets"][&first_net].as_array_mut().unwrap().remove(0);
+    dropped["lock_sha256"] = json!(body_sha(&dropped));
     std::fs::write(&path, serde_json::to_string(&dropped).unwrap()).unwrap();
     assert!(Lock::read(&path).unwrap_err().to_string().contains("copper digest"));
     // An item edited and the copper digest made to fit: the item's own
@@ -282,9 +283,23 @@ fn the_lock_text_is_deterministic_round_trips_and_refuses_hand_edits() {
     item[key][0] = json!(item[key][0].as_f64().unwrap() + 0.5);
     let items: Vec<CopperItem> = edited["nets"].as_object().unwrap().iter().flat_map(|(n, l)| l.as_array().unwrap().iter().map(move |i| CopperItem::from_json(n, i).unwrap())).collect();
     edited["copper"]["sha256"] = json!(copper_sha(items.iter()));
+    edited["lock_sha256"] = json!(body_sha(&edited));
     std::fs::write(&path, serde_json::to_string(&edited).unwrap()).unwrap();
     let e = Lock::read(&path).unwrap_err().to_string();
     assert!(e.contains("its own digest"), "{e}");
+    // A fingerprint item's digest edited, the whole-body digest made to
+    // fit: the part digest refuses it; the part digests made to fit too:
+    // the fingerprint digest refuses it.
+    let mut fp = v.clone();
+    fp["fingerprint_items"]["footprints"][0]["sha"] = json!("0".repeat(64));
+    fp["lock_sha256"] = json!(body_sha(&fp));
+    std::fs::write(&path, serde_json::to_string(&fp).unwrap()).unwrap();
+    assert!(Lock::read(&path).unwrap_err().to_string().contains("fingerprint part 'footprints'"));
+    let items: Vec<FpItem> = fp["fingerprint_items"]["footprints"].as_array().unwrap().iter().map(FpItem::from_json).collect();
+    fp["fingerprint"]["parts"]["footprints"]["sha256"] = json!(Fingerprint::part_sha(&items));
+    fp["lock_sha256"] = json!(body_sha(&fp));
+    std::fs::write(&path, serde_json::to_string(&fp).unwrap()).unwrap();
+    assert!(Lock::read(&path).unwrap_err().to_string().contains("fingerprint digest"));
     // An item's text: each item on one line.
     assert!(a.lines().filter(|l| l.contains("\"kind\":\"segment\"")).count() > 100);
 }
