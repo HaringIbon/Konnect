@@ -343,6 +343,14 @@ fn lock_fields_outside_the_item_digests_are_refused_when_edited() {
         Lock::read(&path).err().map(|e| e.to_string())
     };
     assert_eq!(edit(&|_| {}), None, "reformatting (compact JSON, same values) is not an edit");
+    // Keys in another order (a JSON tool that sorts or reverses them) are
+    // not an edit either.
+    assert_eq!(edit(&|v| {
+        let m = v.as_object().unwrap().clone();
+        *v = Value::Object(m.into_iter().rev().collect());
+        let fp = v["fingerprint"].as_object().unwrap().clone();
+        v["fingerprint"] = Value::Object(fp.into_iter().rev().collect());
+    }), None, "key order is not an edit");
     let edits: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
         ("drc", Box::new(|v| v["drc"] = json!({"errors": 999, "unconnected_by_net": {"GND": 500}, "seconds": 1.0}))),
         ("scope", Box::new(|v| v["scope"] = json!("bogus"))),
