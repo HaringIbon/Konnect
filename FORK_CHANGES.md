@@ -2995,6 +2995,9 @@ Report: `reviews/pass36-report.md`, section "Fix round 2 (2026-12-04)".
 | F9 (Low) | The zone outline's display `hatch` is out of the fingerprint. Mask/paste-only Board Setup keys and a layer's user name are reported as changes but touch no net. |
 | F10 (Low) | A live rollback of a replay that only added copper deletes exactly the created items in one more KiCad commit (`Roll back route lock replay`) and checks the copper against the board before; KiCad's undo history and unsaved edits stay. A replay that ripped copper (`replace`) still reverts from the checkpoint (RevertDocument). |
 | F11 (Low) | Tests for each surviving mutation; see the report's mutation table. |
+| Found in the live shrunk-outline run | A pair or skew group (design intent pairs, `.kicad_dru` pair/skew rules, `_P`/`_N` names: `pcb_routing::import_groups`) is kept or dropped whole. Before, /ETH_RX_P and /ETH_TX_P were dropped (outside the shrunk outline) while their partners were kept, and the DRC trial refused the option on skew. |
+
+**Test counts (fix round):** lib 2468 passed, 0 failed, 63 ignored; kicad-cli `route_lock` (ignored) 9 passed; route_lock module 38 (`--include-ignored`); konnect crate 164 passed; konnect-ipc 178 passed. Mutations: the review's 17 plus R15b and 22 on the fix-round code, 40 in all; 39 caught; R16 (the live TOCTOU check) is live-only.
 
 **Tests added (fix round):** the review's `route_lock_review_tests.rs` (12, 2 ignored; the `bug_*` ones inverted as fixed), and in `route_lock_tests.rs`: committed-failure replies per step (fault injection, test builds only), the SES job filter, the tidy filter, digest flags, islands, D from the `.kicad_dru` and its comments, the fill flag, footprint copper graphics, pads and pour islands near a change, the completeness gate, the inner lock digests, `mm_to_nm` sweeps (konnect-ipc).
 
