@@ -1370,7 +1370,12 @@ mod recheck_tests {
             t.push_str(&format!("#{k}=CLOSED_SHELL('',(#{n},#{n},#{n},#{n},#{n},#{n},#{n},#{n}));\n"));
         }
         t.push_str("#130=CLOSED_SHELL('',());\nENDSEC;\n");
-        let e = read_shape_guarded(&t).unwrap_err().to_string();
+        // On a thread with a deadline, so a missing budget fails, not hangs.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_shape_guarded(&t).map(|_| ()).map_err(|e| e.to_string()));
+        });
+        let e = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the fan-out read did not end within 20 s").unwrap_err();
         assert!(e.contains("more than 5000000 representation items"), "{e}");
         // A plain square: SR → brep → shell → face = 3 item visits.
         let sq = format!("{HEAD}{SQUARE}{CTX}#40=SHAPE_REPRESENTATION('',(#14,#31),#21);\nENDSEC;\n");
