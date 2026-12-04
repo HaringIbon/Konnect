@@ -212,6 +212,8 @@ pub fn tools() -> Vec<ToolDef> {
         )
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback)
     );
+    // Pass 37: the route lock (save and replay the accepted copper).
+    tools.extend(crate::tools::route_lock::tools());
     tools
 }
 

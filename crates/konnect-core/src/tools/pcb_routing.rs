@@ -3260,7 +3260,7 @@ fn item_net(description: &str) -> Option<String> {
 
 /// Per net, the unconnected items of a report (an item pair counts for each
 /// net it names, once).
-fn unconnected_by_net(report: &cli::DrcReport) -> BTreeMap<String, usize> {
+pub(crate) fn unconnected_by_net(report: &cli::DrcReport) -> BTreeMap<String, usize> {
     let mut out = BTreeMap::new();
     for v in report.unconnected_items.iter().flatten() {
         let nets: BTreeSet<String> = v.items.iter().filter_map(|i| item_net(&i.description)).collect();
@@ -3896,7 +3896,7 @@ async fn handle_add_via(
 /// buried none, through both; a micro via must touch an outer layer. A type
 /// that contradicts the span is refused rather than sent, because KiCad would
 /// store a via whose type and layers disagree.
-fn via_span(
+pub(crate) fn via_span(
     start: &str,
     end: &str,
     requested: Option<&str>,
