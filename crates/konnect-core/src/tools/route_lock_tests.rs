@@ -717,3 +717,179 @@ fn tidy_leaves_the_replayed_nets_alone_unless_asked() {
     assert_eq!(left, vec![first.clone()]);
     assert!(only.len() == 1 && !nets.contains(only.iter().next().unwrap()));
 }
+
+// ─── Fix round: the review's surviving mutations (F11) ─────────────────────
+
+fn keepout_zone(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
+    format!("\t(zone (net 0) (net_name \"\") (layers \"F.Cu\" \"B.Cu\") (uuid \"cccccccc-0000-0000-0000-00000000000{}\") (name \"ko\") (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25) (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour not_allowed) (footprints allowed)) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1}))))\n", (x0 as i64) % 10)
+}
+
+fn with_board_item(text: &str, item: &str) -> String {
+    let close = text.rfind(')').unwrap();
+    format!("{}{item}{}", &text[..close], &text[close..])
+}
+
+/// R21, R22: the locked flag and any extra child are part of an item's
+/// digest (the lock tells a hand route from an autorouted one).
+#[test]
+fn the_locked_flag_and_extra_children_are_in_the_item_digest() {
+    let t = konnect_sexp::parse_sexp("(kicad_pcb (segment (start 1 1) (end 2 1) (width 0.2) (layer \"F.Cu\") (net \"A\") (uuid \"u\")))").unwrap();
+    let base = copper_items(&t).remove(0);
+    let mut locked = base.clone();
+    locked.locked = true;
+    let mut extra = base.clone();
+    extra.extra.push("(solder_mask_margin 0)".into());
+    assert_ne!(base.sha(), locked.sha());
+    assert_ne!(base.sha(), extra.sha());
+    assert_ne!(locked.sha(), extra.sha());
+    let t2 = konnect_sexp::parse_sexp("(kicad_pcb (segment (start 1 1) (end 2 1) (width 0.2) (layer \"F.Cu\") (locked yes) (net \"A\") (uuid \"v\")))").unwrap();
+    assert_eq!(copper_items(&t2).remove(0).sha(), locked.sha(), "parsed (locked yes) is the locked item");
+}
+
+/// R6: copper islands join items that touch and only those.
+#[test]
+fn islands_join_touching_copper_only() {
+    let t = konnect_sexp::parse_sexp(
+        "(kicad_pcb (segment (start 0 0) (end 1 0) (width 0.2) (layer \"F.Cu\") (net \"G\")) (segment (start 1 0) (end 1 1) (width 0.2) (layer \"F.Cu\") (net \"G\")) (via (at 1 1) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"G\")) (segment (start 5 5) (end 6 5) (width 0.2) (layer \"F.Cu\") (net \"G\")) (segment (start 1 1) (end 1 3) (width 0.2) (layer \"B.Cu\") (net \"G\")))",
+    )
+    .unwrap();
+    let items = copper_items(&t);
+    let mut groups: Vec<Vec<usize>> = islands(&items).into_iter().map(|mut g| { g.sort(); g }).collect();
+    groups.sort();
+    assert_eq!(groups, vec![vec![0, 1, 2, 4], vec![3]]);
+}
+
+/// R8, R11: D reads clearances of `.kicad_dru` constraints, and `#`
+/// comment lines (also a commented-out rule) change neither D nor the
+/// fingerprint.
+#[test]
+fn d_reads_dru_clearances_and_ignores_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    let base = clearance_max(&board).0;
+    assert!(base < 1.4, "{base}");
+    let dru = std::fs::read_to_string(dir.path().join("m.kicad_dru")).unwrap();
+    let fp0 = fp_of(&text, &board, "all", &[]).sha();
+    std::fs::write(dir.path().join("m.kicad_dru"), format!("{dru}\n# (rule old (constraint clearance (min 3mm)))\n#(rule x (constraint clearance (min 4mm)))\n")).unwrap();
+    assert_eq!(clearance_max(&board).0, base, "a commented-out rule is not read");
+    assert_eq!(fp_of(&text, &board, "all", &[]).sha(), fp0, "comments do not change the fingerprint");
+    std::fs::write(dir.path().join("m.kicad_dru"), format!("{dru}\n(rule wide (constraint clearance (min 1.5mm)) (condition \"A.NetName == '/X'\"))\n")).unwrap();
+    assert!((clearance_max(&board).0 - 1.5).abs() < 1e-9, "{}", clearance_max(&board).0);
+}
+
+/// R3: a zone's fill flag (filled or not) is not a change.
+#[test]
+fn a_zones_fill_flag_is_not_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    assert!(text.contains("(fill yes"));
+    let unfilled = text.replace("(fill yes", "(fill");
+    assert_eq!(fp_of(&text, &board, "all", &[]).sha(), fp_of(&unfilled, &board, "all", &[]).sha());
+}
+
+/// R5 (and F5): a footprint's copper graphic is part of the footprint and
+/// one of its shapes, in board coordinates.
+#[test]
+fn a_footprints_copper_graphic_is_in_its_digest_and_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    let anchor = "\t\t(at 111.5 125.4 90)\n";
+    assert_eq!(text.matches(anchor).count(), 1);
+    let t = text.replacen(anchor, &format!("{anchor}\t\t(fp_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (stroke (width 0.1) (type solid)) (fill solid) (layer \"B.Cu\") (uuid \"ffffffff-0000-0000-0000-000000000001\"))\n"), 1);
+    let (a, b) = (fp_of(&text, &board, "all", &[]), fp_of(&t, &board, "all", &[]));
+    let changes = compare(&a, &b);
+    assert_eq!(changes.len(), 1);
+    assert_eq!((changes[0].part.as_str(), changes[0].key.as_str()), ("footprints", "C1"));
+    let shapes = &changes[0].now.as_ref().unwrap().shapes;
+    let g = shapes.iter().find(|s| s.net.is_none() && s.pts.len() == 3).expect("the graphic's shape");
+    assert!(g.filled && g.closed && g.layers == vec!["B.Cu".to_string()]);
+    assert!(g.pts.iter().all(|p| (p.0 - 111.5).abs() <= 1.01 && (p.1 - 125.4).abs() <= 1.01), "{:?}", g.pts);
+    assert!(g.pts.iter().any(|p| (p.0 - 111.5).abs() > 0.5 || (p.1 - 125.4).abs() > 0.5));
+}
+
+/// R7: a change near another footprint's pad touches the pad's net, even
+/// when that net has no lock copper near the change.
+#[test]
+fn a_change_near_a_pad_touches_its_net() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    let mut lock = lock_of(&text, &board);
+    let d = clearance_max(&board).0 + TOUCH_MARGIN_MM;
+    // A pad of a net other than GND; its net's copper taken out of the lock.
+    let pad = lock.fingerprint.parts["footprints"].iter().flat_map(|i| i.shapes.iter()).find(|s| s.net.as_deref().is_some_and(|n| n != "GND" && !n.is_empty() && lock.nets.contains_key(n))).unwrap().clone();
+    let net = pad.net.clone().unwrap();
+    lock.nets.remove(&net);
+    let (cx, cy) = (pad.pts.iter().map(|p| p.0).sum::<f64>() / pad.pts.len() as f64, pad.pts.iter().map(|p| p.1).sum::<f64>() / pad.pts.len() as f64);
+    let t = with_board_item(&text, &keepout_zone(cx - 0.05, cy - 0.05, cx + 0.05, cy + 0.05));
+    let now = fp_of(&t, &board, "all", &[]);
+    let changes = compare(&lock.fingerprint, &now);
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    let tt = touched(&lock, &now, &changes, d);
+    assert!(tt.nets.get(&net).is_some_and(|w| w.iter().any(|x| x.contains("its pad"))), "{net}: {:?}", tt.nets.get(&net));
+}
+
+/// R19: a pour net's island near a change is dropped even when it is on no
+/// changed pad; its other islands are kept.
+#[test]
+fn a_pour_island_near_a_change_is_dropped_and_the_others_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    let lock = lock_of(&text, &board);
+    let d = clearance_max(&board).0 + TOUCH_MARGIN_MM;
+    let gnd = &lock.nets["GND"];
+    let groups = islands(gnd);
+    assert!(groups.len() > 3, "GND has islands: {}", groups.len());
+    // A small via island (a keep-out has no pads: only "near a change" can
+    // drop it).
+    let via = groups.iter().filter(|g| g.len() <= 3).flat_map(|g| g.iter().copied()).find(|&i| gnd[i].kind == "via").expect("a small GND via island");
+    let (x, y) = gnd[via].at.map(|(x, y)| (x as f64 / 1e6, y as f64 / 1e6)).unwrap();
+    let t = with_board_item(&text, &keepout_zone(x - 0.05, y - 0.05, x + 0.05, y + 0.05));
+    let now = fp_of(&t, &board, "all", &[]);
+    let changes = compare(&lock.fingerprint, &now);
+    let tt = touched(&lock, &now, &changes, d);
+    assert!(tt.dropped.get("GND").copied().unwrap_or(0) >= 1, "{:?}", tt.nets.get("GND"));
+    assert!(tt.kept.get("GND").is_some_and(|k| k.len() > gnd.len() / 2), "the far islands are kept");
+}
+
+/// R14: a replay that leaves a replayed net more unconnected than the lock
+/// recorded is refused (the lock's record made to say 0 for a net whose
+/// copper leaves one item open, its digest recomputed).
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn a_replay_leaving_a_net_more_unconnected_than_the_lock_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    // One segment of a signal net taken out: that net is left open.
+    let tree = konnect_sexp::parse_sexp(&text).unwrap();
+    let seg = copper_items(&tree).into_iter().find(|i| i.kind == "segment" && i.net.starts_with('/') && !i.locked).unwrap();
+    let uuid = seg.uuid.clone().unwrap();
+    let at = text.find(&format!("(uuid \"{uuid}\")")).unwrap();
+    let start = text[..at].rfind("(segment").unwrap();
+    let end = at + text[at..].find(")\n").unwrap() + 2;
+    let end = end + text[end..].find(")\n").unwrap() + 2;
+    let open = format!("{}{}", &text[..start], &text[end..]);
+    konnect_sexp::parse_sexp(&open).expect("still a board");
+    std::fs::write(&board, &open).unwrap();
+    let handler = served().await;
+    let (err, saved) = call(&handler, "save_route_lock", json!({"board": board, "accept_drc_findings": true})).await;
+    assert!(!err, "{saved}");
+    let path = dir.path().join("m.routelock.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let was = v["drc"]["unconnected_by_net"][&seg.net].as_u64().unwrap_or(0);
+    assert!(was > 0, "the lock records {} open: {}", seg.net, v["drc"]);
+    v["drc"]["unconnected_by_net"][&seg.net] = json!(0);
+    v["lock_sha256"] = json!(body_sha(&v));
+    std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    let rebuilt = stripped(&open, 3);
+    std::fs::write(&board, &rebuilt).unwrap();
+    let (err, r) = call(&handler, "replay_route_lock", json!({"board": board})).await;
+    assert!(err, "{r}");
+    assert!(r["incomplete_nets"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str().unwrap().starts_with(&seg.net))), "{r}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), rebuilt, "nothing written");
+}
