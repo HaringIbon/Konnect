@@ -111,7 +111,7 @@ pub(crate) fn validate_position_values(
 // ─── Tool definitions ─────────────────────────────────────────────────────────
 
 pub fn tools() -> Vec<ToolDef> {
-    vec![
+    let mut tools = vec![
         tool!(
             "export_gerber",
             "Export Gerber production files using kicad-cli. By default Konnect selects all \
@@ -351,7 +351,6 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_render_board_png(args, ctx).await }
         ),
-        super::model_fit::render_3d_tool(),
         tool!(
             "export_position_file",
             "Generate a component placement (pick-and-place) position file for SMT assembly. \
@@ -486,7 +485,11 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_get_drc_violations(args, ctx).await }
         ),
-    ]
+    ];
+    // Pass 36: truthful 3D models (fit check, real LCSC models, 3D render).
+    tools.extend(super::model_fit::tools());
+    tools.push(super::model_fit::render_3d_tool());
+    tools
 }
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────

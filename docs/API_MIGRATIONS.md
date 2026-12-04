@@ -3259,8 +3259,8 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 ## Unreleased (fork): truthful renders (Pass 36)
 
 **New tools (3; 255 registered, 262 with meta-tools):**
-- `check_model_fit` (`pcb_components`, read-only): `{board, references?, model_vars?, detail?: problems|full, board_source?}` → `{summary, thresholds, rows, truthful_references}`. Row verdicts: `missing`, `unreadable`, `fail`, `stand_in`, `unsupported`, `no_model`, `pass`.
-- `fetch_lcsc_model` (`pcb_components`): `{board, reference, lcsc?, apply?: dry_run|apply, models_dir?, model_index?, refresh?, model_vars?}`. `dry_run` downloads into `models_dir` but does not change the board. Error kinds: `no_model`, `network_error`, `bad_response`, `bad_model`, `fit_failed`, `io_error`, `stale_board`, `edit_failed`, `write_failed`, `live_edit_not_applied`, `readback_mismatch`.
+- `check_model_fit` (`pcb_export`, read-only): `{board, references?, model_vars?, detail?: problems|full, board_source?}` → `{summary, thresholds, rows, truthful_references}`. Row verdicts: `missing`, `unreadable`, `fail`, `stand_in`, `unsupported`, `no_model`, `pass`.
+- `fetch_lcsc_model` (`pcb_export`): `{board, reference, lcsc?, apply?: dry_run|apply, models_dir?, model_index?, refresh?, model_vars?}`. `dry_run` downloads into `models_dir` but does not change the board. Error kinds: `no_model`, `network_error`, `bad_response`, `bad_model`, `fit_failed`, `io_error`, `stale_board`, `edit_failed`, `write_failed`, `live_edit_not_applied`, `readback_mismatch`.
 - `render_board_3d` (`pcb_export`): `{board, side?, rotate?, zoom?, perspective?, quality?, width_px?, height_px?, untruthful?: flag|hide|refuse, output?, model_vars?, board_source?}` → text (fit summary, `untruthful_models`, `hidden_in_render`) plus a PNG. `refuse` returns error kind `untruthful_models`.
 
 **`render_board_png`:**

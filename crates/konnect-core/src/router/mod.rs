@@ -205,7 +205,12 @@ mod tests {
                         "set_design_intent/properties/nets" |
                         // Pass 29: net -> MCU signal, keyed by the caller's nets.
                         "set_design_intent/properties/swap_groups/items/properties/signals" |
-                        "assign_lcsc_parts/properties/parts"
+                        "assign_lcsc_parts/properties/parts" |
+                        // Pass 36: path variable -> directory, keyed by KiCad's variable names.
+                        "check_model_fit/properties/model_vars" |
+                        "fetch_lcsc_model/properties/model_vars" |
+                        "render_board_3d/properties/model_vars" |
+                        "render_board_png/properties/overlay/properties/model_vars"
                     ),
                         "unreviewed open input record: {path}"
                     );

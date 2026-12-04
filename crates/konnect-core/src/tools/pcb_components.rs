@@ -2214,7 +2214,6 @@ pub fn tools() -> Vec<ToolDef> {
         ),
     ];
     tools.push(super::placed_footprint_models::tool());
-    tools.extend(super::model_fit::tools());
     tools
 }
 
