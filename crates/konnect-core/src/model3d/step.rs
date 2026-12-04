@@ -124,7 +124,13 @@ pub struct StepFile {
 struct Lexer<'a> {
     s: &'a [u8],
     i: usize,
+    /// List nesting, bounded: a recursive descent must not overflow the
+    /// stack on a hostile file (Pass 36 fix round, H1).
+    depth: usize,
 }
+
+/// Deepest list nesting accepted. Real AP203/AP214 files nest 3–4 deep.
+pub const MAX_NESTING: usize = 64;
 
 impl<'a> Lexer<'a> {
     fn skip_ws(&mut self) {
@@ -132,7 +138,7 @@ impl<'a> Lexer<'a> {
             while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
                 self.i += 1;
             }
-            if self.s[self.i..].starts_with(b"/*") {
+            if self.s.get(self.i..).is_some_and(|r| r.starts_with(b"/*")) {
                 match find(&self.s[self.i + 2..], b"*/") {
                     Some(end) => self.i += 2 + end + 2,
                     None => self.i = self.s.len(),
@@ -174,6 +180,15 @@ impl<'a> Lexer<'a> {
         Ok(String::from_utf8_lossy(&self.s[start..self.i]).to_ascii_uppercase())
     }
     fn params(&mut self) -> Result<Vec<Param>> {
+        if self.depth >= MAX_NESTING {
+            bail!("lists nest deeper than {MAX_NESTING} levels at byte {}", self.i);
+        }
+        self.depth += 1;
+        let r = self.params_inner();
+        self.depth -= 1;
+        r
+    }
+    fn params_inner(&mut self) -> Result<Vec<Param>> {
         self.expect(b'(')?;
         let mut out = Vec::new();
         if self.peek() == Some(b')') {
@@ -232,6 +247,9 @@ impl<'a> Lexer<'a> {
                 while self.i < self.s.len() && self.s[self.i] != b'"' {
                     self.i += 1;
                 }
+                if self.i >= self.s.len() {
+                    bail!("unterminated binary literal at byte {start}");
+                }
                 let v = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
                 self.i += 1;
                 Ok(Param::Str(v))
@@ -241,6 +259,9 @@ impl<'a> Lexer<'a> {
                 let start = self.i;
                 while self.i < self.s.len() && self.s[self.i] != b'.' {
                     self.i += 1;
+                }
+                if self.i >= self.s.len() {
+                    bail!("unterminated enumeration at byte {start}");
                 }
                 let v = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
                 self.i += 1;
@@ -284,14 +305,60 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
 }
 
+/// The byte after the `DATA;` keyword: the first `DATA` that is a keyword
+/// (not inside a string or comment, not part of a longer word) followed by
+/// `;` or `(` (ISO 10303-21 allows `DATA(...)` parameters). L3: a header
+/// string such as `'METADATA;'` is not the section.
+fn data_section(b: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\'' => {
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\'' {
+                        if b.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = find(&b[i + 2..], b"*/").map_or(b.len(), |e| i + 2 + e + 2);
+            }
+            b'D' if b[i..].starts_with(b"DATA") && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) => {
+                let mut j = i + 4;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                match b.get(j) {
+                    Some(b';') => return Some(j + 1),
+                    Some(b'(') => {
+                        // DATA('name', (schema)); : skip to the ';'.
+                        let k = find(&b[j..], b";")?;
+                        return Some(j + k + 1);
+                    }
+                    _ => i += 4,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Parse the DATA section of a STEP file.
 pub fn parse(text: &str) -> Result<StepFile> {
     let bytes = text.as_bytes();
     if !text.trim_start().starts_with("ISO-10303-21") {
         bail!("not a STEP file (no ISO-10303-21 header)");
     }
-    let data = find(bytes, b"DATA;").context("STEP file has no DATA section")?;
-    let mut lx = Lexer { s: bytes, i: data + 5 };
+    let data = data_section(bytes).context("STEP file has no DATA section")?;
+    let mut lx = Lexer { s: bytes, i: data, depth: 0 };
     let mut entities = HashMap::new();
     loop {
         match lx.peek() {
@@ -317,6 +384,9 @@ pub fn parse(text: &str) -> Result<StepFile> {
                 parts.push((name, lx.params()?));
             }
             lx.i += 1;
+            if parts.is_empty() {
+                bail!("entity #{id} is an empty complex entity");
+            }
             parts
         } else {
             let name = lx.keyword()?;
@@ -430,7 +500,13 @@ struct Reader<'a> {
     /// Local (representation-frame, mm) polyline per EDGE_CURVE, cached.
     edge_cache: HashMap<u64, Vec<[f64; 3]>>,
     warnings: HashSet<String>,
+    /// Points emitted so far, bounded (a small file can instance a large
+    /// part many times).
+    points: usize,
 }
+
+/// Most points a model may expand to (about 1 GB of edges at the cap).
+pub const MAX_POINTS: usize = 20_000_000;
 
 const ARC_SEGMENTS_PER_TURN: f64 = 32.0;
 
@@ -629,8 +705,16 @@ impl<'a> Reader<'a> {
         for b in bounds {
             self.bound_edges(b, unit, &mut polys)?;
         }
+        if polys.is_empty() {
+            // A face with no bounds draws nothing.
+            return Ok(());
+        }
         let mut idx = Vec::with_capacity(polys.len());
         for poly in polys {
+            self.points += poly.len();
+            if self.points > MAX_POINTS {
+                bail!("the model expands to more than {MAX_POINTS} edge points");
+            }
             idx.push(shape.edges.len());
             shape.edges.push(poly.into_iter().map(|q| x.apply(q)).collect());
         }
@@ -653,7 +737,7 @@ impl<'a> Reader<'a> {
             "BREP_WITH_VOIDS" => {
                 shape.solids += 1;
                 let mut refs = Vec::new();
-                for p in &e.parts[0].1[1..] {
+                for p in e.parts[0].1.get(1..).unwrap_or(&[]) {
                     p.refs_into(&mut refs);
                 }
                 for r in refs {
@@ -674,7 +758,7 @@ impl<'a> Reader<'a> {
             }
             "CLOSED_SHELL" | "OPEN_SHELL" | "ORIENTED_CLOSED_SHELL" | "CONNECTED_FACE_SET" => {
                 let mut refs = Vec::new();
-                for p in &e.parts[0].1[1..] {
+                for p in e.parts[0].1.get(1..).unwrap_or(&[]) {
                     p.refs_into(&mut refs);
                 }
                 for f in refs {
@@ -777,6 +861,21 @@ fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
     (n > 1e-12 && n.is_finite()).then(|| [v[0] / n, v[1] / n, v[2] / n])
 }
 
+/// [`read_shape`] that also turns a panic into an error, for untrusted
+/// files (downloads, libraries): one bad model is one refusal or one
+/// `unreadable` row, never a dead server. The reader itself has no known
+/// panic and bounds its recursion (`MAX_NESTING`, the item depth, the
+/// instance and point caps); this is the second line.
+pub fn read_shape_guarded(text: &str) -> Result<Shape> {
+    match std::panic::catch_unwind(|| read_shape(text)) {
+        Ok(r) => r,
+        Err(p) => {
+            let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+            bail!("the STEP reader failed on this file ({msg})")
+        }
+    }
+}
+
 /// Read a STEP model's shape: every root representation and, through the
 /// assembly relationships, every instance of its components, in mm.
 pub fn read_shape(text: &str) -> Result<Shape> {
@@ -788,10 +887,28 @@ pub fn read_shape(text: &str) -> Result<Shape> {
         .map(|(id, _)| *id)
         .collect();
     reps.sort_unstable();
-    // Relationships: child (rep_1) → parent (rep_2), with the transform.
-    let mut rd = Reader { f: &f, edge_cache: HashMap::new(), warnings: HashSet::new() };
-    let mut children: HashMap<u64, Vec<(u64, Xform)>> = HashMap::new();
-    let mut is_child: HashSet<u64> = HashSet::new();
+    // Relationships (ISO 10303-42/-43, CAx-IF assembly practice).
+    // - With a transformation (`REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION`):
+    //   rep_1 (the component) is placed in rep_2 (the assembly).
+    // - Without one: the two representations are one shape (a part's
+    //   `SHAPE_REPRESENTATION` tied to its B-rep), in either order. They are
+    //   joined into one group, drawn wherever any member is placed (Pass 36
+    //   fix round, M1: reading SRR(SR, ABSR) as child → parent dropped the
+    //   assembly placement of the B-rep).
+    let mut rd = Reader { f: &f, edge_cache: HashMap::new(), warnings: HashSet::new(), points: 0 };
+    let mut parent: HashMap<u64, u64> = reps.iter().map(|r| (*r, *r)).collect();
+    fn root_of(parent: &mut HashMap<u64, u64>, mut x: u64) -> u64 {
+        let mut hops = 0;
+        while let Some(&p) = parent.get(&x) {
+            if p == x || hops > 1_000_000 {
+                break;
+            }
+            x = p;
+            hops += 1;
+        }
+        x
+    }
+    let mut placed: Vec<(u64, u64, Xform)> = Vec::new();
     let mut ids: Vec<&u64> = f.entities.keys().collect();
     ids.sort_unstable();
     for id in ids {
@@ -803,40 +920,77 @@ pub fn read_shape(text: &str) -> Result<Shape> {
         let (Some(c), Some(p)) = (rel.get(2).and_then(Param::as_ref), rel.get(3).and_then(Param::as_ref)) else {
             continue;
         };
-        let mut x = Xform::IDENTITY;
-        if let Some(t) = e.part("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") {
-            if let Some(tid) = t.first().and_then(Param::as_ref) {
-                let te = rd.ent(tid)?;
-                if let Some(idt) = te.simple("ITEM_DEFINED_TRANSFORMATION") {
-                    let a1 = rd.axis(idt.get(2).and_then(Param::as_ref).context("transform item 1")?, rd.rep_unit(c))?;
-                    let a2 = rd.axis(idt.get(3).and_then(Param::as_ref).context("transform item 2")?, rd.rep_unit(p))?;
-                    x = a2.then_after(&a1.inverse());
-                } else {
-                    rd.warnings.insert(format!("{} placements are not read (identity used)", te.name()));
+        if !parent.contains_key(&c) || !parent.contains_key(&p) {
+            continue;
+        }
+        match e.part("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") {
+            Some(t) => {
+                let mut x = Xform::IDENTITY;
+                if let Some(tid) = t.first().and_then(Param::as_ref) {
+                    let te = rd.ent(tid)?;
+                    if let Some(idt) = te.simple("ITEM_DEFINED_TRANSFORMATION") {
+                        let a1 = rd.axis(idt.get(2).and_then(Param::as_ref).context("transform item 1")?, rd.rep_unit(c))?;
+                        let a2 = rd.axis(idt.get(3).and_then(Param::as_ref).context("transform item 2")?, rd.rep_unit(p))?;
+                        x = a2.then_after(&a1.inverse());
+                    } else {
+                        rd.warnings.insert(format!("{} placements are not read (identity used)", te.name()));
+                    }
+                }
+                placed.push((c, p, x));
+            }
+            None => {
+                let (a, b) = (root_of(&mut parent, c), root_of(&mut parent, p));
+                if a != b {
+                    parent.insert(a.max(b), a.min(b));
                 }
             }
         }
-        children.entry(p).or_default().push((c, x));
-        is_child.insert(c);
     }
-    let roots: Vec<u64> = reps.iter().copied().filter(|r| !is_child.contains(r)).collect();
-    let roots = if roots.is_empty() { reps.clone() } else { roots };
+    let mut groups: HashMap<u64, Vec<u64>> = HashMap::new();
+    for r in &reps {
+        let g = root_of(&mut parent, *r);
+        groups.entry(g).or_default().push(*r);
+    }
+    let mut children: HashMap<u64, Vec<(u64, Xform)>> = HashMap::new();
+    let mut is_child: HashSet<u64> = HashSet::new();
+    // A representation drawn through a MAPPED_ITEM is not a root of its own.
+    for e in f.entities.values() {
+        if let Some(rep) = e.simple("REPRESENTATION_MAP").and_then(|p| p.get(1)).and_then(Param::as_ref) {
+            if parent.contains_key(&rep) {
+                is_child.insert(root_of(&mut parent, rep));
+            }
+        }
+    }
+    for (c, p, x) in placed {
+        let (gc, gp) = (root_of(&mut parent, c), root_of(&mut parent, p));
+        if gc == gp {
+            continue;
+        }
+        children.entry(gp).or_default().push((gc, x));
+        is_child.insert(gc);
+    }
+    let mut group_ids: Vec<u64> = groups.keys().copied().collect();
+    group_ids.sort_unstable();
+    let roots: Vec<u64> = group_ids.iter().copied().filter(|g| !is_child.contains(g)).collect();
+    let roots = if roots.is_empty() { group_ids.clone() } else { roots };
     let mut shape = Shape::default();
     let mut stack: Vec<(u64, Xform, usize, Vec<u64>)> = roots.into_iter().rev().map(|r| (r, Xform::IDENTITY, 0, vec![])).collect();
     let mut visits = 0usize;
-    while let Some((rep, x, depth, path)) = stack.pop() {
+    while let Some((group, x, depth, path)) = stack.pop() {
         visits += 1;
         if visits > 100_000 {
             bail!("STEP assembly expands to more than 100000 instances");
         }
-        rd.representation(rep, &x, &mut shape, depth)?;
-        if let Some(kids) = children.get(&rep) {
+        for rep in groups.get(&group).map(Vec::as_slice).unwrap_or(&[]) {
+            rd.representation(*rep, &x, &mut shape, depth)?;
+        }
+        if let Some(kids) = children.get(&group) {
             for (c, cx) in kids.iter().rev() {
-                if path.contains(c) || *c == rep {
+                if path.contains(c) || *c == group {
                     continue;
                 }
                 let mut p2 = path.clone();
-                p2.push(rep);
+                p2.push(group);
                 stack.push((*c, x.then_after(cx), depth + 1, p2));
             }
         }
@@ -882,6 +1036,218 @@ mod tests {
         let q = a.inverse().apply(a.apply(p));
         for k in 0..3 {
             assert!((q[k] - p[k]).abs() < 1e-12);
+        }
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    const HEAD: &str = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n";
+
+    /// A unit square face in a part representation `#41`, with a context `#21` in `unit`.
+    fn part(unit: &str) -> String {
+        format!(
+            "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=CARTESIAN_POINT('',(1.,0.,0.));\n#3=CARTESIAN_POINT('',(1.,1.,0.));\n#4=CARTESIAN_POINT('',(0.,1.,0.));\n\
+#11=POLY_LOOP('',(#1,#2,#3,#4));\n#10=FACE_OUTER_BOUND('',#11,.T.);\n#12=FACE('',(#10));\n#13=CLOSED_SHELL('',(#12));\n#14=MANIFOLD_SOLID_BREP('',#13);\n\
+{unit}\n#21=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#20)) REPRESENTATION_CONTEXT('','') );\n\
+#30=CARTESIAN_POINT('',(0.,0.,0.));\n#31=AXIS2_PLACEMENT_3D('',#30,$,$);\n"
+        )
+    }
+    const MM: &str = "#20=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );";
+
+    #[test]
+    fn review_unterminated_enum_is_an_error_not_a_panic() {
+        let r = std::panic::catch_unwind(|| parse("ISO-10303-21;\nDATA;\n#1=X(.T"));
+        assert!(r.is_ok(), "parse panicked on a truncated file");
+        assert!(r.unwrap().is_err());
+    }
+
+    #[test]
+    fn review_empty_shell_is_an_error_not_a_panic() {
+        let text = format!("{HEAD}#1=SHAPE_REPRESENTATION('',(#2),$);\n#2=MANIFOLD_SOLID_BREP('',#3);\n#3=CLOSED_SHELL();\nENDSEC;\n");
+        let r = std::panic::catch_unwind(|| read_shape(&text));
+        assert!(r.is_ok(), "read_shape panicked on CLOSED_SHELL()");
+    }
+
+    #[test]
+    fn review_data_keyword_inside_a_header_string() {
+        let text = "ISO-10303-21;\nHEADER;\nFILE_NAME('METADATA;x','',(''),(''),'','','');\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('',(1.,2.,3.));\nENDSEC;\n";
+        let f = parse(text);
+        assert!(f.is_ok(), "{:?}", f.err());
+        assert_eq!(f.unwrap().entities.len(), 1);
+    }
+
+    #[test]
+    fn review_inch_context_scales_to_mm() {
+        let unit = "#20=( CONVERSION_BASED_UNIT('INCH',#22) LENGTH_UNIT() NAMED_UNIT(#23) );\n#22=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#24);\n#23=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);\n#24=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );";
+        let text = format!("{HEAD}{}#41=ADVANCED_BREP_SHAPE_REPRESENTATION('p',(#14,#31),#21);\nENDSEC;\n", part(unit));
+        let s = read_shape(&text).unwrap();
+        let (lo, hi) = s.bbox().unwrap();
+        assert!((hi[0] - lo[0] - 25.4).abs() < 1e-9, "{lo:?} {hi:?}");
+    }
+
+    /// Part SR #40 (axis only) linked to its B-rep #41 by a plain SRR(SR, ABSR),
+    /// and placed in assembly #50 at x = 10 by an RR with transformation.
+    #[test]
+    fn review_srr_shape_to_brep_then_assembly_transform() {
+        let mut bad: Vec<(&str, f64)> = Vec::new();
+        for (order, srr) in [("SR,ABSR", "#42=SHAPE_REPRESENTATION_RELATIONSHIP('','',#40,#41);"), ("ABSR,SR", "#42=SHAPE_REPRESENTATION_RELATIONSHIP('','',#41,#40);")] {
+            let text = format!(
+                "{HEAD}{}#40=SHAPE_REPRESENTATION('part',(#31),#21);\n#41=ADVANCED_BREP_SHAPE_REPRESENTATION('part',(#14,#31),#21);\n{srr}\n\
+#51=CARTESIAN_POINT('',(10.,0.,0.));\n#52=AXIS2_PLACEMENT_3D('',#51,$,$);\n#50=SHAPE_REPRESENTATION('asm',(#31,#52),#21);\n\
+#53=ITEM_DEFINED_TRANSFORMATION('','',#31,#52);\n#54=( REPRESENTATION_RELATIONSHIP('','',#40,#50) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#53) SHAPE_REPRESENTATION_RELATIONSHIP() );\nENDSEC;\n",
+                part(MM)
+            );
+            let s = read_shape(&text).unwrap();
+            let (lo, hi) = s.bbox().unwrap();
+            eprintln!("{order}: x {:.3}..{:.3}", lo[0], hi[0]);
+            bad.push((order, lo[0]));
+        }
+        assert!(bad.iter().all(|b| (b.1 - 10.0).abs() < 1e-9), "the assembly transform was lost: {bad:?}");
+    }
+
+    /// Run alone: `cargo test review_deep_nesting -- --ignored`. A 2 MiB stack
+    /// (tokio's blocking-thread default) and 100 000 nested lists.
+    #[test]
+    fn review_deep_nesting_overflows_a_2mib_stack() {
+        let mut s = String::from("ISO-10303-21;\nDATA;\n#1=X(");
+        s.push_str(&"(".repeat(100_000));
+        s.push_str(&")".repeat(100_000));
+        s.push_str(");\nENDSEC;\n");
+        // Fix round (H1): the nesting limit makes this an error on a 2 MiB stack.
+        let h = std::thread::Builder::new().stack_size(2 << 20).spawn(move || parse(&s).is_ok()).unwrap();
+        assert_eq!(h.join().ok(), Some(false), "deep nesting must be a clean error");
+    }
+
+    /// Timing on a large real model (path from KONNECT_REVIEW_STEP).
+    #[test]
+    fn review_large_model_timing() {
+        let Ok(p) = std::env::var("KONNECT_REVIEW_STEP") else { return };
+        let text = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
+        let t = std::time::Instant::now();
+        let s = read_shape(&text).unwrap();
+        eprintln!("{p}: {} bytes, {} edges, {} faces in {:?}", text.len(), s.edges.len(), s.faces.len(), t.elapsed());
+    }
+}
+
+/// Fix round (2026-12-04): fuzz-style robustness and the transform paths the
+/// review's mutations showed were untested (L1).
+#[cfg(test)]
+mod robustness_tests {
+    use super::*;
+
+    const FIXTURE: &str = include_str!("../../tests/fixtures/model3d/sot3_fixture.step");
+    const HEAD: &str = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n";
+    const CTX: &str = "#20=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n#21=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#20)) REPRESENTATION_CONTEXT('','') );\n#30=CARTESIAN_POINT('',(0.,0.,0.));\n#31=AXIS2_PLACEMENT_3D('',#30,$,$);\n";
+    /// A unit square face (0..1, 0..1, 0) in B-rep #14.
+    const SQUARE: &str = "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=CARTESIAN_POINT('',(1.,0.,0.));\n#3=CARTESIAN_POINT('',(1.,1.,0.));\n#4=CARTESIAN_POINT('',(0.,1.,0.));\n#11=POLY_LOOP('',(#1,#2,#3,#4));\n#10=FACE_OUTER_BOUND('',#11,.T.);\n#12=FACE('',(#10));\n#13=CLOSED_SHELL('',(#12));\n#14=MANIFOLD_SOLID_BREP('',#13);\n";
+
+    fn no_panic(text: &str) -> bool {
+        std::panic::catch_unwind(|| {
+            let _ = read_shape(text);
+        })
+        .is_ok()
+    }
+
+    #[test]
+    fn truncations_and_byte_damage_never_panic() {
+        assert!(read_shape(FIXTURE).is_ok());
+        let b = FIXTURE.as_bytes();
+        let mut panics = Vec::new();
+        for cut in (0..b.len()).step_by(3) {
+            let t = String::from_utf8_lossy(&b[..cut]);
+            if !no_panic(&t) {
+                panics.push(format!("truncated at {cut}"));
+            }
+        }
+        for (k, at) in (40..b.len()).step_by(11).enumerate() {
+            let mut d = b.to_vec();
+            d[at] = b"()'.#;0$*,\"="[k % 12];
+            if !no_panic(&String::from_utf8_lossy(&d)) {
+                panics.push(format!("byte {at} replaced"));
+            }
+        }
+        assert!(panics.is_empty(), "{panics:?}");
+        // The guarded entry point is an error, not a panic, on the same input.
+        assert!(read_shape_guarded(&FIXTURE[..FIXTURE.len() / 2]).is_err());
+    }
+
+    #[test]
+    fn empty_and_degenerate_entities_are_errors() {
+        for body in [
+            "#1=SHAPE_REPRESENTATION('',(#2),$);\n#2=MANIFOLD_SOLID_BREP('',#3);\n#3=CLOSED_SHELL();\n",
+            "#1=();\n",
+            "#1=SHAPE_REPRESENTATION('',(#2),$);\n#2=BREP_WITH_VOIDS();\n",
+            "#1=SHAPE_REPRESENTATION('',(#2),$);\n#2=MAPPED_ITEM();\n",
+            "#1=SHAPE_REPRESENTATION('',(#2),$);\n#2=FACE();\n",
+            "#1=SHAPE_REPRESENTATION('',(#1),$);\n",
+            "#1=X(\"0123\n",
+            "#1=X('abc\n",
+        ] {
+            let text = format!("{HEAD}{body}ENDSEC;\n");
+            let r = std::panic::catch_unwind(|| read_shape(&text));
+            assert!(matches!(r, Ok(Err(_))), "{body:?} must be a clean error");
+        }
+    }
+
+    #[test]
+    fn data_section_must_be_the_keyword() {
+        // A comment or a longer word holding DATA; is not the section.
+        let t = "ISO-10303-21;\nHEADER;\n/* DATA; */\nFILE_DESCRIPTION(('X'),'2;1');\nMYDATA;\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('',(1.,2.,3.));\nENDSEC;\n";
+        assert_eq!(parse(t).unwrap().entities.len(), 1);
+        assert!(parse("ISO-10303-21;\nHEADER;\nFILE_NAME('DATA;');\nENDSEC;\n").is_err());
+    }
+
+    /// MAPPED_ITEM: the child appears at target ∘ origin⁻¹ (ISO 10303-43).
+    #[test]
+    fn mapped_item_uses_target_and_origin() {
+        let text = format!(
+            "{HEAD}{SQUARE}{CTX}#40=ADVANCED_BREP_SHAPE_REPRESENTATION('part',(#14,#42),#21);\n#41=CARTESIAN_POINT('',(1.,0.,0.));\n#42=AXIS2_PLACEMENT_3D('',#41,$,$);\n\
+#43=REPRESENTATION_MAP(#42,#40);\n#44=CARTESIAN_POINT('',(5.,0.,0.));\n#46=DIRECTION('',(0.,0.,1.));\n#47=DIRECTION('',(0.,1.,0.));\n#45=AXIS2_PLACEMENT_3D('',#44,#46,#47);\n\
+#48=MAPPED_ITEM('',#43,#45);\n#50=SHAPE_REPRESENTATION('asm',(#48),#21);\nENDSEC;\n"
+        );
+        let s = read_shape(&text).unwrap();
+        let (lo, hi) = s.bbox().unwrap();
+        // Origin at x = 1, target at x = 5 turned +90° about z: the square's
+        // (0..1, 0..1) lands at x 4..5, y −1..0.
+        assert!((lo[0] - 4.0).abs() < 1e-9 && (hi[0] - 5.0).abs() < 1e-9, "{lo:?} {hi:?}");
+        assert!((lo[1] + 1.0).abs() < 1e-9 && hi[1].abs() < 1e-9, "{lo:?} {hi:?}");
+    }
+
+    /// ITEM_DEFINED_TRANSFORMATION(item1 in the child, item2 in the parent):
+    /// the child's item1 frame goes onto the parent's item2 frame.
+    #[test]
+    fn item_defined_transformation_maps_item1_onto_item2() {
+        let text = format!(
+            "{HEAD}{SQUARE}{CTX}#40=ADVANCED_BREP_SHAPE_REPRESENTATION('part',(#14,#42),#21);\n#41=CARTESIAN_POINT('',(1.,0.,0.));\n#42=AXIS2_PLACEMENT_3D('',#41,$,$);\n\
+#44=CARTESIAN_POINT('',(10.,0.,0.));\n#46=DIRECTION('',(0.,0.,1.));\n#47=DIRECTION('',(0.,1.,0.));\n#45=AXIS2_PLACEMENT_3D('',#44,#46,#47);\n\
+#50=SHAPE_REPRESENTATION('asm',(#31,#45),#21);\n#53=ITEM_DEFINED_TRANSFORMATION('','',#42,#45);\n\
+#54=( REPRESENTATION_RELATIONSHIP('','',#40,#50) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#53) SHAPE_REPRESENTATION_RELATIONSHIP() );\nENDSEC;\n"
+        );
+        let s = read_shape(&text).unwrap();
+        let (lo, hi) = s.bbox().unwrap();
+        // (x, y) → (10 − y, x − 1): x 9..10, y −1..0.
+        assert!((lo[0] - 9.0).abs() < 1e-9 && (hi[0] - 10.0).abs() < 1e-9, "{lo:?} {hi:?}");
+        assert!((lo[1] + 1.0).abs() < 1e-9 && hi[1].abs() < 1e-9, "{lo:?} {hi:?}");
+    }
+
+    /// M1 on a two-level assembly: plain SRRs in both orders, nested placements.
+    #[test]
+    fn plain_relationships_follow_their_partner_through_two_levels() {
+        for srr in ["#42=SHAPE_REPRESENTATION_RELATIONSHIP('','',#39,#40);", "#42=SHAPE_REPRESENTATION_RELATIONSHIP('','',#40,#39);"] {
+            let text = format!(
+                "{HEAD}{SQUARE}{CTX}#39=SHAPE_REPRESENTATION('part',(#31),#21);\n#40=ADVANCED_BREP_SHAPE_REPRESENTATION('part',(#14,#31),#21);\n{srr}\n\
+#51=CARTESIAN_POINT('',(10.,0.,0.));\n#52=AXIS2_PLACEMENT_3D('',#51,$,$);\n#50=SHAPE_REPRESENTATION('sub',(#31,#52),#21);\n\
+#53=ITEM_DEFINED_TRANSFORMATION('','',#31,#52);\n#54=( REPRESENTATION_RELATIONSHIP('','',#39,#50) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#53) SHAPE_REPRESENTATION_RELATIONSHIP() );\n\
+#61=CARTESIAN_POINT('',(0.,0.,3.));\n#62=AXIS2_PLACEMENT_3D('',#61,$,$);\n#60=SHAPE_REPRESENTATION('top',(#31,#62),#21);\n\
+#63=ITEM_DEFINED_TRANSFORMATION('','',#31,#62);\n#64=( REPRESENTATION_RELATIONSHIP('','',#50,#60) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#63) SHAPE_REPRESENTATION_RELATIONSHIP() );\nENDSEC;\n"
+            );
+            let s = read_shape(&text).unwrap();
+            let (lo, hi) = s.bbox().unwrap();
+            assert_eq!(s.faces.len(), 1, "{srr}: the part is drawn once");
+            assert!((lo[0] - 10.0).abs() < 1e-9 && (hi[2] - 3.0).abs() < 1e-9 && (lo[2] - 3.0).abs() < 1e-9, "{srr}: {lo:?} {hi:?}");
         }
     }
 }
