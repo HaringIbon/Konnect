@@ -833,3 +833,148 @@ async fn downloads_stop_at_the_size_cap() {
     assert!(e.contains("passed the 100000-byte cap"), "{e}");
     assert_eq!(download(&client, &url, 1_000_000).await.unwrap().len(), 300_000);
 }
+
+// ─── Pass 36 re-check (2026-12-04) ──────────────────────────────────────────
+
+/// A 33-line STEP download (a chain of shells, each listing the next eight
+/// times, no faces) keeps fetch_lcsc_model busy for ever: the STEP check runs
+/// in spawn_blocking and is awaited, so the tool never answers.
+#[test]
+fn recheck_a_fan_out_download_is_refused_in_time() {
+    let mut bad = String::from("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1=SHAPE_REPRESENTATION('',(#100),$);\n");
+    for k in 100..130 {
+        let n = k + 1;
+        bad.push_str(&format!("#{k}=CLOSED_SHELL('',(#{n},#{n},#{n},#{n},#{n},#{n},#{n},#{n}));\n"));
+    }
+    bad.push_str("#130=CLOSED_SHELL('',());\nENDSEC;\n");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (_dir, board) = project(&[footprint("U1", (20.0, 15.0, 0.0), false, false, Some("${KIPRJMOD}/standin.step"))]);
+        let (http, _) = fixed_http(vec![(easyeda::step_url(FIXTURE_UUID), Ok(bad.into_bytes()))]);
+        let ctx = test_ctx();
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let r = rt.block_on(fetch_with(&json!({"board": board, "reference": "U1"}), &ctx, &http));
+        let _ = tx.send(r.map(|r| body(&r)).ok());
+    });
+    let got = rx.recv_timeout(std::time::Duration::from_secs(30));
+    assert!(got.is_ok(), "fetch_lcsc_model did not answer within 30 s");
+}
+
+// ─── Fix round 2 (2026-12-04) ───────────────────────────────────────────────
+
+/// A KiCad library footprint as a board footprint at (20, 15) on F.Cu, its
+/// model renamed to `${KIPRJMOD}/<model>`. None when the library is absent.
+fn library_footprint(lib: &str, name: &str, reference: &str, model: &str) -> Option<String> {
+    let path = crate::kicad_install::share_roots().into_iter().map(|r| r.join("footprints").join(format!("{lib}.pretty/{name}.kicad_mod"))).find(|p| p.exists())?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let start = text.find("(model \"")? + "(model \"".len();
+    let end = start + text[start..].find('"')?;
+    let text = format!("{}${{KIPRJMOD}}/{model}{}", &text[..start], &text[end..]);
+    let text = text.replacen("(layer \"F.Cu\")", "(layer \"F.Cu\")\n\t(at 20 15 0)", 1).replacen("\"REF**\"", &format!("\"{reference}\""), 1);
+    Some(format!("\t{}\n", text.trim_end()))
+}
+
+/// The real model, if this machine has it (KiCad's 3D library installed or
+/// `KONNECT_KICAD3D_DIR` pointing at a kicad-packages3D checkout).
+fn library_model(rel: &str) -> Option<Vec<u8>> {
+    let mut roots: Vec<PathBuf> = std::env::var("KONNECT_KICAD3D_DIR").ok().map(PathBuf::from).into_iter().collect();
+    roots.extend(crate::kicad_install::share_roots().into_iter().map(|r| r.join("3dmodels")));
+    roots.into_iter().find_map(|r| std::fs::read(r.join(rel)).ok())
+}
+
+/// `_ThermalVias` footprints: the exposed pad is 2.5 × 3 on F.Cu and a
+/// smaller heatsink pad of the same number on B.Cu. Only the front land
+/// takes the model's terminal (re-check RM1: the B.Cu pad shared the
+/// contact and failed correct models by 0.43 and 0.30 mm).
+#[test]
+fn fix2_thermal_vias_far_side_pads_are_not_lands() {
+    // (library, footprint, model, lead lands (x, pitch, n per side), lead box, EP terminal)
+    let cases = [
+        ("Package_SO", "MSOP-8-1EP_3x3mm_P0.65mm_EP2.5x3mm_Mask1.73x2.36mm_ThermalVias", "Package_SO.3dshapes/MSOP-8-1EP_3x3mm_P0.65mm_EP2.5x3mm_Mask1.73x2.36mm.step", (2.175, 0.65, 4), (0.8, 0.3), (1.73, 2.36), "9", 0.43),
+        ("Package_SON", "VSON-10-1EP_3x3mm_P0.5mm_EP1.2x2mm_ThermalVias", "Package_SON.3dshapes/VSON-10-1EP_3x3mm_P0.5mm_EP1.2x2mm.step", (1.4375, 0.5, 5), (0.6, 0.2), (1.1, 1.9), "11", 0.25),
+    ];
+    for (lib, name, real, (lx, pitch, n), (fw, fh), (ew, eh), ep, far_excess) in cases {
+        let Some(fp) = library_footprint(lib, name, "U7", "m.step") else {
+            eprintln!("skipped: {lib}:{name} not installed");
+            continue;
+        };
+        // The front-side reading: pad `ep` has one F.Cu land and its far-side twin is no land.
+        let g = geometry_of(&board_text(std::slice::from_ref(&fp)), "U7").geometry;
+        let smd_ep: Vec<&Pad> = g.pads.iter().filter(|p| p.number == ep && p.kind == PadKind::Smd).collect();
+        assert_eq!(smd_ep.len(), 2, "{name}");
+        assert_eq!(smd_ep.iter().filter(|p| p.copper).count(), 1, "{name}: only the F.Cu land is a land");
+        assert!(smd_ep.iter().find(|p| p.copper).unwrap().size.0 > smd_ep.iter().find(|p| !p.copper).unwrap().size.0);
+        // A synthetic model: feet on the leads, the exposed terminal, a 3 × 3 body.
+        let mut b: Vec<([f64; 3], [f64; 3])> = Vec::new();
+        for side in [-1.0, 1.0] {
+            for k in 0..n {
+                let y = (k as f64 - (n - 1) as f64 / 2.0) * pitch;
+                let x = side * lx;
+                b.push(([x - fw / 2.0, y - fh / 2.0, 0.0], [x + fw / 2.0, y + fh / 2.0, 0.2]));
+            }
+        }
+        b.push(([-ew / 2.0, -eh / 2.0, 0.0], [ew / 2.0, eh / 2.0, 0.2]));
+        b.push(([-1.45, -1.45, 0.2], [1.45, 1.45, 1.0]));
+        let mut models = vec![("synthetic", boxes_step(&b).into_bytes())];
+        match library_model(real) {
+            Some(m) => models.push(("kicad-packages3D", m)),
+            None => eprintln!("note: {real} not on this machine; synthetic model only"),
+        }
+        for (what, bytes) in models {
+            let (dir, board) = project(std::slice::from_ref(&fp));
+            let model = dir.path().join("m.step");
+            std::fs::write(&model, bytes).unwrap();
+            declare(&model, "project");
+            let row = rows_for(dir.path(), &std::fs::read_to_string(&board).unwrap()).remove(0);
+            assert!(row.truthful, "{name} ({what}): {}", row.json);
+            let past = row.json["pins"]["max_terminal_past_land_mm"].as_f64().unwrap();
+            assert!(past <= 0.1, "{name} ({what}): {past}");
+        }
+        // The same model against the far-side pad alone (what the old rule did) fails by `far_excess`.
+        let far = smd_ep.iter().find(|p| !p.copper).unwrap();
+        let e = far.excess(ew / 2.0, eh / 2.0);
+        assert!((e - far_excess).abs() < 1e-6, "{name}: {e}");
+    }
+}
+
+/// A flipped footprint keeps its own side: B.Cu lands are lands, F.Cu-only
+/// SMD pads are not; drilled pads are lands on either side.
+#[test]
+fn fix2_a_flipped_footprint_uses_its_own_copper_side() {
+    let text = board_text(&[footprint("U2", (20.0, 15.0, 0.0), true, false, None)]
+        .map(|f| f.replace("\t\t(pad \"3\"", "\t\t(pad \"4\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\"))\n\t\t(pad \"5\" thru_hole circle (at 0 1) (size 1 1) (drill 0.5) (layers \"*.Cu\"))\n\t\t(pad \"6\" smd rect (at 1 1) (size 1 1) (layers \"*.Cu\"))\n\t\t(pad \"3\"")));
+    let g = geometry_of(&text, "U2").geometry;
+    let copper = |n: &str| g.pads.iter().find(|p| p.number == n).unwrap().copper;
+    assert!(copper("1") && copper("3"), "B.Cu lands of a back footprint");
+    assert!(!copper("4"), "an F.Cu-only SMD pad on a back footprint is not a land");
+    assert!(copper("5") && copper("6"));
+}
+
+/// The tie check has a total cap (re-check RL1): over it the shapes count
+/// as "not comparable", the tie stays unresolved and apply would refuse.
+/// Long vertical edges do not widen the footprint-plane box, so only the
+/// cap stops them.
+#[test]
+fn fix2_the_tie_check_stops_at_its_point_cap() {
+    let fp = geometry_of(&board_text(&[footprint("U3", (20.0, 15.0, 0.0), false, true, None)]), "U3");
+    let plain = step::read_shape(&four_foot_model(false)).unwrap();
+    let mut tall = plain.clone();
+    tall.edges.push(vec![[0.0, 0.0, 0.2], [0.0, 0.0, 5000.2]]);
+    let per = fit::same_under_points(&tall, fit::SYMMETRY_TOL_MM);
+    assert_eq!(per, fit::same_under_points(&plain, fit::SYMMETRY_TOL_MM) + 100_001, "one 5 m edge densifies to its clamp");
+    let tied = [Placement::default(), Placement { rotation_deg: [0.0, 0.0, 180.0], ..Placement::default() }];
+    assert_eq!(fit::same_under_within(&tall, &tied, fit::SYMMETRY_TOL_MM, 2 * per), Some(true));
+    assert_eq!(fit::same_under_within(&tall, &tied, fit::SYMMETRY_TOL_MM, 2 * per - 1), None);
+    // 26 such edges: 2.6 M points per rotation, 5.2 M for the tie, past the 5 M cap.
+    for _ in 0..25 {
+        tall.edges.push(vec![[0.0, 0.0, 0.2], [0.0, 0.0, 5000.2]]);
+    }
+    assert!(2 * fit::same_under_points(&tall, fit::SYMMETRY_TOL_MM) > fit::SAME_UNDER_MAX_POINTS);
+    let s = fit::solve(&plain, &fp.geometry, None, None);
+    assert!(s.resolved, "{}", s.rotation_basis);
+    let t0 = std::time::Instant::now();
+    let s = fit::solve(&tall, &fp.geometry, None, None);
+    assert_eq!(s.ambiguous_rotations, vec![0.0, 180.0]);
+    assert!(!s.resolved && s.rotation_basis.contains("too large to compare"), "{}", s.rotation_basis);
+    assert!(t0.elapsed().as_secs() < 20, "the cap is checked before densifying");
+}

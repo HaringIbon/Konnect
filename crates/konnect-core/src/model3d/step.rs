@@ -505,10 +505,21 @@ struct Reader<'a> {
     /// part many times).
     points: usize,
     max_points: usize,
+    /// Representation items visited so far, bounded: shells, solids and
+    /// mapped items may list one child many times, so a chain of them with
+    /// no faces costs no points but grows exponentially (re-check RH1).
+    items: usize,
+    max_items: usize,
 }
 
 /// Most points a model may expand to (about 1 GB of edges at the cap).
 pub const MAX_POINTS: usize = 20_000_000;
+
+/// Most representation-item visits (faces, shells, solids, mapped items,
+/// once per instance) a model may expand to. Every drawn face also costs
+/// points, so a model under [`MAX_POINTS`] draws far fewer faces than this
+/// (Pass 36 fix round 2 measured kicad-packages3D models: see FORK_CHANGES).
+pub const MAX_ITEMS: usize = 5_000_000;
 
 const ARC_SEGMENTS_PER_TURN: f64 = 32.0;
 
@@ -729,6 +740,10 @@ impl<'a> Reader<'a> {
         if depth > 32 {
             bail!("representation items nest deeper than 32 levels");
         }
+        self.items += 1;
+        if self.items > self.max_items {
+            bail!("the model expands to more than {} representation items (shells or mapped items listing their children many times)", self.max_items);
+        }
         let e = self.ent(id)?;
         match e.name() {
             "MANIFOLD_SOLID_BREP" | "FACETED_BREP" => {
@@ -866,8 +881,8 @@ fn normalize(v: [f64; 3]) -> Option<[f64; 3]> {
 /// [`read_shape`] that also turns a panic into an error, for untrusted
 /// files (downloads, libraries): one bad model is one refusal or one
 /// `unreadable` row, never a dead server. The reader itself has no known
-/// panic and bounds its recursion (`MAX_NESTING`, the item depth, the
-/// instance and point caps); this is the second line.
+/// panic and bounds its work (`MAX_NESTING`, the item depth, the instance,
+/// item-visit and point caps); this is the second line.
 pub fn read_shape_guarded(text: &str) -> Result<Shape> {
     match std::panic::catch_unwind(|| read_shape(text)) {
         Ok(r) => r,
@@ -881,10 +896,16 @@ pub fn read_shape_guarded(text: &str) -> Result<Shape> {
 /// Read a STEP model's shape: every root representation and, through the
 /// assembly relationships, every instance of its components, in mm.
 pub fn read_shape(text: &str) -> Result<Shape> {
-    read_shape_within(text, MAX_POINTS)
+    read_shape_counted(text, MAX_POINTS, MAX_ITEMS).map(|(s, _)| s)
 }
 
+#[cfg(test)]
 fn read_shape_within(text: &str, max_points: usize) -> Result<Shape> {
+    read_shape_counted(text, max_points, MAX_ITEMS).map(|(s, _)| s)
+}
+
+/// [`read_shape`] with explicit caps; also returns (points, item visits).
+pub(crate) fn read_shape_counted(text: &str, max_points: usize, max_items: usize) -> Result<(Shape, (usize, usize))> {
     let f = parse(text)?;
     let mut reps: Vec<u64> = f
         .entities
@@ -901,7 +922,7 @@ fn read_shape_within(text: &str, max_points: usize) -> Result<Shape> {
     //   joined into one group, drawn wherever any member is placed (Pass 36
     //   fix round, M1: reading SRR(SR, ABSR) as child → parent dropped the
     //   assembly placement of the B-rep).
-    let mut rd = Reader { f: &f, edge_cache: HashMap::new(), warnings: HashSet::new(), points: 0, max_points };
+    let mut rd = Reader { f: &f, edge_cache: HashMap::new(), warnings: HashSet::new(), points: 0, max_points, items: 0, max_items };
     let mut parent: HashMap<u64, u64> = reps.iter().map(|r| (*r, *r)).collect();
     fn root_of(parent: &mut HashMap<u64, u64>, mut x: u64) -> u64 {
         let mut hops = 0;
@@ -1007,7 +1028,7 @@ fn read_shape_within(text: &str, max_points: usize) -> Result<Shape> {
     let mut w: Vec<String> = rd.warnings.into_iter().collect();
     w.sort();
     shape.warnings = w;
-    Ok(shape)
+    Ok((shape, (rd.points, rd.items)))
 }
 
 #[cfg(test)]
@@ -1263,5 +1284,147 @@ mod robustness_tests {
             assert_eq!(s.faces.len(), 1, "{srr}: the part is drawn once");
             assert!((lo[0] - 10.0).abs() < 1e-9 && (hi[2] - 3.0).abs() < 1e-9 && (lo[2] - 3.0).abs() < 1e-9, "{srr}: {lo:?} {hi:?}");
         }
+    }
+}
+
+/// Pass 36 re-check (2026-12-04): counterexamples against the fix round.
+#[cfg(test)]
+mod recheck_tests {
+    use super::*;
+
+    const HEAD: &str = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n";
+    const CTX: &str = "#20=( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );\n#21=( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#20)) REPRESENTATION_CONTEXT('','') );\n#30=CARTESIAN_POINT('',(0.,0.,0.));\n#31=AXIS2_PLACEMENT_3D('',#30,$,$);\n";
+    const SQUARE: &str = "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=CARTESIAN_POINT('',(1.,0.,0.));\n#3=CARTESIAN_POINT('',(1.,1.,0.));\n#4=CARTESIAN_POINT('',(0.,1.,0.));\n#11=POLY_LOOP('',(#1,#2,#3,#4));\n#10=FACE_OUTER_BOUND('',#11,.T.);\n#12=FACE('',(#10));\n#13=CLOSED_SHELL('',(#12));\n#14=MANIFOLD_SOLID_BREP('',#13);\n";
+
+    /// Runs read_shape on a thread; Some(result is_ok) if it ends within `secs`.
+    fn within(text: String, secs: u64) -> Option<bool> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(|| read_shape_guarded(&text).is_ok());
+            let _ = tx.send(r.unwrap_or(false));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs)).ok()
+    }
+
+    /// A shell that lists itself eight times: items recurse to depth 32 with
+    /// fan-out 8 and no faces, so neither the point budget nor the instance
+    /// cap stops it (8^32 calls).
+    #[test]
+    fn recheck_a_self_listing_shell_ends() {
+        let text = format!("{HEAD}#1=SHAPE_REPRESENTATION('',(#2),$);\n#2=CLOSED_SHELL('',(#2,#2,#2,#2,#2,#2,#2,#2));\nENDSEC;\n");
+        assert!(within(text, 20).is_some(), "read_shape did not finish in 20 s on a 3-line file");
+    }
+
+    /// The same through MAPPED_ITEM: a representation that maps itself twice.
+    #[test]
+    fn recheck_a_self_mapping_representation_ends() {
+        let text = format!(
+            "{HEAD}{CTX}#40=SHAPE_REPRESENTATION('p',(#41,#42,#31),#21);\n#43=REPRESENTATION_MAP(#31,#40);\n#41=MAPPED_ITEM('',#43,#31);\n#42=MAPPED_ITEM('',#43,#31);\nENDSEC;\n"
+        );
+        assert!(within(text, 20).is_some(), "read_shape did not finish in 20 s");
+    }
+
+
+    /// A chain of 30 distinct shells, each listing the next one eight times,
+    /// ending in an empty shell: no level passes the item depth limit (32)
+    /// and no face is drawn, so neither the point budget nor the instance
+    /// cap stops the 8^30 walk.
+    #[test]
+    fn recheck_a_fan_out_chain_of_shells_ends() {
+        let mut t = String::from(HEAD);
+        t.push_str("#1=SHAPE_REPRESENTATION('',(#100),$);\n");
+        for k in 100..130 {
+            let n = k + 1;
+            t.push_str(&format!("#{k}=CLOSED_SHELL('',(#{n},#{n},#{n},#{n},#{n},#{n},#{n},#{n}));\n"));
+        }
+        t.push_str("#130=CLOSED_SHELL('',());\nENDSEC;\n");
+        assert!(within(t, 20).is_some(), "read_shape did not finish in 20 s on a 33-line file");
+    }
+
+    /// The same through MAPPED_ITEM: 30 representations, each mapping the
+    /// next twice (2^30 walks), no faces.
+    #[test]
+    fn recheck_a_fan_out_chain_of_mapped_items_ends() {
+        let mut t = format!("{HEAD}{CTX}");
+        // 15 levels (each MAPPED_ITEM level costs 2 of the 32 item depth), 8 items each: 8^15 walks.
+        for k in 0..15 {
+            let (r, n) = (1000 + 20 * k, 1000 + 20 * (k + 1));
+            let items: Vec<String> = (1..=8).map(|j| format!("#{}", r + j)).collect();
+            t.push_str(&format!("#{r}=SHAPE_REPRESENTATION('p',({},#31),#21);\n#{m}=REPRESENTATION_MAP(#31,#{n});\n", items.join(","), m = r + 10));
+            for j in 1..=8 {
+                t.push_str(&format!("#{}=MAPPED_ITEM('',#{},#31);\n", r + j, r + 10));
+            }
+        }
+        t.push_str("#1300=SHAPE_REPRESENTATION('p',(#31),#21);\nENDSEC;\n");
+        assert!(within(t, 20).is_some(), "read_shape did not finish in 20 s");
+    }
+
+    /// Fix round 2: the fan-out chain is refused by the item budget, with a
+    /// clear error, and a budget one below a real model's need refuses it.
+    #[test]
+    fn fix2_the_item_budget_refuses_fan_out_and_counts_every_visit() {
+        let mut t = String::from(HEAD);
+        t.push_str("#1=SHAPE_REPRESENTATION('',(#100),$);\n");
+        for k in 100..130 {
+            let n = k + 1;
+            t.push_str(&format!("#{k}=CLOSED_SHELL('',(#{n},#{n},#{n},#{n},#{n},#{n},#{n},#{n}));\n"));
+        }
+        t.push_str("#130=CLOSED_SHELL('',());\nENDSEC;\n");
+        let e = read_shape_guarded(&t).unwrap_err().to_string();
+        assert!(e.contains("more than 5000000 representation items"), "{e}");
+        // A plain square: SR → brep → shell → face = 3 item visits.
+        let sq = format!("{HEAD}{SQUARE}{CTX}#40=SHAPE_REPRESENTATION('',(#14,#31),#21);\nENDSEC;\n");
+        let (_, (points, items)) = read_shape_counted(&sq, MAX_POINTS, MAX_ITEMS).unwrap();
+        assert_eq!(items, 4, "brep, shell, face and the placement");
+        assert!(points >= 4);
+        assert!(read_shape_counted(&sq, MAX_POINTS, items).is_ok());
+        let e = read_shape_counted(&sq, MAX_POINTS, items - 1).unwrap_err().to_string();
+        assert!(e.contains(&format!("more than {} representation items", items - 1)), "{e}");
+    }
+
+    /// Measures (points, item visits, ms) of real models; not a check.
+    /// `KONNECT_STEP_MEASURE=<dir> cargo test -p konnect-core --lib fix2_measure -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn fix2_measure_real_models() {
+        let Ok(dir) = std::env::var("KONNECT_STEP_MEASURE") else { return };
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        files.sort();
+        for p in files {
+            let Ok(b) = std::fs::read(&p) else { continue };
+            let text = String::from_utf8_lossy(&b);
+            let t0 = std::time::Instant::now();
+            let r = read_shape_counted(&text, usize::MAX, usize::MAX);
+            let ms = t0.elapsed().as_millis();
+            match r {
+                Ok((s, (points, items))) => {
+                    let same = crate::model3d::fit::same_under_points(&s, crate::model3d::fit::SYMMETRY_TOL_MM);
+                    println!("MEASURE\t{}\t{}\t{}\t{}\t{}\t{}\t{}", b.len(), s.faces.len(), points, items, same, ms, p.file_name().unwrap().to_string_lossy());
+                }
+                Err(e) => println!("MEASURE\t{}\terror {e}\t{}", b.len(), p.display()),
+            }
+        }
+    }
+
+    /// M1 with two instances of one part (SRR(SR, ABSR) + two placements).
+    #[test]
+    fn recheck_srr_part_placed_twice() {
+        let text = format!(
+            "{HEAD}{SQUARE}{CTX}#39=SHAPE_REPRESENTATION('part',(#31),#21);\n#40=ADVANCED_BREP_SHAPE_REPRESENTATION('part',(#14,#31),#21);\n#42=SHAPE_REPRESENTATION_RELATIONSHIP('','',#39,#40);\n\
+#51=CARTESIAN_POINT('',(10.,0.,0.));\n#52=AXIS2_PLACEMENT_3D('',#51,$,$);\n#55=CARTESIAN_POINT('',(20.,0.,0.));\n#56=AXIS2_PLACEMENT_3D('',#55,$,$);\n#50=SHAPE_REPRESENTATION('asm',(#31,#52,#56),#21);\n\
+#53=ITEM_DEFINED_TRANSFORMATION('','',#31,#52);\n#54=( REPRESENTATION_RELATIONSHIP('','',#39,#50) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#53) SHAPE_REPRESENTATION_RELATIONSHIP() );\n\
+#57=ITEM_DEFINED_TRANSFORMATION('','',#31,#56);\n#58=( REPRESENTATION_RELATIONSHIP('','',#39,#50) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#57) SHAPE_REPRESENTATION_RELATIONSHIP() );\nENDSEC;\n"
+        );
+        let s = read_shape(&text).unwrap();
+        let (lo, hi) = s.bbox().unwrap();
+        assert_eq!(s.faces.len(), 2, "two instances");
+        assert!((lo[0] - 10.0).abs() < 1e-9 && (hi[0] - 21.0).abs() < 1e-9, "{lo:?} {hi:?}");
+    }
+
+    /// A STEP whose DATA section has parameters and a header comment with a quote.
+    #[test]
+    fn recheck_data_with_params_and_quote_in_comment() {
+        let t = "ISO-10303-21;\nHEADER;\n/* it's */\nFILE_NAME('a''DATA;b');\nENDSEC;\nDATA('x',('S'));\n#1=CARTESIAN_POINT('',(1.,2.,3.));\nENDSEC;\n";
+        assert_eq!(parse(t).unwrap().entities.len(), 1);
     }
 }

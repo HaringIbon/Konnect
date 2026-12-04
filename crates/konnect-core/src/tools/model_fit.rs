@@ -239,10 +239,27 @@ pub(crate) fn read_footprint(fp: &SexpNode) -> Option<FootprintInfo> {
                 _ => None,
             }
         });
+        // A contact's land: any copper for a drilled pad; for a surface pad
+        // only the footprint's own outer copper (`F.Cu` front, `B.Cu` as
+        // stored for a flipped one). A `_ThermalVias` footprint's heatsink
+        // pad on the far side is not a land (re-check RM1).
+        let own = match side {
+            Side::Front => "F.Cu",
+            Side::Back => "B.Cu",
+        };
+        let drilled = matches!(kind, PadKind::Thru | PadKind::Npth);
         let copper = p
             .find("layers")
             .and_then(SexpNode::children)
-            .map(|ls| ls.iter().skip(1).filter_map(SexpNode::as_str).any(|l| l.ends_with(".Cu")))
+            .map(|ls| {
+                ls.iter().skip(1).filter_map(SexpNode::as_str).any(|l| {
+                    if drilled {
+                        l.ends_with(".Cu")
+                    } else {
+                        l == own || l == "*.Cu" || l == "F&B.Cu"
+                    }
+                })
+            })
             .unwrap_or(false);
         pads.push(Pad { number, kind, shape, at: (px, py), angle_deg: angle, size, drill, copper });
     }

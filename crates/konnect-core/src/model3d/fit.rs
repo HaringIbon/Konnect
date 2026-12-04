@@ -164,7 +164,9 @@ pub struct Pad {
     pub angle_deg: f64,
     pub size: (f64, f64),
     pub drill: Option<(f64, f64)>,
-    /// Has copper on some layer (paste-only aperture pads do not).
+    /// Is a land for a model contact: copper on some layer for a drilled
+    /// pad; for a surface pad, copper on the footprint's own outer side
+    /// (paste-only apertures and far-side heatsink pads are not).
     pub copper: bool,
 }
 
@@ -806,12 +808,41 @@ pub struct Solution {
     pub resolved: bool,
 }
 
+/// Most densified points [`same_under_within`] builds over all placements (about
+/// 120 MB of points plus the grid at the cap). Over it the answer is "not
+/// the same", so a tie stays unresolved and apply refuses (re-check RL1).
+pub const SAME_UNDER_MAX_POINTS: usize = 5_000_000;
+
+/// Densified points [`same_under_within`] needs for one placement (the count does
+/// not depend on the placement: lengths are kept by a rigid motion).
+pub fn same_under_points(model: &Shape, tol: f64) -> usize {
+    let mut n = 0usize;
+    for e in &model.edges {
+        for w in e.windows(2) {
+            let len = ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2) + (w[1][2] - w[0][2]).powi(2)).sqrt();
+            n = n.saturating_add(densify_count(len, tol));
+        }
+        n = n.saturating_add(usize::from(!e.is_empty()));
+    }
+    n
+}
+
+fn densify_count(len: f64, tol: f64) -> usize {
+    ((len / tol).ceil() as usize).clamp(1, 100_000)
+}
+
 /// Is the shape the same (within `tol` mm) under each of these placements?
 /// Every edge point of one must have a point of the other nearby. A pin-1
 /// dimple or a polarity bevel breaks it; a mark that is only a colour does not.
-pub fn same_under(model: &Shape, placements: &[Placement], tol: f64) -> bool {
+/// `None` when the comparison would need more than `max_points` densified
+/// points over all placements: the caller then treats the tie as unresolved
+/// (refusing is the safe answer).
+pub fn same_under_within(model: &Shape, placements: &[Placement], tol: f64, max_points: usize) -> Option<bool> {
     if placements.len() < 2 {
-        return true;
+        return Some(true);
+    }
+    if same_under_points(model, tol).saturating_mul(placements.len()) > max_points {
+        return None;
     }
     let cell = |p: &[f64; 3]| ((p[0] / tol).floor() as i64, (p[1] / tol).floor() as i64, (p[2] / tol).floor() as i64);
     let clouds: Vec<Vec<[f64; 3]>> = placements
@@ -825,7 +856,7 @@ pub fn same_under(model: &Shape, placements: &[Placement], tol: f64) -> bool {
                 for w in e.windows(2) {
                     let (a, b) = (x.apply(w[0]), x.apply(w[1]));
                     let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
-                    let n = ((len / tol).ceil() as usize).clamp(1, 100_000);
+                    let n = densify_count(len, tol);
                     for k in 0..n {
                         let t = k as f64 / n as f64;
                         out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]);
@@ -848,7 +879,7 @@ pub fn same_under(model: &Shape, placements: &[Placement], tol: f64) -> bool {
             (-1..=1).any(|di| (-1..=1).any(|dj| (-1..=1).any(|dk| grid.contains(&(i + di, j + dj, k + dk)))))
         })
     };
-    clouds.iter().skip(1).all(|c| covered(&clouds[0], c) && covered(c, &clouds[0]))
+    Some(clouds.iter().skip(1).all(|c| covered(&clouds[0], c) && covered(c, &clouds[0])))
 }
 
 /// Solver ranking: fewer unmatched pads and pins, fewer failed rules, more
@@ -987,11 +1018,16 @@ pub fn solve(model: &Shape, fp: &FootprintGeometry, hint_rz: Option<f64>, caller
             None => {
                 let pick = candidates.iter().find(|c| c.rotation_z == 0.0 && ties.contains(&0.0)).unwrap_or(&candidates[0]).clone();
                 let tied: Vec<Placement> = candidates.iter().filter(|c| ties.contains(&c.rotation_z)).map(|c| c.placement).collect();
-                if same_under(model, &tied, SYMMETRY_TOL_MM) {
-                    (pick.clone(), format!("geometry ties {ties:?} and the model's shape is the same under those rotations (within {SYMMETRY_TOL_MM} mm), so {} is used: the choice does not show", pick.rotation_z))
-                } else {
-                    resolved = false;
-                    (pick.clone(), format!("geometry ties {ties:?}, the model's shape differs between them (pin 1 or a polarity mark would move) and no orientation hint applies: pass rotation_z"))
+                match same_under_within(model, &tied, SYMMETRY_TOL_MM, SAME_UNDER_MAX_POINTS) {
+                    Some(true) => (pick.clone(), format!("geometry ties {ties:?} and the model's shape is the same under those rotations (within {SYMMETRY_TOL_MM} mm), so {} is used: the choice does not show", pick.rotation_z)),
+                    Some(false) => {
+                        resolved = false;
+                        (pick.clone(), format!("geometry ties {ties:?}, the model's shape differs between them (pin 1 or a polarity mark would move) and no orientation hint applies: pass rotation_z"))
+                    }
+                    None => {
+                        resolved = false;
+                        (pick.clone(), format!("geometry ties {ties:?}, the model is too large to compare under those rotations (more than {SAME_UNDER_MAX_POINTS} points) and no orientation hint applies: pass rotation_z"))
+                    }
                 }
             }
         }
