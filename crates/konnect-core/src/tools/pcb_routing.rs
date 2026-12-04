@@ -4917,7 +4917,7 @@ fn write_import_outputs(candidate: &Path, board_text: &str, drc_output: &Path, d
 /// Units of nets kept or dropped together: the caller's `groups`, the pairs
 /// of the design intent, the pair and skew rules of the `.kicad_dru`, and
 /// `_P`/`_N`, `+`/`-` name pairs.
-fn import_groups(board: &Path, explicit: &[BTreeSet<String>], nets: &BTreeSet<String>) -> Vec<(BTreeSet<String>, &'static str)> {
+pub(crate) fn import_groups(board: &Path, explicit: &[BTreeSet<String>], nets: &BTreeSet<String>) -> Vec<(BTreeSet<String>, &'static str)> {
     use crate::tools::route_verdict as verdict;
     let mut groups: Vec<(BTreeSet<String>, &'static str)> = explicit.iter().map(|g| (g.clone(), "groups argument")).collect();
     let stem = board.with_extension("");

@@ -893,3 +893,28 @@ async fn a_replay_leaving_a_net_more_unconnected_than_the_lock_is_refused() {
     assert!(r["incomplete_nets"].as_array().is_some_and(|a| a.iter().any(|x| x.as_str().unwrap().starts_with(&seg.net))), "{r}");
     assert_eq!(std::fs::read_to_string(&board).unwrap(), rebuilt, "nothing written");
 }
+
+/// Fix round (eth shrunk outline): a pair or skew group is kept or
+/// dropped whole, also through chained groups.
+#[test]
+fn a_pair_is_kept_or_dropped_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let text = std::fs::read_to_string(&board).unwrap();
+    let lock = lock_of(&text, &board);
+    let nets: Vec<String> = lock.nets.keys().filter(|n| *n != "GND").take(4).cloned().collect();
+    let mut t = Touched::default();
+    for n in &nets {
+        t.kept.insert(n.clone(), lock.nets[n].iter().map(CopperItem::sha).collect());
+    }
+    t.kept.remove(&nets[0]);
+    t.dropped.insert(nets[0].clone(), 1);
+    let g = |a: &str, b: &str| (BTreeSet::from([a.to_string(), b.to_string()]), "test pair");
+    close_groups(&mut t, &lock, &[g(&nets[0], &nets[1]), g(&nets[1], &nets[2])]);
+    for n in &nets[..3] {
+        assert_eq!(t.dropped.get(n), Some(&lock.nets[n].len()), "{n}");
+        assert!(!t.kept.contains_key(n));
+    }
+    assert!(t.nets[&nets[2]][0].contains("pair or skew group"));
+    assert!(t.kept.contains_key(&nets[3]) && !t.dropped.contains_key(&nets[3]), "an unrelated net stays kept");
+}

@@ -1586,6 +1586,33 @@ pub(crate) fn touched(lock: &Lock, now: &Fingerprint, changes: &[Change], distan
     t
 }
 
+/// Pass 37 fix round: when any member of a pair or skew group is dropped,
+/// every member with lock copper is dropped too, with the reason.
+pub(crate) fn close_groups(t: &mut Touched, lock: &Lock, groups: &[(BTreeSet<String>, &'static str)]) {
+    if t.all {
+        return;
+    }
+    loop {
+        let mut changed = false;
+        for (group, source) in groups {
+            let Some(dropped) = group.iter().find(|n| t.dropped.contains_key(*n)).cloned() else { continue };
+            for m in group {
+                let Some(items) = lock.nets.get(m) else { continue };
+                if t.dropped.get(m) == Some(&items.len()) {
+                    continue;
+                }
+                t.dropped.insert(m.clone(), items.len());
+                t.kept.remove(m);
+                t.nets.entry(m.clone()).or_default().push(format!("in a pair or skew group with {dropped} ({source}): kept or dropped whole"));
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 // ─── Board access ────────────────────────────────────────────────────────────
 
 /// The board's text: KiCad's when it holds the board, else the saved file.
@@ -1948,7 +1975,12 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
     let plan = if changes.is_empty() {
         Plan { replay: lock.nets.clone(), to_route: BTreeSet::new(), full: true }
     } else {
-        let t = touched(&lock, &now, &changes, distance);
+        let mut t = touched(&lock, &now, &changes, distance);
+        // A pair or skew group is kept or dropped whole: half a pair kept
+        // fails the skew rule (eth, shrunk outline: /ETH_RX_P dropped,
+        // /ETH_RX_N kept, the DRC trial refused the option).
+        let lock_nets: BTreeSet<String> = lock.nets.keys().cloned().collect();
+        close_groups(&mut t, &lock, &crate::tools::pcb_routing::import_groups(&file, &[], &lock_nets));
         let report = || mismatch_report(&lock, &now, &changes, &t, distance, args, &lock_path, &existing);
         match mode {
             "check" => return Ok(CallToolResult::json(&report())),
