@@ -377,18 +377,32 @@ pub(crate) fn series(name: &str) -> Option<&'static [f64]> {
     }
 }
 
+/// The most decades `series_values` walks: far more than any real span
+/// (1 fF to 1 TΩ is 27), and small enough that a bad input stays cheap.
+const MAX_DECADES: i32 = 40;
+
 /// Every value of a series from `lo` to `hi`, in order.
+///
+/// Review B-F1: the loop is bounded by construction. It walks whole decades
+/// by integer exponent, from one below `lo`'s to one above `hi`'s, at most
+/// `MAX_DECADES` of them; a non-finite or non-positive bound gives no values
+/// (before, `lo` = 5e-324 or `hi` = 1e308 made the decade 0 or +inf and the
+/// loop never ended).
 fn series_values(series: &[f64], lo: f64, hi: f64) -> Vec<f64> {
+    if !(lo.is_finite() && hi.is_finite() && lo > 0.0 && hi >= lo) {
+        return Vec::new();
+    }
+    let first = lo.log10().floor() as i32 - 1;
+    let last = (hi.log10().ceil() as i32 + 1).min(first.saturating_add(MAX_DECADES));
     let mut out = Vec::new();
-    let mut decade = 10f64.powf(lo.log10().floor() - 1.0);
-    while decade <= hi * 10.0 {
+    for exponent in first..=last {
+        let decade = 10f64.powi(exponent);
         for &m in series {
             let v = round_sig(m * decade, 3);
             if v >= lo * 0.999 && v <= hi * 1.001 {
                 out.push(v);
             }
         }
-        decade *= 10.0;
     }
     out
 }
@@ -479,6 +493,25 @@ mod tests {
     //! Oracle tests: each formula against an independently published value,
     //! not against itself.
     use super::*;
+
+    /// Review B-F1: the decade walk is bounded whatever the bounds are.
+    #[test]
+    fn series_values_is_bounded_by_construction() {
+        assert!(series_values(E24, 5e-324, 5e-322).len() <= 6 * E24.len());
+        assert!(series_values(E24, 1e307, 1e308).len() <= 3 * E24.len());
+        assert!(series_values(E24, f64::NAN, 1.0).is_empty());
+        assert!(series_values(E24, 1.0, f64::INFINITY).is_empty());
+        assert!(series_values(E24, 0.0, 1.0).is_empty());
+        assert!(series_values(E24, 2.0, 1.0).is_empty());
+        // At most MAX_DECADES + 1 decades, even for the widest finite span.
+        assert!(series_values(E96, f64::MIN_POSITIVE, f64::MAX).len() <= (MAX_DECADES as usize + 1) * E96.len());
+        // Ordinary spans keep every value, in order.
+        let v = series_values(E12, 1.0, 100.0);
+        assert_eq!(v.first(), Some(&1.0));
+        assert_eq!(v.last(), Some(&100.0));
+        assert_eq!(v.len(), 25);
+        assert!(v.windows(2).all(|w| w[0] < w[1]));
+    }
 
     fn close(a: f64, b: f64, rel: f64) -> bool {
         ((a - b) / b).abs() <= rel

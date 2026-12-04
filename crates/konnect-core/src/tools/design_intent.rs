@@ -5116,9 +5116,20 @@ fn jlcpcb_rules() -> Vec<(&'static str, &'static str)> {
         // The board-wide hole range first: the NPTH rule below must override it.
         ("hole diameter", "(constraint hole_size (min 0.2mm) (max 6.3mm))"),
         ("track width, outer", "(layer outer)\n  (condition \"A.Type == 'track'\")\n  (constraint track_width (min 0.127mm))"),
-        ("track spacing, outer", "(layer outer)\n  (condition \"A.Type == 'track' && B.Type == A.Type\")\n  (constraint clearance (min 0.127mm))"),
+        // Review B-F2: the copper spacing limits are `physical_clearance`
+        // floors, not `clearance` rules. KiCad takes one matching rule for
+        // `clearance` (the last in the file) and skips the net-class
+        // clearance when a custom rule matches (`drc_engine.cpp` EvalRules,
+        // KiCad 10.0.8), so a `clearance` floor here switched every class's
+        // clearance off (an HV class at 1.0 mm, the Default 0.2 mm between
+        // outer tracks). KiCad checks `physical_clearance` on its own, beside
+        // the class clearance, so both hold and the larger one bites
+        // (kicad-cli: reviews/review-fixes-1-artefacts/bf2-precedence).
+        // Different nets only: physical clearance applies to any two items,
+        // so a net's own touching copper would otherwise be flagged.
+        ("track spacing, outer", "(layer outer)\n  (condition \"A.Type == 'track' && B.Type == A.Type && A.Net != B.Net\")\n  (constraint physical_clearance (min 0.127mm))"),
         ("track width, inner", "(layer inner)\n  (condition \"A.Type == 'track'\")\n  (constraint track_width (min 0.09mm))"),
-        ("track spacing, inner", "(layer inner)\n  (condition \"A.Type == 'track' && B.Type == A.Type\")\n  (constraint clearance (min 0.09mm))"),
+        ("track spacing, inner", "(layer inner)\n  (condition \"A.Type == 'track' && B.Type == A.Type && A.Net != B.Net\")\n  (constraint physical_clearance (min 0.09mm))"),
         ("silkscreen text", "(layer \"?.Silkscreen\")\n  (condition \"A.Type == 'Text' || A.Type == 'Text Box'\")\n  (constraint text_thickness (min 0.15mm))\n  (constraint text_height (min 1mm))"),
         ("pad to silkscreen", "(layer outer)\n  (condition \"A.Type == 'pad' && B.Layer == '?.Silkscreen'\")\n  (constraint silk_clearance (min 0.15mm))"),
         ("routed edge to track", "(condition \"A.Type == 'track'\")\n  (constraint edge_clearance (min 0.3mm))"),
@@ -5149,8 +5160,9 @@ fn jlcpcb_rules() -> Vec<(&'static str, &'static str)> {
         ("track to PTH hole", "(condition \"A.Type == 'pad' && A.isPlated() && B.Type == 'track' && A.Net != B.Net\")\n  (constraint hole_clearance (min 0.28mm))"),
         // JLCPCB "Via hole to Track 0.2mm" (jlcpcb-pcb-capabilities-2026-11).
         ("via hole to track", "(condition \"A.Type == 'via' && B.Type == 'track' && A.Net != B.Net\")\n  (constraint hole_clearance (min 0.2mm))"),
-        ("track to pad", "(condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\")\n  (constraint clearance (min 0.2mm))"),
-        ("pad/via to pad/via", "(layer outer)\n  (condition \"A.isPlated() && B.isPlated() && A.Net != B.Net\")\n  (constraint clearance (min 0.127mm))"),
+        // Floors like the track spacing above (review B-F2).
+        ("track to pad", "(condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\")\n  (constraint physical_clearance (min 0.2mm))"),
+        ("pad/via to pad/via", "(layer outer)\n  (condition \"A.isPlated() && B.isPlated() && A.Net != B.Net\")\n  (constraint physical_clearance (min 0.127mm))"),
     ]
 }
 
@@ -5264,6 +5276,21 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
     }
     if !broad.is_empty() {
         warnings.push(format!("{} custom rule(s) have no net, class, part or area condition and override the fab and intent rules they share a constraint with in every DRC gate (broad_custom_rules); for a board-wide minimum use board_minimums", broad.len()));
+    }
+    // Review B-F2: name every rule that replaces net-class clearances where
+    // its condition matches (KiCad uses a matching `clearance` rule instead
+    // of the class value, looser or stricter); the fab floors are
+    // `physical_clearance` and replace nothing.
+    let over_classes: Vec<Value> = crate::tools::fanout::constraint_rules(&merged, "clearance")
+        .into_iter()
+        .map(|(name, condition, min)| json!({"rule": name, "condition": condition, "min_mm": min}))
+        .collect();
+    if !over_classes.is_empty() {
+        plan["clearance_rules_over_net_classes"] = json!(over_classes);
+        warnings.push(format!(
+            "{} rule(s) set a copper clearance (clearance_rules_over_net_classes): where a rule's condition matches, KiCad checks its value instead of either net's class clearance, even a larger one (an HV class); the fab floors are physical_clearance and leave the classes in force. For a floor that keeps the classes, write physical_clearance",
+            over_classes.len()
+        ));
     }
     if accepted.is_none() {
         warnings.push("kicad-cli is not configured, so the rules file was not proved to load in KiCad; run run_drc after writing".to_string());
@@ -5858,12 +5885,12 @@ pub fn tools() -> Vec<ToolDef> {
                     "er": { "type": "number", "description": "Relative permittivity" },
                     "gap_mm": { "type": "number", "description": "Differential pair edge-to-edge gap; omit for single-ended" },
                     "target_ohm": { "type": "number" },
-                    "value": { "type": "number", "description": "standard_value: the wanted value" },
+                    "value": { "type": "number", "minimum": 1e-15, "maximum": 1e15, "description": "standard_value: the wanted value (1e-15 to 1e15)" },
                     "series": { "type": "string", "enum": ["E12", "E24", "E96"], "default": "E24" },
                     "ratio": { "type": "number", "description": "divider: Vout/Vin (or give vin_v and vout_v)" },
                     "vin_v": { "type": "number" },
                     "vout_v": { "type": "number" },
-                    "total_ohm": { "type": "number", "default": 100000, "description": "divider: target Rtop + Rbottom" }
+                    "total_ohm": { "type": "number", "default": 100000, "minimum": 0.001, "maximum": 1e12, "description": "divider: target Rtop + Rbottom (0.001 to 1e12)" }
                 },
                 "required": ["calculation"]
             }),
@@ -6003,7 +6030,11 @@ pub fn tools() -> Vec<ToolDef> {
             "Write a fab house's manufacturing limits into the project's .kicad_dru as named \
              'fab: <fab> …' rules (track width/space outer and inner, edge clearance, hole sizes, \
              annular ring, plated-pad hole-to-hole and hole clearance, via hole-to-hole and via \
-             hole to track, pad clearances, silkscreen) so KiCad's DRC checks them, plus optional \
+             hole to track, pad clearances, silkscreen) so KiCad's DRC checks them (the copper \
+             spacing limits are physical_clearance floors: KiCad still checks each net class's own \
+             clearance beside them, and a custom rule goes below a floor only with a \
+             physical_clearance of its own; rules that replace class clearances are listed in \
+             clearance_rules_over_net_classes), plus optional \
              cited custom rules ('custom: <name>', each under a '# source:' line, kept last in the \
              file so they override the fab and intent rules; a custom rule with no net, \
              class, part or area condition is flagged in broad_custom_rules, since it switches \
@@ -6134,18 +6165,22 @@ fn handle_engineering_calc(args: &Value) -> anyhow::Result<CallToolResult> {
     let need = |key: &str| num(key).ok_or_else(|| invalid(key, "required for this calculation"));
     let calc = args["calculation"].as_str().unwrap_or("");
     // Physical inputs must be finite and in range: the formulas otherwise
-    // return infinities or NaN that read like answers.
-    for (key, lower, inclusive) in [
-        ("current_a", 0.0, false), ("temp_rise_c", 0.0, false), ("copper_oz", 0.0, false),
-        ("length_mm", 0.0, false), ("width_mm", 0.0, false), ("height_mm", 0.0, false),
-        ("thickness_mm", 0.0, true), ("er", 1.0, true), ("gap_mm", 0.0, false),
-        ("target_ohm", 0.0, false), ("total_ohm", 0.0, false), ("temp_c", -273.15, false),
+    // return infinities or NaN that read like answers. Review B-F1: every
+    // numeric input also has an upper bound far beyond any board (and
+    // `value` and `total_ohm` a lower one), so no formula or search sees a
+    // number whose decade, product or square overflows.
+    for (key, lower, inclusive, upper) in [
+        ("current_a", 0.0, false, 1e4), ("temp_rise_c", 0.0, false, 1e3), ("copper_oz", 0.0, false, 100.0),
+        ("length_mm", 0.0, false, 1e6), ("width_mm", 0.0, false, 1e4), ("height_mm", 0.0, false, 1e3),
+        ("thickness_mm", 0.0, true, 1e3), ("er", 1.0, true, 1e4), ("gap_mm", 0.0, false, 1e4),
+        ("target_ohm", 0.0, false, 1e6), ("total_ohm", 1e-3, true, 1e12), ("temp_c", -273.15, false, 1e4),
+        ("value", 1e-15, true, 1e15), ("ratio", 0.0, false, 1.0), ("vin_v", -1e6, true, 1e6), ("vout_v", -1e6, true, 1e6),
     ] {
         if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
-            let ok = v.as_f64().is_some_and(|x| x.is_finite() && if inclusive { x >= lower } else { x > lower });
+            let ok = v.as_f64().is_some_and(|x| x.is_finite() && (if inclusive { x >= lower } else { x > lower }) && x <= upper);
             if !ok {
                 let bound = if inclusive { "≥" } else { ">" };
-                return Ok(invalid(key, &format!("must be a finite number {bound} {lower}")));
+                return Ok(invalid(key, &format!("must be a finite number {bound} {lower} and ≤ {upper}")));
             }
         }
     }
@@ -6712,6 +6747,26 @@ mod tests {
         assert!(fab_first(&reversed));
     }
 
+    /// Review B-F2: a `clearance` rule that matches a pair replaces the net
+    /// class clearance in KiCad (winner takes all, `drc_engine.cpp`
+    /// EvalRules), so the fab's copper spacing limits are written as
+    /// `physical_clearance`, which KiCad checks on its own, beside the class
+    /// clearance (`fab_floors_keep_net_class_clearances` proves it with
+    /// kicad-cli). Different nets only: physical clearance would otherwise
+    /// flag a net's own touching copper.
+    #[test]
+    fn fab_copper_spacing_is_a_physical_clearance_floor_between_nets() {
+        let fab = fab_rules("jlcpcb").unwrap();
+        for (name, text) in &fab {
+            assert!(!constraint_names(text).iter().any(|c| c == "clearance"), "'{name}' would replace the net-class clearance: {text}");
+        }
+        for name in ["track spacing, outer", "track spacing, inner", "track to pad", "pad/via to pad/via"] {
+            let (_, text) = fab.iter().find(|(n, _)| n == &format!("{FAB_PREFIX}jlcpcb {name}")).unwrap();
+            assert!(text.contains("(constraint physical_clearance (min "), "{text}");
+            assert!(text.contains("A.Net != B.Net"), "'{name}' must leave a net's own copper alone: {text}");
+        }
+    }
+
     #[test]
     fn a_new_project_without_net_settings_gets_kicads_defaults() {
         let intent = usb_intent();
@@ -7038,6 +7093,57 @@ mod calc_input_tests {
         }
         assert!(!handle_engineering_calc(&json!({"calculation": "impedance", "width_mm": 0.2, "height_mm": 0.2, "er": 4.4})).unwrap().is_error);
     }
+
+    /// Runs the call on its own thread and fails after `secs` instead of
+    /// hanging the test run (the spinning thread is left behind).
+    fn within(secs: u64, args: serde_json::Value) -> crate::mcp::protocol::CallToolResult {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shown = args.to_string();
+        std::thread::spawn(move || {
+            let _ = tx.send(handle_engineering_calc(&args).unwrap());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs)).unwrap_or_else(|_| panic!("engineering_calc {shown} did not return within {secs} s"))
+    }
+
+    /// Review B-F1 (`review_b_standard_value_huge_hangs`,
+    /// `_subnormal_hangs`, `review_b_divider_huge_total_hangs`): extreme but
+    /// finite inputs used to loop forever or abort on allocation. Now they are
+    /// refused at once.
+    #[test]
+    fn extreme_series_inputs_are_refused_at_once() {
+        for args in [
+            json!({"calculation": "standard_value", "value": 1e308, "series": "E24"}),
+            json!({"calculation": "standard_value", "value": 5e-324, "series": "E24"}),
+            json!({"calculation": "divider", "ratio": 0.5, "total_ohm": 1e308, "series": "E24"}),
+            json!({"calculation": "divider", "ratio": 0.5, "total_ohm": 1e-300}),
+            json!({"calculation": "width_for_current", "current_a": 1e300}),
+            json!({"calculation": "trace_resistance", "length_mm": 1e300, "width_mm": 0.2}),
+            json!({"calculation": "divider", "vin_v": 1e300, "vout_v": 1.0}),
+        ] {
+            let r = within(10, args.clone());
+            assert!(r.is_error, "{args} must be refused: {:?}", r.content);
+        }
+    }
+
+    /// The bounds themselves are usable and fast.
+    #[test]
+    fn series_searches_at_the_range_ends_answer() {
+        for args in [
+            json!({"calculation": "standard_value", "value": 1e15, "series": "E96"}),
+            json!({"calculation": "standard_value", "value": 1e-15, "series": "E96"}),
+            json!({"calculation": "standard_value", "value": 4.7e3}),
+            json!({"calculation": "divider", "ratio": 0.5, "total_ohm": 1e12, "series": "E96"}),
+            json!({"calculation": "divider", "ratio": 0.25, "total_ohm": 0.001}),
+        ] {
+            let r = within(10, args.clone());
+            assert!(!r.is_error, "{args}: {:?}", r.content);
+            let crate::mcp::protocol::ToolContent::Text { text } = &r.content[0] else { panic!() };
+            let v: serde_json::Value = serde_json::from_str(text).unwrap();
+            let out = &v["output"]["result"];
+            let picked = out["nearest"].as_f64().or(out["r_top"].as_f64()).unwrap_or(f64::NAN);
+            assert!(picked.is_finite() && picked > 0.0, "{args}: {v}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7345,6 +7451,96 @@ mod drc_oracle {
         assert_eq!(fired(&found, "intent: impedance A F.Cu").len(), 1, "{found:#?}");
         assert!(fired(&found, "intent: width +5V").is_empty(), "outer width is enough on F.Cu: {found:#?}");
         assert_eq!(fired(&found, "intent: width +5V inner").len(), 1, "inner {inner} mm: {found:#?}");
+    }
+
+    /// DRC with a `.kicad_pro` beside the board; each violation as
+    /// (description, y of its first item), so probes on separate rows can be
+    /// told apart.
+    fn drc_rows(board: &str, dru: &str, project: &Value) -> Vec<(String, f64)> {
+        let _one_at_a_time = KICAD_CLI.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let pcb = dir.path().join("o.kicad_pcb");
+        std::fs::write(&pcb, board).unwrap();
+        std::fs::write(dir.path().join("o.kicad_dru"), dru).unwrap();
+        std::fs::write(dir.path().join("o.kicad_pro"), project.to_string()).unwrap();
+        let out = dir.path().join("o.json");
+        let run = std::process::Command::new(kicad_cli())
+            .args(["pcb", "drc", "--format", "json", "--units", "mm", "-o"])
+            .arg(&out)
+            .arg(&pcb)
+            .output()
+            .expect("kicad-cli");
+        assert!(out.exists(), "kicad-cli wrote no report: {}", String::from_utf8_lossy(&run.stderr));
+        let report: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["type"] == "clearance")
+            .map(|v| (v["description"].as_str().unwrap_or("").to_string(), v["items"][0]["pos"]["y"].as_f64().unwrap_or(f64::NAN)))
+            .collect()
+    }
+
+    /// Review B-F2: the fab clearance limits are floors. KiCad still checks
+    /// every net class's own clearance (a: HV 1.0 mm, b: Default 0.2 mm on
+    /// outer tracks, pads and vias), the fab floor still catches a gap a
+    /// looser class would allow (c), and intent and custom rules still
+    /// override as documented (d: the intent clearance governs its net; a
+    /// custom rule that also gives physical_clearance goes below the floor).
+    #[test]
+    #[ignore = "needs kicad-cli"]
+    fn fab_floors_keep_net_class_clearances() {
+        let class = |name: &str, clearance: f64, priority: i64| json!({"name": name, "clearance": clearance, "track_width": 0.2, "via_diameter": 0.6, "via_drill": 0.3, "priority": priority, "diff_pair_gap": 0.25, "diff_pair_width": 0.2, "diff_pair_via_gap": 0.25, "bus_width": 12, "line_style": 0, "microvia_diameter": 0.3, "microvia_drill": 0.1, "pcb_color": "rgba(0, 0, 0, 0.000)", "schematic_color": "rgba(0, 0, 0, 0.000)", "wire_width": 6, "tuning_profile": ""});
+        let mut project = json!({
+            "board": {"design_settings": {"rules": {}}},
+            "meta": {"filename": "o.kicad_pro", "version": 3},
+            "net_settings": {"classes": [class("Default", 0.2, 2147483647), class("HV", 1.0, 0), class("LOW", 0.1, 1)],
+                "meta": {"version": 5}, "net_colors": {}, "netclass_assignments": {},
+                "netclass_patterns": [{"netclass": "HV", "pattern": "HV*"}, {"netclass": "LOW", "pattern": "LOW*"}]}
+        });
+        let mut intent = DesignIntent { schema: 1, ..Default::default() };
+        intent.nets.insert("I".into(), NetIntent { role: "signal".into(), clearance_mm: Some(0.5), ..Default::default() });
+        let reqs = requirements_on(&intent, None);
+        merge_netclasses(&mut project, &intent, &reqs).unwrap();
+        let custom = vec![CustomRule {
+            name: "C below the floor".into(),
+            body: "(condition \"A.NetName == 'C'\")\n  (constraint clearance (min 0.05mm))\n  (constraint physical_clearance (min 0.05mm))".into(),
+            source: "test".into(),
+            prefix: CUSTOM_PREFIX,
+        }];
+        let dru = merge_custom_rules(&merge_dru(Some(&merge_fab_rules(None, &fab_rules("jlcpcb").unwrap())), &dru_rules(&intent, &reqs)), &custom, false);
+        let nets = ["", "A", "B", "HV1", "LOW1", "LOW2", "I", "C", "HV2", "D1", "D2", "S"];
+        let id = |n: &str| nets.iter().position(|x| *x == n).unwrap();
+        let t = |net: &str, y: f64, layer: &str| seg(10.0, y, 30.0, y, 0.2, layer, id(net) as u32);
+        let mut b = String::from("(kicad_pcb (version 20241229) (generator \"konnect-test\") (generator_version \"10.0\")\n  (general (thickness 1.6) (legacy_teardrops no))\n  (paper \"A4\")\n  (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user) (1 \"F.Mask\" user))\n  (setup (pad_to_mask_clearance 0))\n");
+        for (i, n) in nets.iter().enumerate() {
+            b += &format!("  (net {i} \"{n}\")\n");
+        }
+        b += "  (gr_rect (start 0 0) (end 50 100) (stroke (width 0.1) (type default)) (fill no) (layer \"Edge.Cuts\"))\n";
+        // Rows 10 mm apart; centre spacing = 0.2 mm track + gap.
+        b += &(t("HV1", 10.0, "F.Cu") + &t("A", 10.5, "F.Cu")); // (a) gap 0.30 < HV 1.0
+        b += &(t("A", 20.0, "F.Cu") + &t("B", 20.35, "F.Cu")); // (b) gap 0.15 < Default 0.2
+        b += &(t("LOW1", 30.0, "F.Cu") + &t("LOW2", 30.31, "F.Cu")); // (c) gap 0.11 < fab 0.127, > LOW 0.1
+        b += &(t("I", 40.0, "F.Cu") + &t("B", 40.6, "F.Cu")); // (d) gap 0.40 < intent 0.5
+        b += &(t("C", 50.0, "F.Cu") + &t("B", 50.3, "F.Cu")); // (d) gap 0.10: the custom rule allows it
+        b += &footprint("U1", 20.0, 60.0, &format!("(pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\" \"F.Mask\") (net {} \"HV2\"))", id("HV2")));
+        b += &t("A", 61.1, "F.Cu"); // (a) pad gap 0.50 < HV 1.0
+        b += &(via(20.0, 70.0, 0.6, 0.3, id("D1") as u32) + &via(20.75, 70.0, 0.6, 0.3, id("D2") as u32)); // (b) vias gap 0.15
+        b += &(t("S", 80.0, "F.Cu") + &seg(20.0, 80.0, 20.0, 83.0, 0.2, "F.Cu", id("S") as u32)); // one net: nothing
+        b += ")\n";
+        let found = drc_rows(&b, &dru, &project);
+        let at = |y: f64| -> Vec<&String> { found.iter().filter(|(_, fy)| (fy - y).abs() < 4.0).map(|(d, _)| d).collect() };
+        let has = |y: f64, needle: &str| at(y).iter().any(|d| d.contains(needle));
+        assert!(has(10.0, "netclass 'HV'"), "(a) HV 1.0 mm between tracks: {:?}", at(10.0));
+        assert!(has(60.0, "netclass 'HV'"), "(a) HV 1.0 mm pad to track: {:?}", at(60.0));
+        assert!(has(20.0, "netclass 'Default'"), "(b) Default 0.2 mm between outer tracks: {:?}", at(20.0));
+        // Through vias meet on all four layers; the old outer-layer fab rule
+        // left only the two inner ones to the class.
+        assert_eq!(at(70.0).iter().filter(|d| d.contains("netclass 'Default'")).count(), 4, "(b) Default 0.2 mm between vias on every layer: {:?}", at(70.0));
+        assert!(has(30.0, "rule 'fab: jlcpcb track spacing, outer'"), "(c) the fab floor under a looser class: {:?}", at(30.0));
+        assert!(has(40.0, "rule 'intent: clearance I'"), "(d) the intent clearance: {:?}", at(40.0));
+        assert!(at(50.0).is_empty(), "(d) the custom rule overrides class and floor: {:?}", at(50.0));
+        assert!(at(80.0).is_empty(), "one net touching itself: {:?}", at(80.0));
     }
 }
 
