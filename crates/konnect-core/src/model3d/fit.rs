@@ -1052,6 +1052,26 @@ mod tests {
         assert!(p.contains(1.0, 1.9));
     }
 
+    /// Fix round 2 (re-check RL3, mutations R9, R10): the excess of a point
+    /// past an oval drill follows the slot's long axis, both ways; a circle
+    /// SMD pad is measured as a circle, not as its square.
+    #[test]
+    fn fix2_oval_drill_and_circle_pad_excess() {
+        let slot = |w: f64, h: f64| Pad { number: "1".into(), kind: PadKind::Thru, shape: PadShape::Oval, at: (1.0, 2.0), angle_deg: 0.0, size: (w + 0.4, h + 0.4), drill: Some((w, h)), copper: true };
+        let tall = slot(0.6, 1.6);
+        assert!((tall.excess(1.0, 2.75) + 0.05).abs() < 1e-9, "along the long axis, inside: {}", tall.excess(1.0, 2.75));
+        assert!((tall.excess(1.0, 2.9) - 0.1).abs() < 1e-9, "past the end cap");
+        assert!((tall.excess(1.4, 2.0) - 0.1).abs() < 1e-9, "past the side wall");
+        let wide = slot(1.6, 0.6);
+        assert!((wide.excess(1.75, 2.0) + 0.05).abs() < 1e-9);
+        assert!((wide.excess(1.9, 2.0) - 0.1).abs() < 1e-9);
+        assert!((wide.excess(1.0, 2.4) - 0.1).abs() < 1e-9);
+        // A corner point of the square is outside the circle.
+        let c = Pad { shape: PadShape::Circle, ..rect_pad("2", 0.0, 0.0, 1.0, 1.0) };
+        assert!((c.excess(0.4, 0.4) - (0.4f64.hypot(0.4) - 0.5)).abs() < 1e-9);
+        assert!(c.excess(0.4, 0.4) > -0.1 + 1e-3, "a square would give -0.1");
+    }
+
     #[test]
     fn oval_hole_is_a_stadium() {
         let p = Pad { number: "SH".into(), kind: PadKind::Thru, shape: PadShape::Oval, at: (0.0, 0.0), angle_deg: 0.0, size: (1.0, 2.0), drill: Some((0.6, 1.6)), copper: true };

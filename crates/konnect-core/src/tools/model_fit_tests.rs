@@ -978,3 +978,55 @@ fn fix2_the_tie_check_stops_at_its_point_cap() {
     assert!(!s.resolved && s.rotation_basis.contains("too large to compare"), "{}", s.rotation_basis);
     assert!(t0.elapsed().as_secs() < 20, "the cap is checked before densifying");
 }
+
+/// The licence credit names exactly the fetched models, including a fetched
+/// copy whose sidecar went stale (re-check RL3, mutation R20).
+#[test]
+fn fix2_attribution_names_fetched_models_only() {
+    let (dir, board) = project(&[
+        footprint("U1", (20.0, 15.0, 0.0), false, false, Some("${KIPRJMOD}/standin.step")),
+        footprint("U2", (40.0, 15.0, 0.0), false, true, Some("${KIPRJMOD}/four.step")),
+        footprint("U3", (30.0, 25.0, 0.0), false, false, Some("${KIPRJMOD}/stale.step")),
+    ]);
+    let standin = dir.path().join("standin.step");
+    std::fs::write(sidecar_path(&standin), json!({"schema": SIDECAR_SCHEMA, "source": "fetched", "lcsc": "C999001", "sha256": sha256_file(&standin).unwrap()}).to_string()).unwrap();
+    let four = dir.path().join("four.step");
+    std::fs::write(&four, four_foot_model(false)).unwrap();
+    declare(&four, "project");
+    let stale = dir.path().join("stale.step");
+    std::fs::write(&stale, FIXTURE_STEP).unwrap();
+    std::fs::write(sidecar_path(&stale), json!({"schema": SIDECAR_SCHEMA, "source": "fetched", "lcsc": "C1", "sha256": "00"}).to_string()).unwrap();
+    let rows = rows_for(dir.path(), &std::fs::read_to_string(&board).unwrap());
+    let a = attribution_of(&rows);
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert!(a[0].starts_with(EASYEDA_ATTRIBUTION) && a[0].contains("U1") && a[0].contains("U3") && !a[0].contains("U2"), "{a:?}");
+    let project_only: Vec<Row> = rows.into_iter().filter(|r| r.reference == "U2").collect();
+    assert!(attribution_of(&project_only).is_empty());
+}
+
+/// The caller's rotation_z wins over a unique best fit, and the basis says
+/// what the geometry preferred (re-check RL3, mutation R24).
+#[test]
+fn fix2_caller_rotation_overrides_a_unique_best_fit() {
+    let fp = geometry_of(&board_text(&[footprint("U1", (20.0, 15.0, 0.0), false, false, None)]), "U1");
+    let s = fit::solve(&fixture_shape(), &fp.geometry, None, Some(0.0));
+    assert!(s.ambiguous_rotations.is_empty());
+    assert_eq!(s.best.rotation_z, 0.0);
+    assert!(s.resolved && s.rotation_basis.contains("the geometry alone prefers 90"), "{}", s.rotation_basis);
+    assert!(!s.best.report.pass(), "0° does not fit: the caller's choice is reported, not hidden");
+}
+
+/// A model inside KiCad's installed library with no sidecar is declared
+/// `library` (re-check RL3, mutation N9).
+#[test]
+fn fix2_an_installed_library_model_is_declared_library() {
+    let Some(root) = crate::kicad_install::share_roots().into_iter().next() else {
+        eprintln!("skipped: no KiCad share root");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let v = model_source(&root.join("3dmodels/Package_SO.3dshapes/none.step"), dir.path());
+    assert_eq!((v["kind"].as_str(), v["declared"].as_bool()), (Some("library"), Some(true)), "{v}");
+    let v = model_source(&dir.path().join("none.step"), dir.path());
+    assert_eq!(v["kind"], "undeclared");
+}

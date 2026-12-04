@@ -1406,6 +1406,17 @@ mod recheck_tests {
         }
     }
 
+    /// Fix round 2 (re-check RL3, mutations R4, R8): `DATA;` inside a header
+    /// string is not the data section; an empty complex entity is refused.
+    #[test]
+    fn fix2_data_in_a_header_string_and_an_empty_complex_entity() {
+        let t = "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('x DATA; #9=FOO(1);'),'2;1');\nENDSEC;\nDATA;\n#1=CARTESIAN_POINT('',(1.,2.,3.));\nENDSEC;\n";
+        let f = parse(t).unwrap();
+        assert_eq!(f.entities.len(), 1);
+        assert!(f.entities.contains_key(&1) && !f.entities.contains_key(&9));
+        assert!(parse(&format!("{HEAD}#5=();\nENDSEC;\n")).is_err(), "an empty complex entity is refused");
+    }
+
     /// M1 with two instances of one part (SRR(SR, ABSR) + two placements).
     #[test]
     fn recheck_srr_part_placed_twice() {
