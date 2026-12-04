@@ -3284,6 +3284,11 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - `render_board_png`: the `overlay` schema is `boolean | object` (`true` was accepted before but not declared); a non-string `overlay.model_vars` value is now `invalid_argument` (it was read as ""). With `model_fit`, `overlay` gains `model_fit_headline` and `attribution`, and `legend.model_fit` gains `undeclared_or_unchecked` (light blue) and its references.
 - `check_model_fit`, `fetch_lcsc_model`: `invalid_argument` for a bad `model_vars`, `references`, `reference`, `lcsc`, `apply`, `models_dir`, `model_index` or `rotation_z`.
 
+**Pass 36 fix round 2 (2026-12-04):**
+- STEP reading (`check_model_fit`, `fetch_lcsc_model`, overlays, `render_board_3d`): a model that expands to more than 5 M representation items is refused like any unreadable file (`unreadable` row; `bad_model` in `fetch_lcsc_model`).
+- `check_model_fit`, `fetch_lcsc_model`: a surface pad counts as a land only on the footprint's own outer copper side. A far-side SMD pad (the `B.Cu` heatsink pad of a front `_ThermalVias` footprint) no longer needs or measures a contact, so such footprints can pass where they failed.
+- `fetch_lcsc_model`: a rotation tie on a model too large to compare (more than 5 M densified points over the tied rotations) is `ambiguous_rotation`, with `rotation_basis` saying "too large to compare"; pass `rotation_z`.
+
 **Provenance sidecar schema (`konnect.model_provenance/1`):** a JSON object beside the model, named `<model file name>.provenance.json`.
 - `schema`: `"konnect.model_provenance/1"`.
 - `source` (required): `library` (a library's own model for this package), `project` (made or chosen for this board), `fetched` (downloaded by `fetch_lcsc_model`) or `stand_in` (another part's model; never truthful).

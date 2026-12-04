@@ -2891,6 +2891,9 @@ New tests in `model3d/{step,fit,easyeda}.rs`, `tools/model_fit_tests.rs` and `to
 - **3D render copies the board.** `${KIPRJMOD}` is pinned; other relative model paths in the copy are not rewritten.
 - **Parts with no flat seating face fail (safe direction, review L7).** BGA balls, MELF and other round terminals give no surface contact at the seat (or a high seat), so a correct model of such a part fails. None is on these boards.
 - **Polarity marks that are only colour.** The rotation-tie check compares geometry: a model whose pin-1 or cathode mark is a colour with no shape of its own looks symmetric, and the tie is resolved at 0°.
+- **Custom pads are read by their anchor only** (re-check RL2). SOT-89-3's pad 2 is a custom pad: the land rule measures against the small anchor, so KiCad's correct model fails by 0.55 mm.
+- **Lands set outward from the terminals fail the land rule** (re-check RL2, fix round 2). Bosch LGA-8 2×2.5 (BMP280) and 2.5×2.5: KiCad's lands sit 0.15 / 0.125 mm further out than the model's terminals, on every pad and symmetrically, so the inner end of each terminal is past its land by more than 0.1 mm. This looks like a manufacturer land pattern that reaches past the body edge (the lands end 0.05 / 0.025 mm outside it), not a wrong model, but it could not be checked against the datasheet (the download was refused). The rule cannot tell this from a model placed too far in. The 2.5×2.5 footprint also has a real fault: its model offset is (0.015, −0.035) while pads and fab are centred.
+- **The pin-in-hole band starts 0.05 mm below the seat.** `Diode_Bridge_Vishay_GBU`: the 2 mm wide shoulder of the model's pin 3 sits 0.06 mm below the seating plane (pin 2's sits at 0), so it is read as part of the pin and fails the 1.6 mm drill. A model fault of 0.06 mm, caught because the band starts at 0.05 mm (`BELOW_SEAT_MM`); the rule is left as it is.
 
 ### Fix round (2026-12-04)
 
@@ -2913,3 +2916,17 @@ The Opus review (`reviews/pass36-opus-review.md`) was a conditional go. Fixes on
 | Licensing | The sidecar records EasyEDA's terms (`license`); `.gitignore` recommendation `3dmodels/lcsc/*.step` (API_MIGRATIONS). Source: docdb `easyeda-terms-and-conditions-2026-09` and the component records. |
 
 Report: `reviews/pass36-report.md`, section "Fix round (2026-12-04)".
+
+### Fix round 2 (2026-12-04)
+
+The re-check (`reviews/pass36-opus-review.md`, "Re-check") was a conditional go. Fixes:
+
+| Finding | Change |
+|---|---|
+| RH1: a 2 kB STEP hung the server | `Reader` counts representation-item visits (faces, shells, solids, mapped items, placements; once per instance) and stops at `MAX_ITEMS` = 5 M with "the model expands to more than 5000000 representation items". Shells, `BREP_WITH_VOIDS` and `MAPPED_ITEM` listing one child many times can no longer grow without bound. Measured on 14 real models (kicad-packages3D, up to LQFP-208, BGA-1295, PinHeader 2×40, ESP32-WROOM-32, two LCSC models): at most 3 158 visits, about one per face, and 9 to 98 points per face. So a real model reaches 5 M visits only with about 5 M faces, far past the 20 M-point budget; only a faceted model of bare triangles (3 to 4 points a face) would meet both caps at about the same size. The reviewer's three tests pass; over stdio the server answered `check_model_fit` (U5 `unreadable`) in 1 s and `get_installation_info` after it. |
+| RM1: `_ThermalVias` heatsink pads failed correct models | A surface pad is a land only on the footprint's own outer copper (`F.Cu`, or `B.Cu` for a flipped footprint), `*.Cu` or `F&B.Cu`. Drilled pads keep any copper layer. The far-side heatsink pad of `MSOP-8-1EP…_ThermalVias` (pad 9) and `VSON-10-1EP…_ThermalVias` (pad 11) is no longer a land; both pass with KiCad's models again. |
+| RL1: `same_under` had no total bound | The densified points are counted first (no allocation); over `SAME_UNDER_MAX_POINTS` = 5 M over all tied rotations the answer is "too large to compare": the tie stays unresolved and apply refuses until `rotation_z` is given. Largest real need measured: 407 k points per rotation (PinSocket 2×40). |
+| RL2 | Three unclear library cases looked at; documented under known limits (no rule change). |
+| RL3 | Tests for the surviving mutations R4, R8, R9, R10, R20, R24 and N9. |
+
+Report: `reviews/pass36-report.md`, section "Fix round 2 (2026-12-04)".
