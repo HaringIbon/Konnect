@@ -496,7 +496,13 @@ async fn copper_on_the_board_is_refused_unless_replace() {
     assert!(err, "{refused}");
     assert_eq!(refused["existing_copper"]["items"], 1, "{refused}");
     assert_eq!(std::fs::read_to_string(&board).unwrap(), edited);
-    let (err, done) = call(&handler, "replay_route_lock", json!({"board": board, "replace": true})).await;
+    // replace alone is refused: it must name the copper it rips.
+    let (err, bare) = call(&handler, "replay_route_lock", json!({"board": board, "replace": true})).await;
+    assert!(err && bare["message"].as_str().unwrap().contains("expect_foreign_sha"), "{bare}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), edited);
+    let sha = refused["would_rip"]["foreign_sha"].as_str().unwrap();
+    assert_eq!(refused["would_rip"]["items"], 1);
+    let (err, done) = call(&handler, "replay_route_lock", json!({"board": board, "replace": true, "expect_foreign_sha": sha})).await;
     assert!(!err, "{done}");
     assert_eq!((done["items_removed"].as_u64(), done["items_written"].as_u64()), (Some(1), Some(1)));
     assert_eq!(copper_digest(&board), copper);

@@ -369,13 +369,14 @@ fn bug_a_replay_stays_in_effect_after_a_reroute_with_the_log_kept() {
 
 // ─── 3. apply_args and replace (served, kicad-cli) ──────────────────────────
 
-/// C5: the mismatch report's apply_args carry replace: true whenever the
-/// board had any copper; the report does not list what would be ripped.
-/// Copper laid on a kept net after the report is ripped by those args
-/// (expect_fingerprint does not cover copper in scope 'all').
+/// C5 (F2, fixed): the mismatch report's apply_args never carry replace;
+/// the option lists the copper replace would rip (`would_rip`) with its
+/// digest. Copper laid on a kept net after the report is never ripped: the
+/// plain apply is refused, and a replace bound to the report's digest is
+/// refused too (the digest changed).
 #[tokio::test]
 #[ignore = "needs kicad-cli"]
-async fn bug_apply_args_rip_copper_laid_after_the_report() {
+async fn apply_args_never_rip_and_copper_laid_after_the_report_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     let board = module_board(dir.path());
     let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-p37-review.sock").await;
@@ -383,28 +384,42 @@ async fn bug_apply_args_rip_copper_laid_after_the_report() {
     assert!(!err, "{saved}");
     let text = std::fs::read_to_string(&board).unwrap();
     let lock = Lock::read(&dir.path().join("m.routelock.json")).unwrap();
-    // The rebuild: C1 moved 0.5 mm; one stray via (any net) on the board.
+    // The rebuild: C1 moved 0.5 mm; one stray GND via on the board.
     let mut rebuilt = moved(&stripped(&text, 8), "C1", 0.5);
     let close = rebuilt.rfind(')').unwrap();
     rebuilt = format!("{}\t(via (at 101.0 143.0) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"GND\") (uuid \"dddddddd-0000-0000-0000-000000000001\"))\n{}", &rebuilt[..close], &rebuilt[close..]);
     std::fs::write(&board, &rebuilt).unwrap();
     let (_, report) = call(&handler, "replay_route_lock", json!({"board": board, "mode": "check"})).await;
     let opt = report["options"].as_array().unwrap().iter().find(|o| o["option"] == "replay_untouched").unwrap().clone();
-    eprintln!("REVIEW apply_args: {}", opt["apply_args"]);
-    assert_eq!(opt["apply_args"]["replace"], true);
-    assert!(!report.to_string().contains("dddddddd") && report.get("existing_copper").is_none(), "the report does not list the copper to rip");
+    assert!(opt["apply_args"].get("replace").is_none(), "{}", opt["apply_args"]);
+    assert_eq!(opt["would_rip"]["items"], 1, "{opt}");
+    assert_eq!(opt["would_rip"]["nets"], json!(["GND"]));
+    let sha = opt["would_rip"]["foreign_sha"].as_str().unwrap().to_string();
     // After the report: a hand route on a kept net (not GND, not touched).
     let kept_net = lock.nets.keys().find(|n| !opt["nets_to_route"].as_array().unwrap().iter().any(|x| x == *n) && *n != "GND" && !n.is_empty()).unwrap().clone();
     let now = std::fs::read_to_string(&board).unwrap();
     let close = now.rfind(')').unwrap();
     let hand = format!("{}\t(segment (start 101.0 142.0) (end 101.5 142.0) (width 0.2) (layer \"B.Cu\") (net \"{kept_net}\") (uuid \"eeeeeeee-0000-0000-0000-000000000001\"))\n{}", &now[..close], &now[close..]);
     std::fs::write(&board, &hand).unwrap();
+    // The apply_args as given: refused (foreign copper, no replace).
     let (err, done) = call(&handler, "replay_route_lock", opt["apply_args"].clone()).await;
-    eprintln!("REVIEW apply after a hand route on {kept_net}: err={err} status={} removed={} message={}", done["status"], done["items_removed"], done["message"]);
-    if !err {
-        let after = std::fs::read_to_string(&board).unwrap();
-        assert!(!after.contains("eeeeeeee-0000-0000-0000-000000000001"), "the hand route laid after the report was ripped");
-    }
+    assert!(err, "{done}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), hand, "nothing written");
+    // replace bound to the report's digest: refused (the hand route changed it).
+    let mut bound = opt["apply_args"].clone();
+    bound["replace"] = json!(true);
+    bound["expect_foreign_sha"] = json!(sha);
+    let (err, done) = call(&handler, "replay_route_lock", bound).await;
+    assert!(err && done["message"].as_str().unwrap().contains("does not match"), "{done}");
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), hand, "the hand route laid after the report is kept");
+    assert_eq!(done["would_rip"]["items"], 2);
+    // The caller chooses again with the copper as it is now: both ripped.
+    let mut again = opt["apply_args"].clone();
+    again["replace"] = json!(true);
+    again["expect_foreign_sha"] = done["would_rip"]["foreign_sha"].clone();
+    let (err, ok) = call(&handler, "replay_route_lock", again).await;
+    assert!(!err, "{ok}");
+    assert_eq!(ok["items_removed"], 2);
 }
 
 /// C3 end to end (F1, fixed): the shrunk outline, replay_untouched through

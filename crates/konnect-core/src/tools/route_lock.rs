@@ -1703,7 +1703,59 @@ fn multiset(items: impl Iterator<Item = String>) -> BTreeMap<String, usize> {
     m
 }
 
-fn mismatch_report(lock: &Lock, now: &Fingerprint, changes: &[Change], t: &Touched, distance: f64, args: &Value, lock_path: &Path, existing: usize) -> Value {
+/// Copper on the board in the plan's scope: how many lock items are
+/// already there, and the copper the lock does not hold on the nets it
+/// would replay (a whole replay: anywhere in scope).
+fn split_existing<'a>(existing: &'a [CopperItem], replay: &BTreeMap<String, Vec<CopperItem>>, full: bool) -> (usize, Vec<&'a CopperItem>) {
+    let mut want: BTreeMap<String, BTreeMap<String, usize>> = replay.iter().map(|(n, items)| (n.clone(), multiset(items.iter().map(CopperItem::sha)))).collect();
+    let mut present = 0usize;
+    let mut foreign = Vec::new();
+    for item in existing {
+        if !full && !replay.contains_key(&item.net) {
+            continue;
+        }
+        match want.get_mut(&item.net).and_then(|m| m.get_mut(&item.sha())) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                present += 1;
+            }
+            _ => foreign.push(item),
+        }
+    }
+    (present, foreign)
+}
+
+/// What `replace` would rip: the items (up to 20 shown), their nets, and a
+/// digest that binds a `replace` to exactly this copper (`expect_foreign_sha`).
+fn would_rip(foreign: &[&CopperItem]) -> Value {
+    let nets: BTreeSet<&String> = foreign.iter().map(|i| &i.net).collect();
+    json!({
+        "items": foreign.len(),
+        "nets": nets,
+        "shown": foreign.iter().take(20).map(|i| { let mut v = i.json(); v["net"] = json!(i.net); v }).collect::<Vec<_>>(),
+        "foreign_sha": foreign_sha(foreign),
+    })
+}
+
+fn foreign_sha(foreign: &[&CopperItem]) -> String {
+    let mut lines: Vec<String> = foreign.iter().map(|i| format!("{}\t{}", i.net, i.sha())).collect();
+    lines.sort();
+    sha_hex(&lines.join("\n"))
+}
+
+/// The plan `replay_untouched` would follow for a touched set.
+fn untouched_plan(lock: &Lock, t: &Touched) -> Plan {
+    let mut replay = BTreeMap::new();
+    for (net, keep) in &t.kept {
+        let mut left = multiset(keep.iter().cloned());
+        let items: Vec<CopperItem> = lock.nets[net].iter().filter(|i| left.get_mut(&i.sha()).is_some_and(|n| if *n > 0 { *n -= 1; true } else { false })).cloned().collect();
+        replay.insert(net.clone(), items);
+    }
+    Plan { replay, to_route: t.dropped.keys().cloned().collect(), full: false }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mismatch_report(lock: &Lock, now: &Fingerprint, changes: &[Change], t: &Touched, distance: f64, args: &Value, lock_path: &Path, existing: &[CopperItem]) -> Value {
     let mut parts: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for c in changes {
         parts.entry(c.part.clone()).or_default().push(json!({"key": c.key, "change": c.kind(), "was": c.was.as_ref().map(|i| i.summary.clone()), "now": c.now.as_ref().map(|i| i.summary.clone())}));
@@ -1722,9 +1774,11 @@ fn mismatch_report(lock: &Lock, now: &Fingerprint, changes: &[Change], t: &Touch
     if !args["inputs"].is_null() {
         apply["inputs"] = args["inputs"].clone();
     }
-    if existing > 0 {
-        apply["replace"] = json!(true);
-    }
+    // Never pre-filled: `replace` is the caller's choice, for the copper
+    // listed in `would_rip`, bound by its digest.
+    let plan = untouched_plan(lock, t);
+    let (_, foreign) = split_existing(existing, &plan.replay, false);
+    let rip = if foreign.is_empty() { Value::Null } else { would_rip(&foreign) };
     let options = json!([
         {
             "option": "replay_untouched",
@@ -1736,7 +1790,9 @@ fn mismatch_report(lock: &Lock, now: &Fingerprint, changes: &[Change], t: &Touch
             "nets_to_route": to_route,
             "estimate_s": est(share),
             "apply_args": if t.all || kept == 0 { Value::Null } else { apply },
-            "then": "route the nets_to_route with the normal steps (fan-out for plane nets, then the grouped autoroute and check_routability); the replayed nets are treated as routed and are never ripped",
+            "would_rip": rip,
+            "replace_note": if foreign.is_empty() { Value::Null } else { json!("the board already holds copper the lock does not on nets this option replays (would_rip). apply_args as given is refused while it is there. To rip exactly that copper, add replace: true and expect_foreign_sha: would_rip.foreign_sha; any copper laid after this report changes the digest and is refused, never ripped") },
+            "then": "route the nets_to_route with the normal steps (fan-out for plane nets, then the grouped autoroute and check_routability)",
         },
         {
             "option": "reroute_all",
@@ -1802,7 +1858,7 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
         Plan { replay: lock.nets.clone(), to_route: BTreeSet::new(), full: true }
     } else {
         let t = touched(&lock, &now, &changes, distance);
-        let report = || mismatch_report(&lock, &now, &changes, &t, distance, args, &lock_path, existing.len());
+        let report = || mismatch_report(&lock, &now, &changes, &t, distance, args, &lock_path, &existing);
         match mode {
             "check" => return Ok(CallToolResult::json(&report())),
             "replay_untouched" => {
@@ -1817,13 +1873,7 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
                     body["message"] = json!("replay_route_lock refused: a change names every net (rules, layers or stack-up), so no copper is untouched: reroute_all");
                     return Ok(error_body(body));
                 }
-                let mut replay = BTreeMap::new();
-                for (net, keep) in &t.kept {
-                    let mut left = multiset(keep.iter().cloned());
-                    let items: Vec<CopperItem> = lock.nets[net].iter().filter(|i| left.get_mut(&i.sha()).is_some_and(|n| if *n > 0 { *n -= 1; true } else { false })).cloned().collect();
-                    replay.insert(net.clone(), items);
-                }
-                Plan { replay, to_route: t.dropped.keys().cloned().collect(), full: false }
+                untouched_plan(&lock, &t)
             }
             _ => {
                 let mut body = report();
@@ -1836,34 +1886,34 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
     // copper of a replayed net (or, for a whole replay, any in-scope copper
     // the lock does not hold) needs `replace`.
     let replayed_nets: BTreeSet<String> = plan.replay.keys().cloned().collect();
-    let mut want: BTreeMap<String, BTreeMap<String, usize>> = plan.replay.iter().map(|(n, items)| (n.clone(), multiset(items.iter().map(CopperItem::sha)))).collect();
-    let mut present = 0usize;
-    let mut foreign: Vec<&CopperItem> = Vec::new();
-    for item in &existing {
-        let relevant = plan.full || replayed_nets.contains(&item.net);
-        if !relevant {
-            continue;
-        }
-        match want.get_mut(&item.net).and_then(|m| m.get_mut(&item.sha())) {
-            Some(n) if *n > 0 => {
-                *n -= 1;
-                present += 1;
-            }
-            _ => foreign.push(item),
-        }
-    }
+    let (present, foreign) = split_existing(&existing, &plan.replay, plan.full);
+    // The lock items not on the board yet: the plan minus what is there.
     let missing: Vec<&CopperItem> = {
-        let mut left = want.clone();
-        plan.replay.values().flatten().filter(|i| left.get_mut(&i.net).and_then(|m| m.get_mut(&i.sha())).is_some_and(|n| if *n > 0 { *n -= 1; true } else { false })).collect()
+        let mut on_board: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for i in existing.iter().filter(|i| plan.replay.contains_key(&i.net)) {
+            *on_board.entry((i.net.clone(), i.sha())).or_default() += 1;
+        }
+        plan.replay.values().flatten().filter(|i| !on_board.get_mut(&(i.net.clone(), i.sha())).is_some_and(|n| if *n > 0 { *n -= 1; true } else { false })).collect()
     };
     let foreign_nets: BTreeSet<String> = foreign.iter().map(|i| i.net.clone()).collect();
-    if !foreign.is_empty() && !replace && mode != "check" {
+    let bound = replace && args["expect_foreign_sha"].as_str() == Some(foreign_sha(&foreign).as_str());
+    if !foreign.is_empty() && !bound && mode != "check" {
+        let why = if !replace {
+            "Call again with replace: true and expect_foreign_sha (below) to rip exactly that copper (a checkpoint is taken), or restore the board to its pre-route state."
+        } else if args["expect_foreign_sha"].is_null() {
+            "replace needs expect_foreign_sha, the digest of the copper it may rip (below): replace never rips copper the caller has not seen."
+        } else {
+            "expect_foreign_sha does not match the copper on the board now (copper was added or removed since it was listed): nothing is ripped. The list below is the copper as it is now."
+        };
         return Ok(error_body(json!({
-            "message": format!("replay_route_lock refused: the board already has {} copper item(s) the lock does not hold on {} net(s) it would replay ({}). Nothing was written. Call again with replace: true to rip that copper first (a checkpoint is taken), or restore the board to its pre-route state.", foreign.len(), foreign_nets.len(), foreign_nets.iter().take(8).cloned().collect::<Vec<_>>().join(", ")),
+            "message": format!("replay_route_lock refused: the board already has {} copper item(s) the lock does not hold on {} net(s) it would replay ({}). Nothing was written. {why}", foreign.len(), foreign_nets.len(), foreign_nets.iter().take(8).cloned().collect::<Vec<_>>().join(", ")),
             "error": ToolErrorKind::Conflict { paths: vec![file.display().to_string()] },
             "existing_copper": {"items": foreign.len(), "nets": foreign_nets, "lock_items_already_present": present},
-            "options": [{"option": "replace", "apply_args": {"board": args["board"], "lock": lock_path, "mode": mode, "replace": true, "inputs": args["inputs"], "expect_fingerprint": args["expect_fingerprint"]}}],
+            "would_rip": would_rip(&foreign),
         })));
+    }
+    if replace && foreign.is_empty() && args["expect_foreign_sha"].as_str().is_some_and(|s| s != foreign_sha(&foreign)) {
+        return Ok(refuse("expect_foreign_sha", "replay_route_lock refused: expect_foreign_sha names copper that is no longer on the board; nothing to rip. Call again without replace.".into()));
     }
     let remove: BTreeSet<String> = if replace { foreign.iter().filter_map(|i| i.uuid.clone()).collect() } else { BTreeSet::new() };
     let candidate = edited_text(&before, &remove, &missing)?;
@@ -2182,7 +2232,8 @@ pub fn tools() -> Vec<ToolDef> {
                     "mode": { "type": "string", "enum": ["replay", "replay_untouched", "check"], "default": "replay", "description": "replay: only when the fingerprint matches; replay_untouched: the untouched nets of a mismatch (needs expect_fingerprint); check: report, never write" },
                     "expect_fingerprint": { "type": "string", "description": "For replay_untouched: the board_fingerprint of the mismatch report being applied (refused if the board changed since)" },
                     "inputs": { "type": "array", "description": "The same inputs as at save (compared as a fingerprint part)", "items": { "type": "object", "properties": { "name": { "type": "string" }, "digest": { "type": "string" }, "nets": { "type": "array", "items": { "type": "string" } } }, "required": ["name", "digest"] } },
-                    "replace": { "type": "boolean", "default": false, "description": "Rip copper the lock does not hold on the nets being replayed (whole replay: any copper in the lock's scope) before writing; checkpointed" }
+                    "replace": { "type": "boolean", "default": false, "description": "Rip copper the lock does not hold on the nets being replayed (whole replay: any copper in the lock's scope) before writing; checkpointed. Needs expect_foreign_sha" },
+                    "expect_foreign_sha": { "type": "string", "description": "With replace: the would_rip.foreign_sha of the report or refusal that listed the copper to rip; copper added or removed since then makes the call refuse" }
                 },
                 "required": ["board"]
             }),
