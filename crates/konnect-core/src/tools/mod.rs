@@ -65,6 +65,7 @@ pub(crate) mod route_verdict;
 pub(crate) mod routability;
 pub(crate) mod pin_swap;
 mod placed_footprint_models;
+pub(crate) mod model_fit;
 pub mod placement;
 pub mod project;
 #[cfg(test)]
