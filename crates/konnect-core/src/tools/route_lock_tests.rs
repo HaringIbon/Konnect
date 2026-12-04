@@ -536,6 +536,44 @@ async fn a_replay_that_fails_drc_writes_nothing() {
     assert_eq!(std::fs::read_to_string(&board).unwrap(), rebuilt, "nothing written");
 }
 
+/// F3: a step after the committed write fails (read-back, parse, verify):
+/// the reply says the write was committed, names the step, rolls back and
+/// says so, and logs a `tool` event (no replay is in effect afterwards).
+#[tokio::test]
+#[ignore = "needs kicad-cli"]
+async fn a_failure_after_the_write_says_committed_rolls_back_and_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = module_board(dir.path());
+    let handler = served().await;
+    let (err, saved) = call(&handler, "save_route_lock", json!({"board": board, "accept_drc_findings": true})).await;
+    assert!(!err, "{saved}");
+    let text = std::fs::read_to_string(&board).unwrap();
+    let rebuilt = stripped(&text, 4);
+    let file = board.canonicalize().unwrap();
+    for step in ["read_back", "parse", "verify"] {
+        std::fs::write(&board, &rebuilt).unwrap();
+        FAULTS.lock().unwrap().insert(file.clone(), step.into());
+        let (err, r) = call(&handler, "replay_route_lock", json!({"board": board})).await;
+        FAULTS.lock().unwrap().remove(&file);
+        assert!(err, "{r}");
+        assert_eq!(r["committed"], true, "{r}");
+        assert_eq!(r["failed_step"], step, "{r}");
+        assert_eq!(r["rolled_back"], true, "{r}");
+        let msg = r["message"].as_str().unwrap();
+        assert!(!msg.contains("refused") && msg.contains("wrote the board") && msg.contains("Rolled back") && msg.contains(step), "{msg}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), rebuilt, "the saved file is put back");
+        let events = crate::tools::route_log::read(&file);
+        let last = events.last().unwrap();
+        assert_eq!((last.kind.as_str(), last.tool.as_deref()), ("tool", Some("replay_route_lock")));
+        assert_eq!(last.board_sha256.as_deref(), Some(crate::tools::route_log::sha256_hex(&rebuilt).as_str()));
+        let (_, nets) = crate::tools::route_log::since_replay(events, &crate::tools::route_log::sha256_hex(&rebuilt));
+        assert!(nets.is_empty(), "no replay in effect after a rolled-back failure");
+    }
+    // A plain replay afterwards works.
+    let (err, ok) = call(&handler, "replay_route_lock", json!({"board": board})).await;
+    assert!(!err, "{ok}");
+}
+
 /// A hand-edited lock is refused before anything is read from the board.
 #[tokio::test]
 async fn a_hand_edited_lock_is_refused() {

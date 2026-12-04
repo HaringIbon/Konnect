@@ -1974,8 +1974,11 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
             Err(konnect_sexp::SexpError::Conflict { .. }) => return Ok(CallToolResult::error_kind(ToolErrorKind::Conflict { paths: vec![file.display().to_string()] }, "replay_route_lock refused: the board file changed while the replay was checked; nothing was written")),
             Err(e) => return Err(e.into()),
         }
-        after_text = konnect_sexp::writer::read_consistent(&file).map_err(|e| anyhow::anyhow!("read back {}: {e}", file.display()))?;
         undo = format!("written to the saved file (KiCad does not hold it): restore_checkpoint '{checkpoint}' puts the file back");
+        after_text = match konnect_sexp::writer::read_consistent(&file).map_err(|e| e.to_string()).and_then(|t| fault(&file, "read_back").map_or(Ok(t), Err)) {
+            Ok(t) => t,
+            Err(e) => return Ok(after_commit_failure(ctx, &Committed { board: &board, file: &file, basis, checkpoint: &checkpoint, before: &before, candidate: &candidate }, "read_back", &format!("read back {}: {e}", file.display()), None, json!({})).await),
+        };
     } else {
         if missing.iter().any(|i| !i.extra.is_empty()) {
             return Ok(refuse("board", "replay_route_lock refused: some lock items carry attributes KiCad's API does not set (extra); close the board in KiCad and replay into the saved file".into()));
@@ -1984,7 +1987,7 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
         let remove_live: Vec<String> = remove.iter().cloned().collect();
         let add: Vec<CopperItem> = missing.iter().map(|i| (*i).clone()).collect();
         let before_live = before.clone();
-        let committed = crate::tools::with_board_ipc_classified(ctx, &board, move |client, document| -> anyhow::Result<String> {
+        let committed = crate::tools::with_board_ipc_classified(ctx, &board, move |client, document| -> anyhow::Result<Result<String, String>> {
             use konnect_ipc::gen::kiapi::common::types::LockedState;
             let now = client.save_document_to_string_in(document.clone())?;
             if now != before_live {
@@ -2040,18 +2043,24 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
                 }
                 Ok(())
             })?;
-            client.save_document_to_string_in(document)
+            // From here the commit is in KiCad: a failure is not a refusal.
+            Ok(client.save_document_to_string_in(document).map_err(|e| format!("{e:#}")))
         })
         .await?;
-        after_text = match committed {
-            Ok(t) => t,
-            Err(failure) => return Ok(CallToolResult::error_kind(ToolErrorKind::HandlerError { reason: failure.message().to_string() }, format!("replay_route_lock refused: {}", failure.message()))),
-        };
         undo = format!("one KiCad undo step ('Replay route lock'), or restore_checkpoint '{checkpoint}'");
+        after_text = match committed {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => return Ok(after_commit_failure(ctx, &Committed { board: &board, file: &file, basis, checkpoint: &checkpoint, before: &before, candidate: &candidate }, "read_back", &format!("read KiCad's board after the commit: {e}"), None, json!({})).await),
+            Err(failure) => return Ok(CallToolResult::error_kind(ToolErrorKind::HandlerError { reason: failure.message().to_string() }, format!("replay_route_lock refused: {}; nothing was committed", failure.message()))),
+        };
     }
     // Verify: the board's copper equals the lock, item for item, and (live)
     // KiCad's board passes the same gate.
-    let after_tree = konnect_sexp::parse_sexp(&after_text).context("parse the board after the replay")?;
+    let done = Committed { board: &board, file: &file, basis, checkpoint: &checkpoint, before: &before, candidate: &candidate };
+    let after_tree = match konnect_sexp::parse_sexp(&after_text).map_err(|e| e.to_string()).and_then(|t| fault(&file, "parse").map_or(Ok(t), Err)) {
+        Ok(t) => t,
+        Err(e) => return Ok(after_commit_failure(ctx, &done, "parse", &format!("parse the board after the replay: {e}"), Some(&after_text), json!({})).await),
+    };
     let after_items: Vec<CopperItem> = copper_items(&after_tree).into_iter().filter(|i| in_scope(i, &lock.scope)).collect();
     let on_board = |net: &str| multiset(after_items.iter().filter(|i| i.net == net).map(CopperItem::sha));
     let mut mismatched: Vec<String> = Vec::new();
@@ -2071,7 +2080,10 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
     let mut gate = Value::Null;
     let mut gate_fail: Option<String> = None;
     if basis == "live" {
-        let (report, _) = crate::tools::pcb_routing::drc_with_project_rules(&cli, &file, &after_text, true).await?;
+        let report = match crate::tools::pcb_routing::drc_with_project_rules(&cli, &file, &after_text, true).await {
+            Ok((r, _)) => r,
+            Err(e) => return Ok(after_commit_failure(ctx, &done, "live_drc", &format!("DRC of KiCad's board after the commit: {e:#}"), Some(&after_text), json!({})).await),
+        };
         let added = crate::tools::pcb_routing::new_drc_errors(&trial.baseline, &report).len();
         let regression = crate::tools::pcb_routing::unconnected_regression(&trial.baseline, &report);
         let inc = check_complete(&report);
@@ -2080,16 +2092,12 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
             gate_fail = Some(format!("KiCad's board after the commit fails the gate ({gate})"));
         }
     }
+    if let Some(f) = fault(&file, "verify") {
+        mismatched.push(f);
+    }
     if !mismatched.is_empty() || gate_fail.is_some() {
+        let step = if gate_fail.is_some() { "live_drc_gate" } else { "verify" };
         let why = gate_fail.unwrap_or_else(|| format!("the copper on the board after the replay differs from the lock on {}", mismatched.iter().take(8).cloned().collect::<Vec<_>>().join(", ")));
-        let recovery = if basis == "live" {
-            crate::tools::board_history::restore_for_recovery(ctx, &board, &checkpoint).await
-        } else {
-            match konnect_sexp::writer::write_atomic(&file, &before) {
-                Ok(()) => crate::tools::board_history::Recovery { restored: true, summary: "the saved file was put back".into() },
-                Err(e) => crate::tools::board_history::Recovery { restored: false, summary: format!("failed: {e}") },
-            }
-        };
         // A sample of the difference, per mismatched net: lock items not on
         // the board, board items not in the lock (what KiCad made of them).
         let mut differences = Vec::new();
@@ -2106,16 +2114,7 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
                 "not_in_lock": got.iter().filter(|i| !want_sha.contains(&i.sha())).take(3).map(|i| i.json()).collect::<Vec<_>>(),
             }));
         }
-        return Ok(error_body(json!({
-            "differences": differences,
-            "message": format!("replay_route_lock {}: {why}; {}", if recovery.restored { "rolled back" } else { "NOT rolled back" }, recovery.summary),
-            "error": ToolErrorKind::HandlerError { reason: why.clone() },
-            "rolled_back": recovery.restored,
-            "checkpoint_before": checkpoint,
-            "mismatched_nets": mismatched,
-            "drc_gate": gate,
-            "needs_action": if recovery.restored { Value::Null } else { json!([{"action": "restore_checkpoint", "tool": "restore_checkpoint", "args": {"board": board, "checkpoint": checkpoint}}]) },
-        })));
+        return Ok(after_commit_failure(ctx, &done, step, &why, Some(&after_text), json!({"differences": differences, "mismatched_nets": mismatched, "drc_gate": gate})).await);
     }
     let seconds = t0.elapsed().as_secs_f64();
     // The route log: a replay is its own event; the pre-check treats the
@@ -2165,6 +2164,84 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
             "refill_zones, then route nets_to_route (fan-out for plane nets, then a grouped autoroute of the rest, following check_routability); the replayed nets are protected"
         },
     })))
+}
+
+/// Tests: make a step after the write fail for one board file.
+#[cfg(test)]
+pub(crate) static FAULTS: std::sync::Mutex<BTreeMap<PathBuf, String>> = std::sync::Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn fault(file: &Path, step: &str) -> Option<String> {
+    FAULTS.lock().unwrap().get(file).filter(|s| s.as_str() == step).map(|s| format!("injected fault at {s}"))
+}
+
+#[cfg(not(test))]
+fn fault(_: &Path, _: &str) -> Option<String> {
+    None
+}
+
+/// A replay whose write went through: what a later failure needs to roll
+/// back and to say.
+struct Committed<'a> {
+    board: &'a Path,
+    file: &'a Path,
+    basis: &'a str,
+    checkpoint: &'a str,
+    before: &'a str,
+    candidate: &'a str,
+}
+
+/// A step after the write failed (`read_back`, `parse`, `verify`,
+/// `live_drc`, `live_drc_gate`). The write is committed, so the reply never
+/// says "refused": it names the step, rolls back where it can (live: the
+/// checkpoint through KiCad; saved file: the old bytes, only if the file
+/// still holds what the replay wrote), says whether it did, and logs the
+/// outcome in the route log (a `tool` event, never a `replay`: no replay is
+/// in effect) and the server log.
+async fn after_commit_failure(ctx: &ToolContext, c: &Committed<'_>, step: &str, error: &str, after_text: Option<&str>, extra: Value) -> CallToolResult {
+    let recovery = if c.basis == "live" {
+        crate::tools::board_history::restore_for_recovery(ctx, c.board, c.checkpoint).await
+    } else {
+        match konnect_sexp::writer::write_atomic_if_unchanged(c.file, c.candidate, c.before) {
+            Ok(()) => crate::tools::board_history::Recovery { restored: true, summary: "the saved file was put back".into() },
+            Err(e) => crate::tools::board_history::Recovery { restored: false, summary: format!("the saved file was not put back ({e}): it may not hold what the replay wrote") },
+        }
+    };
+    let state_sha = if recovery.restored { Some(crate::tools::route_log::sha256_hex(c.before)) } else { after_text.map(crate::tools::route_log::sha256_hex) };
+    let logged = crate::tools::route_log::append(
+        c.file,
+        crate::tools::route_log::Event {
+            kind: "tool".into(),
+            tool: Some("replay_route_lock".into()),
+            board_sha256: state_sha,
+            before_sha256: Some(crate::tools::route_log::sha256_hex(c.before)),
+            checkpoint: Some(c.checkpoint.to_string()),
+            undo_entries: Some(if c.basis == "live" && !recovery.restored { 1 } else { 0 }),
+            undo_last_entry: (c.basis == "live" && !recovery.restored).then(|| "Replay route lock".to_string()),
+            ..Default::default()
+        },
+    );
+    tracing::warn!(board = %c.file.display(), step, error, rolled_back = recovery.restored, "replay_route_lock: a step after the committed write failed");
+    let mut body = json!({
+        "message": format!(
+            "replay_route_lock wrote the board ({}), then the step '{step}' failed: {error}. {} {}",
+            if c.basis == "live" { "one KiCad commit 'Replay route lock'" } else { "the saved file" },
+            if recovery.restored { format!("Rolled back: {}.", recovery.summary) } else { format!("NOT rolled back: {}. The board may hold the replayed copper; call restore_checkpoint '{}' before anything else.", recovery.summary, c.checkpoint) },
+            if logged.is_ok() { "Logged in the route log." } else { "The route log could not be written." },
+        ),
+        "error": ToolErrorKind::HandlerError { reason: format!("{step} failed after the write: {error}") },
+        "committed": true,
+        "failed_step": step,
+        "rolled_back": recovery.restored,
+        "recovery": recovery.summary,
+        "checkpoint_before": c.checkpoint,
+        "replayed": false,
+        "needs_action": if recovery.restored { Value::Null } else { json!([{"action": "restore_checkpoint", "tool": "restore_checkpoint", "args": {"board": c.board, "checkpoint": c.checkpoint}}]) },
+    });
+    if let (Value::Object(m), Value::Object(e)) = (&mut body, extra) {
+        m.extend(e);
+    }
+    error_body(body)
 }
 
 // ─── Tools ───────────────────────────────────────────────────────────────────
