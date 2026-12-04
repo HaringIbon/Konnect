@@ -2052,6 +2052,7 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
         })));
     }
     // Write: one KiCad commit, or the saved file.
+    let mut created_live: Vec<String> = Vec::new();
     let checkpoint;
     let after_text;
     let undo;
@@ -2068,7 +2069,7 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
         undo = format!("written to the saved file (KiCad does not hold it): restore_checkpoint '{checkpoint}' puts the file back");
         after_text = match konnect_sexp::writer::read_consistent(&file).map_err(|e| e.to_string()).and_then(|t| fault(&file, "read_back").map_or(Ok(t), Err)) {
             Ok(t) => t,
-            Err(e) => return Ok(after_commit_failure(ctx, &Committed { board: &board, file: &file, basis, checkpoint: &checkpoint, before: &before, candidate: &candidate }, "read_back", &format!("read back {}: {e}", file.display()), None, json!({})).await),
+            Err(e) => return Ok(after_commit_failure(ctx, &Committed { board: &board, file: &file, basis, checkpoint: &checkpoint, before: &before, candidate: &candidate, created: &[], removed_any: !remove.is_empty(), scope: &lock.scope }, "read_back", &format!("read back {}: {e}", file.display()), None, json!({})).await),
         };
     } else {
         if missing.iter().any(|i| !i.extra.is_empty()) {
@@ -2078,7 +2079,7 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
         let remove_live: Vec<String> = remove.iter().cloned().collect();
         let add: Vec<CopperItem> = missing.iter().map(|i| (*i).clone()).collect();
         let before_live = before.clone();
-        let committed = crate::tools::with_board_ipc_classified(ctx, &board, move |client, document| -> anyhow::Result<Result<String, String>> {
+        let committed = crate::tools::with_board_ipc_classified(ctx, &board, move |client, document| -> anyhow::Result<(Vec<String>, Result<String, String>)> {
             use konnect_ipc::gen::kiapi::common::types::LockedState;
             let now = client.save_document_to_string_in(document.clone())?;
             if now != before_live {
@@ -2124,7 +2125,7 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
                 }
             }
             let expected = items.len();
-            client.run_commit("Replay route lock", |client| {
+            let created = client.run_commit("Replay route lock", |client| {
                 if !remove_live.is_empty() {
                     client.delete_items_in(document.clone(), remove_live.clone())?;
                 }
@@ -2132,22 +2133,26 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
                 if created.len() != expected {
                     anyhow::bail!("KiCad created {} of {} items", created.len(), expected);
                 }
-                Ok(())
+                Ok(created)
             })?;
             // From here the commit is in KiCad: a failure is not a refusal.
-            Ok(client.save_document_to_string_in(document).map_err(|e| format!("{e:#}")))
+            let ids = crate::tools::pcb_routing::created_route_item_ids(&created).unwrap_or_default();
+            Ok((ids, client.save_document_to_string_in(document).map_err(|e| format!("{e:#}"))))
         })
         .await?;
         undo = format!("one KiCad undo step ('Replay route lock'), or restore_checkpoint '{checkpoint}'");
         after_text = match committed {
-            Ok(Ok(t)) => t,
-            Ok(Err(e)) => return Ok(after_commit_failure(ctx, &Committed { board: &board, file: &file, basis, checkpoint: &checkpoint, before: &before, candidate: &candidate }, "read_back", &format!("read KiCad's board after the commit: {e}"), None, json!({})).await),
+            Ok((ids, Ok(t))) => {
+                created_live = ids;
+                t
+            }
+            Ok((ids, Err(e))) => return Ok(after_commit_failure(ctx, &Committed { board: &board, file: &file, basis, checkpoint: &checkpoint, before: &before, candidate: &candidate, created: &ids, removed_any: !remove.is_empty(), scope: &lock.scope }, "read_back", &format!("read KiCad's board after the commit: {e}"), None, json!({})).await),
             Err(failure) => return Ok(CallToolResult::error_kind(ToolErrorKind::HandlerError { reason: failure.message().to_string() }, format!("replay_route_lock refused: {}; nothing was committed", failure.message()))),
         };
     }
     // Verify: the board's copper equals the lock, item for item, and (live)
     // KiCad's board passes the same gate.
-    let done = Committed { board: &board, file: &file, basis, checkpoint: &checkpoint, before: &before, candidate: &candidate };
+    let done = Committed { board: &board, file: &file, basis, checkpoint: &checkpoint, before: &before, candidate: &candidate, created: &created_live, removed_any: !remove.is_empty(), scope: &lock.scope };
     let after_tree = match konnect_sexp::parse_sexp(&after_text).map_err(|e| e.to_string()).and_then(|t| fault(&file, "parse").map_or(Ok(t), Err)) {
         Ok(t) => t,
         Err(e) => return Ok(after_commit_failure(ctx, &done, "parse", &format!("parse the board after the replay: {e}"), Some(&after_text), json!({})).await),
@@ -2286,6 +2291,39 @@ struct Committed<'a> {
     checkpoint: &'a str,
     before: &'a str,
     candidate: &'a str,
+    /// Live: the KIIDs KiCad gave the replayed items.
+    created: &'a [String],
+    /// The replay ripped copper (`replace`).
+    removed_any: bool,
+    scope: &'a str,
+}
+
+/// Live rollback without a revert (Pass 37 fix F10): when the replay only
+/// added copper, delete exactly the items it created in one more KiCad
+/// commit and check that the board's copper is the copper before. KiCad's
+/// undo history and any unsaved edits from before the replay stay. `None`
+/// when that does not apply or does not give the copper before (the caller
+/// then reverts from the checkpoint).
+async fn delete_created(ctx: &ToolContext, c: &Committed<'_>) -> Option<(crate::tools::board_history::Recovery, String)> {
+    if c.removed_any || c.created.is_empty() {
+        return None;
+    }
+    let ids = c.created.to_vec();
+    let text = crate::tools::with_board_ipc_classified(ctx, c.board, move |client, document| -> anyhow::Result<String> {
+        client.run_commit("Roll back route lock replay", |client| client.delete_items_in(document.clone(), ids.clone()))?;
+        client.save_document_to_string_in(document)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    let copper = |t: &str| konnect_sexp::parse_sexp(t).ok().map(|tree| copper_sha(copper_items(&tree).iter().filter(|i| in_scope(i, c.scope))));
+    (copper(&text).is_some() && copper(&text) == copper(c.before)).then(|| {
+        let r = crate::tools::board_history::Recovery {
+            restored: true,
+            summary: format!("the {} replayed item(s) were deleted in one more KiCad commit 'Roll back route lock replay'; the copper is as before, and KiCad's undo history and unsaved edits are kept", c.created.len()),
+        };
+        (r, crate::tools::route_log::sha256_hex(&text))
+    })
 }
 
 /// A step after the write failed (`read_back`, `parse`, `verify`,
@@ -2296,15 +2334,27 @@ struct Committed<'a> {
 /// outcome in the route log (a `tool` event, never a `replay`: no replay is
 /// in effect) and the server log.
 async fn after_commit_failure(ctx: &ToolContext, c: &Committed<'_>, step: &str, error: &str, after_text: Option<&str>, extra: Value) -> CallToolResult {
+    let mut rolled_sha = Some(crate::tools::route_log::sha256_hex(c.before));
+    // KiCad undo entries this call leaves: the replay's commit when it
+    // stays, both commits after a delete rollback, none after a revert.
+    let live_kept = c.basis == "live";
+    let mut undo: (usize, Option<String>) = (0, None);
     let recovery = if c.basis == "live" {
-        crate::tools::board_history::restore_for_recovery(ctx, c.board, c.checkpoint).await
+        match delete_created(ctx, c).await {
+            Some((r, sha)) => {
+                rolled_sha = Some(sha);
+                undo = (2, Some("Roll back route lock replay".to_string()));
+                r
+            }
+            None => crate::tools::board_history::restore_for_recovery(ctx, c.board, c.checkpoint).await,
+        }
     } else {
         match konnect_sexp::writer::write_atomic_if_unchanged(c.file, c.candidate, c.before) {
             Ok(()) => crate::tools::board_history::Recovery { restored: true, summary: "the saved file was put back".into() },
             Err(e) => crate::tools::board_history::Recovery { restored: false, summary: format!("the saved file was not put back ({e}): it may not hold what the replay wrote") },
         }
     };
-    let state_sha = if recovery.restored { Some(crate::tools::route_log::sha256_hex(c.before)) } else { after_text.map(crate::tools::route_log::sha256_hex) };
+    let state_sha = if recovery.restored { rolled_sha } else { after_text.map(crate::tools::route_log::sha256_hex) };
     let logged = crate::tools::route_log::append(
         c.file,
         crate::tools::route_log::Event {
@@ -2313,8 +2363,8 @@ async fn after_commit_failure(ctx: &ToolContext, c: &Committed<'_>, step: &str, 
             board_sha256: state_sha,
             before_sha256: Some(crate::tools::route_log::sha256_hex(c.before)),
             checkpoint: Some(c.checkpoint.to_string()),
-            undo_entries: Some(if c.basis == "live" && !recovery.restored { 1 } else { 0 }),
-            undo_last_entry: (c.basis == "live" && !recovery.restored).then(|| "Replay route lock".to_string()),
+            undo_entries: Some(if live_kept && !recovery.restored { 1 } else { undo.0 }),
+            undo_last_entry: if live_kept && !recovery.restored { Some("Replay route lock".to_string()) } else { undo.1.clone() },
             ..Default::default()
         },
     );

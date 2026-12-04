@@ -4826,7 +4826,7 @@ fn drc_errors_by_rule(report: &cli::DrcReport) -> BTreeMap<String, usize> {
     counts
 }
 
-fn created_route_item_ids(items: &[prost_types::Any]) -> anyhow::Result<Vec<String>> {
+pub(crate) fn created_route_item_ids(items: &[prost_types::Any]) -> anyhow::Result<Vec<String>> {
     use konnect_ipc::gen::kiapi::board::types::{Arc, Track, Via};
 
     let mut ids = Vec::with_capacity(items.len());
