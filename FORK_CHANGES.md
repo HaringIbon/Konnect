@@ -2844,3 +2844,48 @@ New tests:
 Also `the_seeded_job_text_is_pinned` (native), `the_import_event_carries_the_jobs_seed_and_scope` (pcb_routing) and the L6 case in `export_log_tests`. Mutation and live-run counts: `reviews/pass35-report.md` § Fix round.
 
 **Known limit (M3, what holds across runs):** the eth chain is still not one path. Grouped jobs after a live import are not one text per board state (KiCad's keep-out order), so a rung can route a net in one run and nothing in another. What holds in every run: no job is exported twice, the resample count stays within the cap, and the advice never ends with open nets and nothing to do while resamples are left. Whether the nets close depends on the samples.
+
+## Pass 36: truthful renders (3D-model fit, real LCSC models, overlay and 3D renders)
+
+**Problem:** a render showed whatever 3D model a footprint named, wherever its offset put it. Stand-in models (a GCT USB-C model under the HRO name, a C&K switch under the XKB name, a 2.5 mm-pad QFN under the LAN8742A) looked like the real parts, and a wrong offset (the HR911105A at (0, 0, 0) instead of (4.445, −6.555, 0)) was found only by eye (WORKFLOW §3.4, §4).
+- **Branch:** `tier3-pass36` in `Konnect-p36`, from `safe-writes` 30699d3.
+- **Design brief:** `reviews/pass36-design.md`.
+- **Report:** `reviews/pass36-report.md`, with the fit tables of both boards, the fetched models and their provenance, and the before/after renders.
+
+**Research (doc DB):**
+- `kicad-10-0-8-render-3d-opengl` and `kicad-10-0-8-render-3d-raytrace-base` (`load3DModels`): the model transform `T(pos)·Rz(orient)·[flip: Ry(π)·Rz(π)]·T(offset)·Rz(−rz)·Ry(−ry)·Rx(−rx)·S`, offset in mm. `kicad-10-0-8-pcb-io-kicad-sexpr-parser` (reused): `(rotate)` is stored as written, legacy `(at)` is inches.
+- `klc-f5-2-fab-layer` (fab outline = nominal body) and `klc-f5-3-courtyard` (encloses body and lands, 0.05 mm line): the outline thresholds.
+- `easyeda-c12074-component` (reused), `easyeda-c165948-component`, `easyeda-c318884-component`, `easyeda-c621425-component`: the EasyEDA record (`packageDetail.dataStr.shape`: `SVGNODE` with `c_etype` `outline3D`, `uuid`, `c_rotation`; `PAD` primitives in 10-mil units). `lcsc-hr911105a-step` (reused): EasyEDA's STEP for C12074 is byte-identical to `libs/3dmodels`' HR911105A model.
+- `lcsc-c165948-step-provenance`, `lcsc-c318884-step-provenance`, `lcsc-c621425-step-provenance`: the sidecars of the three fetched models.
+- **Not stored:** klc.kicad.org itself (proxy 403; the KLC repo's text was stored instead).
+
+### What changed
+
+| Item | Change |
+|---|---|
+| `model3d::step` (new) | A minimal ISO 10303-21 reader: entities, units per representation context (SI prefixes, conversion-based units), B-rep faces and edges (lines, circles and ellipses sampled between their vertices, splines by their vertices with a note), planar face normals, and assembly placement through `(SHAPE_)REPRESENTATION_RELATIONSHIP` with `ITEM_DEFINED_TRANSFORMATION`, `MAPPED_ITEM`. AP203/AP214/AP242 files that KiCad's libraries and EasyEDA serve are read; a file with no faces is refused. Why not a crate: in the module doc. |
+| `model3d::fit` (new) | **Contacts:** through pins are the connected edge geometry below the seating plane (z < −0.05 mm); surface contacts are horizontal faces at the seat level (lowest horizontal face at z ≥ −0.05 mm). A surface contact over two or more pad sites is a package underside: pins not checkable (`body_only`, e.g. crystal boxes, the Raytac module).<br>**Matching:** through pins to drilled pads, surface contacts to SMD copper, a contact counts only inside its pad's hole or copper; stacked pads (USB-C A1/B12) share their land's contact.<br>**Rules:** every numbered copper pad gets a contact; the model's footprint-plane box stays inside the courtyard (+0.05 mm); no side more than 0.5 mm inside the fab outline; an SMD-only part's lowest face within 0.1 mm of the board. Sources in `THRESHOLD_SOURCES`.<br>**Solver:** rotations 0/90/180/270, each with the shift that pairs a contact with a pad and the mean pad−contact refinement (through-hole pads only when the part has any); ties broken by EasyEDA's declared rotation, else reported as `ambiguous_rotations`. |
+| `model3d::easyeda` (new) | Parses the component record: model uuid, `c_rotation`, pads. EasyEDA's z rotation is counter-clockwise (C621425: chamfer and pin 1 agree only so); the KiCad rotation it implies on a footprint turned `turn` from EasyEDA's (found by pad numbers) is `−(c_rotation_z + turn) mod 360`. Used only to break geometric ties. |
+| `check_model_fit` (new, `pcb_components`) | Read-only, per footprint and visible model: path, resolution (`model_vars` → `${KIPRJMOD}` → environment → KiCad path settings → installed library), source from a `<model file>.provenance.json` sidecar (`library`/`project`/`fetched`/`stand_in`, sha256 checked; undeclared otherwise, never guessed from names), pins (matched, max/mean residual, worst five, unmatched pads and pins), body against fab and courtyard per side, reasons. Verdicts `missing`, `unreadable`, `fail`, `stand_in`, `unsupported`, `no_model`, `pass`, worst first; `truthful` = passes and not a stand-in; `next_step` names `fetch_lcsc_model` with the footprint's LCSC number. A `.wrl` is checked through the `.step` beside it. |
+| `fetch_lcsc_model` (new, `pcb_components`) | LCSC number from `lcsc` or the footprint's LCSC field. Fetches the EasyEDA record and its STEP, proves the STEP readable, stores `<C#>.step`, `<C#>.step.provenance.json` (C#, uuid, URLs, date, sha256, attribution) and `<C#>.easyeda.json` in `models_dir` (default `<board folder>/3dmodels/lcsc`, written as `${KIPRJMOD}/…`); refuses a folder inside a KiCad 3D library. A copy whose sha256 matches its sidecar is used without the network. Solves the placement, then `dry_run` (default) or `apply`: live through IPC (`edit_footprint_3d_models_in`, one undo step) or the saved file (`write_atomic_if_unchanged`) when KiCad does not hold the board; only when the fit passes; checked again after. Refusals: `no_model`, `network_error`, `bad_response`, `bad_model`, `fit_failed`, `stale_board`, `readback_mismatch`. A second identical call is `unchanged`. |
+| `render_board_png.overlay` | Courtyard, fab and Edge.Cuts drawn over the copper (back side dashed), reference labels in a stroke font (the rasteriser refuses `<text>`), up to 8 highlighted nets (tracks, arcs, vias, pads, zone fills; the rest dimmed), and `model_fit` colours (red = fails, missing or unreadable; orange = declared stand-in). `px_per_mm` and `region_mm` are unchanged; the reply's `overlay` holds the legend and the fit summary. |
+| `render_board_3d` (new, `pcb_export`) | `kicad-cli pcb render` (works headless with Mesa) on a copy with `${KIPRJMOD}` pinned and `model_vars` passed as `--define-var`; side, rotate, zoom, perspective, quality. Every model is fit-checked first; `untruthful`: `flag` lists them, `hide` hides them in the copy, `refuse` renders nothing. |
+| `kicad_user_path_vars` | Now `pub(crate)` (model path resolution). |
+
+### Tests
+
+New tests in `model3d/{step,fit,easyeda}.rs`, `tools/model_fit_tests.rs` and `tools/board_overlay.rs`, with a checked-in fixture (`crates/konnect-core/tests/fixtures/model3d/`: a 22 kB three-lead STEP drawn rotated 90° and offset (0.5, 0.25, 0) from its footprint, and its EasyEDA record).
+- **Requirement 1:** the solver finds the fixture's rotation and offset on a front and a flipped back footprint; each rule fails alone (courtyard 0.1 mm over, 0.04 mm within tolerance; fab 0.6 mm inset; 0.3 mm float; wrong rotation); rows sort worst first; sidecars declare stand-ins and a changed sha256 is reported; paths resolve like KiCad (`${KIPRJMOD}`, `model_vars`, unset variables, `.wrl` → `.step`).
+- **HR911105A known answer** (`hr911105a_known_answer`, uses this machine's `libs/3dmodels` STEP and KiCad's footprint, skipped where absent): rotation 0, offset within 0.01 mm of (4.445, −6.555, 0), pins 1–8 within 0.02 mm; the README placement passes; (0, 0, 0) fails.
+- **Requirement 5, chained:** stand-in fails → dry run (board unchanged, sidecar written) → apply (saved file) → check passes, `fetched`, truthful → overlay has no red; a back-side footprint gets a model appended with the same rotation; a second fetch downloads nothing and changes nothing; `refresh` downloads again and changes nothing; a tampered cache is fetched again.
+- **Refusals:** no model, network error, non-JSON answer, fit fails (board untouched; the dry run says `would_apply: false`), a library folder, a bad LCSC number, an unknown reference.
+- **Network** (`lcsc_network_fetch_and_cache`, `--ignored`, `KONNECT_NET_TESTS=1`): C621425 fetched, uuid and sha256 checked, the second call cached.
+- **Mutations and counts:** in `reviews/pass36-report.md`.
+
+### Known limits
+
+- **Pin geometry from B-rep edges and planar faces only.** Spline edges are read by their end points, so a pin drawn only with splines gives a coarser centre. `body_only` parts (one box over several pads) are checked by their outline only.
+- **Four rotations.** A model needing a tilt (rx, ry) or a non-right-angle z rotation is not solved; it is evaluated as placed.
+- **Symmetric parts:** a 4-pad tactile switch fits at 0° and 180° equally; without an EasyEDA pad match the choice is reported as ambiguous, not guessed.
+- **Declared stand-ins need sidecars.** A stand-in whose pins happen to fit (the TL3342 under XKB, the GCT USB4105 under HRO) passes the geometry; only its sidecar makes it `stand_in`. `libs/3dmodels` has no sidecars yet (open question in the report).
+- **3D render copies the board.** `${KIPRJMOD}` is pinned; other relative model paths in the copy are not rewritten.

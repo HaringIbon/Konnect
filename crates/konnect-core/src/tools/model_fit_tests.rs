@@ -396,3 +396,32 @@ async fn lcsc_network_fetch_and_cache() {
     let again = fetch_into(&Http::Real, "C621425", dir.path(), false).await.unwrap_or_else(|_| panic!("cached"));
     assert!(again.cached && again.downloads == 0);
 }
+
+#[test]
+fn outline_and_seat_rules_each_fail_alone() {
+    let text = board_text(&[footprint("U1", (20.0, 15.0, 0.0), false, false, None)]);
+    let fp = geometry_of(&text, "U1").geometry;
+    let shape = fixture_shape();
+    let good = Placement { offset: [0.5, 0.25, 0.0], rotation_deg: [0.0, 0.0, 90.0], scale: [1.0; 3] };
+    let eval = |g: &FootprintGeometry, p: &Placement| fit::evaluate(&shape.transformed(&p.xform()), g);
+    assert!(eval(&fp, &good).pass());
+    // Courtyard 0.1 mm too small on +x: fails (tolerance 0.05).
+    let mut g = fp.clone();
+    g.courtyard = Some(Rect { x0: -2.8, y0: -1.9, x1: 2.2, y1: 1.9 });
+    let r = eval(&g, &good);
+    assert!(!r.pass() && r.reasons.iter().any(|s| s.contains("courtyard")), "{:?}", r.reasons);
+    // 0.04 mm over is within the tolerance.
+    g.courtyard = Some(Rect { x0: -2.8, y0: -1.9, x1: 2.26, y1: 1.9 });
+    assert!(eval(&g, &good).pass());
+    // Fab outline 0.6 mm wider than the model on -y: fails (max inset 0.5).
+    let mut g = fp.clone();
+    g.fab = Some(Rect { x0: -1.5, y0: -2.05, x1: 1.5, y1: 1.45 });
+    let r = eval(&g, &good);
+    assert!(!r.pass() && r.reasons.iter().any(|s| s.contains("inside the fab")), "{:?}", r.reasons);
+    // Floating 0.3 mm above the board: fails (max 0.1).
+    let r = eval(&fp, &Placement { offset: [0.5, 0.25, 0.3], ..good });
+    assert!(!r.pass() && r.reasons.iter().any(|s| s.contains("lowest face")), "{:?}", r.reasons);
+    // Rotated the wrong way: pins miss.
+    let r = eval(&fp, &Placement { rotation_deg: [0.0, 0.0, 270.0], ..good });
+    assert!(!r.pass());
+}
