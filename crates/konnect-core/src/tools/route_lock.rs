@@ -529,6 +529,32 @@ fn inside(p: (f64, f64), poly: &[(f64, f64)]) -> bool {
     c
 }
 
+/// Even-odd point-in-region test against an unordered set of edges (the
+/// board outline's graphics need not be chained or ordered).
+fn inside_edges(p: (f64, f64), edges: &[((f64, f64), (f64, f64))]) -> bool {
+    let mut c = false;
+    for &(a, b) in edges {
+        if (a.1 > p.1) != (b.1 > p.1) && p.0 < (b.0 - a.0) * (p.1 - a.1) / (b.1 - a.1) + a.0 {
+            c = !c;
+        }
+    }
+    c
+}
+
+/// Every edge end meets another edge end (to 1 µm): the edges close.
+fn edges_close(edges: &[((f64, f64), (f64, f64))]) -> bool {
+    let key = |p: (f64, f64)| ((p.0 * 1000.0).round() as i64, (p.1 * 1000.0).round() as i64);
+    let mut ends: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+    for &(a, b) in edges {
+        if key(a) == key(b) {
+            continue;
+        }
+        *ends.entry(key(a)).or_default() += 1;
+        *ends.entry(key(b)).or_default() += 1;
+    }
+    !ends.is_empty() && ends.values().all(|n| n % 2 == 0)
+}
+
 /// Edge-to-edge distance of two shapes on a common layer (`None`: no
 /// common layer); 0 when one lies inside a filled other.
 fn shape_distance(a: &Shape, b: &Shape) -> Option<f64> {
@@ -862,6 +888,9 @@ pub(crate) fn fingerprint(tree: &SexpNode, board: &Path, scope: &str, inputs: &[
         let mut kept: Vec<String> = Vec::new();
         let mut nets: BTreeSet<String> = BTreeSet::new();
         let mut npads = 0;
+        let mut extra_shapes: Vec<Shape> = Vec::new();
+        let fat = fp.find("at");
+        let (fx, fy, frot) = (fat.and_then(|a| a.get_f64(1)).unwrap_or(0.0), fat.and_then(|a| a.get_f64(2)).unwrap_or(0.0), fat.and_then(|a| a.get_f64(3)).unwrap_or(0.0));
         for c in fp.children().unwrap_or(&[]).iter().skip(2) {
             let h = c.head().unwrap_or("");
             if h == "pad" {
@@ -874,10 +903,23 @@ pub(crate) fn fingerprint(tree: &SexpNode, board: &Path, scope: &str, inputs: &[
                 kept.push(canon(c, PAD_DROP));
             } else if h == "zone" {
                 kept.push(zone_canon(c));
+                // A footprint's zone is stored in board coordinates.
+                if is_keepout(c) {
+                    let layers = layer_of(c);
+                    extra_shapes.extend(c.find_all("polygon").into_iter().map(|p| Shape { layers: layers.clone(), pts: graphic_points(p).0, closed: true, filled: true, hw: 0.0, net: None }));
+                }
             } else if FOOTPRINT_KEEP.contains(&h) {
                 kept.push(canon(c, &[]));
             } else if h.starts_with("fp_") && layer_of(c).iter().any(|l| is_copper_layer(l) || l == "Edge.Cuts") {
                 kept.push(canon(c, &[]));
+                // A footprint graphic is stored in footprint coordinates.
+                let layers = layer_of(c);
+                if layers.iter().any(|l| is_copper_layer(l)) {
+                    let (pts, closed) = graphic_points(c);
+                    let pts = pts.into_iter().map(|(x, y)| konnect_sexp::geometry::transform_pad(x, y, fx, fy, frot)).collect();
+                    let filled = c.find("fill").is_some_and(|f| matches!(f.get(1).and_then(SexpNode::as_str), Some("yes" | "solid")));
+                    extra_shapes.push(Shape { layers, pts, closed, filled, hw: stroke_hw(c), net: None });
+                }
             }
         }
         kept.sort();
@@ -894,7 +936,11 @@ pub(crate) fn fingerprint(tree: &SexpNode, board: &Path, scope: &str, inputs: &[
             sha: sha_hex(&format!("{name}\n{}", kept.join("\n"))),
             nets: nets.into_iter().collect(),
             summary,
-            shapes: pad_shapes.remove(&r).unwrap_or_default(),
+            shapes: {
+                let mut v = pad_shapes.remove(&r).unwrap_or_default();
+                v.extend(extra_shapes);
+                v
+            },
         });
     }
     dedupe_keys(&mut footprints);
@@ -1340,6 +1386,36 @@ pub(crate) fn touched(lock: &Lock, now: &Fingerprint, changes: &[Change], distan
             }
         }
     }
+    // A net class change (its rules, or a net's class): the members'
+    // pads and lock copper count as changed geometry, so the copper of
+    // other nets within D of them is touched (a raised clearance reaches
+    // the neighbours; D is computed from the board's rules as they are now).
+    for c in changes.iter().filter(|c| c.part == "rules" && (c.key.starts_with("class ") || c.key.starts_with("net_class "))) {
+        let label = format!("{} {} {}", c.part, c.key, c.kind());
+        let members: BTreeSet<&String> = [&c.was, &c.now].into_iter().flatten().flat_map(|v| v.nets.iter()).filter(|n| *n != "*").collect();
+        for item in now.parts.get("footprints").into_iter().flatten() {
+            for p in item.shapes.iter().filter(|p| p.net.as_ref().is_some_and(|n| members.contains(n))) {
+                shapes.push((format!("{label} (a member's pad)"), Shape { net: None, ..p.clone() }));
+            }
+        }
+        for m in &members {
+            for i in lock.nets.get(*m).into_iter().flatten() {
+                shapes.push((format!("{label} (a member's copper)"), i.shape()));
+            }
+        }
+    }
+    // An outline change is an area change: copper left outside the new
+    // outline is touched wherever it lies, not only near the edge. An
+    // outline that does not close touches every net.
+    let outline_changed = changes.iter().any(|c| c.part == "outline");
+    let edges: Vec<((f64, f64), (f64, f64))> = if outline_changed { now.parts.get("outline").into_iter().flatten().flat_map(|i| i.shapes.iter().flat_map(Shape::segments)).collect() } else { Vec::new() };
+    if outline_changed && !edges_close(&edges) {
+        t.all = true;
+        t.nets.entry("*".into()).or_default().push("outline changed: the new outline does not close".into());
+    }
+    let every_net = t.all;
+    let outside = |s: &Shape| -> bool { outline_changed && !every_net && s.pts.iter().any(|p| !inside_edges(*p, &edges)) };
+    let within = |l: &str, what: &str| if l.starts_with("outline changed: outside") { format!("{l} ({what})") } else { format!("{l} (within {} mm of {what})", fmt_mm(distance_mm)) };
     t.nets.remove("*");
     for v in t.nets.values_mut() {
         v.sort();
@@ -1352,14 +1428,16 @@ pub(crate) fn touched(lock: &Lock, now: &Fingerprint, changes: &[Change], distan
             pads.extend(item.shapes.iter().filter(|s| s.net.is_some()).cloned());
         }
     }
-    let near = |s: &Shape| -> Option<String> { shapes.iter().find(|(_, c)| shape_distance(c, s).is_some_and(|d| d <= distance_mm)).map(|(l, _)| l.clone()) };
+    let near = |s: &Shape| -> Option<String> {
+        shapes.iter().find(|(_, c)| shape_distance(c, s).is_some_and(|d| d <= distance_mm)).map(|(l, _)| l.clone()).or_else(|| outside(s).then(|| "outline changed: outside the new outline".to_string()))
+    };
     for p in &pads {
         let net = p.net.clone().unwrap_or_default();
         if t.nets.contains_key(&net) {
             continue;
         }
         if let Some(l) = near(p) {
-            t.nets.entry(net).or_default().push(format!("{l} (within {} mm of its pad)", fmt_mm(distance_mm)));
+            t.nets.entry(net).or_default().push(within(&l, "its pad"));
         }
     }
     let pour_nets: BTreeSet<String> = [&lock.fingerprint, now].iter().flat_map(|f| f.parts.get("zones").into_iter().flatten()).flat_map(|z| z.nets.iter().cloned()).collect();
@@ -1381,7 +1459,7 @@ pub(crate) fn touched(lock: &Lock, now: &Fingerprint, changes: &[Change], distan
                 if near_change.is_some() || on_changed_pad {
                     dropped += island.len();
                     if let Some(l) = near_change {
-                        t.nets.entry(net.clone()).or_default().push(format!("{l} (within {} mm of an island of its copper)", fmt_mm(distance_mm)));
+                        t.nets.entry(net.clone()).or_default().push(within(&l, "an island of its copper"));
                     }
                 } else {
                     kept.extend(island.iter().map(|&i| items[i].sha()));
@@ -1402,7 +1480,7 @@ pub(crate) fn touched(lock: &Lock, now: &Fingerprint, changes: &[Change], distan
         }
         let near_change = if named { None } else { items.iter().find_map(|i| near(&i.shape())) };
         if let Some(l) = &near_change {
-            t.nets.entry(net.clone()).or_default().push(format!("{l} (within {} mm of its copper)", fmt_mm(distance_mm)));
+            t.nets.entry(net.clone()).or_default().push(within(l, "its copper"));
         }
         if named || near_change.is_some() {
             t.dropped.insert(net.clone(), items.len());

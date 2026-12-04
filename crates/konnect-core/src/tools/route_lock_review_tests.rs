@@ -130,11 +130,11 @@ fn check_net_names_with_quotes_round_trip() {
 
 // ─── 3. The touched-net rule ─────────────────────────────────────────────────
 
-/// C2: a footprint's own keep-out moved over another net's track (the
-/// footprint's pads unchanged and far away) does not touch that net; the
-/// same polygon as a board-level keep-out does.
+/// C2 (F5, fixed): a footprint's own keep-out moved over another net's
+/// track (the footprint's pads unchanged and far away) touches that net,
+/// as the same polygon as a board-level keep-out does.
 #[test]
-fn bug_a_footprint_keepout_over_another_nets_copper_does_not_touch_it() {
+fn a_footprint_keepout_over_another_nets_copper_touches_it() {
     let dir = tempfile::tempdir().unwrap();
     let board = module_board(dir.path());
     let text = std::fs::read_to_string(&board).unwrap();
@@ -176,7 +176,7 @@ fn bug_a_footprint_keepout_over_another_nets_copper_does_not_touch_it() {
     assert_eq!(changes.len(), 1);
     let t = touched(&lock, &now, &changes, 0.21);
     eprintln!("REVIEW footprint keep-out: touched {:?}", t.dropped.keys().collect::<Vec<_>>());
-    assert!(t.kept.contains_key(&net), "{net} is kept although the keep-out now covers its track");
+    assert!(t.dropped.contains_key(&net) && !t.kept.contains_key(&net), "{net} is kept although the keep-out now covers its track");
     // The same polygon as a board-level keep-out touches it.
     let close = text.rfind(')').unwrap();
     let board_ko = format!("{}\t(zone (net 0) (net_name \"\") (layer \"F.Cu\") (uuid \"bbbbbbbb-0000-0000-0000-000000000001\") (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25) (keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed) (footprints not_allowed)) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon {poly}))\n{}", &text[..close], &text[close..]);
@@ -187,20 +187,25 @@ fn bug_a_footprint_keepout_over_another_nets_copper_does_not_touch_it() {
     std::fs::write(dir.path().join("fp_keepout_board.kicad_pcb"), &fp_moved).unwrap();
 }
 
-/// C3: the outline shrunk: copper islands of a pour net left wholly
-/// outside the new outline, farther than D from it, are kept.
+/// C3 (F1, fixed): the outline shrunk: copper left wholly outside the new
+/// outline, however far from its edge, is never kept (every cut has lock
+/// copper outside it, and none of it is kept).
 #[test]
-fn bug_copper_left_outside_a_shrunk_outline_is_kept() {
+fn copper_left_outside_a_shrunk_outline_is_never_kept() {
     let dir = tempfile::tempdir().unwrap();
     let board = module_board(dir.path());
     let text = std::fs::read_to_string(&board).unwrap();
     let lock = lock_of(&text, &board);
     let d = clearance_max(&board).0 + TOUCH_MARGIN_MM;
-    let (cut, found) = outside_kept(&text, &board, &lock, d).unwrap_or((0.0, vec![]));
-    for f in &found {
-        eprintln!("REVIEW D={d:.3} {f}");
-    }
-    assert!(!found.is_empty() && cut > 0.0, "no kept item outside the shrunk outline");
+    let outside_any = |cut: f64| lock.items().filter(|i| i.shape().pts.iter().all(|p| p.0 - i.shape().hw > cut + d)).count();
+    assert!(outside_any(118.0) > 0, "the cut at 118 leaves lock copper outside");
+    assert_eq!(outside_kept(&text, &board, &lock, d), None, "copper outside the new outline was kept");
+    // An outline that does not close touches every net.
+    let open = shrink_right_edge(&text, 118.0).replacen("(gr_rect (start 100 100) (end 118 144.3)", "(gr_line (start 100 100) (end 118 144.3)", 1);
+    let now = fp_of(&stripped(&open, 6), &board);
+    let changes = compare(&lock.fingerprint, &now);
+    let t = touched(&lock, &now, &changes, d);
+    assert!(t.all && t.kept.is_empty());
 }
 
 /// The first right-edge cut whose touched rule keeps lock copper wholly
@@ -246,11 +251,10 @@ fn shrink_right_edge(text: &str, cut: f64) -> String {
     format!("{}\t(gr_rect (start 100 100) (end {cut} 144.3) (stroke (width 0.05) (type default)) (fill no) (layer \"Edge.Cuts\") (uuid \"cccccccc-0000-0000-0000-000000000001\"))\n{}", &out[..close], &out[close..])
 }
 
-/// C4: a net class clearance raised: only the class members are touched;
-/// kept copper of other nets within the new clearance of a member's pad
-/// stays (the replay's DRC trial then refuses the offered option).
+/// C4 (F6, fixed): a net class clearance raised: copper of other nets
+/// within the new clearance of a member's pad is touched, not kept.
 #[test]
-fn bug_a_class_clearance_change_does_not_touch_the_neighbours() {
+fn a_class_clearance_change_touches_the_neighbours() {
     let dir = tempfile::tempdir().unwrap();
     let board = module_board(dir.path());
     let text = std::fs::read_to_string(&board).unwrap();
@@ -285,7 +289,8 @@ fn bug_a_class_clearance_change_does_not_touch_the_neighbours() {
     close.sort();
     close.dedup();
     eprintln!("REVIEW kept copper within the new 1.0 mm VBUS clearance: {} item(s), e.g. {:?}", close.len(), close.iter().take(5).collect::<Vec<_>>());
-    assert!(!close.is_empty());
+    assert!(close.is_empty(), "{close:?}");
+    assert!(t.dropped.keys().any(|n| n != "VBUS"), "a neighbour of VBUS is touched");
 }
 
 // ─── 4. The lock file ────────────────────────────────────────────────────────
@@ -402,11 +407,11 @@ async fn bug_apply_args_rip_copper_laid_after_the_report() {
     }
 }
 
-/// C3 end to end: the shrunk outline, replay_untouched through the served
-/// tool: does the DRC gate stop copper outside the board?
+/// C3 end to end (F1, fixed): the shrunk outline, replay_untouched through
+/// the served tool writes no copper outside the board.
 #[tokio::test]
 #[ignore = "needs kicad-cli"]
-async fn bug_replay_untouched_writes_copper_outside_a_shrunk_outline() {
+async fn replay_untouched_writes_no_copper_outside_a_shrunk_outline() {
     let dir = tempfile::tempdir().unwrap();
     let board = module_board(dir.path());
     let handler = handler_with(&kicad_cli(), "ipc:///nonexistent/konnect-p37-review.sock").await;
@@ -415,8 +420,8 @@ async fn bug_replay_untouched_writes_copper_outside_a_shrunk_outline() {
     let text = std::fs::read_to_string(&board).unwrap();
     let lock = Lock::read(&dir.path().join("m.routelock.json")).unwrap();
     let d = clearance_max(&board).0 + TOUCH_MARGIN_MM;
-    let (cut, found) = outside_kept(&text, &board, &lock, d).expect("a cut that keeps copper outside");
-    eprintln!("REVIEW served: D = {d:.3}, cut x = {cut}: {found:?}");
+    assert_eq!(outside_kept(&text, &board, &lock, d), None);
+    let cut = 118.0;
     let rebuilt = shrink_right_edge(&stripped(&text, 6), cut);
     std::fs::write(&board, &rebuilt).unwrap();
     let (_, report) = call(&handler, "replay_route_lock", json!({"board": board, "mode": "check"})).await;
@@ -428,8 +433,9 @@ async fn bug_replay_untouched_writes_copper_outside_a_shrunk_outline() {
         let after = copper_items(&konnect_sexp::parse_sexp(&std::fs::read_to_string(&board).unwrap()).unwrap());
         let outside: Vec<String> = after.iter().filter(|i| i.shape().pts.iter().all(|p| p.0 > cut + 0.1)).map(|i| format!("{} {} {:?}", i.net, i.kind, i.shape().pts)).collect();
         eprintln!("REVIEW copper wholly outside the board after replay_untouched: {} {:?}", outside.len(), outside.iter().take(5).collect::<Vec<_>>());
-        assert!(!outside.is_empty());
+        assert!(outside.is_empty(), "{outside:?}");
+        assert!(done["items_written"].as_u64().unwrap() > 0);
     } else {
-        panic!("the gate refused: {done}");
+        panic!("replay_untouched refused: {done}");
     }
 }
