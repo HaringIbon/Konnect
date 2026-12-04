@@ -3296,3 +3296,22 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - Optional, shown in the row: `stand_in_for`, `actually`, `lcsc`, `manufacturer_part`, `easyeda_uuid`, `fetched_at`, `origin`, `license`, `note`. Other keys are kept in the file and ignored.
 
 **Fetched models and version control:** EasyEDA's models are JLCEDA/EasyEDA's (the record's licence and the Terms & Conditions, docdb `easyeda-terms-and-conditions-2026-09`): attribution required, commercial use granted only inside JLCEDA/EasyEDA, no redistribution granted. Commit the sidecars and records, not the STEPs. Recommended `.gitignore` line in a board repository: `3dmodels/lcsc/*.step`. `fetch_lcsc_model` downloads one part per call, on request.
+
+## Unreleased (fork): the route lock (Pass 37)
+
+**New tools (2, `integration`; 257 registered, 264 with meta-tools):**
+- `save_route_lock`: `{board, lock?, scope?: all|unlocked, inputs?: [{name, digest, nets?}], note?, route_seconds?, accept_drc_findings?, board_source?}` → `{lock, bytes, scope, fingerprint: {sha256, parts}, copper: {sha256, items, nets, segments, arcs, vias, locked, outside_the_lock}, drc, inputs, touch_distance_mm}`. Errors: `invalid_argument` (bad `scope` or `inputs`; no copper in scope), `handler_error` reason `DRC findings` (errors or unconnected items without `accept_drc_findings`; the body holds the DRC summary).
+- `replay_route_lock`: `{board, lock?, mode?: replay|replay_untouched|check, expect_fingerprint?, inputs?, replace?, board_source?}`.
+  - Replayed: `{status: replayed|replayed_untouched, basis: saved_file|live, fingerprint_matches, items_written, items_already_present, items_removed, nets_replayed, nets_to_route, copper: {lock_sha256, board_sha256, verified}, drc: {errors_before, errors_after, new_errors, unconnected_before, unconnected_after, live_gate}, seconds, checkpoint_before, undo, route_log, next_step}`.
+  - Mismatch (an error result; `mode: check` returns it as a normal result with `status: fingerprint_mismatch`): `{status, replayed: false, changed: false, lock_fingerprint, board_fingerprint, changed_parts: [{part, means, count, items: [{key, change, was, now}]}], touch_rule: {distance_mm, rule, source}, touched_nets: [{net, lock_items, dropped, why}], options: [{option: replay_untouched, available, nets_kept, items_kept, items_dropped, nets_to_route, estimate_s, apply_args}, {option: reroute_all, nets_to_route, items_dropped, estimate_s}], costs_basis, decision}`.
+  - Errors: `invalid_argument` (lock unreadable or edited, bad `mode` or `inputs`, `replay_untouched` without `expect_fingerprint`, live replay of items with attributes the API does not set); `conflict` (a stale `expect_fingerprint`, with the report for the board as it is; copper not in the lock without `replace`, with `existing_copper` and an `options` entry naming `replace`; the board file changed during the write); `handler_error` reason `fingerprint mismatch` (the report above), `replay DRC gate` (the offline trial failed; nothing written; `drc_trial`), or a verify or live-gate failure after the write (`rolled_back`, `checkpoint_before`, `mismatched_nets`). A change that touches every net refuses `replay_untouched` with the report and no other option than `reroute_all`.
+  - `mode: check` → `status: would_replay` when the fingerprint matches.
+
+**Lock file (new convention):** `<board stem>.routelock.json` beside the board, JSON, `format: "konnect-route-lock/1"`. Written only by `save_route_lock`; any edit makes it unreadable (digests). Commit it with the board when the copper is accepted.
+
+**Route log:** new event kind `replay` (`tool: replay_route_lock`, `nets`, `open_nets`, `board_sha256`, `before_sha256`, `checkpoint`, `undo_entries`). `save_route_lock` and `replay_route_lock` are not logged as `tool` events.
+
+**`check_routability`:**
+- route-log memory (rip-ups, ladder, resample) starts at the replay in effect;
+- `rip_up_state` gains `replayed` (nets a replay wrote; never ripped, never in a rip set) and the `previous_state` schema accepts it;
+- with no open airwire and nothing to do, `recommendation` starts "Nothing to route" (it said "Fine: no metric is near its limit; autoroute.").

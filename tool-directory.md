@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **22 toolsets** organized into 10 categories
-- **255 registered tools** + **7 always-visible meta-tools** = **262 total**
+- **257 registered tools** + **7 always-visible meta-tools** = **264 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -400,8 +400,8 @@ and Windows servers do not.
 
 ## Integration
 
-### `integration` · 11 tools
-**Purpose:** JLCPCB parts database, local Freerouting MCP routing, datasheet URLs.
+### `integration` · 13 tools
+**Purpose:** JLCPCB parts database, local Freerouting MCP routing, the route lock, datasheet URLs.
 **Source:** [`crates/konnect-core/src/tools/integration.rs`](crates/konnect-core/src/tools/integration.rs)
 
 | Tool | Description |
@@ -417,6 +417,8 @@ and Windows servers do not.
 | `check_freerouting` | Locate a Freerouting installation, including KiCad PCM plugin directories, then report `engine_found`, `native_mcp_available`, and `bridge_available` as separate observed facts. |
 | `route_specctra_dsn` | Route a DSN through the discovered local Freerouting JAR's native headless MCP server and create a new SES without cloud upload or replacement. The owned unauthenticated service is loopback-only; its child is reaped on every exit path. |
 | `tidy_routes` | Clean up unlocked routed copper: straighten zig-zag jogs (two-bend paths of equal length allowed), remove back-tracks and acute joints, never lengthen, never touch locked copper, pairs or skew-matched nets; every edit through the DRC gate with rollback. Dry run by default; works on the saved file with KiCad closed (DRC gate mandatory). Reports routing-quality metrics before/after, `propose_locked` for hand routes, and `reroute_with_neighbour` advice for boxed-in jogs. |
+| `save_route_lock` | Record the accepted copper (Pass 37): `<board>.routelock.json` holds a canonical pre-route fingerprint of the board in parts (footprints and pads, outline, keep-outs, zones, copper graphics, layers, stack-up, rules, nets, caller inputs such as hand-route tables), every track, arc and via per net, the copper digest, the DRC result and provenance. Refuses a board with DRC errors or unconnected items unless `accept_drc_findings`. Deterministic text; read-only on the board. |
+| `replay_route_lock` | Put the locked copper back on a clean rebuild (Pass 37). Same fingerprint: one gated step (offline DRC trial, then the saved file or one live commit), copper digest verified, refill, DRC; rolled back on failure; logged as a `replay` route-log event so `check_routability` treats those nets as routed. Changed fingerprint: writes nothing and reports the changed parts, the touched nets (stated rule), and the options `replay_untouched` (with `apply_args`) and `reroute_all` with cost estimates; the caller chooses. Copper already on the board is refused unless `replace` (checkpointed). `mode: check` only reports. |
 
 Migration from the former `autoroute` tool: use `export_specctra_dsn`,
 `route_specctra_dsn`, then `plan_specctra_ses_import` / `apply_specctra_ses`.
