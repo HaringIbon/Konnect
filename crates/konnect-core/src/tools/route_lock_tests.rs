@@ -251,6 +251,25 @@ fn the_lock_text_is_deterministic_round_trips_and_refuses_hand_edits() {
     std::fs::write(&path, format!("{}1{}", &a[..i], &a[i..])).unwrap();
     let e = Lock::read(&path).unwrap_err().to_string();
     assert!(e.contains("edited"), "{e}");
+    // An item deleted (every other digest still right): the copper digest
+    // refuses it.
+    let v: Value = serde_json::from_str(&a).unwrap();
+    let mut dropped = v.clone();
+    let first_net = dropped["nets"].as_object().unwrap().keys().next().unwrap().clone();
+    dropped["nets"][&first_net].as_array_mut().unwrap().remove(0);
+    std::fs::write(&path, serde_json::to_string(&dropped).unwrap()).unwrap();
+    assert!(Lock::read(&path).unwrap_err().to_string().contains("copper digest"));
+    // An item edited and the copper digest made to fit: the item's own
+    // digest refuses it.
+    let mut edited = v.clone();
+    let item = &mut edited["nets"][&first_net][0];
+    let key = if item["start"].is_array() { "start" } else { "at" };
+    item[key][0] = json!(item[key][0].as_f64().unwrap() + 0.5);
+    let items: Vec<CopperItem> = edited["nets"].as_object().unwrap().iter().flat_map(|(n, l)| l.as_array().unwrap().iter().map(move |i| CopperItem::from_json(n, i).unwrap())).collect();
+    edited["copper"]["sha256"] = json!(copper_sha(items.iter()));
+    std::fs::write(&path, serde_json::to_string(&edited).unwrap()).unwrap();
+    let e = Lock::read(&path).unwrap_err().to_string();
+    assert!(e.contains("its own digest"), "{e}");
     // An item's text: each item on one line.
     assert!(a.lines().filter(|l| l.contains("\"kind\":\"segment\"")).count() > 100);
 }
@@ -283,9 +302,13 @@ fn a_moved_part_touches_its_own_nets_and_neighbours_only_and_pour_nets_per_islan
     for (net, items) in &lock.nets {
         assert_eq!(t.kept.get(net).map(Vec::len).unwrap_or(0) + t.dropped.get(net).copied().unwrap_or(0), items.len(), "{net}");
     }
-    // A bigger distance touches at least as much.
+    // The distance counts: none drops less than the clearance, which drops
+    // less than 2 mm.
+    let none = touched(&lock, &now, &changes, 0.0);
     let wide = touched(&lock, &now, &changes, 2.0);
-    assert!(wide.dropped.values().sum::<usize>() >= t.dropped.values().sum::<usize>());
+    let sum = |t: &Touched| t.dropped.values().sum::<usize>();
+    assert!(sum(&none) < sum(&t) || t.nets.len() > none.nets.len(), "0 mm {} vs 0.21 mm {}", sum(&none), sum(&t));
+    assert!(sum(&wide) > sum(&t), "2 mm {} vs 0.21 mm {}", sum(&wide), sum(&t));
     // A rule change touches every net.
     let mut ruled = now.clone();
     ruled.parts.get_mut("rules").unwrap()[0].sha = "x".into();

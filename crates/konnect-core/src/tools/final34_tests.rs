@@ -756,3 +756,45 @@ async fn n5_lone_nets_past_the_cap_are_named() {
     }
     assert_eq!(covered, nets.iter().cloned().collect::<BTreeSet<_>>(), "no lone net is dropped: {}", p["needs_action"]);
 }
+
+/// Pass 37 (`M17`): a net a route-lock replay wrote is never in a
+/// neighbour's rip set. /P stays open after an import; /P2 shares R1 and R2
+/// with it and has unlocked copper, so the lone advice rips /P2 — unless a
+/// replay in effect wrote /P2.
+#[tokio::test]
+async fn p37_a_replayed_net_is_not_ripped_as_a_neighbour() {
+    let rips = |p: &Value| -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for a in p["needs_action"].as_array().into_iter().flatten() {
+            out.extend(strs(&a["rip_up_args"]["nets"]));
+            for r in a["rip_up_nets"].as_array().into_iter().flatten() {
+                out.extend(r["net"].as_str().map(str::to_string));
+            }
+        }
+        out.extend(strs(&p["tiebreak"]["rip_up"]["args"]["nets"]));
+        out
+    };
+    let h = handler().await;
+    // Without a replay: /P2 is ripped as /P's neighbour.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    Board::new().write(&path);
+    let args = json!({"board": path, "airwires": "mst"});
+    call(&h, 1, "check_routability", args.clone()).await;
+    log(&path, "import", None, &[], &["/P".into(), "/Q".into()]);
+    let p = call(&h, 2, "check_routability", args).await;
+    assert!(rips(&p).contains("/P2"), "precondition: {}", p["needs_action"]);
+    // A replay of /P2 in effect: never ripped.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    Board::new().write(&path);
+    let args = json!({"board": path, "airwires": "mst"});
+    log(&path, "replay", Some("replay_route_lock"), &["/P2".into()], &[]);
+    call(&h, 3, "check_routability", args.clone()).await;
+    log(&path, "import", None, &[], &["/P".into(), "/Q".into()]);
+    let p = call(&h, 4, "check_routability", args).await;
+    assert_eq!(strs(&p["rip_up_state"]["replayed"]), ["/P2"], "{}", p["rip_up_state"]);
+    assert!(!rips(&p).contains("/P2"), "{} {}", p["needs_action"], p["tiebreak"]);
+}

@@ -1116,6 +1116,13 @@ fn review_h3_an_airwire_blocked_on_every_layer_names_the_nets_to_rip_up() {
     assert_eq!(a2["rip_up_nets"], json!([{ "net": "Y", "blocks": ["N"], "supply": false }]), "{a2}");
     assert_eq!(a2["protected_blockers"], json!([{ "net": "X", "protected": "locked", "blocks": ["N"] }]));
     assert!(!out2["recommendation"].as_str().unwrap().contains("rip up X"), "{}", out2["recommendation"]);
+    // Pass 37: a replayed blocker is protected like a locked one.
+    let mut replayed = options();
+    replayed.replayed = ["X".to_string()].into_iter().collect();
+    let out3 = analyse(&m, &rules(), &airwires, None, &replayed).unwrap();
+    let a3 = out3["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "rip_up_and_reroute").unwrap();
+    assert_eq!(a3["rip_up_nets"], json!([{ "net": "Y", "blocks": ["N"], "supply": false }]), "{a3}");
+    assert_eq!(a3["protected_blockers"], json!([{ "net": "X", "protected": "replayed", "blocks": ["N"] }]));
     // Blocked on one layer only: no such reason.
     let one = model(20.0, 20.0, &format!("{}{}{}", part("R1", 3.0, 10.0, "A", "N"), part("R2", 17.0, 10.0, "N", "B"), "(segment (start 10 2) (end 10 18) (width 0.2) (layer \"F.Cu\") (net \"X\"))"));
     let airwires: Vec<Airwire> = mst_airwires(&one).into_iter().filter(|w| w.net == "N").collect();
