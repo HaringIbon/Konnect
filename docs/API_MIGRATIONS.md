@@ -3315,3 +3315,18 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - route-log memory (rip-ups, ladder, resample) starts at the replay in effect;
 - `rip_up_state` gains `replayed` (nets a replay wrote; never ripped, never in a rip set) and the `previous_state` schema accepts it;
 - with no open airwire and nothing to do, `recommendation` starts "Nothing to route" (it said "Fine: no metric is near its limit; autoroute.").
+
+### Pass 37 fix round (2026-12-04)
+
+- **`replay_route_lock`:**
+  - new argument `expect_foreign_sha` (string). `replace: true` without it, or with a digest that does not match the copper on the board now, is refused (`conflict`); nothing is ripped.
+  - the mismatch report's `replay_untouched` option never has `replace` in `apply_args`; it gains `would_rip: {items, nets, shown, foreign_sha}` (null when nothing would be ripped) and `replace_note`. The `conflict` refusal for copper not in the lock gains `would_rip` and drops its `options` entry.
+  - a failure after the write is no longer "refused" or a bare error: `handler_error` with `committed: true`, `failed_step` (`read_back`, `parse`, `verify`, `live_drc`, `live_drc_gate`), `rolled_back`, `recovery`, `checkpoint_before`, `replayed: false`, `needs_action` (restore_checkpoint, when not rolled back); `verify` and `live_drc_gate` keep `mismatched_nets`, `differences`, `drc_gate`.
+  - a replayed reply gains `replayed_nets_protection` (what keeps the replayed copper); `next_step` no longer says "protected".
+- **Lock file:** gains `lock_sha256` (one digest over the whole body). Locks saved before the fix round are refused: save the lock again. Coordinates and sizes outside 10 m and a `scope` other than `all`/`unlocked` are refused.
+- **Fingerprint:** zone outline `hatch` no longer counts; mask/paste-only Board Setup keys and layer user names are reported but touch no net; footprint keep-outs and copper graphics are footprint shapes; an outline change touches copper outside the new outline; a class change touches the members' neighbours. A lock saved before the fix round has another fingerprint for the same board where these apply (and is refused anyway, above).
+- **`apply_specctra_ses`:** imports only the job's nets (routing group; whole-board job minus the replayed nets unless `nets` names them). The dry run and the result gain `outside_job: {job, replayed_left_out, repeats_dropped, anomalies}`; `next_step` names anomalies.
+- **`tidy_routes`:** new argument `include_replayed` (default false); the reply gains `skipped_replayed`.
+- **`rip_up_nets`:** the reply gains `accepted_copper: {nets, note}` (null unless it rips or would rip replayed nets).
+- **Route log:** a failed replay after the write logs a `tool` event (`tool: replay_route_lock`). `since_replay` ends the replay for a net a later rip-up or import names.
+- **`konnect_ipc::builders::mm_to_nm`** rounds to the nearest nm (it truncated). Every live write through the builders can land 1 nm higher than before where the mm value was just under a whole nm.
