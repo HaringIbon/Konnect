@@ -5,6 +5,7 @@ pub mod gates;
 pub mod guidance;
 pub mod kicad_install;
 pub mod mcp;
+pub(crate) mod model3d;
 pub(crate) mod native_specctra_bridge;
 pub mod observability;
 pub mod outcome;

@@ -2844,3 +2844,89 @@ New tests:
 Also `the_seeded_job_text_is_pinned` (native), `the_import_event_carries_the_jobs_seed_and_scope` (pcb_routing) and the L6 case in `export_log_tests`. Mutation and live-run counts: `reviews/pass35-report.md` § Fix round.
 
 **Known limit (M3, what holds across runs):** the eth chain is still not one path. Grouped jobs after a live import are not one text per board state (KiCad's keep-out order), so a rung can route a net in one run and nothing in another. What holds in every run: no job is exported twice, the resample count stays within the cap, and the advice never ends with open nets and nothing to do while resamples are left. Whether the nets close depends on the samples.
+
+## Pass 36: truthful renders (3D-model fit, real LCSC models, overlay and 3D renders)
+
+**Problem:** a render showed whatever 3D model a footprint named, wherever its offset put it. Stand-in models (a GCT USB-C model under the HRO name, a C&K switch under the XKB name, a 2.5 mm-pad QFN under the LAN8742A) looked like the real parts, and a wrong offset (the HR911105A at (0, 0, 0) instead of (4.445, −6.555, 0)) was found only by eye (WORKFLOW §3.4, §4).
+- **Branch:** `tier3-pass36` in `Konnect-p36`, from `safe-writes` 30699d3.
+- **Design brief:** `reviews/pass36-design.md`.
+- **Report:** `reviews/pass36-report.md`, with the fit tables of both boards, the fetched models and their provenance, and the before/after renders.
+
+**Research (doc DB):**
+- `kicad-10-0-8-render-3d-opengl` and `kicad-10-0-8-render-3d-raytrace-base` (`load3DModels`): the model transform `T(pos)·Rz(orient)·[flip: Ry(π)·Rz(π)]·T(offset)·Rz(−rz)·Ry(−ry)·Rx(−rx)·S`, offset in mm. `kicad-10-0-8-pcb-io-kicad-sexpr-parser` (reused): `(rotate)` is stored as written, legacy `(at)` is inches.
+- `klc-f5-2-fab-layer` (fab outline = nominal body) and `klc-f5-3-courtyard` (encloses body and lands, 0.05 mm line): the outline thresholds.
+- `easyeda-c12074-component` (reused), `easyeda-c165948-component`, `easyeda-c318884-component`, `easyeda-c621425-component`: the EasyEDA record (`packageDetail.dataStr.shape`: `SVGNODE` with `c_etype` `outline3D`, `uuid`, `c_rotation`; `PAD` primitives in 10-mil units). `lcsc-hr911105a-step` (reused): EasyEDA's STEP for C12074 is byte-identical to `libs/3dmodels`' HR911105A model.
+- `lcsc-c165948-step-provenance`, `lcsc-c318884-step-provenance`, `lcsc-c621425-step-provenance`: the sidecars of the three fetched models.
+- **Not stored:** klc.kicad.org itself (proxy 403; the KLC repo's text was stored instead).
+
+### What changed
+
+| Item | Change |
+|---|---|
+| `model3d::step` (new) | A minimal ISO 10303-21 reader: entities, units per representation context (SI prefixes, conversion-based units), B-rep faces and edges (lines, circles and ellipses sampled between their vertices, splines by their vertices with a note), planar face normals, and assembly placement through `(SHAPE_)REPRESENTATION_RELATIONSHIP` with `ITEM_DEFINED_TRANSFORMATION`, `MAPPED_ITEM`. AP203/AP214/AP242 files that KiCad's libraries and EasyEDA serve are read; a file with no faces is refused. Why not a crate: in the module doc. |
+| `model3d::fit` (new) | **Contacts:** through pins are the connected edge geometry below the seating plane (z < −0.05 mm); surface contacts are horizontal faces at the seat level (lowest horizontal face at z ≥ −0.05 mm). A surface contact over two or more pad sites is a package underside: pins not checkable (`body_only`, e.g. crystal boxes, the Raytac module).<br>**Matching:** through pins to drilled pads, surface contacts to SMD copper, a contact counts only inside its pad's hole or copper; stacked pads (USB-C A1/B12) share their land's contact.<br>**Rules:** every numbered copper pad gets a contact; the model's footprint-plane box stays inside the courtyard (+0.05 mm); no side more than 0.5 mm inside the fab outline; an SMD-only part's lowest face within 0.1 mm of the board. Sources in `THRESHOLD_SOURCES`.<br>**Solver:** rotations 0/90/180/270, each with the shift that pairs a contact with a pad and the mean pad−contact refinement (through-hole pads only when the part has any); ties broken by EasyEDA's declared rotation, else reported as `ambiguous_rotations`. |
+| `model3d::easyeda` (new) | Parses the component record: model uuid, `c_rotation`, pads. EasyEDA's z rotation is counter-clockwise (C621425: chamfer and pin 1 agree only so); the KiCad rotation it implies on a footprint turned `turn` from EasyEDA's (found by pad numbers) is `−(c_rotation_z + turn) mod 360`. Used only to break geometric ties. |
+| `check_model_fit` (new, `pcb_export`) | Read-only, per footprint and visible model: path, resolution (`model_vars` → `${KIPRJMOD}` → environment → KiCad path settings → installed library), source from a `<model file>.provenance.json` sidecar (`library`/`project`/`fetched`/`stand_in`, sha256 checked; undeclared otherwise, never guessed from names), pins (matched, max/mean residual, worst five, unmatched pads and pins), body against fab and courtyard per side, reasons. Verdicts `missing`, `unreadable`, `fail`, `stand_in`, `unsupported`, `no_model`, `pass`, worst first; `truthful` = passes and not a stand-in; `next_step` names `fetch_lcsc_model` with the footprint's LCSC number. A `.wrl` is checked through the `.step` beside it. |
+| `fetch_lcsc_model` (new, `pcb_export`) | LCSC number from `lcsc` or the footprint's LCSC field. Fetches the EasyEDA record and its STEP, proves the STEP readable, stores `<C#>.step`, `<C#>.step.provenance.json` (C#, uuid, URLs, date, sha256, attribution) and `<C#>.easyeda.json` in `models_dir` (default `<board folder>/3dmodels/lcsc`, written as `${KIPRJMOD}/…`); refuses a folder inside a KiCad 3D library. A copy whose sha256 matches its sidecar is used without the network. Solves the placement, then `dry_run` (default) or `apply`: live through IPC (`edit_footprint_3d_models_in`, one undo step) or the saved file (`write_atomic_if_unchanged`) when KiCad does not hold the board; only when the fit passes; checked again after. Refusals: `no_model`, `network_error`, `bad_response`, `bad_model`, `fit_failed`, `stale_board`, `readback_mismatch`. A second identical call is `unchanged`. |
+| `render_board_png.overlay` | Courtyard, fab and Edge.Cuts drawn over the copper (back side dashed), reference labels in a stroke font (the rasteriser refuses `<text>`), up to 8 highlighted nets (tracks, arcs, vias, pads, zone fills; the rest dimmed), and `model_fit` colours (red = fails, missing or unreadable; orange = declared stand-in). `px_per_mm` and `region_mm` are unchanged; the reply's `overlay` holds the legend and the fit summary. |
+| `render_board_3d` (new, `pcb_export`) | `kicad-cli pcb render` (works headless with Mesa) on a copy with `${KIPRJMOD}` pinned and `model_vars` passed as `--define-var`; side, rotate, zoom, perspective, quality. Every model is fit-checked first; `untruthful`: `flag` lists them, `hide` hides them in the copy, `refuse` renders nothing. |
+| `kicad_user_path_vars` | Now `pub(crate)` (model path resolution). |
+
+### Tests
+
+New tests in `model3d/{step,fit,easyeda}.rs`, `tools/model_fit_tests.rs` and `tools/board_overlay.rs`, with a checked-in fixture (`crates/konnect-core/tests/fixtures/model3d/`: a 22 kB three-lead STEP drawn rotated 90° and offset (0.5, 0.25, 0) from its footprint, and its EasyEDA record).
+- **Requirement 1:** the solver finds the fixture's rotation and offset on a front and a flipped back footprint; each rule fails alone (courtyard 0.1 mm over, 0.04 mm within tolerance; fab 0.6 mm inset; 0.3 mm float; wrong rotation); rows sort worst first; sidecars declare stand-ins and a changed sha256 is reported; paths resolve like KiCad (`${KIPRJMOD}`, `model_vars`, unset variables, `.wrl` → `.step`).
+- **HR911105A known answer** (`hr911105a_known_answer`, uses this machine's `libs/3dmodels` STEP and KiCad's footprint, skipped where absent): rotation 0, offset within 0.01 mm of (4.445, −6.555, 0), pins 1–8 within 0.02 mm; the README placement passes; (0, 0, 0) fails.
+- **Requirement 5, chained:** stand-in fails → dry run (board unchanged, sidecar written) → apply (saved file) → check passes, `fetched`, truthful → overlay has no red; a back-side footprint gets a model appended with the same rotation; a second fetch downloads nothing and changes nothing; `refresh` downloads again and changes nothing; a tampered cache is fetched again.
+- **Refusals:** no model, network error, non-JSON answer, fit fails (board untouched; the dry run says `would_apply: false`), a library folder, a bad LCSC number, an unknown reference.
+- **Network** (`lcsc_network_fetch_and_cache`, `--ignored`, `KONNECT_NET_TESTS=1`): C621425 fetched, uuid and sha256 checked, the second call cached.
+- **Mutations and counts:** in `reviews/pass36-report.md`.
+
+### Known limits
+
+- **Pin geometry from B-rep edges and planar faces only.** Spline edges are read by their end points, so a pin drawn only with splines gives a coarser centre. `body_only` parts (one box over several pads) are checked by their outline only.
+- **Four rotations.** A model needing a tilt (rx, ry) or a non-right-angle z rotation is not solved; it is evaluated as placed.
+- **Symmetric parts:** a 4-pad tactile switch fits at 0° and 180° equally. Without an EasyEDA pad match, the tie is applied only when the model looks the same both ways; otherwise the call refuses with `ambiguous_rotation` until `rotation_z` is given. Pin 1 and polarity are not checked by `check_model_fit` on such patterns.
+- **Sources need sidecars.** A stand-in whose pins happen to fit (the TL3342 under XKB, the GCT USB4105 under HRO) passes the geometry; only its sidecar makes it `stand_in`. Since the fix round a model without a sidecar is `undeclared` (not truthful); `libs/3dmodels` needs one sidecar per model (29, listed in the report).
+- **3D render copies the board.** `${KIPRJMOD}` is pinned; other relative model paths in the copy are not rewritten.
+- **Parts with no flat seating face fail (safe direction, review L7).** BGA balls, MELF and other round terminals give no surface contact at the seat (or a high seat), so a correct model of such a part fails. None is on these boards.
+- **Polarity marks that are only colour.** The rotation-tie check compares geometry: a model whose pin-1 or cathode mark is a colour with no shape of its own looks symmetric, and the tie is resolved at 0°.
+- **Custom pads are read by their anchor only** (re-check RL2). SOT-89-3's pad 2 is a custom pad: the land rule measures against the small anchor, so KiCad's correct model fails by 0.55 mm.
+- **Lands set outward from the terminals fail the land rule** (re-check RL2, fix round 2). Bosch LGA-8 2×2.5 (BMP280) and 2.5×2.5: KiCad's lands sit 0.15 / 0.125 mm further out than the model's terminals, on every pad and symmetrically, so the inner end of each terminal is past its land by more than 0.1 mm. This looks like a manufacturer land pattern that reaches past the body edge (the lands end 0.05 / 0.025 mm outside it), not a wrong model, but it could not be checked against the datasheet (the download was refused). The rule cannot tell this from a model placed too far in. The 2.5×2.5 footprint also has a real fault: its model offset is (0.015, −0.035) while pads and fab are centred.
+- **The pin-in-hole band starts 0.05 mm below the seat.** `Diode_Bridge_Vishay_GBU`: the 2 mm wide shoulder of the model's pin 3 sits 0.06 mm below the seating plane (pin 2's sits at 0), so it is read as part of the pin and fails the 1.6 mm drill. A model fault of 0.06 mm, caught because the band starts at 0.05 mm (`BELOW_SEAT_MM`); the rule is left as it is.
+
+### Fix round (2026-12-04)
+
+The Opus review (`reviews/pass36-opus-review.md`) was a conditional go. Fixes on `tier3-pass36`:
+
+| Finding | Change |
+|---|---|
+| H1: panics and recursion in the STEP reader | Every slice bounds-checked (truncated enumeration or binary literal, an empty `CLOSED_SHELL()`), list nesting limited to 64, a 20 M-point budget, `read_shape_guarded` (a panic becomes an error). Every STEP read runs off the async runtime; one bad model is one `unreadable` row in `check_model_fit`, the overlay and `render_board_3d`; in `fetch_lcsc_model` it is a `bad_model` refusal. Fuzz tests (truncations and byte damage of the fixture, deep nesting, degenerate entities) and a stdio run with six malformed files: the server answered every call. |
+| M1: plain `SHAPE_REPRESENTATION_RELATIONSHIP(SR, ABSR)` | Representations tied without a transformation are one shape, in either order, drawn wherever the group is placed; representations used by a `MAPPED_ITEM` are not roots. |
+| M2: no sidecar counted as truthful | Verdict `undeclared`; `truthful` needs a declared, non-stand-in source; summary `undeclared`, `headline`; render notes per group. |
+| M3: shifts inside the lands passed | Pin section inside the drill (0.02 mm), terminal at most 0.1 mm past its land (IPC-7351B goals, `kicad-fpgen-ipc-definitions`), mean offset on point-symmetric land pairs within 0.1 mm; `systematic_shift_mm` on every row. The reviewer's SOIC +0.5, 0603 +0.2, LED +0.25 and RJ45 +0.35 now fail; every correct model on both boards still passes. |
+| M4: an unresolved tie applied as 0° | Applied only when the model's shape is the same under the tied rotations (edge points within 0.05 mm), or EasyEDA's hint or the new `rotation_z` decides; else `ambiguous_rotation`. |
+| L1 | Tests for x/y rotation and order, scale, `MAPPED_ITEM`, `ITEM_DEFINED_TRANSFORMATION`, rotated pads, hidden entries, the back-side hint, `refuse`, `stale_board` (plus the reviewer's inch and SRR tests). |
+| L2 | A stale sidecar is `undeclared` with `stale_provenance` and `claimed`. |
+| L3 | `DATA` is found as the section keyword, outside strings and comments. |
+| L4 | Every land of a repeated number needs a contact, except lands under a sibling's contact (thermal vias). |
+| L5 | Overlay schema `boolean | object`; strict overlay `model_vars`; render notes; error kinds in API_MIGRATIONS. |
+| L6 | Streaming 64 MB cap; `refresh` re-solves footprints sharing the file (`shared_with`); attribution in render and fetch replies. |
+| L7 | Documented above (known limits). |
+| Licensing | The sidecar records EasyEDA's terms (`license`); `.gitignore` recommendation `3dmodels/lcsc/*.step` (API_MIGRATIONS). Source: docdb `easyeda-terms-and-conditions-2026-09` and the component records. |
+
+Report: `reviews/pass36-report.md`, section "Fix round (2026-12-04)".
+
+### Fix round 2 (2026-12-04)
+
+The re-check (`reviews/pass36-opus-review.md`, "Re-check") was a conditional go. Fixes:
+
+| Finding | Change |
+|---|---|
+| RH1: a 2 kB STEP hung the server | `Reader` counts representation-item visits (faces, shells, solids, mapped items, placements; once per instance) and stops at `MAX_ITEMS` = 5 M with "the model expands to more than 5000000 representation items". Shells, `BREP_WITH_VOIDS` and `MAPPED_ITEM` listing one child many times can no longer grow without bound. Measured on 14 real models (kicad-packages3D, up to LQFP-208, BGA-1295, PinHeader 2×40, ESP32-WROOM-32, two LCSC models): at most 3 158 visits, about one per face, and 9 to 98 points per face. So a real model reaches 5 M visits only with about 5 M faces, far past the 20 M-point budget; only a faceted model of bare triangles (3 to 4 points a face) would meet both caps at about the same size. The reviewer's three tests pass; over stdio the server answered `check_model_fit` (U5 `unreadable`) in 1 s and `get_installation_info` after it. |
+| RM1: `_ThermalVias` heatsink pads failed correct models | A surface pad is a land only on the footprint's own outer copper (`F.Cu`, or `B.Cu` for a flipped footprint), `*.Cu` or `F&B.Cu`. Drilled pads keep any copper layer. The far-side heatsink pad of `MSOP-8-1EP…_ThermalVias` (pad 9) and `VSON-10-1EP…_ThermalVias` (pad 11) is no longer a land; both pass with KiCad's models again. |
+| RL1: `same_under` had no total bound | The densified points are counted first (no allocation); over `SAME_UNDER_MAX_POINTS` = 5 M over all tied rotations the answer is "too large to compare": the tie stays unresolved and apply refuses until `rotation_z` is given. Largest real need measured: 407 k points per rotation (PinSocket 2×40). |
+| RL2 | Three unclear library cases looked at; documented under known limits (no rule change). |
+| RL3 | Tests for the surviving mutations R4, R8, R9, R10, R20, R24 and N9. |
+
+Report: `reviews/pass36-report.md`, section "Fix round 2 (2026-12-04)".

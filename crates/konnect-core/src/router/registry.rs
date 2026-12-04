@@ -106,9 +106,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "pcb_export",
-        description: "Gerber, PDF, SVG, 3D model, BOM, Specctra DSN, pick-and-place, DRC, DXF/GenCAD/IPC-2581/ODB++",
+        description: "Gerber, PDF, SVG, 3D model, BOM, Specctra DSN, pick-and-place, DRC, DXF/GenCAD/IPC-2581/ODB++, PNG with overlays; 3D-model fit check, real LCSC models and 3D render with fit verdicts",
         category: "pcb",
-        tool_count: 15,
+        tool_count: 18,
     },
     ToolsetMeta {
         name: "library",

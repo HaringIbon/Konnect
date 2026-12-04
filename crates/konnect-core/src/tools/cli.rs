@@ -1928,6 +1928,11 @@ pub async fn render_schematic_svg(cli: &str, schematic: &Path, output: &Path) ->
 /// how this was broken from 1ec5b81 (2026-07-08) through v0.2.0 and v0.2.1 —
 /// every call failed, and nothing tested it. Layer-aware 2-D output is
 /// `pcb export svg`, tracked separately.
+/// Run kicad-cli with the long timeout (Pass 36: `render_board_3d`).
+pub async fn run_cli_public(cli: &str, args: &[&str]) -> Result<String> {
+    run_cli(cli, args, LONG_TIMEOUT).await
+}
+
 pub async fn render_pcb_png(
     cli: &str,
     pcb: &Path,

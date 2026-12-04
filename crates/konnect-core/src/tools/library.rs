@@ -1564,7 +1564,7 @@ fn parse_lib_table(content: &str) -> Vec<serde_json::Value> {
 /// lib-table, so `std::env::var` never finds them. A table written against one
 /// is perfectly normal and is the recommended way to keep a table portable
 /// across machines.
-fn kicad_user_path_vars() -> std::collections::HashMap<String, String> {
+pub(crate) fn kicad_user_path_vars() -> std::collections::HashMap<String, String> {
     let Ok(text) = std::fs::read_to_string(super::kicad_config_dir().join("kicad_common.json"))
     else {
         return std::collections::HashMap::new();

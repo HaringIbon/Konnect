@@ -111,7 +111,7 @@ pub(crate) fn validate_position_values(
 // ─── Tool definitions ─────────────────────────────────────────────────────────
 
 pub fn tools() -> Vec<ToolDef> {
-    vec![
+    let mut tools = vec![
         tool!(
             "export_gerber",
             "Export Gerber production files using kicad-cli. By default Konnect selects all \
@@ -326,7 +326,11 @@ pub fn tools() -> Vec<ToolDef> {
             "Render the board (live when KiCad holds it, else the saved file) as a PNG for \
              visual review: chosen layers (default F.Cu, B.Cu, F.SilkS, Edge.Cuts) on a dark \
              background, the whole board or a region in board mm to zoom in. Returns the image \
-             plus px_per_mm and the region, so pixel positions map back to board coordinates.",
+             plus px_per_mm and the region, so pixel positions map back to board coordinates. \
+             'overlay' draws courtyards, fab outlines and Edge.Cuts over the copper (back side \
+             dashed), with optional reference labels, highlighted nets (the rest dimmed) and \
+             courtyards coloured by check_model_fit (red = the 3D model does not fit or is \
+             missing, orange = a declared stand-in).",
             json!({
                 "type": "object",
                 "properties": {
@@ -340,6 +344,7 @@ pub fn tools() -> Vec<ToolDef> {
                         "additionalProperties": false
                     },
                     "width_px": { "type": "integer", "minimum": 64, "maximum": 4096, "default": 1200 },
+                    "overlay": super::board_overlay::schema(),
                     "board_source": crate::tools::board_source::board_source_schema()
                 },
                 "required": ["board"]
@@ -480,7 +485,11 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_get_drc_violations(args, ctx).await }
         ),
-    ]
+    ];
+    // Pass 36: truthful 3D models (fit check, real LCSC models, 3D render).
+    tools.extend(super::model_fit::tools());
+    tools.push(super::model_fit::render_3d_tool());
+    tools
 }
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
@@ -1650,6 +1659,11 @@ async fn handle_render_board_png(
         .map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
         .unwrap_or_else(|| ["F.Cu", "B.Cu", "F.SilkS", "Edge.Cuts"].iter().map(|s| s.to_string()).collect());
     let width_px = args["width_px"].as_u64().unwrap_or(1200).clamp(64, 4096) as u32;
+    // "overlay": outlines, labels, nets and model-fit colours (Pass 36).
+    let overlay = match super::board_overlay::parse(args) {
+        Ok(o) => o,
+        Err(e) => return Ok(e),
+    };
     let source = match crate::tools::board_source::BoardSource::from_args(args) {
         Ok(s) => s,
         Err(e) => return Ok(e),
@@ -1707,7 +1721,44 @@ async fn handle_render_board_png(
         }
         Some(_) => return Ok(invalid_export_argument("region", "needs x0 < x1 and y0 < y1, in board mm")),
     };
-    let (framed, vb) = frame_board_svg(&svg, view)?;
+    let (mut framed, vb) = frame_board_svg(&svg, view)?;
+    let mut overlay_meta = serde_json::Value::Null;
+    if let Some(opts) = &overlay {
+        let mut verdicts = std::collections::HashMap::new();
+        let mut fit_summary = serde_json::Value::Null;
+        let mut fit_notes = serde_json::Value::Null;
+        let mut attribution = serde_json::Value::Null;
+        if opts.model_fit {
+            let footprints = super::model_fit::read_footprints(&tree);
+            let board_dir = board.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+            let vars = opts.model_vars.clone();
+            let rows = task::spawn_blocking(move || {
+                let mut cache = super::model_fit::ShapeCache::new();
+                super::model_fit::fit_rows(&footprints, &board_dir, &vars, None, &mut cache)
+            })
+            .await?;
+            for r in &rows {
+                // A footprint's worst model decides its colour (rows are worst first).
+                verdicts.entry(r.reference.clone()).or_insert(r.verdict);
+            }
+            fit_summary = super::model_fit::summary_json(&rows);
+            fit_notes = json!(super::model_fit::headline(&rows));
+            let a = super::model_fit::attribution_of(&rows);
+            if !a.is_empty() {
+                attribution = json!(a);
+            }
+        }
+        let px_per_mm = width_px as f64 / vb.2;
+        let (fragment, legend) = super::board_overlay::build(&tree, origin, vb, px_per_mm, opts, &verdicts);
+        framed = super::board_overlay::insert(&framed, &fragment);
+        overlay_meta = json!({ "legend": legend, "model_fit": fit_summary });
+        if !fit_notes.is_null() {
+            overlay_meta["model_fit_headline"] = fit_notes;
+        }
+        if !attribution.is_null() {
+            overlay_meta["attribution"] = attribution;
+        }
+    }
     let rendered = match konnect_render::svg_to_png(framed.as_bytes(), width_px) {
         Ok(r) => r,
         Err(e) => return Ok(CallToolResult::error(format!("render failed: {e:#}"))),
@@ -1720,7 +1771,8 @@ async fn handle_render_board_png(
         "width_px": rendered.width_px,
         "height_px": rendered.height_px,
         "px_per_mm": r3(rendered.width_px as f64 / vb.2),
-        "note": "pixel (px, py) is board (x0 + px / px_per_mm, y0 + py / px_per_mm)"
+        "note": "pixel (px, py) is board (x0 + px / px_per_mm, y0 + py / px_per_mm)",
+        "overlay": overlay_meta
     });
     Ok(CallToolResult {
         content: vec![
