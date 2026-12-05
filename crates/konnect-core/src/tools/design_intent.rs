@@ -6785,15 +6785,66 @@ async fn handle_apply_design_intent(args: &Value, ctx: &ToolContext) -> anyhow::
         return Ok(refusal);
     }
     let pro_new = serde_json::to_string_pretty(&project)? + "\n";
-    if let Some(refusal) = crate::tools::pcb_board::write_project_if_unchanged(&pro_path, "apply_design_intent", pro_text, pro_new)? {
-        return Ok(refusal);
-    }
-    if let Some(refusal) = write_checked(&dru_path, dru_text.as_deref(), &new_dru, "apply_design_intent")? {
-        return Ok(refusal);
+    // Review B-F7: both files in one durable transaction (konnect-sexp's
+    // write-ahead journal), so the net classes are never written without
+    // their rules. A file that changed since it was read refuses both.
+    #[cfg(test)]
+    crate::tools::pcb_board::board_write_hook::run(&dru_path);
+    match commit_intent_files(&pro_path, &pro_text, &pro_new, &dru_path, dru_text.as_deref(), &new_dru) {
+        Ok(()) => {}
+        Err(refusal) => return Ok(refusal),
     }
     let mut done = plan;
     done["written"] = json!([pro_path, dru_path]);
     Ok(CallToolResult::json(&done))
+}
+
+/// Write the project file and the rules file together or not at all.
+/// Unchanged files are left out of the transaction.
+fn commit_intent_files(pro_path: &Path, pro_text: &str, pro_new: &str, dru_path: &Path, dru_text: Option<&str>, new_dru: &str) -> Result<(), CallToolResult> {
+    let mut transitions = Vec::new();
+    if pro_new != pro_text {
+        transitions.push(konnect_sexp::FileTransition::replace(pro_path, pro_text, pro_new));
+    }
+    match dru_text {
+        Some(old) if old == new_dru => {}
+        Some(old) => transitions.push(konnect_sexp::FileTransition::replace(dru_path, old, new_dru)),
+        None => transitions.push(konnect_sexp::FileTransition::create(dru_path, new_dru)),
+    }
+    if transitions.is_empty() {
+        return Ok(());
+    }
+    let dir = pro_path.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let paths = vec![pro_path.display().to_string(), dru_path.display().to_string()];
+    match konnect_sexp::try_commit_file_transaction(&dir, transitions) {
+        Ok(_) => Ok(()),
+        Err(failure) => match (failure.journal, failure.error) {
+            (None, konnect_sexp::SexpError::Conflict { path } | konnect_sexp::SexpError::TransactionConflict { path, .. }) => Err(CallToolResult::error_kind(
+                ToolErrorKind::Conflict { paths },
+                format!(
+                    "{} changed after Konnect read it, so apply_design_intent wrote neither the project file nor the rules file; retry.",
+                    path.display()
+                ),
+            )),
+            (None, error) => Err(CallToolResult::error_kind(
+                ToolErrorKind::HandlerError { reason: error.to_string() },
+                format!("apply_design_intent wrote neither the project file nor the rules file: {error}"),
+            )),
+            (Some(journal), error) => Err(CallToolResult::error_kind(
+                ToolErrorKind::MutationOutcomeUncertain {
+                    operation: "apply_design_intent".to_string(),
+                    path: dir.display().to_string(),
+                    reason: error.to_string(),
+                },
+                format!(
+                    "apply_design_intent started writing {} and {} but did not finish ({error}). Its journal {} records both files; the next Konnect write in this folder rolls it forward, or leaves the files as they are and reports a conflict if one changed. Inspect both files before retrying.",
+                    pro_path.display(),
+                    dru_path.display(),
+                    journal.display()
+                ),
+            )),
+        },
+    }
 }
 
 async fn read_intent_board(args: &Value, ctx: &ToolContext, what: &str) -> anyhow::Result<Result<(DesignIntent, PathBuf, SexpNode, String), CallToolResult>> {

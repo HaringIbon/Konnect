@@ -241,3 +241,60 @@ fn the_planes_clearance_around_the_nets_own_via_is_the_transition() {
     assert_eq!(z.measured["no_plane_mm"].as_f64().unwrap(), 0.0, "{:?}", z.measured);
     assert!(z.measured["transition_mm"].as_f64().unwrap() > 0.5, "{:?}", z.measured);
 }
+
+/// Review B-F7: apply_design_intent writes the project file and the rules
+/// file together or not at all. A rules file another writer changed after
+/// it was read refuses both, and the message says neither was written.
+#[tokio::test]
+async fn apply_design_intent_writes_both_files_or_neither() {
+    let dir = tempfile::tempdir().unwrap();
+    let pro = dir.path().join("p.kicad_pro");
+    let pro_before = r#"{"meta": {"filename": "p.kicad_pro", "version": 3}, "board": {"design_settings": {}}}"#;
+    std::fs::write(&pro, pro_before).unwrap();
+    let dru = dir.path().join("p.kicad_dru");
+    std::fs::write(&dru, "(version 1)\n").unwrap();
+    let mut intent = DesignIntent { schema: 1, ..Default::default() };
+    intent.nets.insert("+5V".into(), NetIntent { role: "power".into(), current_a: Some(1.0), ..Default::default() });
+    std::fs::write(dir.path().join("p.intent.json"), serde_json::to_string(&intent).unwrap()).unwrap();
+    let h = crate::mcp::handler::McpHandler::new(crate::tools::ServerConfig {
+        kicad_cli: String::new(),
+        kicad_binary: String::new(),
+        ipc_address: String::new(),
+        project_dir: None,
+        jlcpcb_db_path: None,
+        auto_load_toolsets: true,
+        eager_toolsets: true,
+    })
+    .await
+    .unwrap();
+    let call = |id: u64| {
+        let h = &h;
+        let pro = pro.clone();
+        async move {
+            serde_json::to_value(
+                h.handle_message(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "apply_design_intent", "arguments": {"project": pro, "dry_run": false}}}))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+        }
+    };
+    // Another writer saves the rules file between the read and the write.
+    let theirs = "(version 1)\n(rule \"theirs\" (constraint track_width (min 0.2mm)))\n";
+    crate::tools::pcb_board::board_write_hook::set(move |path| std::fs::write(path, theirs).unwrap());
+    let r = call(1).await;
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let text = r["result"]["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.contains("\"conflict\""), "{text}");
+    assert!(text.contains("neither the project file nor the rules file"), "{text}");
+    assert_eq!(std::fs::read_to_string(&pro).unwrap(), pro_before, "net classes written without their rules");
+    assert_eq!(std::fs::read_to_string(&dru).unwrap(), theirs);
+    // A retry applies both.
+    let r = call(2).await;
+    assert_ne!(r["result"]["isError"], true, "{r}");
+    assert!(std::fs::read_to_string(&pro).unwrap().contains("intent_"), "net class written");
+    let rules = std::fs::read_to_string(&dru).unwrap();
+    assert!(rules.contains("intent: width +5V") && rules.contains("theirs"), "{rules}");
+    // No journal left behind.
+    assert!(!std::fs::read_dir(dir.path()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".konnect-transaction-")));
+}
