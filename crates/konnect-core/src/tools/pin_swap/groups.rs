@@ -1041,7 +1041,7 @@ fn resolve_esd(d: &mut Domain, intent: &DesignIntent, model: &BoardModel) {
     if stopped {
         d.refused.push(json!({
             "search_stopped": {"visited": visits, "configurations_kept": d.configs.len(), "max_configurations": MAX_CONFIGS, "max_visits": MAX_ESD_VISITS},
-            "reason": "the channel orders were searched one at a time and the search stopped at the limit: further alternatives may exist and are not offered (and refusal counts are of the orders searched)",
+            "reason": "the channel orders were searched one at a time and the search stopped at the limit: the alternatives offered are a sample (the first orders in lexicographic order), further ones exist and are not offered, and refusal counts are of the orders searched. apply_pin_swaps checks a requested configuration directly, so any legal one is accepted",
         }));
     }
     if half_pair > 0 {
