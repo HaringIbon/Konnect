@@ -274,7 +274,8 @@ pub fn read_consistent(path: &Path) -> Result<String, SexpError> {
 /// real document and the link stays a link; the link and its target then
 /// take one advisory lock, as they name one document (review A-7, the same
 /// rule `restore_checkpoint` follows). A link whose target cannot be resolved
-/// or is not a regular file is refused rather than replaced by a copy.
+/// or is not a regular file is refused rather than replaced by a copy, and
+/// so is a link to a file with another extension (review 2a-M1).
 /// Anything else is returned as given.
 pub fn resolve_document_path(path: &Path) -> Result<PathBuf, SexpError> {
     match std::fs::symlink_metadata(path) {
@@ -290,6 +291,24 @@ pub fn resolve_document_path(path: &Path) -> Result<PathBuf, SexpError> {
                 return Err(SexpError::InvalidValue(format!(
                     "document path {} is a symlink to {}, which is not a regular file; nothing \
                      was written",
+                    path.display(),
+                    target.display()
+                )));
+            }
+            // The target must be the same kind of document as the link
+            // (review 2a-M1): a project folder from elsewhere may hold
+            // `x.kicad_pcb -> ~/.ssh/config`, and a write must not land there.
+            let kind = |p: &Path| {
+                p.extension()
+                    .and_then(|value| value.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .filter(|value| !value.is_empty())
+            };
+            if kind(path).is_none() || kind(path) != kind(&target) {
+                return Err(SexpError::InvalidValue(format!(
+                    "document path {} is a symlink to {}, which does not have the same file \
+                     extension; a link is followed only to a document of the same kind; \
+                     nothing was written",
                     path.display(),
                     target.display()
                 )));
@@ -1260,6 +1279,46 @@ mod atomic_write_tests {
             Some("lock")
         );
         assert!(!path.exists(), "lock identity must not create the target");
+    }
+
+    /// Review 2a-M1: a link to a file of another kind is refused by every
+    /// writer and by the consistent read; the target and the link stay as
+    /// they were.
+    #[cfg(unix)]
+    #[test]
+    fn writers_refuse_a_symlink_to_a_file_of_another_kind() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let secret = directory.path().join("config");
+        let other = directory.path().join("notes.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        std::fs::write(&other, "notes").unwrap();
+        for target in [&secret, &other] {
+            let link = directory.path().join("x.kicad_pcb");
+            let _ = std::fs::remove_file(&link);
+            symlink(target, &link).unwrap();
+            let before = std::fs::read_to_string(target).unwrap();
+            assert!(matches!(write_atomic(&link, "(kicad_pcb 1)"), Err(SexpError::InvalidValue(_))));
+            assert!(matches!(
+                write_atomic_if_unchanged(&link, &before, "(kicad_pcb 1)"),
+                Err(SexpError::InvalidValue(_))
+            ));
+            assert!(matches!(
+                transact_atomic(&link, |_| Ok(("(kicad_pcb 1)".to_owned(), ()))),
+                Err(SexpError::InvalidValue(_))
+            ));
+            assert!(matches!(read_consistent(&link), Err(SexpError::InvalidValue(_))));
+            assert_eq!(std::fs::read_to_string(target).unwrap(), before);
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        }
+        // Same kind, extension in another case: followed.
+        let real = directory.path().join("real.KICAD_PCB");
+        std::fs::write(&real, "(kicad_pcb 0)").unwrap();
+        let link = directory.path().join("x.kicad_pcb");
+        std::fs::remove_file(&link).unwrap();
+        symlink(&real, &link).unwrap();
+        write_atomic(&link, "(kicad_pcb 1)").unwrap();
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "(kicad_pcb 1)");
     }
 
     /// Review A-7: every revision-checked writer follows a file symlink to
