@@ -188,7 +188,8 @@ fn property(fp: &SexpNode, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-const LCSC_FIELDS: &[&str] = &["LCSC", "LCSC Part", "LCSC Part #", "LCSC#", "JLCPCB Part #"];
+// Review E-L3: one list of LCSC field names, shared with assign_lcsc_parts.
+use crate::tools::lcsc_assign::LCSC_FIELDS;
 
 pub(crate) fn read_footprint(fp: &SexpNode) -> Option<FootprintInfo> {
     let lib_id = fp.get(1).and_then(SexpNode::as_str).unwrap_or_default().to_string();

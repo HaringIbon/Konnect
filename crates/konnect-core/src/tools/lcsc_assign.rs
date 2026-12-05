@@ -23,7 +23,15 @@ use crate::tool;
 use crate::tools::{get_path, ToolContext, ToolDef};
 
 /// Field names that already hold an LCSC number; the first present wins.
-const LCSC_FIELDS: [&str; 5] = ["LCSC", "LCSC Part #", "LCSC Part", "JLCPCB Part #", "JLC"];
+/// One list for this tool, `model_fit` and the export's check (review E-L3:
+/// three lists had drifted apart). The JLCPCB BOM export reads `LCSC`, so a
+/// number found under another name is copied into `LCSC` when written.
+pub(crate) const LCSC_FIELDS: [&str; 6] = ["LCSC", "LCSC Part #", "LCSC Part", "LCSC#", "JLCPCB Part #", "JLC"];
+/// The symbol field that records a person's confirmation of an LCSC number
+/// the tool could not fully check (review E-M4): `C123 | by: … | why: …`.
+pub(crate) const CONFIRM_FIELD: &str = "LCSC_Confirmed";
+/// Boards at most (review E-L5: `references × boards` must not overflow).
+const MAX_BOARDS: u64 = 1_000_000;
 const MPN_FIELDS: [&str; 4] = ["MPN", "Manufacturer_Part_Number", "MFR_Part", "Part Number"];
 
 pub fn tools() -> Vec<ToolDef> {
@@ -33,14 +41,31 @@ pub fn tools() -> Vec<ToolDef> {
          database, and check the numbers already there (exists, stock for the order, package \
          against the footprint). Passive values are normalised (100n → 100nF, 4k7 → 4.7kΩ); \
          ratings in the value (16V, X7R, 1%) are enforced; other parts match by MPN field or \
-         value. Ranks Basic before Extended, then price and stock. Dry run by default; with \
-         dry_run=false the numbers are written to each symbol's LCSC field in one atomic write.",
+         value. Ranks Basic before Extended, then price and stock. Each line lists what was \
+         compared (checked) and what could not be (unchecked: e.g. no LCSC package known for the \
+         footprint, or no MPN to identify the part); a line with anything unchecked has status \
+         'unchecked' and ready_to_order is false until a person checks it and records that with \
+         confirm. Dry run by default; with dry_run=false the numbers (and confirmations) are \
+         written to each symbol's LCSC (and LCSC_Confirmed) field in one atomic write per sheet.",
         json!({
             "type": "object",
             "properties": {
                 "schematic": { "type": "string", "description": "Path to the .kicad_sch file" },
-                "boards": { "type": "integer", "minimum": 1, "default": 5, "description": "Boards to be assembled; stock must cover quantity × boards" },
-                "parts": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Explicit choices, reference → LCSC number (e.g. {\"J1\": \"C165948\"}); checked, not searched" },
+                "boards": { "type": "integer", "minimum": 1, "maximum": 1000000, "default": 5, "description": "Boards to be assembled; stock must cover quantity × boards" },
+                "parts": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Explicit choices, reference → LCSC number (e.g. {\"J1\": \"C165948\"}); checked, not searched. Each reference gets its own choice, also inside one BOM line" },
+                "confirm": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                            "lcsc": { "type": "string", "description": "The LCSC number confirmed (must be the reference's number)" },
+                            "by": { "type": "string", "description": "Who checked it" },
+                            "why": { "type": "string", "description": "What was checked, e.g. 'datasheet: HRO TYPE-C-31-M-12, footprint pads match'" }
+                        },
+                        "required": ["lcsc", "by", "why"]
+                    },
+                    "description": "A person's confirmation per reference of a number the tool could not fully check (unchecked package or identity) or whose package/value/MPN comparison disagrees. Recorded in the symbol's LCSC_Confirmed field (dry_run=false); it clears only that number, and export_manufacturing_package honours it"
+                },
                 "prefer_basic": { "type": "boolean", "default": true },
                 "overwrite": { "type": "boolean", "default": false, "description": "Replace LCSC numbers that are already present and pass their checks" },
                 "dry_run": { "type": "boolean", "default": true },
@@ -269,12 +294,36 @@ struct Line {
     footprint: String,
     mpn: Option<String>,
     lcsc: Option<(String, String)>,
+    /// The `LCSC_Confirmed` record (`C123 | by: … | why: …`), from the
+    /// symbols or from this call's `confirm`.
+    confirmed: Option<String>,
 }
 
-/// One BOM line per (value, footprint, MPN, existing LCSC); multi-unit
-/// symbols count once.
+/// A person's confirmation of one LCSC number (review E-M4).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Confirmation {
+    pub lcsc: String,
+    pub by: String,
+    pub why: String,
+}
+
+impl Confirmation {
+    pub(crate) fn field_text(&self) -> String {
+        format!("{} | by: {} | why: {}", self.lcsc, self.by, self.why)
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let (lcsc, rest) = text.split_once(" | by: ")?;
+        let (by, why) = rest.split_once(" | why: ")?;
+        let c = Confirmation { lcsc: lcsc.trim().to_string(), by: by.trim().to_string(), why: why.trim().to_string() };
+        (!c.lcsc.is_empty() && !c.by.is_empty() && !c.why.is_empty()).then_some(c)
+    }
+}
+
+/// One BOM line per (value, footprint, MPN, existing LCSC, confirmation);
+/// multi-unit symbols count once.
 fn bom_lines(sheets: &[(PathBuf, cse::Schematic)]) -> (Vec<Line>, Vec<String>, BTreeMap<String, PathBuf>) {
-    let mut lines: BTreeMap<(String, String, String, String), Line> = BTreeMap::new();
+    let mut lines: BTreeMap<(String, String, String, String, String), Line> = BTreeMap::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut skipped = Vec::new();
     let mut file_of = BTreeMap::new();
@@ -301,15 +350,17 @@ fn bom_lines(sheets: &[(PathBuf, cse::Schematic)]) -> (Vec<Line>, Vec<String>, B
                 .filter(|v| !v.is_empty() && *v != "~")
                 .map(|v| (f.to_string(), v.to_string()))
         });
+        let confirmed = symbol.property(CONFIRM_FIELD).map(str::trim).filter(|v| !v.is_empty() && *v != "~").map(str::to_string);
         let key = (
             value.clone(),
             footprint.clone(),
             mpn.clone().unwrap_or_default(),
             lcsc.as_ref().map(|l| l.1.clone()).unwrap_or_default(),
+            confirmed.clone().unwrap_or_default(),
         );
         lines
             .entry(key)
-            .or_insert_with(|| Line { references: Vec::new(), value, footprint, mpn, lcsc })
+            .or_insert_with(|| Line { references: Vec::new(), value, footprint, mpn, lcsc, confirmed })
             .references
             .push(reference.to_string());
     }
@@ -389,12 +440,6 @@ fn parts_by_mpn(db: &Path, mpn: &str) -> anyhow::Result<Vec<AlternativeCandidate
     Ok(rows)
 }
 
-fn package_ok(part: &Value, footprint: &str) -> Option<bool> {
-    let packages = lcsc_packages::lcsc_packages(footprint)?.packages;
-    let package = part["package"].as_str().unwrap_or("");
-    Some(packages.iter().any(|p| p.eq_ignore_ascii_case(package)))
-}
-
 // ─── Decisions ─────────────────────────────────────────────────────────────
 
 struct Settings {
@@ -405,32 +450,119 @@ struct Settings {
 }
 
 fn need(line: &Line, settings: &Settings) -> u64 {
-    (line.references.len() as u64 * settings.boards).max(1)
+    (line.references.len() as u64).saturating_mul(settings.boards).max(1)
 }
 
-/// Check one chosen LCSC number: exists, stock, package.
-fn check_number(lcsc: &str, line: &Line, settings: &Settings) -> anyhow::Result<(Option<Value>, Vec<String>)> {
-    let mut problems = Vec::new();
+/// Upper case, letters and digits only: `TPS7A20-33` and `tps7a2033` agree.
+fn normalise_mpn(text: &str) -> String {
+    text.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+/// Whether a symbol's part number names the part: one is a prefix of the
+/// other (an ordering suffix such as `-TR` or `PDBVR`), at least 4
+/// characters, and a lower-case `x` in the symbol's text (ST's
+/// `STM32F072C8Tx`) stands for any one character.
+fn mpn_matches(symbol: &str, part: &str) -> bool {
+    let wild: Vec<Option<char>> = symbol.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| if c == 'x' { None } else { Some(c.to_ascii_uppercase()) }).collect();
+    let part: Vec<char> = normalise_mpn(part).chars().collect();
+    let n = wild.len().min(part.len());
+    n >= 4 && wild[..n].iter().zip(&part[..n]).all(|(w, p)| w.is_none_or(|w| w == *p))
+}
+
+/// What checking one LCSC number found (review E-M4).
+#[derive(Debug, Default)]
+struct NumberCheck {
+    part: Option<Value>,
+    /// Not a number, not in the database, too little stock: never cleared.
+    hard: Vec<String>,
+    /// A comparison that disagrees (package, value, MPN): a person may
+    /// confirm the number anyway.
+    mismatch: Vec<String>,
+    /// What could not be compared, and what was compared instead.
+    unchecked: Vec<String>,
+    /// What was compared and agreed.
+    checked: Vec<String>,
+}
+
+/// Check one chosen LCSC number: exists, stock, package against the
+/// footprint, and the part's identity (MPN field, a part-number value, or a
+/// passive's value in the description). What cannot be compared is said
+/// per item, with what was compared (review E-M4: an unknown package used
+/// to pass without a word).
+fn check_number(lcsc: &str, line: &Line, settings: &Settings) -> anyhow::Result<NumberCheck> {
+    let mut c = NumberCheck::default();
     if lcsc.len() < 2 || !lcsc.starts_with(['C', 'c']) || !lcsc[1..].chars().all(|c| c.is_ascii_digit()) {
-        problems.push(format!("'{lcsc}' is not an LCSC number (C followed by digits)"));
-        return Ok((None, problems));
+        c.hard.push(format!("'{lcsc}' is not an LCSC number (C followed by digits)"));
+        return Ok(c);
     }
     let Some(part) = part_by_lcsc(&settings.db, lcsc)? else {
-        problems.push(format!("{lcsc} is not in the JLCPCB database"));
-        return Ok((None, problems));
+        c.hard.push(format!("{lcsc} is not in the JLCPCB database"));
+        return Ok(c);
     };
     let stock = part["stock"].as_i64().unwrap_or(0);
-    if (stock as u64) < need(line, settings) {
-        problems.push(format!("stock {stock} < {} needed", need(line, settings)));
+    if (stock.max(0) as u64) < need(line, settings) {
+        c.hard.push(format!("stock {stock} < {} needed", need(line, settings)));
     }
-    if package_ok(&part, &line.footprint) == Some(false) {
-        problems.push(format!(
-            "package '{}' does not match footprint '{}'",
-            part["package"].as_str().unwrap_or(""),
-            line.footprint
+    let package = part["package"].as_str().unwrap_or("").to_string();
+    let part_mpn = part["mpn"].as_str().unwrap_or("").to_string();
+    let description = part["description"].as_str().unwrap_or("").to_string();
+    match lcsc_packages::lcsc_packages(&line.footprint) {
+        Some(m) if m.packages.iter().any(|p| p.eq_ignore_ascii_case(&package)) => {
+            c.checked.push(format!("package: the part's '{package}' is one LCSC uses for footprint '{}'", line.footprint));
+        }
+        Some(m) => c.mismatch.push(format!("package '{package}' does not match footprint '{}' (LCSC packages for it: {})", line.footprint, m.packages.join(", "))),
+        None => c.unchecked.push(format!("package: no LCSC package is known for footprint '{}', so the part's package '{package}' was not compared with it", line.footprint)),
+    }
+    let kind = kind_of(&line.references[0]);
+    let head = line.value.split_whitespace().next().unwrap_or("");
+    let value_mpn = (kind == Kind::Other && !line.value.is_empty() && !line.value.contains(' ')).then_some(line.value.as_str());
+    if let Some(mpn) = &line.mpn {
+        if mpn_matches(mpn, &part_mpn) {
+            c.checked.push(format!("identity: the MPN field '{mpn}' matches the part's MPN '{part_mpn}'"));
+        } else {
+            c.mismatch.push(format!("identity: the MPN field '{mpn}' is not the part's MPN '{part_mpn}' ({description})"));
+        }
+    } else if let Some(base) = (kind != Kind::Other).then(|| parse_value(head, kind)).flatten() {
+        let spellings = lcsc_spellings(base, kind);
+        if spellings.iter().any(|sp| description.contains(sp.as_str())) {
+            c.checked.push(format!("identity: the value '{}' ({}) is in the part's description '{description}'", line.value, spellings.join(" or ")));
+        } else {
+            c.mismatch.push(format!("identity: the value '{}' ({}) is not in the part's description '{description}'", line.value, spellings.join(" or ")));
+        }
+    } else if let Some(v) = value_mpn.filter(|v| mpn_matches(v, &part_mpn)) {
+        c.checked.push(format!("identity: the value '{v}' matches the part's MPN '{part_mpn}'"));
+    } else {
+        c.unchecked.push(format!(
+            "identity: no MPN field, and the value '{}' is not the part's MPN '{part_mpn}', so the part ({}, '{description}') was not identified against the symbol",
+            line.value,
+            part["manufacturer"].as_str().unwrap_or("?")
         ));
     }
-    Ok((Some(part), problems))
+    c.part = Some(part);
+    Ok(c)
+}
+
+/// The status of a checked number, and what a confirmation cleared.
+/// `explicit`: the caller or the database chose it (`rejected` on failure),
+/// else an existing field (`problem`). `fresh`: the tool would write it
+/// (`assign`), else it is already there (`ok`).
+fn classify(c: &NumberCheck, lcsc: &str, confirmation: Option<&Confirmation>, explicit: bool, fresh: bool) -> (&'static str, Value) {
+    let confirmed = confirmation.filter(|k| k.lcsc.eq_ignore_ascii_case(lcsc));
+    let mut note = Value::Null;
+    if let Some(k) = confirmation.filter(|k| !k.lcsc.eq_ignore_ascii_case(lcsc)) {
+        note = json!({"not_applied": format!("the recorded confirmation is for {}, not {lcsc}", k.lcsc), "by": k.by, "why": k.why});
+    }
+    let failed = if explicit { "rejected" } else { "problem" };
+    if !c.hard.is_empty() || (confirmed.is_none() && !c.mismatch.is_empty()) {
+        return (failed, note);
+    }
+    if confirmed.is_none() && !c.unchecked.is_empty() {
+        return ("unchecked", note);
+    }
+    if let Some(k) = confirmed {
+        note = json!({"lcsc": k.lcsc, "by": k.by, "why": k.why, "cleared": c.mismatch.iter().chain(&c.unchecked).collect::<Vec<_>>()});
+    }
+    (if fresh { "assign" } else { "ok" }, note)
 }
 
 fn search(line: &Line, settings: &Settings) -> anyhow::Result<(Vec<AlternativeCandidate>, Value)> {
@@ -537,43 +669,144 @@ fn decide(line: &Line, overrides: &BTreeMap<String, String>, settings: &Settings
                        "quantity": line.references.len(), "needed": need(line, settings) });
     let with = |mut v: Value, extra: Value| {
         for (k, x) in extra.as_object().unwrap() {
-            v[k] = x.clone();
+            if !x.is_null() {
+                v[k] = x.clone();
+            }
         }
         v
     };
-    // An explicit choice for any reference in the line.
-    if let Some(choice) = line.references.iter().find_map(|r| overrides.get(r)) {
-        let (part, problems) = check_number(choice, line, settings)?;
-        // Already written: nothing to assign.
-        let already = line.lcsc.as_ref().is_some_and(|(_, existing)| existing.eq_ignore_ascii_case(choice));
-        let status = match (problems.is_empty(), already) {
-            (false, _) => "rejected",
-            (true, true) => "ok",
-            (true, false) => "assign",
-        };
-        return Ok(with(base, json!({ "status": status,
-            "source": "parts argument", "lcsc": choice, "part": part, "problems": problems })));
+    let confirmation = line.confirmed.as_deref().and_then(Confirmation::parse);
+    // Review E-M3: every reference of the line must carry the same explicit
+    // choice (or none). The handler splits lines first, so this guards a
+    // direct call: one reference's choice is never applied to another.
+    let choices: std::collections::BTreeSet<Option<&String>> = line.references.iter().map(|r| overrides.get(r)).collect();
+    if choices.len() > 1 {
+        let listed: Vec<String> = line.references.iter().map(|r| format!("{r}: {}", overrides.get(r).map_or("none", String::as_str))).collect();
+        return Ok(with(base, json!({ "status": "rejected", "source": "parts argument",
+            "problems": [format!("the explicit choices differ inside one BOM line ({}); each reference must be decided on its own", listed.join(", "))] })));
+    }
+    let fields = |c: &NumberCheck| json!({ "checked": c.checked, "unchecked": c.unchecked,
+        "problems": c.hard.iter().chain(&c.mismatch).collect::<Vec<_>>() });
+    // An explicit choice for the line's references.
+    if let Some(choice) = choices.into_iter().next().flatten() {
+        let c = check_number(choice, line, settings)?;
+        // Already written in the LCSC field: nothing to assign.
+        let already = line.lcsc.as_ref().is_some_and(|(field, existing)| field == "LCSC" && existing.eq_ignore_ascii_case(choice));
+        let (status, confirmed) = classify(&c, choice, confirmation.as_ref(), true, !already);
+        let write = (!already && matches!(status, "assign" | "unchecked")).then(|| choice.clone());
+        return Ok(with(with(base, json!({ "status": status, "source": "parts argument", "lcsc": choice, "part": c.part,
+            "write": write, "confirmed": confirmed })), fields(&c)));
     }
     if let Some((field, existing)) = &line.lcsc {
-        let (part, problems) = check_number(existing, line, settings)?;
-        if problems.is_empty() && !settings.overwrite {
-            return Ok(with(base, json!({ "status": "ok", "source": format!("existing {field} field"), "lcsc": existing, "part": part })));
-        }
-        if !problems.is_empty() {
-            let (ranked, search) = search(line, settings)?;
-            let suggestion = ranked.first().map(|c| c.part.clone());
-            return Ok(with(base, json!({ "status": "problem", "source": format!("existing {field} field"),
-                "lcsc": existing, "part": part, "problems": problems, "suggestion": suggestion, "search": search })));
+        let c = check_number(existing, line, settings)?;
+        // Review E-L3: the export reads only `LCSC`; a number under another
+        // field name is copied there when written.
+        let copy = field != "LCSC";
+        let (status, confirmed) = classify(&c, existing, confirmation.as_ref(), false, copy);
+        let source = if copy { format!("existing {field} field (copied to LCSC: the JLCPCB BOM export reads that field)") } else { format!("existing {field} field") };
+        let write = (copy && matches!(status, "assign" | "unchecked")).then(|| existing.clone());
+        match status {
+            "problem" => {
+                let (ranked, search) = search(line, settings)?;
+                let suggestion = ranked.first().map(|c| c.part.clone());
+                return Ok(with(with(base, json!({ "status": "problem", "source": source,
+                    "lcsc": existing, "part": c.part, "suggestion": suggestion, "search": search, "confirmed": confirmed })), fields(&c)));
+            }
+            _ if status == "unchecked" || !settings.overwrite || copy => {
+                return Ok(with(with(base, json!({ "status": status, "source": source, "lcsc": existing, "part": c.part, "write": write, "confirmed": confirmed })), fields(&c)));
+            }
+            _ => {}
         }
     }
     let (ranked, search) = search(line, settings)?;
     match ranked.split_first() {
-        Some((best, others)) => Ok(with(base, json!({
-            "status": "assign", "source": "database", "lcsc": best.lcsc_id, "part": best.part,
-            "alternatives": others.iter().map(|c| json!({"lcsc": c.lcsc_id, "library_type": c.library_type, "stock": c.stock_count, "price": c.price})).collect::<Vec<_>>(),
-            "search": search }))),
+        Some((best, others)) => {
+            // The database's pick is checked like any other number, so its
+            // line says what was compared too.
+            let c = check_number(&best.lcsc_id, line, settings)?;
+            let (status, confirmed) = classify(&c, &best.lcsc_id, confirmation.as_ref(), true, true);
+            let write = matches!(status, "assign" | "unchecked").then(|| best.lcsc_id.clone());
+            Ok(with(with(base, json!({
+                "status": status, "source": "database", "lcsc": best.lcsc_id, "part": best.part,
+                "alternatives": others.iter().map(|c| json!({"lcsc": c.lcsc_id, "library_type": c.library_type, "stock": c.stock_count, "price": c.price})).collect::<Vec<_>>(),
+                "search": search, "write": write, "confirmed": confirmed })), fields(&c)))
+        }
         None => Ok(with(base, json!({ "status": "unresolved", "search": search }))),
     }
+}
+
+/// Review E-M3: split each BOM line so every part holds one explicit choice
+/// (or none) and one new confirmation (or none); a confirmation from this
+/// call replaces the recorded one for its references.
+fn split_lines(lines: Vec<Line>, overrides: &BTreeMap<String, String>, confirm: &BTreeMap<String, Confirmation>) -> Vec<(Line, bool)> {
+    let mut out = Vec::new();
+    for line in lines {
+        let mut parts: BTreeMap<(Option<String>, Option<String>), Vec<String>> = BTreeMap::new();
+        for r in &line.references {
+            parts.entry((overrides.get(r).cloned(), confirm.get(r).map(Confirmation::field_text))).or_default().push(r.clone());
+        }
+        for ((_, new_confirmation), references) in parts {
+            let mut part = line.clone();
+            part.references = references;
+            let fresh = new_confirmation.is_some();
+            if let Some(text) = new_confirmation {
+                part.confirmed = Some(text);
+            }
+            out.push((part, fresh));
+        }
+    }
+    out.sort_by(|a, b| natural(&a.0.references[0]).cmp(&natural(&b.0.references[0])));
+    out
+}
+
+/// The `confirm` argument: reference → confirmation, each field present.
+fn parse_confirm(args: &Value) -> Result<BTreeMap<String, Confirmation>, String> {
+    let mut out = BTreeMap::new();
+    match args.get("confirm") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            for (reference, v) in map {
+                let field = |k: &str| v[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                let (Some(lcsc), Some(by), Some(why)) = (field("lcsc"), field("by"), field("why")) else {
+                    return Err(format!("{reference}: lcsc, by and why are all required"));
+                };
+                if !lcsc.starts_with(['C', 'c']) || lcsc.len() < 2 || !lcsc[1..].chars().all(|c| c.is_ascii_digit()) {
+                    return Err(format!("{reference}: '{lcsc}' is not an LCSC number"));
+                }
+                if by.contains('|') {
+                    return Err(format!("{reference}: 'by' may not contain '|'"));
+                }
+                out.insert(reference.clone(), Confirmation { lcsc: lcsc.to_ascii_uppercase(), by, why });
+            }
+        }
+        Some(_) => return Err("must be an object".into()),
+    }
+    Ok(out)
+}
+
+/// The sourcing state of every in-BOM, non-DNP symbol of a schematic, as
+/// assign_lcsc_parts decides it with no arguments (review E-M4: the export
+/// uses this instead of a format check). `boards` sets the stock needed.
+pub(crate) struct Sourcing {
+    /// Reference → its line's decision (`status`, `lcsc`, `checked`,
+    /// `unchecked`, `problems`, `confirmed`).
+    pub by_reference: BTreeMap<String, Value>,
+    /// Sheet files placed more than once: their symbols were not looked at.
+    pub sheets_not_scanned: Vec<String>,
+}
+
+pub(crate) fn sourcing(schematic: &Path, db: &Path, boards: u64) -> anyhow::Result<Sourcing> {
+    let settings = Settings { db: db.to_path_buf(), boards: boards.clamp(1, MAX_BOARDS), prefer_basic: true, overwrite: false };
+    let (sheets, multi) = load_hierarchy(schematic)?;
+    let (lines, _, _) = bom_lines(&sheets);
+    let mut by_reference = BTreeMap::new();
+    for line in &lines {
+        let d = decide(line, &BTreeMap::new(), &settings)?;
+        for r in &line.references {
+            by_reference.insert(r.clone(), d.clone());
+        }
+    }
+    Ok(Sourcing { by_reference, sheets_not_scanned: multi })
 }
 
 async fn handle_assign(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
@@ -599,9 +832,22 @@ async fn handle_assign(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallTo
             ))
         }
     };
+    let confirm = match parse_confirm(args) {
+        Ok(c) => c,
+        Err(reason) => {
+            return Ok(CallToolResult::error_kind(ToolErrorKind::InvalidArgument { field: "confirm".into(), reason: reason.clone() }, format!("confirm: {reason}")));
+        }
+    };
+    let boards = args["boards"].as_u64().unwrap_or(5);
+    if !(1..=MAX_BOARDS).contains(&boards) {
+        return Ok(CallToolResult::error_kind(
+            ToolErrorKind::InvalidArgument { field: "boards".into(), reason: format!("must be between 1 and {MAX_BOARDS}") },
+            format!("boards must be between 1 and {MAX_BOARDS}"),
+        ));
+    }
     let settings = Settings {
         db,
-        boards: args["boards"].as_u64().unwrap_or(5).max(1),
+        boards,
         prefer_basic: args["prefer_basic"].as_bool().unwrap_or(true),
         overwrite: args["overwrite"].as_bool().unwrap_or(false),
     };
@@ -612,9 +858,16 @@ async fn handle_assign(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallTo
         let (sheets, multi) = load_hierarchy(&path)?;
         let scanned: Vec<String> = sheets.iter().map(|(p, _)| p.display().to_string()).collect();
         let (lines, skipped, file_of) = bom_lines(&sheets);
-        let decisions = lines
+        let decisions = split_lines(lines, &overrides, &confirm)
             .iter()
-            .map(|line| decide(line, &overrides, &settings))
+            .map(|(line, fresh)| {
+                let mut d = decide(line, &overrides, &settings)?;
+                // A confirmation from this call is recorded when written.
+                if *fresh {
+                    d["record_confirmation"] = json!(line.confirmed);
+                }
+                Ok(d)
+            })
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok((decisions, skipped, multi, file_of, scanned))
     })
@@ -623,18 +876,26 @@ async fn handle_assign(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallTo
     let count = |status: &str| decisions.iter().filter(|d| d["status"] == status).count();
     let extended: std::collections::BTreeSet<String> = decisions
         .iter()
-        .filter(|d| matches!(d["status"].as_str(), Some("assign" | "ok")))
+        .filter(|d| matches!(d["status"].as_str(), Some("assign" | "ok" | "unchecked")))
         .filter(|d| d["part"]["library_type"] == "Extended")
         .filter_map(|d| d["lcsc"].as_str().map(str::to_string))
         .collect();
+    // Review E-M4: what is written is said per line (`write`, and
+    // `record_confirmation`), unchecked explicit and database choices
+    // included (the line says they are unchecked; ready_to_order stays
+    // false until confirmed).
     let edits: Vec<Value> = decisions
         .iter()
-        .filter(|d| d["status"] == "assign")
         .flat_map(|d| {
-            let lcsc = d["lcsc"].as_str().unwrap_or("").to_string();
-            d["references"].as_array().cloned().unwrap_or_default().into_iter().map(move |r| {
-                json!({ "reference": r, "fields": { "LCSC": lcsc } })
-            })
+            let mut fields = serde_json::Map::new();
+            if let Some(lcsc) = d["write"].as_str() {
+                fields.insert("LCSC".into(), json!(lcsc));
+            }
+            if let Some(text) = d["record_confirmation"].as_str() {
+                fields.insert(CONFIRM_FIELD.into(), json!(text));
+            }
+            let refs = if fields.is_empty() { Vec::new() } else { d["references"].as_array().cloned().unwrap_or_default() };
+            refs.into_iter().map(move |r| json!({ "reference": r, "fields": fields.clone() }))
         })
         .collect();
     let mut body = json!({
@@ -643,7 +904,7 @@ async fn handle_assign(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallTo
         "summary": {
             "lines": decisions.len(), "assign": count("assign"), "ok": count("ok"),
             "problem": count("problem"), "rejected": count("rejected"), "unresolved": count("unresolved"),
-            "extended_parts": extended.len(),
+            "unchecked": count("unchecked"), "extended_parts": extended.len(),
         },
         "extended_parts": extended,
         "extended_note": "JLCPCB charges a one-off loading fee per unique Extended part; Basic and Preferred parts have none. Prefer a Basic equivalent where the design allows.",
@@ -652,7 +913,9 @@ async fn handle_assign(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallTo
         "sheets_scanned": scanned,
         "sheets_not_scanned": multi,
         "sheets_note": "A sheet file placed more than once keeps per-instance references; assign those parts by hand.",
-        "ready_to_order": count("problem") + count("rejected") + count("unresolved") == 0,
+        // Review E-M4, E-L4: nothing unchecked, and every sheet looked at.
+        "ready_to_order": count("problem") + count("rejected") + count("unresolved") + count("unchecked") == 0 && multi.is_empty(),
+        "ready_note": "ready_to_order needs every line assign or ok (an unchecked line becomes ok once a person confirms its number with confirm) and every sheet scanned",
     });
     if !dry_run && !edits.is_empty() {
         // One atomic write per sheet file.
@@ -685,6 +948,10 @@ async fn handle_assign(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallTo
     }
     Ok(CallToolResult::json(&body))
 }
+
+#[cfg(test)]
+#[path = "review_e_lcsc_tests.rs"]
+mod review_e_lcsc_tests;
 
 #[cfg(test)]
 mod tests {
@@ -763,7 +1030,7 @@ mod tests {
     }
 
     fn line(refs: &[&str], value: &str, footprint: &str) -> Line {
-        Line { references: refs.iter().map(|s| s.to_string()).collect(), value: value.into(), footprint: footprint.into(), mpn: None, lcsc: None }
+        Line { references: refs.iter().map(|s| s.to_string()).collect(), value: value.into(), footprint: footprint.into(), mpn: None, lcsc: None, confirmed: None }
     }
 
     #[test]
@@ -802,10 +1069,200 @@ mod tests {
         assert_eq!(j["status"], "unresolved");
         let mut o = BTreeMap::new();
         o.insert("J1".to_string(), "C165948".to_string());
+        // Review E-M4: neither its package (footprint unknown to the table)
+        // nor its identity (no MPN, the value is not a part number) can be
+        // compared: unchecked, saying what was compared, still written.
         let j = d(&line(&["J1"], "USB_C_Receptacle", "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12"), &o);
+        assert_eq!(j["status"], "unchecked");
+        assert_eq!(j["write"], "C165948");
+        let unchecked = j["unchecked"].to_string();
+        assert!(unchecked.contains("package: no LCSC package is known") && unchecked.contains("'SMD'") && unchecked.contains("identity: no MPN field"), "{unchecked}");
+        // A person's confirmation of that number clears it.
+        let mut confirmed = line(&["J1"], "USB_C_Receptacle", "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12");
+        confirmed.confirmed = Some("C165948 | by: tester | why: datasheet checked".into());
+        let j = d(&confirmed, &o);
         assert_eq!(j["status"], "assign");
-        let mut written = line(&["J1"], "USB_C_Receptacle", "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12");
+        assert_eq!(j["confirmed"]["by"], "tester");
+        let mut written = confirmed.clone();
         written.lcsc = Some(("LCSC".into(), "C165948".into()));
         assert_eq!(d(&written, &o)["status"], "ok", "an explicit choice already written is not re-assigned");
+        assert!(d(&written, &o)["write"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod fix2c_tests {
+    //! Review fixes 2c: E-M3 (one choice per reference), E-M4 (unchecked
+    //! said per part, identity compared, confirmations), E-L3, E-L4, E-L5.
+    use super::*;
+
+    fn seed(dir: &Path) -> PathBuf {
+        let db = dir.join("jlc.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE components (LCSC TEXT, MFR_Part TEXT, Package TEXT, Manufacturer TEXT, Library_Type TEXT, Description TEXT, Datasheet TEXT, Price REAL, Stock INTEGER, Category TEXT);
+             INSERT INTO components VALUES
+              ('C14663','CC0603KRX7R9BB104','0603','YAGEO','Basic','100nF 50V X7R ±10%','',0.001,34000000,''),
+              ('C1591','CL10B104KO8NNNC','0603','SAMSUNG','Basic','100nF 16V X7R ±10%','',0.0008,9000000,''),
+              ('C25804','0603WAF1002T5E','0603','UNI-ROYAL','Basic','-55℃~+155℃ 100mW 10kΩ 75V Thick Film Resistor ±1% ±100ppm/℃','',0.0005,42000000,''),
+              ('C81720','STM32F072CBT6','LQFP-48(7x7)','ST','Extended','ARM MCU','',3.2,4000,''),
+              ('C2040','RP2040','LQFP-48(7x7)','Raspberry Pi','Extended','RP2040 MCU','',0.7,90000,''),
+              ('C165948','TYPE-C-31-M-12','SMD','HRO','Extended','USB-C 16P','',0.2,200000,'');",
+        )
+        .unwrap();
+        db
+    }
+
+    fn settings(dir: &Path) -> Settings {
+        Settings { db: seed(dir), boards: 1, prefer_basic: true, overwrite: false }
+    }
+
+    fn line(refs: &[&str], value: &str, footprint: &str) -> Line {
+        Line { references: refs.iter().map(|s| s.to_string()).collect(), value: value.into(), footprint: footprint.into(), mpn: None, lcsc: None, confirmed: None }
+    }
+
+    const C0603: &str = "Capacitor_SMD:C_0603_1608Metric";
+
+    /// E-M3: each reference of one BOM line keeps its own explicit choice,
+    /// and one reference's choice never reaches another.
+    #[test]
+    fn each_reference_keeps_its_own_explicit_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings(dir.path());
+        let both: BTreeMap<String, String> = [("C1".into(), "C14663".into()), ("C2".into(), "C1591".into())].into();
+        let parts = split_lines(vec![line(&["C1", "C2", "C3"], "100n", C0603)], &both, &BTreeMap::new());
+        assert_eq!(parts.len(), 3);
+        let got: Vec<(Vec<String>, String)> = parts.iter().map(|(l, _)| { let d = decide(l, &both, &s).unwrap(); (l.references.clone(), d["lcsc"].as_str().unwrap().to_string()) }).collect();
+        assert_eq!(got[0], (vec!["C1".to_string()], "C14663".to_string()));
+        assert_eq!(got[1], (vec!["C2".to_string()], "C1591".to_string()));
+        // C3 has no choice: decided on its own (the database's Basic pick).
+        assert_eq!(got[2].0, vec!["C3".to_string()]);
+        // Only C1 chosen: C2 does not get C1's number.
+        let one: BTreeMap<String, String> = [("C1".into(), "C14663".into())].into();
+        let parts = split_lines(vec![line(&["C1", "C2"], "100n", C0603)], &one, &BTreeMap::new());
+        let c2 = parts.iter().find(|(l, _)| l.references == ["C2"]).unwrap();
+        assert_eq!(decide(&c2.0, &one, &s).unwrap()["source"], "database");
+    }
+
+    /// E-M4: a wrong number whose package happens to match is caught by its
+    /// value or MPN; a match is said.
+    #[test]
+    fn the_part_is_identified_by_value_or_mpn() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings(dir.path());
+        let pick = |l: &Line, n: &str| decide(l, &[(l.references[0].clone(), n.to_string())].into(), &s).unwrap();
+        // A 10 kΩ resistor's number on a 100 nF capacitor in 0603.
+        let d = pick(&line(&["C1"], "100n", C0603), "C25804");
+        assert_eq!(d["status"], "rejected", "{d:#}");
+        assert!(d["problems"].to_string().contains("the value '100n' (100nF) is not in the part's description"), "{d:#}");
+        let d = pick(&line(&["C1"], "100n", C0603), "C14663");
+        assert_eq!(d["status"], "assign");
+        assert!(d["checked"].to_string().contains("package: the part's '0603'") && d["checked"].to_string().contains("identity: the value '100n'"), "{d:#}");
+        // An existing number with a typo is a problem, not ok.
+        let mut typo = line(&["C2"], "100n", C0603);
+        typo.lcsc = Some(("LCSC".into(), "C25804".into()));
+        assert_eq!(decide(&typo, &BTreeMap::new(), &s).unwrap()["status"], "problem");
+        // MPN field: another part's number is refused; a suffix or ST's x is fine.
+        let mut mcu = line(&["U1"], "MCU", "Package_QFP:LQFP-48_7x7mm_P0.5mm");
+        mcu.mpn = Some("STM32F072CBT6".into());
+        assert_eq!(pick(&mcu, "C2040")["status"], "rejected");
+        assert_eq!(pick(&mcu, "C81720")["status"], "assign");
+        let st = line(&["U1"], "STM32F072CBTx", "Package_QFP:LQFP-48_7x7mm_P0.5mm");
+        assert_eq!(pick(&st, "C81720")["status"], "assign");
+        assert_eq!(pick(&st, "C2040")["status"], "unchecked", "a value that is not the part's MPN does not identify it");
+        assert!(mpn_matches("LAN8742A", "LAN8742A-CZ-TR") && mpn_matches("TPS7A2033PDBVR", "TPS7A20") && !mpn_matches("AB", "AB") && !mpn_matches("RP2040", "STM32"));
+    }
+
+    /// E-M4: the reviewer's case (a capacitor's number on a USB-C line):
+    /// unchecked, with what was compared; a confirmation clears only its
+    /// own number, and never a hard failure.
+    #[test]
+    fn unchecked_parts_say_what_was_compared_and_confirmations_clear_only_their_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = settings(dir.path());
+        let usb = || line(&["J1"], "USB_C", "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12");
+        let o: BTreeMap<String, String> = [("J1".into(), "C14663".into())].into();
+        let d = decide(&usb(), &o, &s).unwrap();
+        assert_eq!(d["status"], "unchecked");
+        assert!(d["unchecked"].to_string().contains("the part's package '0603' was not compared"), "{d:#}");
+        assert!(d["unchecked"].to_string().contains("YAGEO, '100nF 50V X7R ±10%'"), "{d:#}");
+        let mut other = usb();
+        other.confirmed = Some("C165948 | by: tester | why: datasheet".into());
+        let d = decide(&other, &o, &s).unwrap();
+        assert_eq!(d["status"], "unchecked", "a confirmation of another number does not apply");
+        assert!(d["confirmed"]["not_applied"].as_str().unwrap().contains("C165948, not C14663"));
+        let mut gone = usb();
+        gone.confirmed = Some("C999 | by: tester | why: trust me".into());
+        assert_eq!(decide(&gone, &[("J1".into(), "C999".into())].into(), &s).unwrap()["status"], "rejected", "not in the database: never cleared");
+        assert_eq!(Confirmation::parse("C1 | by: a b | why: c | d"), Some(Confirmation { lcsc: "C1".into(), by: "a b".into(), why: "c | d".into() }));
+        assert_eq!(Confirmation::parse("C1 | by:  | why: c"), None);
+        let c = Confirmation { lcsc: "C5".into(), by: "x".into(), why: "y".into() };
+        assert_eq!(Confirmation::parse(&c.field_text()), Some(c));
+        assert!(parse_confirm(&json!({"confirm": {"J1": {"lcsc": "C1", "by": "x"}}})).is_err());
+        assert!(parse_confirm(&json!({"confirm": {"J1": {"lcsc": "1", "by": "x", "why": "y"}}})).is_err());
+        assert!(parse_confirm(&json!({"confirm": {"J1": {"lcsc": "c7", "by": "x", "why": "y"}}})).unwrap()["J1"].lcsc == "C7");
+    }
+
+    fn symbol(reference: &str, value: &str, footprint: &str, fields: &[(&str, &str)], n: usize) -> String {
+        // Laid out as KiCad writes it, one item per line.
+        let extra: String = fields.iter().map(|(k, v)| format!("\t\t(property \"{k}\" \"{v}\"\n\t\t\t(at 0 0 0)\n\t\t\t(hide yes)\n\t\t\t(effects\n\t\t\t\t(font\n\t\t\t\t\t(size 1.27 1.27)\n\t\t\t\t)\n\t\t\t)\n\t\t)\n")).collect();
+        format!(
+            "\t(symbol\n\t\t(lib_id \"Device:R\")\n\t\t(at {} 50 0)\n\t\t(unit 1)\n\t\t(exclude_from_sim no)\n\t\t(in_bom yes)\n\t\t(on_board yes)\n\t\t(uuid \"aaaaaaaa-bbbb-cccc-dddd-{n:012}\")\n\t\t(property \"Reference\" \"{reference}\"\n\t\t\t(at 0 0 0)\n\t\t\t(effects\n\t\t\t\t(font\n\t\t\t\t\t(size 1.27 1.27)\n\t\t\t\t)\n\t\t\t)\n\t\t)\n\t\t(property \"Value\" \"{value}\"\n\t\t\t(at 0 0 0)\n\t\t\t(effects\n\t\t\t\t(font\n\t\t\t\t\t(size 1.27 1.27)\n\t\t\t\t)\n\t\t\t)\n\t\t)\n\t\t(property \"Footprint\" \"{footprint}\"\n\t\t\t(at 0 0 0)\n\t\t\t(hide yes)\n\t\t\t(effects\n\t\t\t\t(font\n\t\t\t\t\t(size 1.27 1.27)\n\t\t\t\t)\n\t\t\t)\n\t\t)\n{extra}\t\t(instances\n\t\t\t(project \"\"\n\t\t\t\t(path \"/\"\n\t\t\t\t\t(reference \"{reference}\")\n\t\t\t\t\t(unit 1)\n\t\t\t\t)\n\t\t\t)\n\t\t)\n\t)\n",
+            20 * n
+        )
+    }
+
+    fn schematic(symbols: &[String]) -> String {
+        format!("(kicad_sch (version 20240108) (generator \"test\") (uuid \"12345678-1234-1234-1234-123456789abc\") (paper \"A4\") (lib_symbols (symbol \"Device:R\" (in_bom yes) (on_board yes) (property \"Reference\" \"R\" (at 0 0 0) (effects (font (size 1.27 1.27)))) (property \"Value\" \"R\" (at 0 0 0) (effects (font (size 1.27 1.27)))) (symbol \"Device:R_0_1\" (pin passive line (at 0 3.81 270) (length 1.27) (name \"~\" (effects (font (size 1.27 1.27)))) (number \"1\" (effects (font (size 1.27 1.27))))))))\n{})\n", symbols.join(""))
+    }
+
+    async fn call(h: &crate::mcp::handler::McpHandler, args: Value) -> Value {
+        let r = h.handle_message(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "assign_lcsc_parts", "arguments": args}})).await.unwrap().result.unwrap();
+        assert_ne!(r["isError"], true, "{r}");
+        serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    /// Through the tool: an unchecked part keeps ready_to_order false; a
+    /// confirmation is written to the symbol and cleared by it afterwards,
+    /// also for the export's shared check; a number in another field name is
+    /// copied to LCSC (E-L3); boards is bounded (E-L5).
+    #[tokio::test]
+    async fn through_the_tool_a_confirmation_is_recorded_and_honoured() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = seed(dir.path());
+        let sch = dir.path().join("t.kicad_sch");
+        std::fs::write(&sch, schematic(&[
+            symbol("C1", "100n", C0603, &[("LCSC Part #", "C14663")], 1),
+            symbol("J1", "USB_C", "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12", &[], 2),
+        ])).unwrap();
+        let h = crate::mcp::handler::McpHandler::new(crate::tools::ServerConfig {
+            kicad_cli: String::new(), kicad_binary: String::new(), ipc_address: String::new(), project_dir: None,
+            jlcpcb_db_path: Some(db.clone()), auto_load_toolsets: false, eager_toolsets: true,
+        }).await.unwrap();
+        let a = call(&h, json!({"schematic": sch, "parts": {"J1": "C165948"}})).await;
+        assert_eq!(a["ready_to_order"], false, "{a:#}");
+        assert_eq!(a["summary"]["unchecked"], 1);
+        let c1 = a["lines"].as_array().unwrap().iter().find(|l| l["references"][0] == "C1").unwrap();
+        assert_eq!(c1["status"], "assign", "a number under 'LCSC Part #' is copied to LCSC: {c1:#}");
+        assert_eq!(c1["write"], "C14663");
+        // Confirm J1 and write.
+        let w = call(&h, json!({"schematic": sch, "parts": {"J1": "C165948"}, "dry_run": false,
+            "confirm": {"J1": {"lcsc": "C165948", "by": "tester", "why": "HRO TYPE-C-31-M-12 datasheet, pads match"}}})).await;
+        assert_eq!(w["ready_to_order"], true, "{w:#}");
+        let text = std::fs::read_to_string(&sch).unwrap();
+        assert!(text.contains("C165948 | by: tester | why: HRO TYPE-C-31-M-12 datasheet, pads match"), "the confirmation is recorded in the symbol: {w:#} {text}");
+        // Afterwards, with no arguments, J1 is ok by its recorded confirmation.
+        let again = call(&h, json!({"schematic": sch})).await;
+        assert_eq!(again["ready_to_order"], true, "{again:#}");
+        let j1 = again["lines"].as_array().unwrap().iter().find(|l| l["references"][0] == "J1").unwrap();
+        assert_eq!(j1["status"], "ok");
+        assert_eq!(j1["confirmed"]["by"], "tester");
+        // The export's check reads the same.
+        let src = sourcing(&sch, &db, 1).unwrap();
+        assert_eq!(src.by_reference["J1"]["status"], "ok");
+        assert_eq!(src.by_reference["C1"]["status"], "ok");
+        // E-L5: boards is bounded.
+        let r = h.handle_message(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "assign_lcsc_parts", "arguments": {"schematic": sch, "boards": u64::MAX}}})).await.unwrap().result.unwrap();
+        assert_eq!(r["isError"], true, "{r}");
     }
 }
