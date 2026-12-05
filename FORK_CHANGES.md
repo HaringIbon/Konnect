@@ -3038,6 +3038,11 @@ Report: `reviews/pass36-report.md`, section "Fix round 2 (2026-12-04)".
 - **Branch:** `review-fixes-2a` in `Konnect-fix2a`, from `safe-writes` 388270d.
 - **Report:** `reviews/review-fixes-2a-report.md`; experiments, board re-check, mutation log in `reviews/review-fixes-2a-artefacts/`.
 
+## Whole-fork review fixes, round 2c (2026-12-05)
+
+- **Branch:** `review-fixes-2c` from `safe-writes` 388270d. Findings D1, D2, D4, D6–D10 (Freerouting, DSN), E-M1–E-M4, E-L1–E-L5, E-L7, E-L8 (pin swap, LCSC, export, model fit), round-1 ESD Lows 3 and 4.
+- **Report:** `reviews/review-fixes-2c-report.md`; logs and mutation specs in `reviews/review-fixes-2c-artefacts/`.
+
 ### What changed
 
 | Item | Change |
@@ -3068,3 +3073,26 @@ Report: `reviews/pass36-report.md`, section "Fix round 2 (2026-12-04)".
 - The FORK_CHANGES round-1 row for `mcp::panic_guard` says other panics answer -32603: that holds over stdio; over HTTP the connection is closed (server keeps running).
 - The engineering_calc output guard is defence in depth: no input inside the new bounds reaches it (sweep test), so its wiring in the handler has no test that can fail.
 - Uncoupled length is measured only on the plane part of the route; transitions and escape are not judged.
+
+| `freerouting_mcp::route_local` (D1, D2, D7–D10) | An existing `<stem>.freerouting.log` is kept; the new log takes `<stem>.freerouting-<n>.log`. A log that cannot be written is a note (`RouteEvidence.diagnostics_note`), never an error that loses the route. The temporary SES is removed on every exit, cancellation included (drop guard). An error carries the reason first, then the last 40 lines / 4 KiB of the log and the log's size and path (was the whole log, 141 KB in the review's case). Both loopback ports are held at once; a fast start failure (not a timeout, not a missing java) is retried once. `job_timeout` must be below the overall timeout; `optimizer_improvement_threshold` 0…0.1, `optimizer_max_passes` 1…1000, `pull_tight_accuracy` 1…10000. SES cap 32 MiB. |
+| `tools/kicad_dru.rs` (new; D4, D6) | One reader for `.kicad_dru`: KiCad's comment lines (first non-blank `#`), lengths with mm/mil/in/um. The DSN export's edge clearance uses it (`(min 12mil)` was read as 12 mm; commented rules counted). |
+| `pin_swap::groups` (E-M1) | Groups on one part respect each other: a net a peripheral group binds may move in a gpio/connector group only to pads with its exact ST signal that the peripheral group lists (no ST data: held). `refused` entry with `bound_by`; `limits.bound_by_other_groups`. |
+| `pin_swap::groups` (E-M2) | Analog nets (names, or intent role `sensitive`) keep ADC/DAC/COMP/OPAMP pins. Interrupt nets (names) never newly share an STM32 EXTI line (same pin number), checked per whole configuration (`config_problem`, part of `admits_config`). Supply domain stated: a VDDIO* power pin in the ST data gives "NOT checked" naming it. `limits` gains `analog`, `exti`, `supply_domain`. |
+| `pin_swap` validate (ESD Low 3, Low 4) | A requested ESD or peripheral configuration is decided by a direct check (channel rows, flips, pairs; peripheral pad options kept per instance), not by membership in the capped sample. Doc line of round 1 corrected (224 vs 256); `search_stopped` says the alternatives are a sample. |
+| `apply_pin_swaps` (E-L1) | A schematic write refused after the checkpoint discards the checkpoint. |
+| `assign_lcsc_parts` (E-M3) | Explicit choices are per reference: BOM lines are split before deciding, so one reference's number never reaches another. |
+| `assign_lcsc_parts` (E-M4, E-L3, E-L4, E-L5) | Every number is checked for package and identity (MPN field, a part-number value, or a passive value in the part's description). Lines list `checked`, `unchecked` (what could not be compared, and what was compared instead) and `problems`. New status `unchecked`; new argument `confirm [{reference, lcsc, by, why}]` recorded in the `LCSC_Confirmed` symbol field; it clears only that number. `ready_to_order` is false while any line is unchecked or a sheet was not scanned. One shared `LCSC_FIELDS` list (model_fit too); a number in another field is copied to `LCSC`. `boards` 1…1,000,000. |
+| `export_manufacturing_package` (E-M4, E-L2, E-L4, E-L8) | The JLCPCB BOM's numbers are checked as assign_lcsc_parts checks them; unchecked (unconfirmed), failed, unmatched numbers, a missing JLCPCB database, or unscanned sheets make the package incomplete (no zip). A part taken out of the BOM as not-a-placement needs `allow_unsourced`. A failed zip leaves no `.zip.tmp`; an earlier `gerbers-<stem>.zip` is removed when no zip is built. |
+| `fetch_lcsc_model` (E-L7) | A replaced model keeps its `(hide yes)` / `(opacity …)` and other non-placement settings. |
+
+### Tests
+- D: `review_d_fr` (reviewer D1/D2, jar, ignored), `review_d_native` (D4/D6), `freerouting_mcp` tests for log names, unwritable log, error tail, cancelled temp SES, ranges, ports; `kicad_dru::tests`.
+- E-M1/E-M2/ESD/E-L1: `pin_swap::review_e_tests`, `pin_swap::tests::{a_gpio_group_keeps_a_peripheral_net_on_pins_with_its_function, the_module_intents_overlapping_uart_and_gpio_groups_agree, an_analog_net_keeps_an_adc_pin_and_the_limits_say_what_was_checked, two_interrupt_nets_never_newly_share_an_exti_line, a_legal_esd_swap_outside_the_sample_is_accepted, the_direct_esd_check_agrees_with_the_full_walk, a_refused_schematic_write_leaves_no_checkpoint}`.
+- LCSC/export: `lcsc_assign::review_e_lcsc_tests` (reviewer), `lcsc_assign::fix2c_tests::*`, `manufacturing::fix2c_export_tests::*`, `cpl_bom_exclusion_tests::a_pads_only_footprint_leaves_the_bom_and_the_package_is_complete_once_allowed`, stale zip in `package_is_an_error_when_cli_success_produces_no_artifacts`; ignored harness `manufacturing::fix2c_board_harness` (BOM checks on a saved board, env `FIX2C_*`). E-L7: `model_fit::fix2c_tests`.
+- Mutations: every one caught except M-D8 (port race; cannot be forced).
+
+### Known limits
+- Analog and interrupt nets are found by name (or intent role `sensitive`); the intent has no explicit lists.
+- The JLCPCB assembly export still needs a live KiCad for CPL midpoints; offline the BOM checks run only through the harness.
+- `routability::NetRules::with_dru` and `route_verdict::dru_groups` still read `.kicad_dru` themselves (comment lines with unbalanced parens break `with_dru`); `integration.rs` does not show `diagnostics_note`; D3 (route_log.rs) not done.
+- The three boards now have unchecked parts (connectors, switches, crystals, a QSOP, red LEDs by colour name) and two package-name mismatches (eth U7, U9): they need a person's `confirm` before the export reads complete.

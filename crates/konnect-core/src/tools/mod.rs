@@ -34,6 +34,7 @@ mod lcsc_packages;
 pub mod library;
 mod library_footprint;
 pub(crate) mod live_board;
+pub(crate) mod kicad_dru;
 pub mod manufacturing;
 pub(crate) mod navigation_target;
 pub mod pcb_board;

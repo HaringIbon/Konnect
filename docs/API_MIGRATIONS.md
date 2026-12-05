@@ -3310,7 +3310,7 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 
 **`esd_channels` swap groups: at most 8 channels (E-H1).**
 - `set_design_intent` refuses a group with more than 8 channels (`invalid_argument` on `swap_groups`: "at most 8 channels (N given) …"). A group already saved with more is disabled when resolved (its `error` gives the reason) instead of hanging every `check_routability`, `suggest_pin_swaps` and `apply_pin_swaps`.
-- Resolution walks the channel orders one at a time and stops at 256 configurations or 200,000 visited (order, flip) pairs; when it stops early, the group's `refused` gains `{"search_stopped": {visited, configurations_kept, max_configurations, max_visits}, "reason"}`, and `configurations_refused` counts only the orders searched. The configurations kept are the same as before (same order).
+- Resolution walks the channel orders one at a time and stops at 256 configurations or 200,000 visited (order, flip) pairs; when it stops early, the group's `refused` gains `{"search_stopped": {visited, configurations_kept, max_configurations, max_visits}, "reason"}`, and `configurations_refused` counts only the orders searched. The configurations kept are the first in the old order; they are the same as before unless the visit limit stops the walk first (one 7-channel layout with its pairs listed apart keeps 224 where cdc3b72 kept 256; corrected in review fixes 2c, see its section).
 
 **All tools: a panic is an error, not a dead server (F-PANIC1).**
 - New error kind `handler_panicked` (`{"kind": "handler_panicked", "tool", "reason"}`, reason = panic message and source location). The message says the server is still running and that whether the tool changed anything is unknown: inspect before retrying. Before, any panic in a handler ended the stdio server.
@@ -3394,3 +3394,33 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 **Meta-tools inside the panic guard (round-1 Low 5).** A panic in a meta-tool (`list_toolboxes`, `load_toolset`, `get_recent_calls`, `server_stats`, …) now answers `handler_panicked` like a domain tool, on stdio and HTTP.
 
 **Correction to round 1 (E-H1 entry).** "The configurations kept are the same as before" is not always true: a 7-channel reversible group with three pairs listed apart stops at 200,000 visits with 224 configurations, where cdc3b72 kept 256 (reported as `search_stopped`).
+
+## Unreleased (fork): whole-fork review fixes, round 2c (D1–D10, E-M1–E-M4, E-L1–E-L8)
+
+**`route_specctra_dsn` and other local Freerouting runs (D1, D2, D7–D10).**
+- The diagnostics log never replaces an existing one: a taken `<stem>.freerouting.log` gives `<stem>.freerouting-<n>.log`. When no log can be written the route still succeeds; `RouteEvidence` gains `diagnostics_note` (string or null).
+- A routing error is the reason, then the last 40 lines (at most 4 KiB) of Freerouting's log with its size and path; read the file for the rest.
+- New argument checks (`invalid_argument`): `job_timeout` must be less than the overall timeout; `optimizer_improvement_threshold` finite in 0…0.1; `optimizer_max_passes` 1…1000; `pull_tight_accuracy` 1…10000. An SES over 32 MiB is refused.
+
+**DSN export: `.kicad_dru` edge clearance (D4, D6).** `(min 12mil)` is read as 0.3048 mm (was 12 mm); rules on `#` comment lines are ignored, as KiCad ignores them. Boards whose rules use mil or have commented edge rules get a different (correct) edge keep-out.
+
+**`suggest_pin_swaps` / `apply_pin_swaps` (E-M1, E-M2, ESD Lows 3/4, E-L1).**
+- A net bound by a peripheral group on the same part moves in a gpio/connector group only to pads that carry its function and that the peripheral group lists; otherwise it is held (`refused` entry with `bound_by`). Proposals and applies that broke this before are now refused.
+- Analog nets keep an ADC/DAC/comparator/op-amp pin; two interrupt nets never newly share an EXTI line. `limits` gains `analog`, `exti`, `supply_domain` (and `bound_by_other_groups` when used).
+- A requested ESD or peripheral configuration is checked directly; legal configurations outside the 256-configuration sample are now accepted.
+- A schematic write refused after the checkpoint leaves no checkpoint.
+
+**`assign_lcsc_parts` (E-M3, E-M4, E-L3, E-L4, E-L5).**
+- `parts` choices apply per reference; a BOM line whose references get different choices is split.
+- New per-line fields `checked`, `unchecked`, `write`, `confirmed`; `problems` now also holds identity mismatches. New status `unchecked`: the number is valid and in stock, but its package (no LCSC package known for the footprint) or identity (no MPN field, value not a part number) could not be compared. It is still written; `summary.unchecked` counts lines.
+- **Behaviour change:** `ready_to_order` is false while any line is `unchecked`, or a sheet placed more than once was not scanned. A number whose value or MPN disagrees with the part is now `rejected`/`problem`.
+- New argument `confirm: [{reference, lcsc, by, why}]` (one entry per reference). With `dry_run: false` it is written to the symbol field `LCSC_Confirmed` as `C123 | by: … | why: …`. A recorded confirmation clears unchecked items and comparison mismatches for that number only (never not-in-database or stock); for another number the line shows `confirmed.not_applied`.
+- A number found under `LCSC Part #`, `LCSC Part`, `LCSC#`, `JLCPCB Part #` or `JLC` is copied to `LCSC` (status `assign`).
+- `boards` maximum 1,000,000.
+
+**`export_manufacturing_package` (JLCPCB; E-M4, E-L2, E-L4, E-L8).**
+- **Behaviour change:** the package is incomplete (no zip, `isError`) when a BOM number is unchecked and unconfirmed, fails its check, is not the number on that symbol, when no JLCPCB database is found (run `download_jlcpcb_database`), or when a sheet was not scanned. Designators in `allow_unsourced` are skipped.
+- **Behaviour change:** a part taken out of the BOM because its footprint is not a placement (pads-only, excluded from position files, DNP on the board) now needs `allow_unsourced`; the warning says board and schematic disagree.
+- An earlier `gerbers-<stem>.zip` in `output_dir` is removed (with a warning) when this run builds no zip; a failed zip leaves no `.zip.tmp`.
+
+**`fetch_lcsc_model` (E-L7).** Replacing a model keeps its `(hide yes)` and `(opacity …)`.

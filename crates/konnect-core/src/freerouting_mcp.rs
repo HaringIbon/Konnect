@@ -31,7 +31,9 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 // stderr also carries JSON-RPC traffic, which overflowed the old 64 KB cap
 // before the final score lines were written.
 const MAX_STDERR_BYTES: usize = 16 * 1024 * 1024;
-const MAX_SES_BYTES: u64 = 512 * 1024 * 1024;
+// Review D10: the session is read whole and parsed into a tree; the eth
+// board's is 31 KB. 32 MiB leaves a thousandfold margin.
+const MAX_SES_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Launch arguments for one run, with the API and MCP HTTP servers on the
 /// given loopback ports. Konnect talks to Freerouting over stdio; the HTTP
@@ -60,10 +62,13 @@ fn server_arguments(api_port: u16, mcp_port: u16) -> Vec<String> {
     ]
 }
 
-/// A loopback port free right now (the OS picks it).
-fn free_loopback_port() -> Result<u16> {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).context("find a free loopback port")?;
-    Ok(listener.local_addr()?.port())
+/// Two different loopback ports free right now (the OS picks them). Both
+/// listeners are held at once, so the OS cannot hand out the same port twice
+/// (review D8: two binds one after the other could).
+fn two_free_loopback_ports() -> Result<(u16, u16)> {
+    let first = std::net::TcpListener::bind(("127.0.0.1", 0)).context("find a free loopback port")?;
+    let second = std::net::TcpListener::bind(("127.0.0.1", 0)).context("find a free loopback port")?;
+    Ok((first.local_addr()?.port(), second.local_addr()?.port()))
 }
 
 const REQUIRED_TOOLS: &[&str] = &[
@@ -107,6 +112,8 @@ pub(crate) struct RouteEvidence {
     pub ses_bytes: u64,
     pub server_protocol_version: String,
     pub diagnostics_path: Option<String>,
+    /// Why Freerouting's log was not saved, when it was not.
+    pub diagnostics_note: Option<String>,
     /// The router's own account of the result, parsed from its log. `None`
     /// when the log holds no score line (an older or changed Freerouting).
     pub routing: Option<RoutingSummary>,
@@ -371,12 +378,21 @@ pub(crate) async fn route_local(
             temporary.display()
         );
     }
+    // Review D1, D7: the hidden temporary SES goes on every way out of this
+    // function, a dropped (cancelled) call included.
+    let temporary = RemoveOnDrop(temporary);
 
-    let mut client = LocalMcpClient::start(jar).await?;
+    let mut client = match LocalMcpClient::start_logged(jar).await {
+        Ok(client) => client,
+        Err((error, diagnostics)) => {
+            let (log, _) = write_diagnostics(ses_output, &diagnostics).await;
+            return Err(router_error(error, &diagnostics, log.as_deref()));
+        }
+    };
     let started = Instant::now();
     let route_result = match timeout(
         settings.overall_timeout,
-        run_state_machine(&mut client, dsn, &temporary, settings, started),
+        run_state_machine(&mut client, dsn, &temporary.0, settings, started),
     )
     .await
     {
@@ -387,71 +403,113 @@ pub(crate) async fn route_local(
         )),
     };
     let diagnostics = client.close().await;
-    let diagnostics_path = write_diagnostics(ses_output, &diagnostics).await?;
-
-    let result = match route_result {
-        Ok(evidence) => Ok(evidence),
-        Err(error) => {
-            if diagnostics.is_empty() {
-                Err(error)
-            } else {
-                Err(error).context(format!("Freerouting stderr: {diagnostics}"))
-            }
-        }
-    };
-    let evidence = match result {
-        Ok(evidence) => evidence,
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&temporary).await;
-            return Err(error);
-        }
+    // Review D1: the log is diagnostics. A name already taken (an earlier
+    // failed run's log) gets a fresh name, and a log that cannot be written
+    // never throws a finished route away.
+    let (diagnostics_path, diagnostics_note) = write_diagnostics(ses_output, &diagnostics).await;
+    let evidence = route_result.map_err(|error| router_error(error, &diagnostics, diagnostics_path.as_deref()))?;
+    let log_hint = || match &diagnostics_path {
+        Some(path) => format!("Freerouting's log: {path}"),
+        None => "Freerouting's log was not saved".to_string(),
     };
 
-    let metadata = tokio::fs::metadata(&temporary)
+    let metadata = tokio::fs::metadata(&temporary.0)
         .await
-        .with_context(|| format!("Freerouting did not create {}", temporary.display()))?;
+        .with_context(|| format!("Freerouting did not create {} ({})", temporary.0.display(), log_hint()))?;
     if metadata.len() == 0 || metadata.len() > MAX_SES_BYTES {
-        let _ = tokio::fs::remove_file(&temporary).await;
         bail!(
-            "Freerouting SES size {} is outside the supported range 1..={MAX_SES_BYTES}",
-            metadata.len()
+            "Freerouting SES size {} is outside the supported range 1..={MAX_SES_BYTES} ({})",
+            metadata.len(),
+            log_hint()
         );
     }
-    let ses_source = tokio::fs::read_to_string(&temporary)
+    let ses_source = tokio::fs::read_to_string(&temporary.0)
         .await
-        .with_context(|| format!("read Freerouting SES {}", temporary.display()))?;
-    let tree = konnect_sexp::parse_sexp(&ses_source).context("parse Freerouting SES output")?;
+        .with_context(|| format!("read Freerouting SES {}", temporary.0.display()))?;
+    let tree = konnect_sexp::parse_sexp(&ses_source).with_context(|| format!("parse Freerouting SES output ({})", log_hint()))?;
     if tree.head() != Some("session") {
-        let _ = tokio::fs::remove_file(&temporary).await;
-        bail!("Freerouting output is not a Specctra SES session");
+        bail!("Freerouting output is not a Specctra SES session ({})", log_hint());
     }
     konnect_sexp::write_new_atomic(ses_output, &ses_source)
         .with_context(|| format!("create SES output {}", ses_output.display()))?;
-    tokio::fs::remove_file(&temporary)
-        .await
-        .with_context(|| format!("remove temporary SES {}", temporary.display()))?;
+    drop(temporary);
     Ok(RouteEvidence {
         ses_bytes: metadata.len(),
         diagnostics_path,
+        diagnostics_note,
         routing: parse_routing_log(&diagnostics),
         ..evidence
     })
 }
 
-async fn write_diagnostics(output: &Path, diagnostics: &str) -> Result<Option<String>> {
+/// A file removed when this guard goes out of scope, however that happens.
+struct RemoveOnDrop(PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Lines and bytes of Freerouting's log an error message carries (review
+/// D2): the reason comes first, then this tail; the whole log is on disk.
+const ERROR_TAIL_LINES: usize = 40;
+const ERROR_TAIL_BYTES: usize = 4 * 1024;
+
+/// The last `ERROR_TAIL_LINES` lines of the log, cut to its last
+/// `ERROR_TAIL_BYTES` bytes (on a character boundary).
+fn log_tail(diagnostics: &str) -> String {
+    let lines: Vec<&str> = diagnostics.lines().collect();
+    let tail = lines[lines.len().saturating_sub(ERROR_TAIL_LINES)..].join("\n");
+    if tail.len() <= ERROR_TAIL_BYTES {
+        return tail;
+    }
+    let mut cut = tail.len() - ERROR_TAIL_BYTES;
+    while !tail.is_char_boundary(cut) {
+        cut += 1;
+    }
+    format!("…{}", &tail[cut..])
+}
+
+/// A routing error: the reason first, then a bounded tail of Freerouting's
+/// log and where the whole log is (review D2: the error used to be the
+/// whole stderr, up to 16 MiB, with the reason on its last line).
+fn router_error(error: anyhow::Error, diagnostics: &str, log_path: Option<&str>) -> anyhow::Error {
     if diagnostics.is_empty() {
-        return Ok(None);
+        return error;
     }
-    let path = output.with_extension("freerouting.log");
-    if path.exists() {
-        bail!(
-            "Freerouting diagnostics output already exists: {}",
-            path.display()
-        );
+    let whole = match log_path {
+        Some(path) => format!("whole log, {} bytes: {path}", diagnostics.len()),
+        None => format!("the whole log ({} bytes) could not be saved", diagnostics.len()),
+    };
+    anyhow::anyhow!("{error:#}. Last lines of Freerouting's log ({whole}):\n{}", log_tail(diagnostics))
+}
+
+/// Save Freerouting's log beside the session as `<stem>.freerouting.log`,
+/// or `<stem>.freerouting-<n>.log` when that name is taken (a log of an
+/// earlier run is never overwritten). Returns the path, or a note saying
+/// why nothing was saved; never an error.
+async fn write_diagnostics(output: &Path, diagnostics: &str) -> (Option<String>, Option<String>) {
+    if diagnostics.is_empty() {
+        return (None, None);
     }
-    konnect_sexp::write_new_atomic(&path, diagnostics)
-        .with_context(|| format!("create Freerouting diagnostics {}", path.display()))?;
-    Ok(Some(path.display().to_string()))
+    let mut last_error = None;
+    for n in 1..=100u32 {
+        let path = if n == 1 { output.with_extension("freerouting.log") } else { output.with_extension(format!("freerouting-{n}.log")) };
+        if path.exists() {
+            continue;
+        }
+        match konnect_sexp::write_new_atomic(&path, diagnostics) {
+            Ok(()) => return (Some(path.display().to_string()), None),
+            Err(error) => last_error = Some(format!("{}: {error}", path.display())),
+        }
+    }
+    let note = format!(
+        "Freerouting's log was not saved ({})",
+        last_error.unwrap_or_else(|| "100 log names beside the session are taken".to_string())
+    );
+    tracing::warn!("{note}");
+    (None, Some(note))
 }
 
 fn validate_inputs(
@@ -497,6 +555,27 @@ fn validate_inputs(
         .is_some_and(|seconds| seconds == 0 || seconds > 86_400)
     {
         bail!("job_timeout_seconds must be between 1 and 86400");
+    }
+    // Review D9: a job timeout at or past the overall timeout means Konnect
+    // kills the job before Freerouting returns what it has: everything lost.
+    if let Some(seconds) = settings.job_timeout_seconds {
+        if Duration::from_secs(seconds) >= settings.overall_timeout {
+            bail!(
+                "job_timeout_seconds ({seconds}) must be less than the overall timeout ({} s): Konnect would kill the job before Freerouting returns its result. Omit job_timeout_seconds for the default, or raise overall_timeout_seconds",
+                settings.overall_timeout.as_secs_f64()
+            );
+        }
+    }
+    if let Some(threshold) = settings.optimizer_improvement_threshold {
+        if !threshold.is_finite() || !(0.0..=0.1).contains(&threshold) {
+            bail!("optimizer_improvement_threshold must be between 0 and 0.1 (got {threshold})");
+        }
+    }
+    if settings.optimizer_max_passes.is_some_and(|passes| !(1..=1000).contains(&passes)) {
+        bail!("optimizer_max_passes must be between 1 and 1000");
+    }
+    if settings.pull_tight_accuracy.is_some_and(|accuracy| !(1..=10_000).contains(&accuracy)) {
+        bail!("pull_tight_accuracy must be between 1 and 10000");
     }
     Ok(())
 }
@@ -594,6 +673,7 @@ async fn run_state_machine(
         ses_bytes: 0,
         server_protocol_version: client.server_protocol_version.clone(),
         diagnostics_path: None,
+        diagnostics_note: None,
         routing: None,
         router_settings_applied: applied.0,
         router_settings_mismatch: applied.1,
@@ -671,17 +751,34 @@ struct LocalMcpClient {
 }
 
 impl LocalMcpClient {
+    /// Start for a probe: a start-up error carries a bounded tail of
+    /// Freerouting's log (review D2).
     async fn start(jar: &Path) -> Result<Self> {
-        let mut client = Self::spawn(jar)?;
-        if let Err(error) = client.initialize().await {
-            let diagnostics = client.close().await;
-            return if diagnostics.is_empty() {
-                Err(error)
-            } else {
-                Err(error).context(format!("Freerouting stderr: {diagnostics}"))
-            };
+        Self::start_logged(jar).await.map_err(|(error, diagnostics)| router_error(error, &diagnostics, None))
+    }
+
+    /// Start and initialize; on failure, the error and Freerouting's whole
+    /// stderr. A start that fails fast (not the start-up timeout, not a
+    /// missing `java`) is tried once more with new ports (review D8: another
+    /// process may take a port between Konnect choosing it and Java binding
+    /// it).
+    async fn start_logged(jar: &Path) -> std::result::Result<Self, (anyhow::Error, String)> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut client = Self::spawn(jar).map_err(|error| (error, String::new()))?;
+            match client.initialize().await {
+                Ok(()) => return Ok(client),
+                Err(error) => {
+                    let diagnostics = client.close().await;
+                    let timed_out = format!("{error:#}").contains("timed out");
+                    if attempt >= 2 || timed_out {
+                        return Err((error, diagnostics));
+                    }
+                    tracing::warn!("Freerouting MCP start failed ({error:#}); retrying once with new ports");
+                }
+            }
         }
-        Ok(client)
     }
 
     fn spawn(jar: &Path) -> Result<Self> {
@@ -689,7 +786,10 @@ impl LocalMcpClient {
         command
             .arg("-jar")
             .arg(jar)
-            .args(server_arguments(free_loopback_port()?, free_loopback_port()?))
+            .args({
+                let (api, mcp) = two_free_loopback_ports()?;
+                server_arguments(api, mcp)
+            })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1052,8 +1152,11 @@ mod tests {
 
     #[test]
     fn each_run_gets_its_own_free_ports() {
-        let (a, b) = (free_loopback_port().unwrap(), free_loopback_port().unwrap());
-        assert!(a > 0 && b > 0);
+        for _ in 0..200 {
+            let (a, b) = two_free_loopback_ports().unwrap();
+            assert!(a > 0 && b > 0);
+            assert_ne!(a, b, "the API and MCP servers were given one port");
+        }
     }
 
     #[test]
@@ -1104,13 +1207,129 @@ mod tests {
         );
     }
 
+    /// Review D1: a log left by an earlier run keeps its name and content;
+    /// this run's log gets the next free name, and nothing fails.
+    #[tokio::test]
+    async fn a_leftover_log_is_kept_and_the_new_log_gets_a_free_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("board.ses");
+        std::fs::write(temp.path().join("board.freerouting.log"), "earlier run").unwrap();
+        let (path, note) = write_diagnostics(&output, "this run").await;
+        let path = path.expect("the log is saved under another name");
+        assert!(note.is_none());
+        assert!(path.ends_with("board.freerouting-2.log"), "{path}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "this run");
+        assert_eq!(std::fs::read_to_string(temp.path().join("board.freerouting.log")).unwrap(), "earlier run");
+        let (third, _) = write_diagnostics(&output, "third").await;
+        assert!(third.unwrap().ends_with("board.freerouting-3.log"));
+        assert_eq!(write_diagnostics(&output, "").await, (None, None));
+    }
+
+    /// Review D1: a log that cannot be written at all is a note, not an error.
+    #[tokio::test]
+    async fn an_unwritable_log_is_a_note_not_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("missing-dir").join("board.ses");
+        let (path, note) = write_diagnostics(&output, "log").await;
+        assert!(path.is_none());
+        assert!(note.unwrap().contains("not saved"));
+    }
+
+    /// Review D2: a routing error starts with the reason, carries a bounded
+    /// tail of the log, and names the saved log.
+    #[test]
+    fn a_routing_error_is_the_reason_a_bounded_tail_and_the_log_path() {
+        let mut log = String::new();
+        let mut i = 0;
+        while log.len() < 141_000 {
+            log.push_str(&format!("2026-12-04 19:24:{:02}.262 INFO line {i} {}\n", i % 60, "x".repeat(120)));
+            i += 1;
+        }
+        log.push_str("2026-12-04 19:24:44.000 INFO the last line");
+        let reason = anyhow::anyhow!("Freerouting MCP job exceeded the overall timeout of 25 seconds");
+        let text = format!("Freerouting MCP routing failed: {:#}", router_error(reason, &log, Some("/x/job.freerouting.log")));
+        assert!(text.starts_with("Freerouting MCP routing failed: Freerouting MCP job exceeded the overall timeout of 25 seconds."), "{}", &text[..200]);
+        assert!(text.len() < ERROR_TAIL_BYTES + 400, "error text {} bytes", text.len());
+        assert!(text.contains("/x/job.freerouting.log") && text.contains(&format!("{} bytes", log.len())));
+        assert!(text.ends_with("the last line"));
+        assert!(text.lines().count() <= ERROR_TAIL_LINES + 2);
+        // Multi-byte characters at the cut never split.
+        let wide = "é".repeat(10_000);
+        assert!(log_tail(&wide).len() <= ERROR_TAIL_BYTES + 4);
+        // Without a saved log the error still says how long it was.
+        let unsaved = format!("{:#}", router_error(anyhow::anyhow!("boom"), "a\nb", None));
+        assert!(unsaved.starts_with("boom. ") && unsaved.contains("could not be saved") && unsaved.ends_with("a\nb"), "{unsaved}");
+        // No log: the reason alone.
+        assert_eq!(format!("{:#}", router_error(anyhow::anyhow!("boom"), "", None)), "boom");
+    }
+
+    /// Review D7: the temporary SES guard removes its file when the future
+    /// holding it is dropped mid-await (a cancelled tool call).
+    #[tokio::test]
+    async fn the_temporary_session_goes_when_the_call_is_cancelled() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".board.ses.konnect-x.tmp.ses");
+        std::fs::write(&path, "(session)").unwrap();
+        let held = path.clone();
+        let task = tokio::spawn(async move {
+            let _guard = RemoveOnDrop(held);
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(path.exists());
+        task.abort();
+        let _ = task.await;
+        assert!(!path.exists(), "a cancelled call left the temporary session");
+    }
+
+    /// Review D9: numbers that would lose the job or that Freerouting does
+    /// not take are refused before the router starts.
+    #[test]
+    fn job_timeouts_and_router_numbers_are_range_checked() {
+        let temp = tempfile::tempdir().unwrap();
+        let jar = temp.path().join("fr.jar");
+        let dsn = temp.path().join("b.dsn");
+        std::fs::write(&jar, "").unwrap();
+        std::fs::write(&dsn, "(pcb x)").unwrap();
+        let ses = temp.path().join("b.ses");
+        let base = RouteSettings {
+            max_passes: Some(2),
+            optimizer_enabled: Some(true),
+            freerouting_fanout: false,
+            optimizer_improvement_threshold: Some(0.001),
+            optimizer_max_passes: Some(10),
+            pull_tight_accuracy: Some(500),
+            job_timeout_seconds: Some(810),
+            poll_interval: Duration::from_secs(3),
+            overall_timeout: Duration::from_secs(900),
+        };
+        validate_inputs(&jar, &dsn, &ses, &base).unwrap();
+        let refused = |change: &dyn Fn(&mut RouteSettings)| {
+            let mut s = base.clone();
+            change(&mut s);
+            format!("{:#}", validate_inputs(&jar, &dsn, &ses, &s).unwrap_err())
+        };
+        assert!(refused(&|s| s.job_timeout_seconds = Some(900)).contains("must be less than the overall timeout"));
+        assert!(refused(&|s| s.job_timeout_seconds = Some(3000)).contains("must be less than the overall timeout"));
+        assert!(refused(&|s| s.optimizer_improvement_threshold = Some(f64::NAN)).contains("optimizer_improvement_threshold"));
+        assert!(refused(&|s| s.optimizer_improvement_threshold = Some(-0.1)).contains("optimizer_improvement_threshold"));
+        assert!(refused(&|s| s.optimizer_improvement_threshold = Some(0.5)).contains("optimizer_improvement_threshold"));
+        assert!(refused(&|s| s.pull_tight_accuracy = Some(0)).contains("pull_tight_accuracy"));
+        assert!(refused(&|s| s.optimizer_max_passes = Some(0)).contains("optimizer_max_passes"));
+        let mut ok = base.clone();
+        ok.job_timeout_seconds = Some(899);
+        validate_inputs(&jar, &dsn, &ses, &ok).unwrap();
+        ok.job_timeout_seconds = None;
+        validate_inputs(&jar, &dsn, &ses, &ok).unwrap();
+    }
+
     #[tokio::test]
     async fn stderr_diagnostics_are_preserved_beside_the_requested_output() {
         let temp = tempfile::tempdir().unwrap();
         let output = temp.path().join("board.ses");
         let path = write_diagnostics(&output, "router failed at pass 3")
             .await
-            .unwrap()
+            .0
             .unwrap();
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
@@ -1144,7 +1363,7 @@ mod tests {
                 optimizer_improvement_threshold: None,
                 optimizer_max_passes: None,
                 pull_tight_accuracy: None,
-                job_timeout_seconds: Some(300),
+                job_timeout_seconds: Some(240),
                 poll_interval: Duration::from_secs(2),
                 overall_timeout: Duration::from_secs(300),
             },
@@ -1187,7 +1406,7 @@ mod tests {
                     optimizer_improvement_threshold: None,
                     optimizer_max_passes: None,
                     pull_tight_accuracy: None,
-                    job_timeout_seconds: Some(300),
+                    job_timeout_seconds: None,
                     poll_interval: Duration::from_secs(5),
                     overall_timeout: Duration::from_millis(100),
                 },
@@ -1238,7 +1457,7 @@ mod tests {
                     optimizer_improvement_threshold: None,
                     optimizer_max_passes: None,
                     pull_tight_accuracy: None,
-                    job_timeout_seconds: Some(300),
+                    job_timeout_seconds: Some(240),
                     poll_interval: Duration::from_secs(5),
                     overall_timeout: Duration::from_secs(300),
                 },
@@ -1496,3 +1715,7 @@ mod pass31_settings_tests {
         assert!(left.is_empty(), "{left:?}");
     }
 }
+
+#[cfg(test)]
+#[path = "review_d_fr.rs"]
+mod review_d_fr;

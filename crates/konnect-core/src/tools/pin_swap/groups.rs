@@ -79,6 +79,87 @@ pub(crate) struct Domain {
     pub linked_channels: Vec<(usize, usize)>,
     /// Groups that could not be resolved at all say why here.
     pub error: Option<String>,
+    /// Review E-M2: STM32 EXTI lines, when ST's pin data is known.
+    pub exti: Option<ExtiCheck>,
+    /// `peripheral`: per allowed instance, the pads each net may take
+    /// (listed, a pin, not protected, free or the group's own). A requested
+    /// configuration is checked against these directly, not against the
+    /// sample in `configs` (round-1 review Low 3).
+    pub peripheral_options: Vec<(String, BTreeMap<String, BTreeSet<String>>)>,
+    /// Review E-M1: nets another group on the same part binds to a function,
+    /// net -> `{group, signal}`, as the `bound_by_other_groups` limit says.
+    pub bound: BTreeMap<String, Value>,
+}
+
+/// Review E-M2: on STM32 every pin with the same number (PA3, PB3, PC3)
+/// shares one EXTI line, so two interrupt inputs on one number cannot both
+/// interrupt (`EXTICR` selects one port per line).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ExtiCheck {
+    /// Pad in play -> EXTI line (the port pin's number).
+    pub line_of_pad: BTreeMap<String, u32>,
+    /// Interrupt nets on the part's other pads, with their line.
+    pub fixed: Vec<(String, u32)>,
+}
+
+/// The EXTI line of an STM32 port pin: `PA3` -> 3. `None` for anything else.
+pub(crate) fn exti_line(port_pin: &str) -> Option<u32> {
+    let rest = port_pin.strip_prefix('P')?;
+    let mut chars = rest.chars();
+    let port = chars.next()?;
+    let number = chars.as_str();
+    (port.is_ascii_uppercase() && !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())).then(|| number.parse().ok()).flatten()
+}
+
+fn name_tokens(net: &str) -> Vec<String> {
+    net.to_ascii_uppercase().split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_string).collect()
+}
+
+/// Review E-M2: a net whose name says it is an interrupt input (`IRQ`,
+/// `INT`, `INT1`, `NINT`, `EXTI`, `ALERT`, `DRDY`, `WAKE`, …). The intent
+/// has no field for this; the `exti` limit says so.
+pub(crate) fn interrupt_net(net: &str) -> bool {
+    name_tokens(net).iter().any(|t| {
+        let t = t.as_str();
+        t.starts_with("IRQ") || t.starts_with("EXTI") || t.starts_with("ALERT") || t.starts_with("DRDY") || t.starts_with("WAKE")
+            || ["NIRQ", "IRQN", "NINT", "INTN", "INT", "INTR"].contains(&t)
+            || (t.starts_with("INT") && t[3..].chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
+/// Review E-M2: a net used as an analog signal, by its name (`ADC`, `AIN`,
+/// `ANALOG`, `SENSE`, `VMON`, `NTC`, `THERM`, `DAC`, `AOUT`, …) or the
+/// intent role `sensitive`. The intent has no analog flag; the `analog`
+/// limit says so.
+pub(crate) fn analog_net(net: &str, intent: &DesignIntent) -> bool {
+    if intent.nets.get(net).is_some_and(|n| n.role == "sensitive") {
+        return true;
+    }
+    name_tokens(net).iter().any(|t| {
+        let t = t.as_str();
+        t.starts_with("ADC") || t.starts_with("AIN") || t.starts_with("ANALOG") || t.starts_with("DAC") || t.starts_with("AOUT")
+            || t.contains("SENSE") || t.contains("SENS") || t.starts_with("VMON") || t.starts_with("IMON") || t.starts_with("VMEAS") || t.starts_with("IMEAS")
+            || t.starts_with("NTC") || t.starts_with("THERM") || t == "POT" || t == "VBATMEAS"
+    })
+}
+
+/// The analog functions a pin offers, by kind: `ADC input` (`ADC_IN3`,
+/// `ADC12_IN5`), `DAC output`, `comparator input`, `op-amp input`.
+pub(crate) fn analog_kinds(pin: &super::st_pin_data::StPin) -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::new();
+    for s in &pin.signals {
+        let (head, tail) = s.split_once('_').unwrap_or((s.as_str(), ""));
+        if head.starts_with("ADC") && tail.starts_with("IN") {
+            out.insert("ADC input");
+        } else if head.starts_with("DAC") && tail.starts_with("OUT") {
+            out.insert("DAC output");
+        } else if head.starts_with("COMP") && tail.starts_with("IN") {
+            out.insert("comparator input");
+        } else if head.starts_with("OPAMP") && tail.starts_with("VIN") {
+            out.insert("op-amp input");
+        }
+    }
+    out
 }
 
 impl Domain {
@@ -93,7 +174,164 @@ impl Domain {
 
     /// Whether a whole configuration respects the limits.
     pub(crate) fn admits_config(&self, config: &Config) -> bool {
-        config.iter().all(|(pad, net)| net.as_ref().is_none_or(|n| self.admits(n, pad)))
+        config.iter().all(|(pad, net)| net.as_ref().is_none_or(|n| self.admits(n, pad))) && self.config_problem(config).is_none()
+    }
+
+    /// Review E-M2: what is wrong with a whole configuration beyond each
+    /// net's own pins: two interrupt nets that would share an STM32 EXTI
+    /// line they did not share before. `None`: nothing found.
+    pub(crate) fn config_problem(&self, after: &Config) -> Option<String> {
+        let exti = self.exti.as_ref()?;
+        let shared = |config: &Config| -> BTreeMap<u32, BTreeSet<String>> {
+            let mut by_line: BTreeMap<u32, BTreeSet<String>> = BTreeMap::new();
+            for (net, line) in &exti.fixed {
+                by_line.entry(*line).or_default().insert(net.clone());
+            }
+            for (pad, net) in config {
+                if let (Some(n), Some(line)) = (net, exti.line_of_pad.get(pad)) {
+                    if interrupt_net(n) {
+                        by_line.entry(*line).or_default().insert(n.clone());
+                    }
+                }
+            }
+            by_line.retain(|_, nets| nets.len() > 1);
+            by_line
+        };
+        let before = shared(&self.current);
+        shared(after).into_iter().find(|(line, nets)| before.get(line) != Some(nets)).map(|(line, nets)| {
+            format!("the interrupt nets {} would share EXTI line {line} (on STM32 every pin numbered {line} shares one EXTI line, so only one of them can interrupt)", nets.into_iter().collect::<Vec<_>>().join(" and "))
+        })
+    }
+
+    /// Round-1 review Low 3: whether a requested configuration is allowed,
+    /// checked directly (not by membership in the sample `configs`, which
+    /// is capped at MAX_CONFIGS). `Err` says why not.
+    pub(crate) fn check_config(&self, after: &Config) -> Result<(), String> {
+        match self.group.kind.as_str() {
+            "peripheral" => self.check_peripheral(after)?,
+            "esd_channels" => self.check_esd(after)?,
+            _ => {}
+        }
+        if let Some((pad, net)) = after.iter().find_map(|(p, n)| n.as_ref().filter(|n| !self.admits(n, p)).map(|n| (p.clone(), n.clone()))) {
+            return Err(format!(
+                "{net} may not sit on {}.{pad}: {}",
+                self.group.part,
+                self.refused.iter().find(|r| r["net"] == json!(net)).and_then(|r| r["reason"].as_str()).unwrap_or("its electrical limits exclude that pin")
+            ));
+        }
+        if let Some(problem) = self.config_problem(after) {
+            return Err(problem);
+        }
+        Ok(())
+    }
+
+    fn check_peripheral(&self, after: &Config) -> Result<(), String> {
+        let placed: Vec<&String> = after.values().flatten().collect();
+        let mut want: Vec<&String> = self.signals.keys().collect();
+        let mut got = placed.clone();
+        want.sort();
+        got.sort();
+        if got != want {
+            return Err(format!("the group's pads must carry exactly its nets ({}) once each, the other pads free", self.signals.keys().cloned().collect::<Vec<_>>().join(", ")));
+        }
+        let pad_of = |net: &String| after.iter().find(|(_, n)| n.as_ref() == Some(net)).map(|(p, _)| p.clone());
+        let fits = |options: &BTreeMap<String, BTreeSet<String>>| self.signals.keys().all(|net| pad_of(net).is_some_and(|p| options.get(net).is_some_and(|o| o.contains(&p))));
+        if self.peripheral_options.iter().any(|(_, options)| fits(options)) {
+            return Ok(());
+        }
+        let instances: Vec<&str> = self.peripheral_options.iter().map(|(i, _)| i.as_str()).collect();
+        Err(format!(
+            "no allowed instance ({}) has every net on a listed, free pad that carries its function in ST's pin data ({})",
+            instances.join(", "),
+            self.signals.iter().map(|(n, s)| format!("{n}: {s}")).collect::<Vec<_>>().join(", ")
+        ))
+    }
+
+    /// An `esd_channels` configuration is allowed when its channels are the
+    /// current channels in some order, each reversed only if the group is
+    /// reversible, and both channels of a differential pair flip and move
+    /// together and (4+ channels) stay adjacent. Searched directly over the
+    /// at most 8 channels.
+    fn check_esd(&self, after: &Config) -> Result<(), String> {
+        let channels = &self.group.channels;
+        let k = channels.len();
+        let row = |config: &Config, ch: &Vec<String>| -> Vec<Option<String>> { ch.iter().map(|p| config.get(p).cloned().flatten()).collect() };
+        let source: Vec<Vec<Option<String>>> = channels.iter().map(|ch| row(&self.current, ch)).collect();
+        let target: Vec<Vec<Option<String>>> = channels.iter().map(|ch| row(after, ch)).collect();
+        if after.keys().any(|p| !self.current.contains_key(p)) {
+            return Err("a pad outside the group's channels".into());
+        }
+        // options[slot] = (source channel, flipped) pairs that fit.
+        let options: Vec<Vec<(usize, bool)>> = target
+            .iter()
+            .map(|t| {
+                let mut o = Vec::new();
+                for (c, src) in source.iter().enumerate() {
+                    if src == t {
+                        o.push((c, false));
+                    }
+                    if self.group.reversible && src.len() == t.len() && src.iter().rev().eq(t.iter()) {
+                        o.push((c, true));
+                    }
+                }
+                o
+            })
+            .collect();
+        if let Some(slot) = options.iter().position(Vec::is_empty) {
+            return Err(format!(
+                "channel {} ({}) does not carry any current channel's nets{}",
+                slot + 1,
+                channels[slot].join(", "),
+                if self.group.reversible { " in either direction" } else { " in the same direction (the group is not reversible)" }
+            ));
+        }
+        struct Search<'a> {
+            options: &'a [Vec<(usize, bool)>],
+            linked: &'a [(usize, usize)],
+            k: usize,
+            used: Vec<bool>,
+            slot_of: Vec<usize>,
+            flip_of: Vec<bool>,
+            visits: usize,
+        }
+        impl Search<'_> {
+            fn go(&mut self, slot: usize) -> bool {
+                self.visits += 1;
+                if self.visits > 1_000_000 {
+                    return false;
+                }
+                if slot == self.k {
+                    return self.linked.iter().all(|&(i, j)| {
+                        let moved = |c: usize| self.slot_of[c] != c;
+                        self.flip_of[i] == self.flip_of[j] && moved(i) == moved(j) && !(self.k >= 4 && self.slot_of[i].abs_diff(self.slot_of[j]) != 1)
+                    });
+                }
+                for &(c, flip) in &self.options[slot] {
+                    if self.used[c] {
+                        continue;
+                    }
+                    self.used[c] = true;
+                    self.slot_of[c] = slot;
+                    self.flip_of[c] = flip;
+                    if self.go(slot + 1) {
+                        return true;
+                    }
+                    self.used[c] = false;
+                }
+                false
+            }
+        }
+        let mut search = Search { options: &options, linked: &self.linked_channels, k, used: vec![false; k], slot_of: vec![0; k], flip_of: vec![false; k], visits: 0 };
+        if search.go(0) {
+            return Ok(());
+        }
+        if search.visits > 1_000_000 {
+            return Err("the channel search stopped at its limit without deciding; this configuration is refused".into());
+        }
+        Err(format!(
+            "no order of the channels gives it{}",
+            if self.linked_channels.is_empty() { "" } else { " with both channels of a differential pair flipped and moved together and kept adjacent (D3)" }
+        ))
     }
 
     pub(crate) fn json_summary(&self) -> Value {
@@ -208,7 +446,116 @@ fn read_pin_data(group: &SwapGroup, project_dir: &Path) -> Result<PinData, Strin
 
 /// Resolve every group of the intent against the board.
 pub(crate) fn resolve(intent: &DesignIntent, model: &BoardModel, input: &ResolveInput) -> Vec<Domain> {
-    intent.swap_groups.iter().map(|g| resolve_one(g, intent, model, input)).collect()
+    let mut domains: Vec<Domain> = intent.swap_groups.iter().map(|g| resolve_one(g, intent, model, input)).collect();
+    respect_other_groups(&mut domains, input);
+    for d in &mut domains {
+        if d.error.is_none() {
+            d.exti = exti_check(d, model);
+            if d.group.kind == "peripheral" {
+                let before = d.configs.len();
+                let current = d.current.clone();
+                let configs = std::mem::take(&mut d.configs);
+                d.configs = configs.into_iter().filter(|c| *c == current || d.config_problem(c).is_none()).collect();
+                if d.configs.len() < before {
+                    d.refused.push(json!({"configurations_refused": before - d.configs.len(), "reason": "they put two interrupt nets on one STM32 EXTI line (see limits.exti)"}));
+                }
+            }
+        }
+        d.limits = limits(d);
+    }
+    domains
+}
+
+/// Review E-M2: the EXTI lines of a group's pads and of the interrupt nets
+/// on the part's other pads, when the group has ST pin data.
+fn exti_check(d: &Domain, model: &BoardModel) -> Option<ExtiCheck> {
+    let st = d.st.as_ref()?;
+    if !matches!(d.group.kind.as_str(), "gpio" | "peripheral") {
+        return None;
+    }
+    let line_of = |pad: &str| st.by_position(pad).and_then(|p| exti_line(&p.port_pin));
+    let line_of_pad: BTreeMap<String, u32> = d.current.keys().filter_map(|p| line_of(p).map(|l| (p.clone(), l))).collect();
+    let fixed = model
+        .pads
+        .iter()
+        .filter(|p| p.reference == d.group.part && !d.current.contains_key(&p.number))
+        .filter_map(|p| p.net.as_ref().filter(|n| interrupt_net(n)).and_then(|n| line_of(&p.number).map(|l| (n.clone(), l))))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Some(ExtiCheck { line_of_pad, fixed })
+}
+
+/// Review E-M1: groups on one part know each other's constraints. A net a
+/// `peripheral` group binds to a function (its `signals`) may be moved by a
+/// `gpio` or `connector` group on the same part only to pads whose ST pin
+/// carries that exact function and that the peripheral group lists; without
+/// ST pin data for the part it does not move there at all. Before, the gpio
+/// group treated it as plain GPIO and could move USART1_TX to PC13.
+fn respect_other_groups(domains: &mut [Domain], input: &ResolveInput) {
+    struct Binding {
+        part: String,
+        net: String,
+        signal: String,
+        group: String,
+        pads: Vec<String>,
+        st: Option<PinData>,
+        files: Option<SwapGroup>,
+    }
+    let bindings: Vec<Binding> = domains
+        .iter()
+        .filter(|d| d.group.kind == "peripheral")
+        .flat_map(|d| {
+            d.group.signals.iter().map(|(net, signal)| Binding {
+                part: d.group.part.clone(),
+                net: net.clone(),
+                signal: signal.clone(),
+                group: d.group.id.clone(),
+                pads: d.group.pads.clone(),
+                st: d.st.clone(),
+                files: d.group.pin_data.as_ref().map(|_| d.group.clone()),
+            })
+        })
+        .collect();
+    for d in domains.iter_mut() {
+        if !matches!(d.group.kind.as_str(), "gpio" | "connector") || d.error.is_some() {
+            continue;
+        }
+        for b in bindings.iter().filter(|b| b.part == d.group.part && d.movable.contains(&b.net)) {
+            let Some(home) = d.current.iter().find(|(_, n)| n.as_deref() == Some(b.net.as_str())).map(|(p, _)| p.clone()) else { continue };
+            let st = d.st.clone().or_else(|| b.st.clone()).or_else(|| b.files.as_ref().and_then(|g| read_pin_data(g, input.project_dir).ok()));
+            d.bound.insert(b.net.clone(), json!({"group": b.group, "signal": b.signal}));
+            let ok: BTreeSet<String> = match &st {
+                Some(st) => d
+                    .current
+                    .keys()
+                    .filter(|pad| **pad == home || (b.pads.contains(pad) && st.by_position(pad).is_some_and(|p| p.has_signal(&b.signal))))
+                    .cloned()
+                    .collect(),
+                None => [home.clone()].into(),
+            };
+            let ok: BTreeSet<String> = match d.allowed.get(&b.net) {
+                Some(prev) => ok.intersection(prev).cloned().collect(),
+                None => ok,
+            };
+            let others: Vec<String> = ok.iter().filter(|p| **p != home).map(|p| format!("{}.{p}", d.group.part)).collect();
+            d.refused.push(json!({
+                "net": b.net,
+                "bound_by": b.group,
+                "reason": match (&st, others.is_empty()) {
+                    (None, _) => format!("{} carries {} for peripheral group '{}', and without ST pin data the pins that carry it are unknown: group '{}' does not move it (move it with '{}')", b.net, b.signal, b.group, d.group.id, b.group),
+                    (Some(_), true) => format!("{} carries {} for peripheral group '{}', and no other pad of group '{}' carries {} and is listed by '{}': it stays (move it with '{}')", b.net, b.signal, b.group, d.group.id, b.signal, b.group, b.group),
+                    (Some(_), false) => format!("{} carries {} for peripheral group '{}': it moves only to pads that carry {} and that '{}' lists ({})", b.net, b.signal, b.group, b.signal, b.group, others.join(", ")),
+                },
+            }));
+            d.allowed.insert(b.net.clone(), ok);
+        }
+        // A group whose every net is now held in place offers nothing.
+        let can_move = d.movable.iter().any(|n| d.allowed.get(n).is_none_or(|ok| ok.len() > 1));
+        if !can_move && !d.movable.is_empty() {
+            d.error = Some("every movable net is held in place by its electrical limits or by another group's function on the same part".into());
+        }
+    }
 }
 
 fn empty(group: &SwapGroup) -> Domain {
@@ -224,6 +571,9 @@ fn empty(group: &SwapGroup) -> Domain {
         limits: Value::Null,
         linked_channels: Vec::new(),
         error: None,
+        exti: None,
+        peripheral_options: Vec::new(),
+        bound: BTreeMap::new(),
     }
 }
 
@@ -267,7 +617,35 @@ fn limits(d: &Domain) -> Value {
     } else {
         "n/a"
     };
-    let mut out = json!({"io_structure": io, "pin_speed": speed, "boot_strap": boot});
+    // Review E-M2: analog function, EXTI line and I/O supply domain: checked
+    // where ST's pin data allows, otherwise said to be not checked.
+    let st = d.st.as_ref().filter(|_| mcu);
+    let analog = match (mcu, st) {
+        (false, _) => "n/a".to_string(),
+        (true, Some(_)) => "checked for nets named as analog (ADC, AIN, ANALOG, SENSE, VMON, NTC, THERM, DAC, AOUT, …) or with intent role 'sensitive': they keep their pin's ADC/DAC/comparator/op-amp function (ST pin data). NOT checked for other nets: a net used as an analog input under another name may land on a pin without ADC; name it so or mark it 'sensitive'".into(),
+        (true, None) => "NOT checked: no pin_data, so which pins have an ADC/DAC/comparator function is unknown; list only pads every analog net of the group may use".into(),
+    };
+    let exti = match (mcu, d.exti.as_ref()) {
+        (false, _) => "n/a".to_string(),
+        (true, Some(_)) => "checked for nets named as interrupts (IRQ, INT, INTn, EXTI, ALERT, DRDY, WAKE, …): two of them never newly share an STM32 EXTI line (same pin number on another port). NOT checked for other nets used as interrupts: name them so".into(),
+        (true, None) => "NOT checked: no ST pin_data (or not an STM32), so EXTI line sharing between interrupt inputs (PA3/PB3 share EXTI3 on STM32) is not known".into(),
+    };
+    let supply = match (mcu, st) {
+        (false, _) => "n/a".to_string(),
+        (true, Some(st)) => match st.pins.iter().find(|p| p.kind == "Power" && p.name.to_ascii_uppercase().starts_with("VDDIO")) {
+            Some(p) => format!("NOT checked: this part has a second I/O supply ({} on pin {}); which pins it powers is not in ST's open pin data, so a net may move between the VDD and {} domains: check the datasheet's pin table, or list only pads of one domain", p.name, p.position, p.name),
+            None => "checked: ST's pin data lists no second I/O supply (VDDIO2) for this part, so its I/O pins share one supply domain".into(),
+        },
+        (true, None) => "NOT checked: no pin_data, so the I/O supply domain of each pin (VDD, VDDIO2) is not known".into(),
+    };
+    let mut out = json!({"io_structure": io, "pin_speed": speed, "boot_strap": boot, "analog": analog, "exti": exti, "supply_domain": supply});
+    if matches!(d.group.kind.as_str(), "gpio" | "connector") {
+        out["bound_by_other_groups"] = if d.bound.is_empty() {
+            json!("checked: no net of this group is bound to a function by a peripheral group on the same part")
+        } else {
+            json!({"checked": "nets a peripheral group on the same part binds to a function move only to pads that carry it and that group lists", "nets": d.bound})
+        };
+    }
     if d.group.kind == "esd_channels" {
         out["pairs"] = json!(if d.linked_channels.is_empty() {
             "no differential pair on these channels".to_string()
@@ -358,7 +736,7 @@ fn resolve_pads(d: &mut Domain, intent: &DesignIntent, model: &BoardModel, input
             }
         }
     }
-    apply_electrical_limits(d, input);
+    apply_electrical_limits(d, input, intent);
     if d.movable.is_empty() {
         d.error = Some("no movable net on the group's pads".into());
     } else if d.current.len() < 2 {
@@ -370,7 +748,10 @@ fn resolve_pads(d: &mut Domain, intent: &DesignIntent, model: &BoardModel, input
 /// - 5 V tolerance: a net on an FT pin moves only to FT pins unless the
 ///   group's `signal_level_v` is at most 3.6 V (ST datasheet pin table).
 /// - nRF52840: low-frequency-only pins take only `slow_nets`.
-fn apply_electrical_limits(d: &mut Domain, input: &ResolveInput) {
+/// - Review E-M2: a net used as analog (by name or intent role
+///   `sensitive`) on a pin with an analog function (ADC input, DAC output,
+///   comparator or op-amp input) moves only to pins with the same functions.
+fn apply_electrical_limits(d: &mut Domain, input: &ResolveInput, intent: &DesignIntent) {
     let pads: Vec<String> = d.current.keys().cloned().collect();
     let low_voltage = d.group.signal_level_v.is_some_and(|v| v <= LOW_VOLTAGE_MAX);
     let nets: Vec<(String, String)> = d.current.iter().filter_map(|(p, n)| n.clone().map(|n| (n, p.clone()))).collect();
@@ -389,6 +770,14 @@ fn apply_electrical_limits(d: &mut Domain, input: &ResolveInput) {
                 let to = st.by_position(pad).and_then(|p| p.five_volt_tolerant());
                 if from == Some(true) && to != Some(true) && !low_voltage {
                     why.insert(pad.clone(), format!("{} is not 5 V tolerant ({}) and {net} sits on a 5 V-tolerant pin; set signal_level_v if the signal is 3.3 V", st.by_position(pad).map_or("?".to_string(), |p| p.port_pin.clone()), st.by_position(pad).and_then(|p| p.io_structure.clone()).unwrap_or_else(|| "structure not in the datasheet".into())));
+                    continue;
+                }
+            }
+            if let Some(st) = d.st.as_ref().filter(|_| analog_net(&net, intent)) {
+                let need = st.by_position(&home).map(analog_kinds).unwrap_or_default();
+                let have = st.by_position(pad).map(analog_kinds).unwrap_or_default();
+                if let Some(missing) = need.iter().find(|k| !have.contains(*k)) {
+                    why.insert(pad.clone(), format!("{} has no {missing} and {net} is an analog net (by its name or intent role 'sensitive') on {}, which has one", st.by_position(pad).map_or("?".to_string(), |p| p.port_pin.clone()), st.by_position(&home).map_or("?".to_string(), |p| p.port_pin.clone())));
                     continue;
                 }
             }
@@ -493,6 +882,13 @@ fn resolve_peripheral(d: &mut Domain, intent: &DesignIntent, model: &BoardModel,
         if options.iter().any(Vec::is_empty) {
             continue;
         }
+        // Round-1 review Low 3: every candidate pad is in play and the
+        // options are kept, so a requested remap is checked directly even
+        // when the sample below is capped.
+        for pad in options.iter().flatten() {
+            d.current.entry(pad.clone()).or_insert(None);
+        }
+        d.peripheral_options.push((instance.clone(), need.iter().zip(&options).map(|((net, _, _), pads)| (net.clone(), pads.iter().cloned().collect())).collect()));
         // Cartesian product with distinct pads.
         let mut partial: Vec<Vec<String>> = vec![Vec::new()];
         for opts in &options {
@@ -532,7 +928,7 @@ fn resolve_peripheral(d: &mut Domain, intent: &DesignIntent, model: &BoardModel,
         }
     }
     d.st = Some(st);
-    apply_electrical_limits(d, input);
+    apply_electrical_limits(d, input, intent);
     let before = configs.len();
     configs.retain(|c| d.admits_config(c));
     if configs.len() < before {
@@ -645,7 +1041,7 @@ fn resolve_esd(d: &mut Domain, intent: &DesignIntent, model: &BoardModel) {
     if stopped {
         d.refused.push(json!({
             "search_stopped": {"visited": visits, "configurations_kept": d.configs.len(), "max_configurations": MAX_CONFIGS, "max_visits": MAX_ESD_VISITS},
-            "reason": "the channel orders were searched one at a time and the search stopped at the limit: further alternatives may exist and are not offered (and refusal counts are of the orders searched)",
+            "reason": "the channel orders were searched one at a time and the search stopped at the limit: the alternatives offered are a sample (the first orders in lexicographic order), further ones exist and are not offered, and refusal counts are of the orders searched. apply_pin_swaps checks a requested configuration directly, so any legal one is accepted",
         }));
     }
     if half_pair > 0 {

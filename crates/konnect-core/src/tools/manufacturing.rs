@@ -286,9 +286,17 @@ async fn handle_export_manufacturing_package(
     // JLCPCB's PCB order takes one zip of the Gerber and drill files. Built
     // only from this run's verified files, so a stale file in the directory
     // cannot ride along.
+    let stem = board.file_stem().and_then(|s| s.to_str()).unwrap_or("board");
+    let zip_path = output_dir.join(format!("gerbers-{stem}.zip"));
+    // Review E-L8: a zip from an earlier run is never left beside this run's
+    // files (it is the file a person would upload).
+    if is_jlcpcb && !warnings.is_empty() && zip_path.exists() {
+        match std::fs::remove_file(&zip_path) {
+            Ok(()) => warnings.push(format!("No Gerber zip was built (the Gerber or drill export failed); the earlier {} was removed", zip_path.display())),
+            Err(e) => warnings.push(format!("No Gerber zip was built, and the earlier {} could not be removed ({e}): do not upload it", zip_path.display())),
+        }
+    }
     if is_jlcpcb && warnings.is_empty() {
-        let stem = board.file_stem().and_then(|s| s.to_str()).unwrap_or("board");
-        let zip_path = output_dir.join(format!("gerbers-{stem}.zip"));
         let members: Vec<PathBuf> = verified_paths.iter().filter(|p| p.starts_with(&gerber_dir)).cloned().collect();
         match write_zip(&zip_path, &members) {
             Ok(()) => {
@@ -425,9 +433,15 @@ async fn handle_export_manufacturing_package(
                             .as_array()
                             .map(|refs| refs.iter().filter_map(|r| r.as_str().map(str::to_string)).collect())
                             .unwrap_or_default();
-                        match jlcpcb_bom_sourcing(&source, &allowed) {
+                        // Review E-M4, E-L2, E-L4: the LCSC column, the parts
+                        // taken out of the BOM, and every number checked as
+                        // assign_lcsc_parts checks it.
+                        let db = super::integration::resolve_db_path(&json!({}), ctx);
+                        let (src, sch_path, not_placed, removed, allowed_refs) =
+                            (source.clone(), sch.clone(), cpl_not_placed.clone(), bom_not_placed_removed.clone(), allowed.clone());
+                        match tokio::task::spawn_blocking(move || jlcpcb_bom_checks(&src, &sch_path, &db, &not_placed, &removed, &allowed_refs)).await {
                             Ok(problems) => warnings.extend(problems),
-                            Err(e) => warnings.push(format!("JLCPCB BOM sourcing check failed: {e:#}")),
+                            Err(e) => warnings.push(format!("JLCPCB BOM checks stopped: {e}")),
                         }
                         jlcpcb_bom_designators(&source).map(Some)
                     } else {
@@ -1224,16 +1238,22 @@ fn write_zip(zip_path: &Path, members: &[PathBuf]) -> anyhow::Result<()> {
         bail!("no Gerber or drill files to zip");
     }
     let tmp = zip_path.with_extension("zip.tmp");
-    let mut archive = zip::ZipWriter::new(std::fs::File::create(&tmp)?);
-    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    for member in members {
-        let name = member.file_name().and_then(|n| n.to_str()).context("non-UTF-8 file name")?;
-        archive.start_file(name, options)?;
-        archive.write_all(&std::fs::read(member)?)?;
-    }
-    archive.finish()?;
-    std::fs::rename(&tmp, zip_path)?;
-    Ok(())
+    let build = || -> anyhow::Result<()> {
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&tmp)?);
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for member in members {
+            let name = member.file_name().and_then(|n| n.to_str()).context("non-UTF-8 file name")?;
+            archive.start_file(name, options)?;
+            archive.write_all(&std::fs::read(member)?)?;
+        }
+        archive.finish()?;
+        std::fs::rename(&tmp, zip_path)?;
+        Ok(())
+    };
+    // Review E-L8: a failed zip leaves no `.zip.tmp` behind.
+    build().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Every JLCPCB BOM row must carry an LCSC number (`C` and digits), unless
@@ -1321,6 +1341,126 @@ fn jlcpcb_designator_mismatch(
         ));
     }
     Some(message)
+}
+
+/// Every check of the final JLCPCB BOM (after non-placements left it): the
+/// LCSC column's format, consent for each part taken out (E-L2), and each
+/// number checked against its part in the JLCPCB database (E-M4, E-L4).
+/// Blocking (SQLite); also run by the scratch-board harness test.
+fn jlcpcb_bom_checks(source: &str, schematic: &Path, db: &Path, not_placed: &[NotPlaced], removed: &[String], allowed: &BTreeSet<String>) -> Vec<String> {
+    let mut warnings = match jlcpcb_bom_sourcing(source, allowed) {
+        Ok(problems) => problems,
+        Err(e) => vec![format!("JLCPCB BOM sourcing check failed: {e:#}")],
+    };
+    warnings.extend(bom_removal_warnings(not_placed, removed, allowed));
+    let checked = if db.exists() {
+        super::lcsc_assign::sourcing(schematic, db, 1).map_err(|e| format!("{e:#}"))
+    } else {
+        Err(format!("no JLCPCB database at {} (run download_jlcpcb_database)", db.display()))
+    };
+    match jlcpcb_bom_numbers(source) {
+        Ok(numbers) => warnings.extend(jlcpcb_part_checks(&numbers, allowed, &checked)),
+        Err(e) => warnings.push(format!("JLCPCB BOM part check failed: {e:#}")),
+    }
+    warnings
+}
+
+/// Designator → the LCSC number of its BOM row (rows with a number only).
+fn jlcpcb_bom_numbers(source: &str) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    let mut reader = csv::ReaderBuilder::new().trim(csv::Trim::All).from_reader(source.as_bytes());
+    let headers = reader.headers()?.clone();
+    let reference = headers
+        .iter()
+        .position(|h| matches!(h, "Designator" | "Reference" | "Refs"))
+        .context("JLCPCB BOM has no Designator/Reference/Refs column")?;
+    let mut out = std::collections::BTreeMap::new();
+    let Some(lcsc) = headers.iter().position(|h| {
+        let h = h.to_ascii_lowercase();
+        h.starts_with("lcsc") || h.starts_with("jlcpcb part")
+    }) else {
+        return Ok(out);
+    };
+    for row in reader.records() {
+        let row = row?;
+        let number = row.get(lcsc).unwrap_or("").trim();
+        if number.is_empty() || number == "~" {
+            continue;
+        }
+        for r in row.get(reference).unwrap_or("").split(',').map(str::trim).filter(|r| !r.is_empty()) {
+            out.insert(r.to_string(), number.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Review E-L2: a designator taken out of the JLCPCB BOM makes the package
+/// incomplete unless the caller listed it in `allow_unsourced` (consent that
+/// it is not assembled). Every such designator was in the schematic's BOM
+/// export (in BOM, not DNP) while its footprint is not a placement, so board
+/// and schematic disagree about it; the warning says so with the board's
+/// attributes.
+fn bom_removal_warnings(not_placed: &[NotPlaced], removed_from_bom: &[String], allowed: &BTreeSet<String>) -> Vec<String> {
+    let unconsented: Vec<String> = removed_from_bom
+        .iter()
+        .filter(|r| !allowed.contains(*r))
+        .map(|r| {
+            let reasons = not_placed.iter().find(|fp| &fp.reference == r).map(|fp| fp.reasons.join(", ")).unwrap_or_default();
+            format!("{r} (board: {reasons})")
+        })
+        .collect();
+    if unconsented.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "Parts taken out of the JLCPCB BOM because their footprint is not a placement, while the schematic has them in the BOM and not DNP (board and schematic disagree): {} — list each in allow_unsourced to confirm it is not assembled, or fix the footprint attribute or the symbol (DNP / exclude from BOM)",
+        unconsented.join("; ")
+    )]
+}
+
+/// Review E-M4, E-L4: each BOM designator's LCSC number as assign_lcsc_parts
+/// checks it. A number that fails its check, or whose package or identity
+/// could not be compared and that no person confirmed, makes the package
+/// incomplete; so do a missing database and sheets that were not scanned.
+/// Designators in `allow_unsourced` are not checked.
+fn jlcpcb_part_checks(numbers: &std::collections::BTreeMap<String, String>, allowed: &BTreeSet<String>, checked: &Result<super::lcsc_assign::Sourcing, String>) -> Vec<String> {
+    let sourcing = match checked {
+        Ok(s) => s,
+        Err(reason) => {
+            return vec![format!(
+                "The BOM's LCSC numbers were not checked against their parts ({reason}): only their format was. Fix that and export again"
+            )];
+        }
+    };
+    let (mut unchecked, mut failed, mut unknown) = (Vec::new(), Vec::new(), Vec::new());
+    for (r, bom_number) in numbers.iter().filter(|(r, _)| !allowed.contains(*r)) {
+        // The BOM's number must be the one checked (the schematic's field);
+        // a row without a number is the format check's warning.
+        let Some(d) = sourcing.by_reference.get(r).filter(|d| d["lcsc"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(bom_number))) else {
+            unknown.push(format!("{r} {bom_number}"));
+            continue;
+        };
+        let number = bom_number.as_str();
+        let items = |key: &str| d[key].as_array().map(|a| a.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+        match d["status"].as_str() {
+            Some("unchecked") => unchecked.push(format!("{r} {number} ({})", items("unchecked"))),
+            Some("problem" | "rejected") => failed.push(format!("{r} {number} ({})", items("problems"))),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if !failed.is_empty() {
+        out.push(format!("JLCPCB BOM LCSC numbers that fail their check: {} — fix the number with assign_lcsc_parts, or have a person confirm it there (confirm) if the comparison is wrong", failed.join(" | ")));
+    }
+    if !unchecked.is_empty() {
+        out.push(format!("JLCPCB BOM LCSC numbers not fully checked: {} — check each part by hand and record it with assign_lcsc_parts confirm [{{reference, lcsc, by, why}}]", unchecked.join(" | ")));
+    }
+    if !unknown.is_empty() {
+        out.push(format!("JLCPCB BOM numbers the LCSC check did not find on that symbol in the schematic's scanned sheets (not checked): {}", unknown.join(", ")));
+    }
+    if !sourcing.sheets_not_scanned.is_empty() {
+        out.push(format!("Sheets placed more than once were not checked for LCSC numbers: {}", sourcing.sheets_not_scanned.join(", ")));
+    }
+    out
 }
 
 /// One note per designator taken out of the JLCPCB BOM, naming the footprint
@@ -1709,6 +1849,11 @@ mod package_export_option_tests {
             std::sync::Arc::new(crate::router::ToolRouter::new()),
         );
 
+        // Review E-L8: a zip from an earlier run must not stay beside a
+        // failed run's files.
+        std::fs::create_dir_all(dir.path().join("package")).unwrap();
+        let stale = dir.path().join("package/gerbers-live_ipc.zip");
+        std::fs::write(&stale, b"old").unwrap();
         let result = handle_export_manufacturing_package(
             &json!({
                 "board": board.display().to_string(),
@@ -1722,6 +1867,8 @@ mod package_export_option_tests {
         assert!(result.is_error, "incomplete package must fail closed");
         let body = result_json(&result);
         assert_eq!(body["complete"], false);
+        assert!(!stale.exists(), "the earlier zip is removed");
+        assert!(body["warnings"].to_string().contains("the earlier"), "{body}");
         assert_eq!(body["files"], json!([]));
         assert!(body["warnings"].as_array().unwrap().len() >= 2, "{body}");
         assert!(body["next_steps"]
@@ -2725,7 +2872,7 @@ mod cpl_bom_exclusion_tests {
     /// its footprint is pads only. Before: "missing from CPL [J3]" and an
     /// unsourced row, so the package read incomplete.
     #[test]
-    fn a_pads_only_footprint_leaves_the_bom_and_the_package_is_complete() {
+    fn a_pads_only_footprint_leaves_the_bom_and_the_package_is_complete_once_allowed() {
         let bom = "\"Comment\",\"Designator\",\"Footprint\",\"LCSC Part #\"\n\
                    \"TC2030\",\"J3\",\"Tag-Connect\",\"\"\n\
                    \"1k\",\"R1\",\"R_0402\",\"C11702\"\n";
@@ -2738,6 +2885,11 @@ mod cpl_bom_exclusion_tests {
         let bom_refs = jlcpcb_bom_designators(&rewritten).unwrap();
         let cpl_refs = BTreeSet::from(["R1".to_string()]);
         assert_eq!(jlcpcb_designator_mismatch(&cpl_refs, &bom_refs, &not_placed()), None);
+        // Review E-L2: taking J3 out needs the caller's consent.
+        let w = super::bom_removal_warnings(&not_placed(), &removed, &BTreeSet::new());
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("J3 (board: exclude_from_pos_files, exclude_from_bom)") && w[0].contains("board and schematic disagree"), "{w:?}");
+        assert!(super::bom_removal_warnings(&not_placed(), &removed, &BTreeSet::from(["J3".to_string()])).is_empty());
         let notes = super::bom_removal_notes(&not_placed(), &removed);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].starts_with("J3 removed from the JLCPCB BOM") && notes[0].contains("exclude_from_pos_files"), "{notes:?}");
@@ -2803,5 +2955,127 @@ mod cpl_bom_exclusion_tests {
     fn a_board_without_exclusions_leaves_the_bom_untouched() {
         let bom = "Comment,Designator,Footprint,LCSC Part #\n1k,R1,R_0402,C11702\n";
         assert_eq!(drop_unplaced_bom_designators(bom, &[]).unwrap(), (None, vec![]));
+    }
+}
+
+#[cfg(test)]
+mod fix2c_export_tests {
+    //! Review fixes 2c: the export checks each LCSC number as
+    //! assign_lcsc_parts does (E-M4), sheets not scanned (E-L4), and leaves
+    //! no stale zip (E-L8).
+    use super::*;
+    use crate::tools::lcsc_assign::Sourcing;
+    use std::collections::BTreeMap;
+
+    fn sourcing(entries: &[(&str, Value)], sheets: &[&str]) -> Result<Sourcing, String> {
+        Ok(Sourcing { by_reference: entries.iter().map(|(r, v)| (r.to_string(), v.clone())).collect(), sheets_not_scanned: sheets.iter().map(|s| s.to_string()).collect() })
+    }
+    use serde_json::Value;
+
+    fn numbers(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn unchecked_failed_and_unknown_numbers_each_make_the_package_incomplete() {
+        let s = sourcing(&[
+            ("R1", json!({"status": "ok", "lcsc": "C1"})),
+            ("J1", json!({"status": "unchecked", "lcsc": "C2", "unchecked": ["package: no LCSC package is known for footprint 'X'"]})),
+            ("C1", json!({"status": "problem", "lcsc": "C3", "problems": ["identity: the value '100n' (100nF) is not in the part's description 'resistor'"]})),
+            ("U1", json!({"status": "ok", "lcsc": "C9"})),
+        ], &[]);
+        let w = jlcpcb_part_checks(&numbers(&[("R1", "C1"), ("J1", "C2"), ("C1", "C3"), ("U1", "C4"), ("X1", "C5")]), &BTreeSet::new(), &s);
+        let all = w.join("\n");
+        assert_eq!(w.len(), 3, "{all}");
+        assert!(all.contains("J1 C2 (package: no LCSC package is known for footprint 'X')"), "{all}");
+        assert!(all.contains("C1 C3 (identity: the value '100n'"), "{all}");
+        assert!(all.contains("U1 C4") && all.contains("X1 C5"), "a BOM number that is not the checked one is not passed: {all}");
+        assert!(!all.contains("R1"), "{all}");
+        // allow_unsourced skips the check; a confirmed (ok) part passes.
+        let allowed = BTreeSet::from(["J1".to_string(), "C1".to_string(), "U1".to_string(), "X1".to_string()]);
+        assert!(jlcpcb_part_checks(&numbers(&[("R1", "C1"), ("J1", "C2"), ("C1", "C3"), ("U1", "C4"), ("X1", "C5")]), &allowed, &s).is_empty());
+    }
+
+    #[test]
+    fn a_missing_database_or_unscanned_sheets_are_said() {
+        let w = jlcpcb_part_checks(&numbers(&[("R1", "C1")]), &BTreeSet::new(), &Err("no JLCPCB database at /x".into()));
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("not checked against their parts (no JLCPCB database at /x)"), "{w:?}");
+        let w = jlcpcb_part_checks(&numbers(&[("R1", "C1")]), &BTreeSet::new(), &sourcing(&[("R1", json!({"status": "ok", "lcsc": "C1"}))], &["amp.kicad_sch"]));
+        assert_eq!(w, ["Sheets placed more than once were not checked for LCSC numbers: amp.kicad_sch"]);
+    }
+
+    /// The whole BOM check on a schematic and a seeded database: a right
+    /// number passes, a resistor's number on the wrong value fails.
+    #[test]
+    fn the_bom_checks_read_the_schematic_and_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("jlc.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE components (LCSC TEXT, MFR_Part TEXT, Package TEXT, Manufacturer TEXT, Library_Type TEXT, Description TEXT, Datasheet TEXT, Price REAL, Stock INTEGER, Category TEXT);
+             INSERT INTO components VALUES
+              ('C25744','0402WGF1002TCE','0402','UNI-ROYAL','Basic','62.5mW 10kΩ ±1% Thick Film Resistor','',0.0005,40000000,''),
+              ('C25900','0402WGF4701TCE','0402','UNI-ROYAL','Basic','62.5mW 4.7kΩ ±1% Thick Film Resistor','',0.0005,40000000,'');",
+        )
+        .unwrap();
+        let sch = dir.path().join("t.kicad_sch");
+        let text = include_str!("../../tests/fixtures/test.kicad_sch")
+            .replace("(property \"Value\" \"10k\" (at 100 50 90) (effects (font (size 1.27 1.27))))", "(property \"Value\" \"10k\" (at 100 50 90) (effects (font (size 1.27 1.27))))\n    (property \"LCSC\" \"C25744\" (at 100 50 0) (effects (font (size 1.27 1.27)) hide))")
+            .replace("(property \"Value\" \"4.7k\" (at 120 50 90) (effects (font (size 1.27 1.27))))", "(property \"Value\" \"4.7k\" (at 120 50 90) (effects (font (size 1.27 1.27))))\n    (property \"LCSC\" \"C25744\" (at 120 50 0) (effects (font (size 1.27 1.27)) hide))");
+        std::fs::write(&sch, text).unwrap();
+        let bom = "Comment,Designator,Footprint,LCSC Part #\n10k,R1,R_0402,C25744\n4.7k,R2,R_0402,C25744\n";
+        let w = jlcpcb_bom_checks(bom, &sch, &db, &[], &[], &BTreeSet::new());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("fail their check: R2 C25744 (identity: the value '4.7k'"), "{w:?}");
+        let w = jlcpcb_bom_checks(bom, &sch, &dir.path().join("none.db"), &[], &[], &BTreeSet::new());
+        assert!(w[0].contains("no JLCPCB database"), "{w:?}");
+    }
+
+    #[test]
+    fn a_failed_zip_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("gerbers-b.zip");
+        let err = write_zip(&zip, &[dir.path().join("missing.gbr")]).unwrap_err();
+        assert!(format!("{err:#}").contains("No such file") || format!("{err:#}").contains("missing"), "{err:#}");
+        assert!(!dir.path().join("gerbers-b.zip.tmp").exists() && !zip.exists());
+    }
+}
+
+#[cfg(test)]
+mod fix2c_board_harness {
+    //! Review fixes 2c: the JLCPCB assembly export needs a live KiCad for the
+    //! CPL midpoints, so its BOM checks are run here on saved files:
+    //! `FIX2C_BOARD`, `FIX2C_SCH`, `FIX2C_DB`, `FIX2C_OUT`, optional
+    //! `FIX2C_ALLOW` (comma list). Prints every warning.
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "runs kicad-cli on a board given by environment variables"]
+    async fn fix2c_bom_checks_on_a_saved_board() {
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} not set"));
+        let (board, sch, db, out) = (PathBuf::from(var("FIX2C_BOARD")), PathBuf::from(var("FIX2C_SCH")), PathBuf::from(var("FIX2C_DB")), PathBuf::from(var("FIX2C_OUT")));
+        let allowed: BTreeSet<String> = std::env::var("FIX2C_ALLOW").unwrap_or_default().split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+        std::fs::create_dir_all(&out).unwrap();
+        let bom_path = out.join("BOM.csv");
+        let options = cli::BomOptions {
+            fields: Some("Value,Reference,Footprint,LCSC"),
+            labels: Some("Comment,Designator,Footprint,LCSC Part #"),
+            group_by: Some("Value,Footprint,LCSC"),
+            exclude_dnp: true,
+        };
+        cli::export_bom_with_ref_range_delimiter("kicad-cli", &sch, &bom_path, &options, "").await.unwrap();
+        let mut source = std::fs::read_to_string(&bom_path).unwrap();
+        let not_placed = not_placed_footprints(&std::fs::read_to_string(&board).unwrap());
+        let (rewritten, removed) = drop_unplaced_bom_designators(&source, &not_placed).unwrap();
+        if let Some(r) = rewritten {
+            source = r;
+        }
+        let warnings = jlcpcb_bom_checks(&source, &sch, &db, &not_placed, &removed, &allowed);
+        println!("REMOVED_FROM_BOM {removed:?}");
+        for w in &warnings {
+            println!("WARNING {w}");
+        }
+        println!("COMPLETE {}", warnings.is_empty());
     }
 }
