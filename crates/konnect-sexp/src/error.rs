@@ -37,6 +37,16 @@ pub enum SexpError {
         inspection_error: Option<String>,
     },
 
+    /// Konnect's own advisory document lock stayed held by another process
+    /// for longer than the lock wait (`KONNECT_LOCK_WAIT_S`, 30 s by
+    /// default). Nothing was read for a write and nothing was written: a hung
+    /// second Konnect process must not block every writer for ever.
+    #[error(
+        "Konnect's document lock for {path} stayed held by another process for {waited_s} s, so \
+         nothing was written. Another Konnect server may be hung or busy: stop it, or retry later"
+    )]
+    LockTimeout { path: PathBuf, waited_s: u64 },
+
     /// A revision-aware command found that one of its target items no longer
     /// matches the exact item revision on which the command was prepared.
     #[error("item conflict in {path}: {item}: {reason}")]

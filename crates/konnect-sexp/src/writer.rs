@@ -104,8 +104,8 @@ pub fn apply_edits(mut content: String, mut edits: Vec<SexpEdit>) -> String {
 /// can itself fail on a locked or read-only directory, and a write already
 /// failing is the wrong moment to start reporting a second error.
 pub fn write_atomic(path: &Path, content: &str) -> Result<(), SexpError> {
-    let lock = open_document_lock(path)?;
-    <std::fs::File as FileExt>::lock(&lock)?;
+    let path = &resolve_document_path(path)?;
+    let _lock = lock_document(path, LockMode::Exclusive)?;
     write_atomic_unlocked(path, content)
 }
 
@@ -166,8 +166,8 @@ pub fn replace_board_held_by_connected_kicad(
             path.display()
         )));
     }
-    let lock = open_document_lock(path)?;
-    <std::fs::File as FileExt>::lock(&lock)?;
+    let path = &resolve_document_path(path)?;
+    let _lock = lock_document(path, LockMode::Exclusive)?;
     if read_string_unlocked(path)? != expected {
         return Err(SexpError::Conflict {
             path: path.to_path_buf(),
@@ -220,8 +220,8 @@ pub fn write_atomic_if_unchanged(
     expected: &str,
     content: &str,
 ) -> Result<(), SexpError> {
-    let lock = open_document_lock(path)?;
-    <std::fs::File as FileExt>::lock(&lock)?;
+    let path = &resolve_document_path(path)?;
+    let _lock = lock_document(path, LockMode::Exclusive)?;
 
     let current = read_string_unlocked(path)?;
     if current != expected {
@@ -244,8 +244,8 @@ pub fn transact_atomic<T>(
     path: &Path,
     update: impl FnOnce(&str) -> Result<(String, T), SexpError>,
 ) -> Result<T, SexpError> {
-    let lock = open_document_lock(path)?;
-    <std::fs::File as FileExt>::lock(&lock)?;
+    let path = &resolve_document_path(path)?;
+    let _lock = lock_document(path, LockMode::Exclusive)?;
     let current = read_string_unlocked(path)?;
     let (next, result) = update(&current)?;
 
@@ -263,9 +263,106 @@ pub fn transact_atomic<T>(
 
 /// Read a complete document while participating in the document lock.
 pub fn read_consistent(path: &Path) -> Result<String, SexpError> {
-    let lock = open_document_lock(path)?;
-    <std::fs::File as FileExt>::lock_shared(&lock)?;
+    let path = &resolve_document_path(path)?;
+    let _lock = lock_document(path, LockMode::Shared)?;
     read_string_unlocked(path)
+}
+
+/// The document a write or a consistent read is about.
+///
+/// A file symlink is followed to the file it names, so the edit lands in the
+/// real document and the link stays a link; the link and its target then
+/// take one advisory lock, as they name one document (review A-7, the same
+/// rule `restore_checkpoint` follows). A link whose target cannot be resolved
+/// or is not a regular file is refused rather than replaced by a copy.
+/// Anything else is returned as given.
+pub fn resolve_document_path(path: &Path) -> Result<PathBuf, SexpError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let target = std::fs::canonicalize(path).map_err(|error| {
+                SexpError::InvalidValue(format!(
+                    "document path {} is a symlink whose target cannot be resolved ({error}); \
+                     nothing was written",
+                    path.display()
+                ))
+            })?;
+            if !std::fs::metadata(&target)?.is_file() {
+                return Err(SexpError::InvalidValue(format!(
+                    "document path {} is a symlink to {}, which is not a regular file; nothing \
+                     was written",
+                    path.display(),
+                    target.display()
+                )));
+            }
+            Ok(target)
+        }
+        _ => Ok(path.to_path_buf()),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+/// How long a writer waits for Konnect's advisory document lock before it
+/// gives up: `KONNECT_LOCK_WAIT_S` (seconds, > 0), else 30 s. Konnect holds
+/// the lock only while it reads, compares and replaces one file, which takes
+/// milliseconds, so a longer hold means a hung or stopped process.
+fn lock_wait_limit() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(limit) = test_lock_wait::get() {
+        return limit;
+    }
+    std::env::var("KONNECT_LOCK_WAIT_S")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0 && *seconds <= 86_400.0)
+        .map(std::time::Duration::from_secs_f64)
+        .unwrap_or(std::time::Duration::from_secs(30))
+}
+
+#[cfg(test)]
+pub(crate) mod test_lock_wait {
+    use std::cell::Cell;
+    use std::time::Duration;
+    thread_local!(static LIMIT: Cell<Option<Duration>> = const { Cell::new(None) });
+    pub(crate) fn set(limit: Option<Duration>) {
+        LIMIT.with(|cell| cell.set(limit));
+    }
+    pub(crate) fn get() -> Option<Duration> {
+        LIMIT.with(Cell::get)
+    }
+}
+
+/// Open the advisory lock of the document at `path` and take it, waiting at
+/// most [`lock_wait_limit`]. The lock is held until the returned file drops.
+pub(crate) fn lock_document(path: &Path, mode: LockMode) -> Result<std::fs::File, SexpError> {
+    let lock = open_document_lock(path)?;
+    let limit = lock_wait_limit();
+    let started = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_millis(5);
+    loop {
+        let attempt = match mode {
+            LockMode::Shared => <std::fs::File as FileExt>::try_lock_shared(&lock),
+            LockMode::Exclusive => <std::fs::File as FileExt>::try_lock(&lock),
+        };
+        match attempt {
+            Ok(()) => return Ok(lock),
+            Err(fs4::TryLockError::Error(error)) => return Err(error.into()),
+            Err(fs4::TryLockError::WouldBlock) => {}
+        }
+        let waited = started.elapsed();
+        if waited >= limit {
+            return Err(SexpError::LockTimeout {
+                path: path.to_path_buf(),
+                waited_s: waited.as_secs_f64().round() as u64,
+            });
+        }
+        std::thread::sleep(pause.min(limit - waited));
+        pause = (pause * 2).min(std::time::Duration::from_millis(200));
+    }
 }
 
 pub(crate) fn read_string_unlocked(path: &Path) -> Result<String, SexpError> {
@@ -480,8 +577,7 @@ fn hash_native_os_str(hasher: &mut Sha256, value: &OsStr) {
 /// The new file takes the ordinary create mode — `0o666 & !umask` on Unix,
 /// the same as any other newly created file.
 pub fn write_new_atomic(path: &Path, content: &str) -> Result<(), SexpError> {
-    let lock = open_document_lock(path)?;
-    <std::fs::File as FileExt>::lock(&lock)?;
+    let _lock = lock_document(path, LockMode::Exclusive)?;
     write_new_atomic_unlocked(path, content)
 }
 
@@ -1166,6 +1262,88 @@ mod atomic_write_tests {
         assert!(!path.exists(), "lock identity must not create the target");
     }
 
+    /// Review A-7: every revision-checked writer follows a file symlink to
+    /// the real document; the link stays a link and no copy appears beside it.
+    #[cfg(unix)]
+    #[test]
+    fn writers_follow_a_file_symlink_to_the_real_document() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(directory.path().join("real")).unwrap();
+        std::fs::create_dir_all(directory.path().join("link")).unwrap();
+        let real = directory.path().join("real/b.kicad_pcb");
+        let link = directory.path().join("link/ln.kicad_pcb");
+        std::fs::write(&real, "(kicad_pcb 0)").unwrap();
+        symlink(&real, &link).unwrap();
+        let is_link = || std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink();
+
+        write_atomic_if_unchanged(&link, "(kicad_pcb 0)", "(kicad_pcb 1)").unwrap();
+        assert!(is_link());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "(kicad_pcb 1)");
+        transact_atomic(&link, |current| Ok((current.replace('1', "2"), ()))).unwrap();
+        assert!(is_link());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "(kicad_pcb 2)");
+        write_atomic(&link, "(kicad_pcb 3)").unwrap();
+        assert!(is_link());
+        assert_eq!(read_consistent(&link).unwrap(), "(kicad_pcb 3)");
+        replace_board_held_by_connected_kicad(&link, "(kicad_pcb 3)", "(kicad_pcb 4)").unwrap();
+        assert!(is_link());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "(kicad_pcb 4)");
+        let beside: Vec<_> = std::fs::read_dir(directory.path().join("link")).unwrap().collect();
+        assert_eq!(beside.len(), 1, "no scratch or copy beside the link");
+
+        // The link and its target take one lock.
+        assert_eq!(
+            document_lock_path(&resolve_document_path(&link).unwrap()).unwrap(),
+            document_lock_path(&resolve_document_path(&real).unwrap()).unwrap()
+        );
+        // A KiCad lock beside the real board refuses a write through the link.
+        std::fs::write(directory.path().join("real/~b.kicad_pcb.lck"), "{}").unwrap();
+        assert!(matches!(
+            write_atomic_if_unchanged(&link, "(kicad_pcb 4)", "(kicad_pcb 5)"),
+            Err(SexpError::KiCadEditorLocked { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "(kicad_pcb 4)");
+    }
+
+    /// A dangling link is refused, not replaced by a regular file.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_document_link_is_refused() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let link = directory.path().join("ln.kicad_pcb");
+        symlink(directory.path().join("missing.kicad_pcb"), &link).unwrap();
+        assert!(write_atomic(&link, "x").is_err());
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(!directory.path().join("missing.kicad_pcb").exists());
+    }
+
+    /// A document lock that another holder keeps is waited for only up to the
+    /// limit; the writer then reports `LockTimeout` and writes nothing.
+    #[test]
+    fn a_held_document_lock_times_out_instead_of_hanging() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("held.kicad_sch");
+        std::fs::write(&path, "before").unwrap();
+        // A separate open file description: flock excludes it even in one process.
+        let holder = open_document_lock(&path).unwrap();
+        <std::fs::File as FileExt>::lock(&holder).unwrap();
+        test_lock_wait::set(Some(std::time::Duration::from_millis(300)));
+        let started = std::time::Instant::now();
+        let outcome = write_atomic_if_unchanged(&path, "before", "after");
+        let shared = read_consistent(&path);
+        test_lock_wait::set(None);
+        assert!(matches!(outcome, Err(SexpError::LockTimeout { .. })), "{outcome:?}");
+        assert!(matches!(shared, Err(SexpError::LockTimeout { .. })), "{shared:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+        // Released, the write goes ahead.
+        drop(holder);
+        write_atomic_if_unchanged(&path, "before", "after").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
+    }
+
     #[cfg(unix)]
     #[test]
     fn document_lock_refuses_a_symlink_without_touching_its_target() {
@@ -1463,20 +1641,24 @@ mod atomic_write_tests {
 
     #[cfg(unix)]
     #[test]
-    fn atomic_write_replaces_a_symlink_without_touching_its_target() {
+    // Upstream asserted the opposite (the link was replaced by a regular file
+    // and its target kept). The fork follows the link instead: a board or
+    // project opened through a link is the target, which KiCad and the
+    // project use, so replacing the link wrote the edit into a copy nobody
+    // reads (review A-7).
+    fn atomic_write_through_a_symlink_edits_its_target_and_keeps_the_link() {
         use std::os::unix::fs::symlink;
 
         let directory = tempfile::tempdir().unwrap();
-        let target = directory.path().join("target");
+        let target = directory.path().join("target.kicad_pcb");
         let path = directory.path().join("board.kicad_pcb");
-        std::fs::write(&target, "keep me").unwrap();
+        std::fs::write(&target, "old board").unwrap();
         symlink(&target, &path).unwrap();
 
         write_atomic(&path, "new board").unwrap();
 
-        assert_eq!(std::fs::read_to_string(target).unwrap(), "keep me");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new board");
-        assert!(!std::fs::symlink_metadata(&path)
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "new board");
+        assert!(std::fs::symlink_metadata(&path)
             .unwrap()
             .file_type()
             .is_symlink());
