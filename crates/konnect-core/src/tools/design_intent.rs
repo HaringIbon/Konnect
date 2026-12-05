@@ -2302,6 +2302,28 @@ fn net_graph(net: &str, copper: &NetCopper, pads: &[CopperPad], vias: &[konnect_
     NetGraph { edges, adj, pads: pad_nodes, layer, pos }
 }
 
+/// The pads of `net` that its routed tracks and vias do not join to the
+/// rest (`REF.PAD`, at most 10 named): empty when the copper joins them all,
+/// or when the net has fewer than two pads. Zones are not modelled, so a net
+/// joined only through a pour is reported as not joined (review B-F4).
+fn unjoined_pads(net: &str, copper: &NetCopper, pads: &[CopperPad], vias: &[konnect_sexp::board::Via], layers: &LayerStack) -> Vec<String> {
+    let graph = net_graph(net, copper, pads, vias, layers);
+    let Some(&(_, first)) = graph.pads.first() else { return Vec::new() };
+    let (dist, _) = graph.shortest(&[first], |_| 1.0);
+    let mut open: Vec<String> = graph.pads.iter().filter(|(_, node)| !dist[*node].is_finite()).map(|(name, _)| name.clone()).collect();
+    if open.is_empty() {
+        return open;
+    }
+    // Name the side that is cut off: the smaller group, with the first pad's
+    // group named instead when that is smaller.
+    if open.len() * 2 > graph.pads.len() {
+        open = graph.pads.iter().filter(|(_, node)| dist[*node].is_finite()).map(|(name, _)| name.clone()).collect();
+    }
+    open.sort();
+    open.truncate(10);
+    open
+}
+
 /// Worst-case voltage drop from `source` to each pad of the net through the
 /// routed tracks and vias (Dijkstra on resistance over [`net_graph`]),
 /// assuming the full current flows along each path: conservative for a net
@@ -4624,10 +4646,27 @@ struct ImpedanceProfile {
     total_mm: f64,
     in_tolerance_mm: f64,
     out_of_tolerance_mm: f64,
-    /// No reference model for the layer, or no plane under the segment.
+    /// No reference model for the layer, or no plane under the segment:
+    /// `no_model_mm` + `no_plane_mm`.
     unmodelled_mm: f64,
-    /// Pair segments with no parallel partner segment beside them.
+    /// No model for the layer, or a plane zone with no fill in the file
+    /// there: the impedance is unknown.
+    no_model_mm: f64,
+    /// Over no filled copper of a plane net on a reference layer (a split or
+    /// a void), outside the transition: counted as out of tolerance (review
+    /// B-F5; TI SPRAAR7J §2.4).
+    no_plane_mm: f64,
+    /// Over the void a via or through-hole pad of the net itself cuts in the
+    /// plane (the plane's own clearance around it): reported, not judged.
+    transition_mm: f64,
+    /// Pair copper with no parallel partner segment beside it (escape
+    /// excluded): reported; beyond [`UNCOUPLED_ALLOWANCE_MM`] unverified.
     uncoupled_mm: f64,
+    /// The length the check judges: total less escape and transition.
+    judged_mm: f64,
+    /// `uncoupled_mm` and `no_plane_mm` as fractions of `judged_mm`.
+    uncoupled_fraction: f64,
+    no_plane_fraction: f64,
     /// Modelled, but outside the formula's fitted range.
     outside_fit_mm: f64,
     z_min_ohm: Option<f64>,
@@ -4701,37 +4740,139 @@ fn point_outline_distance(p: (f64, f64), outline: &[(f64, f64)]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-/// The fraction of segment `a`–`b` on `layer` that lies in an escape zone,
-/// sampled every 0.01 mm.
-fn escape_fraction(a: (f64, f64), b: (f64, f64), layer: &str, zones: &[EscapeZone]) -> f64 {
-    let zones: Vec<&EscapeZone> = zones.iter().filter(|z| !z.smd || z.layer == layer).collect();
-    if zones.is_empty() {
-        return 0.0;
-    }
-    let len = (b.0 - a.0).hypot(b.1 - a.1);
-    let n = ((len / 0.01).ceil() as usize).clamp(1, 20_000);
-    let inside = (0..n)
-        .filter(|i| {
-            let t = (*i as f64 + 0.5) / n as f64;
-            let p = (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
-            zones.iter().any(|z| point_outline_distance(p, &z.outline) <= z.pitch + 1e-9)
-        })
-        .count();
-    inside as f64 / n as f64
-}
+/// Uncoupled pair length (escape excluded) that still passes: 0.25 in.
+/// TI SPRAAR7J §3.3 (docdb ti-spraar7j): pairs are routed together,
+/// symmetric and parallel; deviations occur naturally at package escape and
+/// connector pins, "must be as short as possible", and break-out must lie
+/// within 0.25 in of the package. Beyond that the coupled-line model covers
+/// too little of the pair to call its impedance met (review B-F6).
+const UNCOUPLED_ALLOWANCE_MM: f64 = 6.35;
+const UNCOUPLED_BASIS: &str = "TI SPRAAR7J §3.3 (docdb ti-spraar7j): pairs run together, symmetric and parallel; deviations at package escape and connector pins must be as short as possible, break-out within 0.25 in (6.35 mm)";
+const NO_PLANE_BASIS: &str = "TI SPRAAR7J §2.4 (docdb ti-spraar7j): high-speed signals are routed over a solid reference plane, not across a plane split or a void";
 
 impl ImpedanceProfile {
+    /// Fail when more than 10 % of the judged, modelled length is out of
+    /// tolerance, length over no plane counted as out of tolerance; then
+    /// unverified when any length has no model, when uncoupled length passes
+    /// the allowance, or when nothing could be modelled.
     fn status(&self) -> &'static str {
-        let modelled = self.in_tolerance_mm + self.out_of_tolerance_mm;
-        let total = self.total_mm - self.escape_mm.unwrap_or(0.0);
-        if modelled < 0.5 * total || modelled <= 0.0 {
+        let out = self.out_of_tolerance_mm + self.no_plane_mm;
+        let judged = self.in_tolerance_mm + out;
+        if judged <= 0.0 {
             "unverified"
-        } else if self.out_of_tolerance_mm > 0.1 * modelled {
+        } else if out > 0.1 * judged {
             "fail"
+        } else if self.no_model_mm > 0.0 || self.uncoupled_mm > UNCOUPLED_ALLOWANCE_MM {
+            "unverified"
         } else {
             "pass"
         }
     }
+}
+
+/// Reference copper per copper layer: the fills of plane nets, the outlines
+/// of plane-net zones that have no fill in the file, and the largest pad
+/// clearance of those zones (the void they leave around another net's via
+/// or hole). Review B-F5: the plane is the filled copper of a plane net,
+/// not any net's zone outline.
+#[derive(Default)]
+struct PlaneCopper {
+    layers: BTreeMap<String, PlaneLayerCopper>,
+}
+
+#[derive(Default)]
+struct PlaneLayerCopper {
+    fills: Vec<Vec<Pt>>,
+    unfilled: Vec<Vec<Pt>>,
+    clearance: f64,
+}
+
+/// KiCad's default zone clearance (Board Setup, zone properties): used when
+/// a plane zone names none.
+const DEFAULT_ZONE_CLEARANCE_MM: f64 = 0.5;
+
+impl PlaneCopper {
+    /// Plane nets, in the order `plane_layers` takes them: the intent's
+    /// `plane` nets; else the nets the Tier 2 plane rule finds
+    /// (`plane_status`); else every net with a zone.
+    fn read(tree: &SexpNode, intent: &DesignIntent, zones: &BTreeMap<String, ZoneLayers>) -> Self {
+        let mut nets: BTreeSet<String> = intent.nets.iter().filter(|(_, n)| n.role == "plane").map(|(k, _)| k.clone()).collect();
+        if nets.is_empty() {
+            nets.extend(crate::tools::plane_status::PlaneNets::read(tree, intent).nets.into_keys());
+        }
+        if nets.is_empty() {
+            nets = zones.keys().cloned().collect();
+        }
+        let mut out = PlaneCopper::default();
+        for net in &nets {
+            let Some(z) = zones.get(net) else { continue };
+            for (layer, fills) in &z.fills {
+                out.layers.entry(layer.clone()).or_default().fills.extend(fills.iter().cloned());
+            }
+            for (layer, outlines) in &z.outlines {
+                if !z.fills.contains_key(layer) {
+                    out.layers.entry(layer.clone()).or_default().unfilled.extend(outlines.iter().cloned());
+                }
+            }
+        }
+        let table = konnect_sexp::board::net_table(tree);
+        for zone in tree.find_all("zone") {
+            if !table.item_net(zone).is_some_and(|n| nets.contains(&n)) {
+                continue;
+            }
+            let clearance = zone.find("connect_pads").and_then(|c| c.find_f64("clearance")).unwrap_or(DEFAULT_ZONE_CLEARANCE_MM);
+            let mut layers: Vec<String> = Vec::new();
+            for tag in ["layers", "layer"] {
+                if let Some(node) = zone.find(tag) {
+                    layers.extend(node.children().unwrap_or_default().iter().skip(1).filter_map(SexpNode::as_str).map(str::to_string));
+                }
+            }
+            for l in layers {
+                if let Some(entry) = out.layers.get_mut(&l) {
+                    entry.clearance = entry.clearance.max(clearance);
+                }
+            }
+        }
+        for entry in out.layers.values_mut() {
+            if entry.clearance <= 0.0 {
+                entry.clearance = DEFAULT_ZONE_CLEARANCE_MM;
+            }
+        }
+        out
+    }
+}
+
+/// Where a net's own vias and through-hole pads cut the plane: each via
+/// (centre, radius) and each through-hole pad outline.
+struct Transitions {
+    vias: Vec<((f64, f64), f64)>,
+    pads: Vec<Vec<(f64, f64)>>,
+}
+
+impl Transitions {
+    fn of(net: &str, pads: &[CopperPad], vias: &[konnect_sexp::board::Via]) -> Self {
+        Transitions {
+            vias: vias.iter().filter(|v| v.net.as_deref() == Some(net)).map(|v| ((v.x, v.y), v.size / 2.0)).collect(),
+            pads: pads.iter().filter(|p| !p.smd && p.net.as_deref() == Some(net)).map(|p| p.outline.clone()).collect(),
+        }
+    }
+
+    /// Whether `p` lies within the plane's clearance (plus 0.1 mm) of the
+    /// net's own via or through-hole pad copper.
+    fn near(&self, p: (f64, f64), clearance: f64) -> bool {
+        let reach = clearance + 0.1;
+        self.vias.iter().any(|(c, r)| (p.0 - c.0).hypot(p.1 - c.1) <= r + reach)
+            || self.pads.iter().any(|o| point_in_polygon(p, o) || point_outline_distance(p, o) <= reach)
+    }
+}
+
+/// How the points along a segment stand against its reference planes.
+#[derive(Clone, Copy, PartialEq)]
+enum Under {
+    Plane,
+    Unfilled,
+    Transition,
+    NoPlane,
 }
 
 /// How the partner net runs beside `(a, b)` on the same layer: the
@@ -4802,7 +4943,8 @@ fn model_height(model: &crate::tools::layer_stack::LineModel) -> f64 {
 fn impedance_profile(
     layers: &LayerStack,
     planes: &BTreeSet<String>,
-    zones: &[konnect_sexp::board::ZoneOutline],
+    plane_copper: &PlaneCopper,
+    transitions: &Transitions,
     copper: &NetCopper,
     partner: Option<&NetCopper>,
     target: f64,
@@ -4815,8 +4957,22 @@ fn impedance_profile(
             p.reasons.push(reason);
         }
     };
-    let covered = |layer: &str, point: (f64, f64)| {
-        zones.iter().any(|z| z.net.is_some() && z.layers.iter().any(|l| l == layer) && point_in_polygon(point, &z.points))
+    // The reference copper under `point` on `layer` (review B-F5: sampled
+    // along the segment against the plane nets' fills, not at its midpoint
+    // against any zone outline).
+    let under = |layer: &str, point: (f64, f64)| -> Under {
+        let Some(c) = plane_copper.layers.get(layer) else {
+            return if transitions.near(point, DEFAULT_ZONE_CLEARANCE_MM) { Under::Transition } else { Under::NoPlane };
+        };
+        if c.fills.iter().any(|f| point_in_polygon(point, f)) {
+            Under::Plane
+        } else if transitions.near(point, c.clearance) {
+            Under::Transition
+        } else if c.unfilled.iter().any(|o| point_in_polygon(point, o)) {
+            Under::Unfilled
+        } else {
+            Under::NoPlane
+        }
     };
     for (a, b, w, layer) in &copper.segments {
         let len = (b.0 - a.0).hypot(b.1 - a.1);
@@ -4824,13 +4980,11 @@ fn impedance_profile(
         let model = match layers.model(layer, planes) {
             Ok(m) => m,
             Err(reason) => {
-                p.unmodelled_mm += len;
+                p.no_model_mm += len;
                 note(&mut p, reason);
                 continue;
             }
         };
-        // The plane must actually lie under (and over) the segment.
-        let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
         let idx = layers.index(layer).unwrap_or(0);
         let refs: Vec<&str> = [idx.checked_sub(1), Some(idx + 1)]
             .into_iter()
@@ -4839,36 +4993,77 @@ fn impedance_profile(
             .map(|c| c.0.as_str())
             .filter(|l| planes.contains(*l))
             .collect();
-        if let Some(missing) = refs.iter().find(|l| !covered(l, mid)) {
-            p.unmodelled_mm += len;
-            note(&mut p, format!("no plane zone on {missing} under the segment at ({:.2}, {:.2})", mid.0, mid.1));
-            continue;
+        // Samples every 0.1 mm (at most 20,000 per segment): escape first,
+        // then the worst reference layer at the point.
+        let n = ((len / 0.1).ceil() as usize).clamp(1, 20_000);
+        let escape_zones: Vec<&EscapeZone> = if partner.is_some() { escape.iter().filter(|z| !z.smd || z.layer == layer.as_str()).collect() } else { Vec::new() };
+        let (mut esc, mut plane, mut unfilled, mut transition, mut none) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut first_void: Option<((f64, f64), &str)> = None;
+        let mut first_unfilled: Option<&str> = None;
+        for k in 0..n {
+            let t = (k as f64 + 0.5) / n as f64;
+            let pt = (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
+            if escape_zones.iter().any(|z| point_outline_distance(pt, &z.outline) <= z.pitch + 1e-9) {
+                esc += 1;
+                continue;
+            }
+            let states: Vec<(Under, &str)> = refs.iter().map(|l| (under(l, pt), *l)).collect();
+            if let Some((_, l)) = states.iter().find(|(u, _)| *u == Under::NoPlane) {
+                none += 1;
+                first_void.get_or_insert((pt, l));
+            } else if let Some((_, l)) = states.iter().find(|(u, _)| *u == Under::Unfilled) {
+                unfilled += 1;
+                first_unfilled.get_or_insert(l);
+            } else if states.iter().any(|(u, _)| *u == Under::Transition) {
+                transition += 1;
+            } else {
+                plane += 1;
+            }
         }
-        let (gap, modelled_len) = match partner {
+        let part = |count: usize| count as f64 / n as f64 * len;
+        if let Some((pt, l)) = first_void {
+            note(&mut p, format!("no filled plane-net copper on {l} under the segment at ({:.2}, {:.2}) ({} mm of it)", pt.0, pt.1, r3(part(none))));
+        }
+        if let Some(l) = first_unfilled {
+            note(&mut p, format!("the plane zone on {l} has no fill in the file under the segment: refill zones, save, and check again"));
+        }
+        p.no_plane_mm += part(none);
+        p.no_model_mm += part(unfilled);
+        p.transition_mm += part(transition);
+        let escaped_len = part(esc);
+        let plane_len = part(plane);
+        // Coupling over the segment as a whole, spread evenly over the part
+        // that has its plane.
+        let (gap, coupled_fraction) = match partner {
             Some(other) => match coupled_gap(*a, *b, *w, layer, other, 3.0 * model_height(&model)) {
                 Some((g, overlap)) => {
-                    p.uncoupled_mm += (len - overlap).max(0.0);
                     p.gap_min_mm = Some(p.gap_min_mm.map_or(g, |m: f64| m.min(g)));
                     p.gap_max_mm = Some(p.gap_max_mm.map_or(g, |m: f64| m.max(g)));
-                    (Some(g), overlap.min(len))
+                    (Some(g), (overlap / len).min(1.0))
                 }
-                None => {
-                    p.uncoupled_mm += len;
-                    continue;
-                }
+                None => (None, 0.0),
             },
-            None => (None, len),
+            None => (None, 1.0),
         };
+        if partner.is_some() {
+            p.uncoupled_mm += plane_len * (1.0 - coupled_fraction);
+        }
+        if partner.is_some() && gap.is_none() {
+            if escaped_len > 0.0 {
+                p.escape_mm = Some(p.escape_mm.unwrap_or(0.0) + escaped_len);
+                p.escape_basis = Some(ESCAPE_BASIS);
+            }
+            continue;
+        }
         let z = model.impedance(*w, gap);
         // A pair's escape at the pins: reported, not judged (board run #17).
-        let escaped = if partner.is_some() { escape_fraction(*a, *b, layer, escape) } else { 0.0 };
-        if escaped > 0.0 {
-            p.escape_mm = Some(p.escape_mm.unwrap_or(0.0) + escaped * len);
+        if escaped_len > 0.0 {
+            p.escape_mm = Some(p.escape_mm.unwrap_or(0.0) + escaped_len);
             let (lo, hi) = p.escape_z_ohm.unwrap_or((z.z_ohm, z.z_ohm));
             p.escape_z_ohm = Some((lo.min(z.z_ohm), hi.max(z.z_ohm)));
             p.escape_basis = Some(ESCAPE_BASIS);
         }
-        let modelled_len = modelled_len * (1.0 - escaped);
+        let modelled_len = plane_len * coupled_fraction;
         if modelled_len <= 1e-9 {
             continue;
         }
@@ -4883,9 +5078,35 @@ fn impedance_profile(
             p.out_of_tolerance_mm += modelled_len;
         }
     }
-    for v in [&mut p.total_mm, &mut p.in_tolerance_mm, &mut p.out_of_tolerance_mm, &mut p.unmodelled_mm, &mut p.uncoupled_mm, &mut p.outside_fit_mm] {
+    p.unmodelled_mm = p.no_model_mm + p.no_plane_mm;
+    p.judged_mm = (p.total_mm - p.escape_mm.unwrap_or(0.0) - p.transition_mm).max(0.0);
+    if p.judged_mm > 0.0 {
+        p.uncoupled_fraction = p.uncoupled_mm / p.judged_mm;
+        p.no_plane_fraction = p.no_plane_mm / p.judged_mm;
+    }
+    if p.uncoupled_mm > UNCOUPLED_ALLOWANCE_MM {
+        let reason = format!("{} mm of the pair runs without its partner beside it (escape excluded), more than the {UNCOUPLED_ALLOWANCE_MM} mm allowance ({UNCOUPLED_BASIS})", r3(p.uncoupled_mm));
+        note(&mut p, reason);
+    }
+    if p.no_plane_mm > 0.0 {
+        note(&mut p, format!("length over no plane counts as out of tolerance ({NO_PLANE_BASIS})"));
+    }
+    for v in [
+        &mut p.total_mm,
+        &mut p.in_tolerance_mm,
+        &mut p.out_of_tolerance_mm,
+        &mut p.unmodelled_mm,
+        &mut p.no_model_mm,
+        &mut p.no_plane_mm,
+        &mut p.transition_mm,
+        &mut p.uncoupled_mm,
+        &mut p.judged_mm,
+        &mut p.outside_fit_mm,
+    ] {
         *v = r3(*v);
     }
+    p.uncoupled_fraction = r3(p.uncoupled_fraction);
+    p.no_plane_fraction = r3(p.no_plane_fraction);
     p.escape_mm = p.escape_mm.map(r3);
     p.escape_z_ohm = p.escape_z_ohm.map(|(a, b)| ((a * 100.0).round() / 100.0, (b * 100.0).round() / 100.0));
     p
@@ -4916,6 +5137,7 @@ fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
     let mut tie_graphs: HashMap<String, NetGraph> = HashMap::new();
     let copper_names: Vec<String> = layers.copper.iter().map(|c| c.0.clone()).collect();
     let fills = zone_copper(tree, &copper_names);
+    let plane_copper = PlaneCopper::read(tree, intent, &fills);
     for tie in &intent.ties {
         let limits = tie_limits(tie, &layers, &planes);
         let subject = format!("{} → {}{}", tie.part, tie.to, tie.pin.as_deref().map(|p| format!(".{p}")).unwrap_or_default());
@@ -5062,13 +5284,29 @@ fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
         }
         if let Some(max) = r.max_length_mm {
             let l = length(&net_copper.segments);
+            // Review B-F4: "routed" means the copper joins every pad of the
+            // net, not "has a segment". A partial route's length is a lower
+            // bound: over the limit it already fails, under it proves nothing.
+            let open = if routed { unjoined_pads(&r.net, net_copper, &pads, &vias, &layers) } else { Vec::new() };
             checks.push(Check {
                 kind: "length",
                 subject: r.net.clone(),
-                status: if !routed { "unverified" } else if l <= max { "pass" } else { "fail" },
-                measured: json!({"routed_length_mm": r3(l)}),
+                status: if !routed {
+                    "unverified"
+                } else if l > max {
+                    "fail"
+                } else if !open.is_empty() {
+                    "unverified"
+                } else {
+                    "pass"
+                },
+                measured: json!({"routed_length_mm": r3(l), "pads_joined": open.is_empty(), "unjoined_pads": open}),
                 required: json!({"max_mm": max}),
-                detail: "sum of routed segment and arc lengths (vias excluded)".to_string(),
+                detail: if open.is_empty() {
+                    "sum of routed segment and arc lengths (vias excluded)".to_string()
+                } else {
+                    format!("sum of routed segment and arc lengths (vias excluded); the routed copper does not join {} of the net's pads (tracks and vias only, zones not modelled), so the length is partial: a pass needs the whole route", open.len())
+                },
             });
         }
         if let (Some(max_skew), Some(partner)) = (r.max_skew_mm, n.pair.as_ref()) {
@@ -5076,13 +5314,24 @@ fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
                 let other = copper.get(partner).unwrap_or(&empty);
                 let skew = (length(&net_copper.segments) - length(&other.segments)).abs();
                 let both = routed && !other.segments.is_empty();
+                // Review B-F4: both halves must join their pads, else the
+                // difference compares partial lengths.
+                let mut open: Vec<String> = Vec::new();
+                if both {
+                    open.extend(unjoined_pads(&r.net, net_copper, &pads, &vias, &layers));
+                    open.extend(unjoined_pads(partner, other, &pads, &vias, &layers));
+                }
                 checks.push(Check {
                     kind: "skew",
                     subject: format!("{}/{}", r.net, partner),
-                    status: if !both { "unverified" } else if skew <= max_skew { "pass" } else { "fail" },
-                    measured: json!({"skew_mm": r3(skew)}),
+                    status: if !both || !open.is_empty() { "unverified" } else if skew <= max_skew { "pass" } else { "fail" },
+                    measured: json!({"skew_mm": r3(skew), "pads_joined": both && open.is_empty(), "unjoined_pads": open}),
                     required: json!({"max_mm": max_skew}),
-                    detail: "difference of routed lengths".to_string(),
+                    detail: if open.is_empty() {
+                        "difference of routed lengths".to_string()
+                    } else {
+                        format!("difference of routed lengths; {} pad(s) of the pair are not joined by its routed copper (tracks and vias only), so the lengths are partial", open.len())
+                    },
                 });
             }
         }
@@ -5122,7 +5371,8 @@ fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
         if let (Some(target), true) = (n.impedance_ohm, routed) {
             let partner = n.pair.as_ref().map(|p| copper.get(p).unwrap_or(&empty));
             let escape = if partner.is_some() { escape_zones(&pads, &r.net) } else { Vec::new() };
-            let z = impedance_profile(&layers, &planes, &zones, net_copper, partner, target, n.impedance_tolerance_pct.unwrap_or(10.0) / 100.0, &escape);
+            let transitions = Transitions::of(&r.net, &pads, &vias);
+            let z = impedance_profile(&layers, &planes, &plane_copper, &transitions, net_copper, partner, target, n.impedance_tolerance_pct.unwrap_or(10.0) / 100.0, &escape);
             checks.push(Check {
                 kind: "impedance",
                 subject: r.net.clone(),
@@ -5130,7 +5380,7 @@ fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
                 measured: serde_json::to_value(&z).unwrap_or(Value::Null),
                 required: json!({"target_ohm": target, "tolerance_pct": n.impedance_tolerance_pct.unwrap_or(10.0), "pair_with": n.pair}),
                 detail: format!(
-                    "per segment on its own layer's model ({stack_note}); a pair is measured edge to edge against the partner's parallel overlapping segments; copper within one pin pitch of its own pads is the package escape (escape_mm, reported, not judged); fails when over 10 % of the modelled length is out of tolerance, unverified when under half the length can be modelled"
+                    "per segment on its own layer's model ({stack_note}); the reference planes are sampled every 0.1 mm against the filled copper of plane nets (no_plane_mm: over a split or void, counted as out of tolerance, {NO_PLANE_BASIS}; transition_mm: inside the plane's clearance around the net's own via or through-hole pad, reported, not judged); a pair is measured edge to edge against the partner's parallel overlapping segments; copper within one pin pitch of its own pads is the package escape (escape_mm, reported, not judged); fails when over 10 % of the judged length is out of tolerance or over no plane; unverified when any length has no model or an unfilled plane zone (no_model_mm), or when uncoupled length (escape excluded) exceeds {UNCOUPLED_ALLOWANCE_MM} mm ({UNCOUPLED_BASIS})"
                 ),
             });
         }
@@ -6990,8 +7240,10 @@ mod per_layer_tests {
         konnect_sexp::parse_sexp(&format!(
             r#"(kicad_pcb (general (thickness 1.6))
               (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
-              (zone (net "GND") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 30 0) (xy 30 50) (xy 0 50))))
-              (zone (net "+3V3") (layer "In2.Cu") (polygon (pts (xy 0 0) (xy 60 0) (xy 60 50) (xy 0 50))))
+              (zone (net "GND") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 30 0) (xy 30 50) (xy 0 50)))
+                (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 30 0) (xy 30 50) (xy 0 50))))
+              (zone (net "+3V3") (layer "In2.Cu") (polygon (pts (xy 0 0) (xy 60 0) (xy 60 50) (xy 0 50)))
+                (filled_polygon (layer "In2.Cu") (pts (xy 0 0) (xy 60 0) (xy 60 50) (xy 0 50))))
               {segments})"#
         ))
         .unwrap()
@@ -7044,12 +7296,21 @@ mod per_layer_tests {
             ]
             .join("\n"))
         };
+        // Review B-F6: this asserted `pass` with 9 of 28 mm (32 %) over no
+        // plane. Length over no plane now counts as out of tolerance (TI
+        // SPRAAR7J §2.4), so the pair fails, with the measured lengths.
         let good = check_board(&routed(pitch), &intent());
         let z = good.iter().find(|c| c.kind == "impedance" && c.subject == "USB_D_P").unwrap();
-        assert_eq!(z.status, "pass", "{:?}", z.measured);
+        assert_eq!(z.status, "fail", "{:?}", z.measured);
         assert!((z.measured["in_tolerance_mm"].as_f64().unwrap() - 19.0).abs() < 1e-6);
+        assert!((z.measured["no_plane_mm"].as_f64().unwrap() - 9.0).abs() < 1e-6, "{:?}", z.measured);
         assert!((z.measured["unmodelled_mm"].as_f64().unwrap() - 9.0).abs() < 1e-6);
+        assert!((z.measured["no_plane_fraction"].as_f64().unwrap() - 9.0 / 28.0).abs() < 1e-3, "{:?}", z.measured);
         assert!((z.measured["gap_min_mm"].as_f64().unwrap() - 0.15).abs() < 1e-6);
+        // Over the plane only: pass.
+        let on_plane = board(&[seg("USB_D_P", "F.Cu", w, (1.0, 10.0), (20.0, 10.0)), seg("USB_D_N", "F.Cu", w, (1.0, 10.0 + pitch), (20.0, 10.0 + pitch))].join("\n"));
+        let z = check_board(&on_plane, &intent()).into_iter().find(|c| c.kind == "impedance" && c.subject == "USB_D_P").unwrap();
+        assert_eq!(z.status, "pass", "{:?}", z.measured);
         // The same widths 0.6 mm apart: the rule's gap no longer stands in for
         // the routed one, so Zdiff is out of tolerance.
         let wide = check_board(&routed(w + 0.6), &intent());
@@ -9836,3 +10097,7 @@ mod third_review_tests {
         assert!(c.detail.contains("no net the part shares with the target is judged (GND: the crystal's ground") && !c.detail.contains("plane net"), "{}", c.detail);
     }
 }
+
+#[cfg(test)]
+#[path = "design_intent_checks_tests.rs"]
+mod checks_tests;

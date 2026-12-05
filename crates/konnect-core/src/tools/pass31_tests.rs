@@ -267,7 +267,8 @@ mod pair_escape {
         let seg = |net: &str, a: (f64, f64), b: (f64, f64)| format!("(segment (start {} {}) (end {} {}) (width {w}) (layer \"F.Cu\") (net \"{net}\"))", a.0, a.1, b.0, b.1);
         let board = format!(
             r#"(kicad_pcb (version 20260206) (general (thickness 1.6)) (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
-            (zone (net "GND") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 30 0) (xy 30 50) (xy 0 50))))
+            (zone (net "GND") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 30 0) (xy 30 50) (xy 0 50)))
+              (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 30 0) (xy 30 50) (xy 0 50))))
             (footprint "SSOP" (layer "F.Cu") (at 0 0) (property "Reference" "U3")
               (pad "4" smd rect (at 5 10) (size 1.5 0.35) (layers "F.Cu") (net "USB_D_P"))
               (pad "5" smd rect (at 5 10.635) (size 1.5 0.35) (layers "F.Cu") (net "USB_D_N"))
