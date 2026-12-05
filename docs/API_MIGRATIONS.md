@@ -3321,3 +3321,33 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - Net names with `"` or `\` are now escaped in `intent: …` rule names and conditions (`"` → `\"`, `\` → `\\` in the file; `'` → `\'` in the condition). Before, a `"` made KiCad drop the whole rules file. `dru_rules` keys in `apply_design_intent`'s reply are the names as written in the file (escaped). Rule text for other names is unchanged.
 - `set_design_intent` (and loading a saved intent) refuses a net or pair name with a control character, a backslash right before `'`, or a trailing backslash: no KiCad condition can name it exactly.
 - `apply_design_intent` now proves the merged `.kicad_dru` loads in KiCad (as `apply_fab_rules` does). New reply field `kicad_accepts_rules` (true/false/null). False: refused with `invalid_argument`, nothing written (dry run: `error` in the plan). Null (no kicad-cli): a warning.
+
+## Unreleased (fork): whole-fork review fixes, round 2c (D1–D10, E-M1–E-M4, E-L1–E-L8)
+
+**`route_with_freerouting` / local Freerouting run (D1, D2, D7–D10).**
+- The diagnostics log never replaces an existing one: a taken `<stem>.freerouting.log` gives `<stem>.freerouting-<n>.log`. When no log can be written the route still succeeds; `RouteEvidence` gains `diagnostics_note` (string or null).
+- A routing error is the reason, then the last 40 lines (at most 4 KiB) of Freerouting's log with its size and path; read the file for the rest.
+- New argument checks (`invalid_argument`): `job_timeout` must be less than the overall timeout; `optimizer_improvement_threshold` finite in 0…0.1; `optimizer_max_passes` 1…1000; `pull_tight_accuracy` 1…10000. An SES over 32 MiB is refused.
+
+**DSN export: `.kicad_dru` edge clearance (D4, D6).** `(min 12mil)` is read as 0.3048 mm (was 12 mm); rules on `#` comment lines are ignored, as KiCad ignores them. Boards whose rules use mil or have commented edge rules get a different (correct) edge keep-out.
+
+**`suggest_pin_swaps` / `apply_pin_swaps` (E-M1, E-M2, ESD Lows 3/4, E-L1).**
+- A net bound by a peripheral group on the same part moves in a gpio/connector group only to pads that carry its function and that the peripheral group lists; otherwise it is held (`refused` entry with `bound_by`). Proposals and applies that broke this before are now refused.
+- Analog nets keep an ADC/DAC/comparator/op-amp pin; two interrupt nets never newly share an EXTI line. `limits` gains `analog`, `exti`, `supply_domain` (and `bound_by_other_groups` when used).
+- A requested ESD or peripheral configuration is checked directly; legal configurations outside the 256-configuration sample are now accepted.
+- A schematic write refused after the checkpoint leaves no checkpoint.
+
+**`assign_lcsc_parts` (E-M3, E-M4, E-L3, E-L4, E-L5).**
+- `parts` choices apply per reference; a BOM line whose references get different choices is split.
+- New per-line fields `checked`, `unchecked`, `write`, `confirmed`; `problems` now also holds identity mismatches. New status `unchecked`: the number is valid and in stock, but its package (no LCSC package known for the footprint) or identity (no MPN field, value not a part number) could not be compared. It is still written; `summary.unchecked` counts lines.
+- **Behaviour change:** `ready_to_order` is false while any line is `unchecked`, or a sheet placed more than once was not scanned. A number whose value or MPN disagrees with the part is now `rejected`/`problem`.
+- New argument `confirm: {reference: {lcsc, by, why}}`. With `dry_run: false` it is written to the symbol field `LCSC_Confirmed` as `C123 | by: … | why: …`. A recorded confirmation clears unchecked items and comparison mismatches for that number only (never not-in-database or stock); for another number the line shows `confirmed.not_applied`.
+- A number found under `LCSC Part #`, `LCSC Part`, `LCSC#`, `JLCPCB Part #` or `JLC` is copied to `LCSC` (status `assign`).
+- `boards` maximum 1,000,000.
+
+**`export_manufacturing_package` (JLCPCB; E-M4, E-L2, E-L4, E-L8).**
+- **Behaviour change:** the package is incomplete (no zip, `isError`) when a BOM number is unchecked and unconfirmed, fails its check, is not the number on that symbol, when no JLCPCB database is found (run `download_jlcpcb_database`), or when a sheet was not scanned. Designators in `allow_unsourced` are skipped.
+- **Behaviour change:** a part taken out of the BOM because its footprint is not a placement (pads-only, excluded from position files, DNP on the board) now needs `allow_unsourced`; the warning says board and schematic disagree.
+- An earlier `gerbers-<stem>.zip` in `output_dir` is removed (with a warning) when this run builds no zip; a failed zip leaves no `.zip.tmp`.
+
+**`fit_3d_models` (E-L7).** Replacing a model keeps its `(hide yes)` and `(opacity …)`.
