@@ -1754,3 +1754,23 @@ fn the_direct_esd_check_agrees_with_the_full_walk() {
         assert!(seen > 0);
     }
 }
+
+/// Review E-L1: a schematic write refused after the checkpoint (Eeschema's
+/// lock, the usual case with the project open) leaves no checkpoint.
+#[tokio::test]
+async fn a_refused_schematic_write_leaves_no_checkpoint() {
+    let (dir, board) = project(vec![connector_group()]);
+    let sch = dir.path().join("t.kicad_sch");
+    let before_sch = std::fs::read_to_string(&sch).unwrap();
+    let h = handler().await;
+    let s = call(&h, 1, "suggest_pin_swaps", json!({"board": board})).await;
+    let args = s["best"]["apply_args"].clone();
+    assert!(args.is_object(), "{s}");
+    std::fs::write(dir.path().join("~t.kicad_sch.lck"), "{}").unwrap();
+    let r = raw(&h, 2, "apply_pin_swaps", args).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("the schematic could not be written"), "{r}");
+    assert_eq!(std::fs::read_to_string(&sch).unwrap(), before_sch);
+    let left = std::fs::read_dir(dir.path().join(".konnect/checkpoints/t")).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 0, "a refused schematic write leaves no checkpoint");
+}

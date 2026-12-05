@@ -937,6 +937,11 @@ async fn handle_apply(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToo
     };
     // 1. The schematic.
     if let Err(e) = konnect_sexp::writer::write_atomic_if_unchanged(&sch_path, &sch_text, &plan.new_content) {
+        // Review E-L1: nothing changed, so the checkpoint goes too (as on
+        // every later refusal, review Low 10).
+        if let Some(id) = &checkpoint {
+            crate::tools::board_history::discard_checkpoint(&board, id);
+        }
         return Ok(failed(format!("the schematic could not be written ({e}); nothing changed")));
     }
     let restore_sch = || konnect_sexp::writer::write_atomic_if_unchanged(&sch_path, &plan.new_content, &sch_text).map_err(|e| e.to_string());
