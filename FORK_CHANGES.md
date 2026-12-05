@@ -2979,7 +2979,7 @@ Report: `reviews/pass36-report.md`, section "Fix round 2 (2026-12-04)".
 | `assign_lcsc_parts` (E-M3) | Explicit choices are per reference: BOM lines are split before deciding, so one reference's number never reaches another. |
 | `assign_lcsc_parts` (E-M4, E-L3, E-L4, E-L5) | Every number is checked for package and identity (MPN field, a part-number value, or a passive value in the part's description). Lines list `checked`, `unchecked` (what could not be compared, and what was compared instead) and `problems`. New status `unchecked`; new argument `confirm {ref: {lcsc, by, why}}` recorded in the `LCSC_Confirmed` symbol field; it clears only that number. `ready_to_order` is false while any line is unchecked or a sheet was not scanned. One shared `LCSC_FIELDS` list (model_fit too); a number in another field is copied to `LCSC`. `boards` 1…1,000,000. |
 | `export_manufacturing_package` (E-M4, E-L2, E-L4, E-L8) | The JLCPCB BOM's numbers are checked as assign_lcsc_parts checks them; unchecked (unconfirmed), failed, unmatched numbers, a missing JLCPCB database, or unscanned sheets make the package incomplete (no zip). A part taken out of the BOM as not-a-placement needs `allow_unsourced`. A failed zip leaves no `.zip.tmp`; an earlier `gerbers-<stem>.zip` is removed when no zip is built. |
-| `fit_3d_models` (E-L7) | A replaced model keeps its `(hide yes)` / `(opacity …)` and other non-placement settings. |
+| `fetch_lcsc_model` (E-L7) | A replaced model keeps its `(hide yes)` / `(opacity …)` and other non-placement settings. |
 
 ### Tests
 - D: `review_d_fr` (reviewer D1/D2, jar, ignored), `review_d_native` (D4/D6), `freerouting_mcp` tests for log names, unwritable log, error tail, cancelled temp SES, ranges, ports; `kicad_dru::tests`.

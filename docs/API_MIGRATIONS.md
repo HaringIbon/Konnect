@@ -3324,7 +3324,7 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 
 ## Unreleased (fork): whole-fork review fixes, round 2c (D1–D10, E-M1–E-M4, E-L1–E-L8)
 
-**`route_with_freerouting` / local Freerouting run (D1, D2, D7–D10).**
+**`route_specctra_dsn` and other local Freerouting runs (D1, D2, D7–D10).**
 - The diagnostics log never replaces an existing one: a taken `<stem>.freerouting.log` gives `<stem>.freerouting-<n>.log`. When no log can be written the route still succeeds; `RouteEvidence` gains `diagnostics_note` (string or null).
 - A routing error is the reason, then the last 40 lines (at most 4 KiB) of Freerouting's log with its size and path; read the file for the rest.
 - New argument checks (`invalid_argument`): `job_timeout` must be less than the overall timeout; `optimizer_improvement_threshold` finite in 0…0.1; `optimizer_max_passes` 1…1000; `pull_tight_accuracy` 1…10000. An SES over 32 MiB is refused.
@@ -3350,4 +3350,4 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **Behaviour change:** a part taken out of the BOM because its footprint is not a placement (pads-only, excluded from position files, DNP on the board) now needs `allow_unsourced`; the warning says board and schematic disagree.
 - An earlier `gerbers-<stem>.zip` in `output_dir` is removed (with a warning) when this run builds no zip; a failed zip leaves no `.zip.tmp`.
 
-**`fit_3d_models` (E-L7).** Replacing a model keeps its `(hide yes)` and `(opacity …)`.
+**`fetch_lcsc_model` (E-L7).** Replacing a model keeps its `(hide yes)` and `(opacity …)`.
