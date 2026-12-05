@@ -5100,10 +5100,10 @@ fn impedance_profile(
             p.uncoupled_mm += plane_len * (1.0 - coupled_fraction);
         }
         if partner.is_some() && gap.is_none() {
-            if escaped_len > 0.0 {
-                p.escape_mm = Some(p.escape_mm.unwrap_or(0.0) + escaped_len);
-                p.escape_basis = Some(ESCAPE_BASIS);
-            }
+            // A segment with no partner beside it is uncoupled along its
+            // whole length, near the pins too: the escape allowance applies
+            // to coupled copper only, as before review B-F6.
+            p.uncoupled_mm += escaped_len;
             continue;
         }
         let z = model.impedance(*w, gap);
