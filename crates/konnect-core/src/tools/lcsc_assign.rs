@@ -460,15 +460,31 @@ fn normalise_mpn(text: &str) -> String {
     text.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect()
 }
 
-/// Whether a symbol's part number names the part: one is a prefix of the
-/// other (an ordering suffix such as `-TR` or `PDBVR`), at least 4
-/// characters, and a lower-case `x` in the symbol's text (ST's
-/// `STM32F072C8Tx`) stands for any one character.
-fn mpn_matches(symbol: &str, part: &str) -> bool {
+/// How a symbol's part number compares with a part's MPN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MpnMatch {
+    /// The same part number, character for character (punctuation and case
+    /// aside; a lower-case `x` in the symbol's text, ST's `STM32F072C8Tx`,
+    /// stands for any one character).
+    Full,
+    /// One is the start of the other, this many characters (at least 4).
+    /// That is a family, not a part: `TPS7A20` starts `TPS7A2033PDBVR` and
+    /// `TPS7A2018PDBVR` alike (review 2c-M1), so it identifies nothing.
+    Prefix(usize),
+    No,
+}
+
+fn mpn_match(symbol: &str, part: &str) -> MpnMatch {
     let wild: Vec<Option<char>> = symbol.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| if c == 'x' { None } else { Some(c.to_ascii_uppercase()) }).collect();
     let part: Vec<char> = normalise_mpn(part).chars().collect();
     let n = wild.len().min(part.len());
-    n >= 4 && wild[..n].iter().zip(&part[..n]).all(|(w, p)| w.is_none_or(|w| w == *p))
+    if n < 4 || !wild[..n].iter().zip(&part[..n]).all(|(w, p)| w.is_none_or(|w| w == *p)) {
+        MpnMatch::No
+    } else if wild.len() == part.len() {
+        MpnMatch::Full
+    } else {
+        MpnMatch::Prefix(n)
+    }
 }
 
 /// What checking one LCSC number found (review E-M4).
@@ -518,11 +534,16 @@ fn check_number(lcsc: &str, line: &Line, settings: &Settings) -> anyhow::Result<
     let kind = kind_of(&line.references[0]);
     let head = line.value.split_whitespace().next().unwrap_or("");
     let value_mpn = (kind == Kind::Other && !line.value.is_empty() && !line.value.contains(' ')).then_some(line.value.as_str());
+    let family = |what: &str, text: &str, n: usize| {
+        format!(
+            "identity: the {what} '{text}' and the part's MPN '{part_mpn}' agree only in their first {n} characters; that names a family, not this part ({description}), so the part was not identified against the symbol"
+        )
+    };
     if let Some(mpn) = &line.mpn {
-        if mpn_matches(mpn, &part_mpn) {
-            c.checked.push(format!("identity: the MPN field '{mpn}' matches the part's MPN '{part_mpn}'"));
-        } else {
-            c.mismatch.push(format!("identity: the MPN field '{mpn}' is not the part's MPN '{part_mpn}' ({description})"));
+        match mpn_match(mpn, &part_mpn) {
+            MpnMatch::Full => c.checked.push(format!("identity: the MPN field '{mpn}' is the part's MPN '{part_mpn}'")),
+            MpnMatch::Prefix(n) => c.unchecked.push(family("MPN field", mpn, n)),
+            MpnMatch::No => c.mismatch.push(format!("identity: the MPN field '{mpn}' is not the part's MPN '{part_mpn}' ({description})")),
         }
     } else if let Some(base) = (kind != Kind::Other).then(|| parse_value(head, kind)).flatten() {
         let spellings = lcsc_spellings(base, kind);
@@ -531,14 +552,16 @@ fn check_number(lcsc: &str, line: &Line, settings: &Settings) -> anyhow::Result<
         } else {
             c.mismatch.push(format!("identity: the value '{}' ({}) is not in the part's description '{description}'", line.value, spellings.join(" or ")));
         }
-    } else if let Some(v) = value_mpn.filter(|v| mpn_matches(v, &part_mpn)) {
-        c.checked.push(format!("identity: the value '{v}' matches the part's MPN '{part_mpn}'"));
     } else {
-        c.unchecked.push(format!(
-            "identity: no MPN field, and the value '{}' is not the part's MPN '{part_mpn}', so the part ({}, '{description}') was not identified against the symbol",
-            line.value,
-            part["manufacturer"].as_str().unwrap_or("?")
-        ));
+        match value_mpn.map(|v| (v, mpn_match(v, &part_mpn))) {
+            Some((v, MpnMatch::Full)) => c.checked.push(format!("identity: the value '{v}' is the part's MPN '{part_mpn}'")),
+            Some((v, MpnMatch::Prefix(n))) => c.unchecked.push(family("value", v, n)),
+            _ => c.unchecked.push(format!(
+                "identity: no MPN field, and the value '{}' is not the part's MPN '{part_mpn}', so the part ({}, '{description}') was not identified against the symbol",
+                line.value,
+                part["manufacturer"].as_str().unwrap_or("?")
+            )),
+        }
     }
     c.part = Some(part);
     Ok(c)
@@ -1179,7 +1202,18 @@ mod fix2c_tests {
         let st = line(&["U1"], "STM32F072CBTx", "Package_QFP:LQFP-48_7x7mm_P0.5mm");
         assert_eq!(pick(&st, "C81720")["status"], "assign");
         assert_eq!(pick(&st, "C2040")["status"], "unchecked", "a value that is not the part's MPN does not identify it");
-        assert!(mpn_matches("LAN8742A", "LAN8742A-CZ-TR") && mpn_matches("TPS7A2033PDBVR", "TPS7A20") && !mpn_matches("AB", "AB") && !mpn_matches("RP2040", "STM32"));
+        // Review 2c-M1: a prefix is a family, not the part.
+        assert_eq!(mpn_match("LAN8742A", "LAN8742A-CZ-TR"), MpnMatch::Prefix(8));
+        assert_eq!(mpn_match("TPS7A2033PDBVR", "TPS7A20"), MpnMatch::Prefix(7));
+        assert_eq!(mpn_match("lan8742a-cz-tr", "LAN8742A-CZ-TR"), MpnMatch::Full);
+        assert_eq!(mpn_match("STM32F072CBTx", "STM32F072CBT6"), MpnMatch::Full);
+        assert_eq!(mpn_match("AB", "AB"), MpnMatch::No);
+        assert_eq!(mpn_match("RP2040", "STM32"), MpnMatch::No);
+        let mut family = line(&["U1"], "MCU", "Package_QFP:LQFP-48_7x7mm_P0.5mm");
+        family.mpn = Some("STM32F072".into());
+        let picked = pick(&family, "C81720");
+        assert_eq!(picked["status"], "unchecked", "{picked}");
+        assert!(picked.to_string().contains("first 9 characters"), "{picked}");
     }
 
     /// E-M4: the reviewer's case (a capacitor's number on a USB-C line):
