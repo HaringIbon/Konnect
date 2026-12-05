@@ -1265,9 +1265,46 @@ pub(crate) fn unwritable_in_rules(name: &str) -> Option<&'static str> {
         Some("it contains a control character (a line break or tab), which a KiCad rules-file string cannot hold")
     } else if name.contains("\\'") || name.ends_with('\\') {
         Some("a backslash right before a ' (or at the end) is read by KiCad's rule conditions as an escaped quote, so no condition can name it exactly")
+    } else if name.contains(['*', '?']) {
+        // Round-1 review Low 6, proved with kicad-cli 10.0.8
+        // (reviews/review-fixes-2a-artefacts/intent-clearance): a rule for
+        // `D*` fired on D1 … D7 and DX.
+        Some("KiCad reads * and ? in a rule condition as wildcards, so the rules for this net would also apply to other nets")
     } else {
         None
     }
+}
+
+/// A netclass pattern that matches exactly `net`: every regular-expression
+/// metacharacter escaped with a backslash.
+fn netclass_pattern(net: &str) -> String {
+    let mut out = String::with_capacity(net.len());
+    for c in net.chars() {
+        if "\\.+*?()[]{}|^$".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Board nets that KiCad's rule conditions would also take for an intent
+/// net: KiCad compares `A.NetName == '…'` ignoring case (round-1 review
+/// Low 6; kicad-cli 10.0.8: a rule for `W` fired on `w`). Pairs (intent net,
+/// board net).
+fn case_twins(intent: &DesignIntent, board: &SexpNode) -> Vec<(String, String)> {
+    let nets = konnect_sexp::net::collect_net_keys(board);
+    let mut out = Vec::new();
+    for name in intent.nets.keys() {
+        for other in &nets {
+            if other != name && other.to_lowercase() == name.to_lowercase() {
+                out.push((name.clone(), other.clone()));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// One managed rule, keyed by its name as written between the quotes in
@@ -1324,9 +1361,13 @@ fn dru_rules(intent: &DesignIntent, reqs: &[NetRequirement]) -> BTreeMap<String,
         if let Some(length) = r.max_length_mm {
             insert_rule(&mut rules, &format!("{RULE_PREFIX}length {net}"), None, &format!("A.NetName == '{}'", quoted(net)), &format!("  (constraint length (max {}))", mm(length)));
         }
-        if let Some(clearance) = r.clearance_mm {
-            insert_rule(&mut rules, &format!("{RULE_PREFIX}clearance {net}"), None, &format!("A.NetName == '{}' && B.NetName != '{}'", quoted(net), quoted(net)), &format!("  (constraint clearance (min {}))", mm(clearance)));
-        }
+        // No `intent: clearance` rule (round-1 leftover): a matching custom
+        // `clearance` rule replaces both nets' class clearances, so it
+        // checked an intent net next to an HV net at the intent value instead
+        // of the HV class's larger one (kicad-cli 10.0.8,
+        // reviews/review-fixes-2a-artefacts/intent-clearance, C1). The
+        // `intent_<net>` class carries `clearance_mm`, and KiCad checks the
+        // larger of the two classes' clearances.
     }
     rules
 }
@@ -1674,6 +1715,11 @@ fn merge_netclasses(project: &mut Value, intent: &DesignIntent, reqs: &[NetRequi
             continue;
         }
         let class_name = format!("intent_{}", r.net.replace(['/', ' '], "_"));
+        // Round-1 review L3: `/A/B` and `_A_B` (or `A B` and `A_B`) would
+        // share one class.
+        if let Some((other, _, _)) = wanted.iter().find(|(_, c, _)| *c == class_name) {
+            bail!("intent nets '{other}' and '{}' would both get net class '{class_name}' ('/' and ' ' become '_'); rename one in the intent", r.net);
+        }
         let mut class = default.clone();
         class["name"] = json!(class_name);
         class["priority"] = json!(0);
@@ -1698,10 +1744,14 @@ fn merge_netclasses(project: &mut Value, intent: &DesignIntent, reqs: &[NetRequi
     let intent_nets: BTreeSet<&str> = wanted.iter().map(|(n, _, _)| n.as_str()).collect();
     patterns.retain(|p| {
         !(p["netclass"].as_str().is_some_and(|n| n.starts_with("intent_"))
-            || p["pattern"].as_str().is_some_and(|n| intent_nets.contains(n)))
+            || p["pattern"].as_str().is_some_and(|n| intent_nets.contains(n) || intent_nets.iter().any(|net| netclass_pattern(net) == n)))
     });
-    // Intent patterns go first so they win over broader user patterns.
-    let mut new_patterns: Vec<Value> = wanted.iter().map(|(net, class, _)| json!({ "netclass": class, "pattern": net })).collect();
+    // Intent patterns go first so they win over broader user patterns. KiCad
+    // matches a pattern as a wildcard or a regular expression (whole name,
+    // case-sensitive): `A.B` also took AxB and `P+` took PP, while the
+    // escaped `A\.B` and `P\+` take only their own net (kicad-cli 10.0.8,
+    // reviews/review-fixes-2a-artefacts/intent-clearance/patterns-result.txt).
+    let mut new_patterns: Vec<Value> = wanted.iter().map(|(net, class, _)| json!({ "netclass": class, "pattern": netclass_pattern(net) })).collect();
     new_patterns.append(patterns);
     *patterns = new_patterns;
     Ok(wanted.into_iter().map(|(_, class, _)| class).collect())
@@ -6750,7 +6800,22 @@ async fn handle_apply_design_intent(args: &Value, ctx: &ToolContext) -> anyhow::
     let dru_path = stem.with_extension("kicad_dru");
     let pro_text = std::fs::read_to_string(&pro_path).with_context(|| format!("read {}", pro_path.display()))?;
     let mut project: Value = serde_json::from_str(&pro_text).with_context(|| format!("parse {}", pro_path.display()))?;
-    let classes = merge_netclasses(&mut project, &intent, &reqs)?;
+    let classes = match merge_netclasses(&mut project, &intent, &reqs) {
+        Ok(c) => c,
+        Err(e) => return Ok(invalid("project", &format!("{e:#}. Nothing was written."))),
+    };
+    let twins = board_tree.as_ref().map(|b| case_twins(&intent, b)).unwrap_or_default();
+    if !twins.is_empty() {
+        let list: Vec<String> = twins.iter().map(|(a, b)| format!("'{a}' would also hit '{b}'")).collect();
+        let message = format!(
+            "KiCad compares net names in rule conditions ignoring case, so the intent rules would also apply to other nets on the board: {}. Rename one net of each pair (in the schematic) or drop it from the intent. Nothing was written.",
+            list.join("; ")
+        );
+        if dry_run {
+            return Ok(CallToolResult::json(&json!({"dry_run": true, "error": message, "case_twins": twins})));
+        }
+        return Ok(invalid("project", &message));
+    }
     let dru_text = std::fs::read_to_string(&dru_path).ok();
     let new_dru = arrange_managed(&merge_dru(dru_text.as_deref(), &rules));
     let mut warnings: Vec<String> = reqs.iter().flat_map(|r| r.warnings.iter().map(move |w| format!("{}: {w}", r.net))).collect();
@@ -7114,9 +7179,12 @@ mod tests {
             let tree = konnect_sexp::parse_sexp(&format!("(root {dru})")).unwrap_or_else(|e| panic!("{net}: {e:?}\n{dru}"));
             let rules: Vec<_> = tree.children().unwrap_or(&[]).iter().filter(|c| c.head() == Some("rule")).collect();
             let names: Vec<String> = rules.iter().filter_map(|c| c.children().and_then(|k| k.get(1)).and_then(|a| a.as_str()).map(str::to_string)).collect();
-            for kind in ["width", "length", "clearance"] {
+            for kind in ["width", "length"] {
                 assert!(names.iter().any(|n| n == &format!("intent: {kind} {net}")), "{net}: rule names as parsed: {names:?}\n{dru}");
             }
+            // No clearance rule: the intent_<net> class carries clearance_mm
+            // (a clearance rule would replace the other net's class clearance).
+            assert!(!names.iter().any(|n| n.starts_with("intent: clearance")), "{names:?}");
             // Each condition, read back, names the net with only ' escaped
             // (KiCad's expression tokenizer knows `\'` and nothing else).
             let expected = format!("A.NetName == '{}'", net.replace('\'', "\\'"));
@@ -7124,7 +7192,7 @@ mod tests {
             assert_eq!(width.find("condition").and_then(|c| c.get(1)).and_then(|a| a.as_str()), Some(expected.as_str()), "{dru}");
             // Re-merging finds the escaped names: idempotent, and stale ones go.
             assert_eq!(merge_dru(Some(&dru), &dru_rules(&i, &reqs)), dru);
-            assert_eq!(managed_rule_names(&dru, RULE_PREFIX).len(), 3, "{:?}", managed_rule_names(&dru, RULE_PREFIX));
+            assert_eq!(managed_rule_names(&dru, RULE_PREFIX).len(), 2, "{:?}", managed_rule_names(&dru, RULE_PREFIX));
             let emptied = merge_dru(Some(&dru), &BTreeMap::new());
             assert!(managed_rule_names(&emptied, RULE_PREFIX).is_empty(), "{emptied}");
         }
@@ -7134,7 +7202,7 @@ mod tests {
     /// set, with the reason.
     #[test]
     fn net_names_a_rule_condition_cannot_spell_are_refused() {
-        for (net, why) in [("a\\'b", "escaped quote"), ("X\\", "escaped quote"), ("L1\nL2", "control character")] {
+        for (net, why) in [("a\\'b", "escaped quote"), ("X\\", "escaped quote"), ("L1\nL2", "control character"), ("D*", "wildcards"), ("N?", "wildcards")] {
             let mut i = DesignIntent { schema: 1, ..Default::default() };
             i.nets.insert(net.into(), NetIntent { role: "signal".into(), ..Default::default() });
             let e = i.validate().unwrap_err();

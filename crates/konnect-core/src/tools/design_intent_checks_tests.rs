@@ -298,3 +298,90 @@ async fn apply_design_intent_writes_both_files_or_neither() {
     // No journal left behind.
     assert!(!std::fs::read_dir(dir.path()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".konnect-transaction-")));
 }
+
+/// Round-1 leftover: no `intent: clearance` rule is written (it replaced
+/// the other net's class clearance, kicad-cli C1 in
+/// review-fixes-2a-artefacts/intent-clearance); the class carries the value,
+/// and a stale rule from an older Konnect is removed on the next apply.
+#[test]
+fn the_intent_clearance_lives_in_the_net_class_only() {
+    let mut i = DesignIntent { schema: 1, ..Default::default() };
+    i.nets.insert("HV_IN".into(), NetIntent { role: "signal".into(), clearance_mm: Some(0.5), ..Default::default() });
+    let reqs = requirements_on(&i, None);
+    let rules = dru_rules(&i, &reqs);
+    assert!(rules.keys().all(|k| !k.starts_with("intent: clearance")), "{rules:?}");
+    let stale = "(version 1)\n(rule \"intent: clearance HV_IN\"\n  (condition \"A.NetName == 'HV_IN' && B.NetName != 'HV_IN'\")\n  (constraint clearance (min 0.5mm)))\n";
+    let merged = merge_dru(Some(stale), &rules);
+    assert!(!merged.contains("intent: clearance"), "{merged}");
+    let mut project = json!({"net_settings": {"classes": [{"name": "Default", "clearance": 0.2, "track_width": 0.2}], "netclass_patterns": []}});
+    merge_netclasses(&mut project, &i, &reqs).unwrap();
+    let class = project["net_settings"]["classes"].as_array().unwrap().iter().find(|c| c["name"] == "intent_HV_IN").unwrap().clone();
+    assert_eq!(class["clearance"], json!(0.5));
+}
+
+/// KiCad matches netclass patterns as wildcards or regular expressions
+/// (kicad-cli: `A.B` took AxB, `P+` took PP): each intent pattern is the net
+/// name with every metacharacter escaped, and an older unescaped pattern is
+/// replaced, not kept beside it. Two nets that map to one class name are
+/// refused.
+#[test]
+fn netclass_patterns_name_exactly_their_net() {
+    assert_eq!(netclass_pattern("A.B"), "A\\.B");
+    assert_eq!(netclass_pattern("P+(1)[x]{y}|^$"), "P\\+\\(1\\)\\[x\\]\\{y\\}\\|\\^\\$");
+    assert_eq!(netclass_pattern("B\\S"), "B\\\\S");
+    assert_eq!(netclass_pattern("/USB_D_P"), "/USB_D_P");
+    let mut i = DesignIntent { schema: 1, ..Default::default() };
+    i.nets.insert("V.BUS".into(), NetIntent { role: "power".into(), current_a: Some(1.0), ..Default::default() });
+    let reqs = requirements_on(&i, None);
+    let mut project = json!({"net_settings": {"classes": [], "netclass_patterns": [{"netclass": "user", "pattern": "V.BUS"}, {"netclass": "keep", "pattern": "OTHER"}]}});
+    merge_netclasses(&mut project, &i, &reqs).unwrap();
+    let patterns = project["net_settings"]["netclass_patterns"].as_array().unwrap().clone();
+    assert_eq!(patterns[0], json!({"netclass": "intent_V.BUS", "pattern": "V\\.BUS"}), "{patterns:?}");
+    assert_eq!(patterns.len(), 2, "the old exact-name pattern is replaced: {patterns:?}");
+    // `/A/B` and `_A_B` would share intent__A_B.
+    let mut i = DesignIntent { schema: 1, ..Default::default() };
+    for n in ["/A/B", "_A_B"] {
+        i.nets.insert(n.into(), NetIntent { role: "power".into(), current_a: Some(1.0), ..Default::default() });
+    }
+    let reqs = requirements_on(&i, None);
+    let e = merge_netclasses(&mut json!({}), &i, &reqs).unwrap_err().to_string();
+    assert!(e.contains("intent__A_B"), "{e}");
+}
+
+/// KiCad compares net names in rule conditions ignoring case (kicad-cli: a
+/// rule for `W` fired on `w`): apply_design_intent refuses while the board
+/// has a net that differs from an intent net only by case, dry run too.
+#[tokio::test]
+async fn apply_design_intent_refuses_nets_that_differ_only_by_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let pro = dir.path().join("p.kicad_pro");
+    let pro_before = r#"{"meta": {"filename": "p.kicad_pro", "version": 3}, "board": {"design_settings": {}}}"#;
+    std::fs::write(&pro, pro_before).unwrap();
+    std::fs::write(dir.path().join("p.kicad_pcb"), "(kicad_pcb (version 20241229) (net 0 \"\") (net 1 \"VBUS\") (net 2 \"vbus\"))").unwrap();
+    let mut intent = DesignIntent { schema: 1, ..Default::default() };
+    intent.nets.insert("VBUS".into(), NetIntent { role: "power".into(), current_a: Some(1.0), ..Default::default() });
+    std::fs::write(dir.path().join("p.intent.json"), serde_json::to_string(&intent).unwrap()).unwrap();
+    let h = crate::mcp::handler::McpHandler::new(crate::tools::ServerConfig {
+        kicad_cli: String::new(),
+        kicad_binary: String::new(),
+        ipc_address: String::new(),
+        project_dir: None,
+        jlcpcb_db_path: None,
+        auto_load_toolsets: true,
+        eager_toolsets: true,
+    })
+    .await
+    .unwrap();
+    for (id, dry) in [(1, true), (2, false)] {
+        let r = serde_json::to_value(
+            h.handle_message(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "apply_design_intent", "arguments": {"project": pro, "dry_run": dry}}}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let text = r["result"]["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(text.contains("'VBUS' would also hit 'vbus'"), "dry {dry}: {text}");
+    }
+    assert_eq!(std::fs::read_to_string(&pro).unwrap(), pro_before);
+    assert!(!dir.path().join("p.kicad_dru").exists());
+}
