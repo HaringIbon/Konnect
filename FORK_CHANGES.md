@@ -2985,7 +2985,7 @@ Report: `reviews/pass36-report.md`, section "Fix round 2 (2026-12-04)".
 
 ### Tests
 - A: `write_safety_tests::*` (6), `konnect-sexp` `writers_follow_a_file_symlink_to_the_real_document`, `a_dangling_document_link_is_refused`, `a_held_document_lock_times_out_instead_of_hanging`, `atomic_write_through_a_symlink_edits_its_target_and_keeps_the_link`; `konnect-ipc` `a_huge_field_length_is_an_error_not_a_panic`.
-- B: `design_intent::checks_tests::*` (10: partial length, partial skew, sampled plane, plane-net fills only, split pair, via transition, both-or-neither apply, clearance in class only, exact patterns, case twins); `calc_input_tests::tiny_positive_inputs_are_refused_not_answered_with_null`, `the_output_guard_names_non_finite_fields`; `panic_boundary_tests::a_panicking_meta_tool_is_an_error_and_the_server_keeps_answering`.
+- B: `design_intent::checks_tests::*` (11: partial length, partial skew, sampled plane, plane-net fills only, split pair, via transition, unpartnered segment at the pins, both-or-neither apply, clearance in class only, exact patterns, case twins); `drc_oracle::fab_floors_keep_net_class_clearances` now proves with kicad-cli that the `intent_<net>` class flags the intent clearance and that an HV class clearance still applies next to an intent net; `calc_input_tests::tiny_positive_inputs_are_refused_not_answered_with_null`, `the_output_guard_names_non_finite_fields`; `panic_boundary_tests::a_panicking_meta_tool_is_an_error_and_the_server_keeps_answering`.
 - Mutations: every fix has at least one killed mutation (`reviews/review-fixes-2a-artefacts/mutations.log`).
 
 ### Board re-check (check_design_intent, saved files, 388270d vs round 2a)
