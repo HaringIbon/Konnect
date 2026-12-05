@@ -371,6 +371,11 @@ pub async fn handle_meta_tool_with_reload(
         "get_recent_calls" => Some(handle_get_recent_calls(args, ctx).await),
         "server_stats" => Some(handle_server_stats(ctx).await),
         "get_installation_info" => Some(handle_get_installation_info(ctx).await),
+        #[cfg(test)]
+        "panics_as_meta_tool_for_tests" => {
+            tokio::task::yield_now().await;
+            panic!("boom from the meta-tool")
+        }
         #[cfg(unix)]
         "reload_server" if reload.is_enabled() => Some(handle_reload_server(args, reload).await),
         _ => None,
