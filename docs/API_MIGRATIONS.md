@@ -3354,7 +3354,7 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - `apply_design_intent` refuses (dry run: `error` and `case_twins` in the plan) when a board net differs from an intent net only by case: rule conditions compare names ignoring case, so the rule would also hit the other net.
 - Two intent nets that map to the same class name are refused; nothing is written.
 
-**`engineering_calc` lower bounds (round-1 L-CALC).** Tiny positive inputs answered null or absurd numbers (`copper_oz: 5e-324`, `height_mm: 5e-324`, `copper_oz: 1e-300` → 2.5e298 Ω). New lower bounds: `current_a` ≥ 1e-9, `temp_rise_c` ≥ 0.001, `copper_oz` ≥ 0.01, `length_mm`/`width_mm`/`height_mm`/`gap_mm` ≥ 1e-4, `target_ohm` ≥ 0.001, `ratio` 1e-6…1 − 1e-6. Any result field that still comes out infinite or not a number refuses the call (`invalid_argument` on `calculation`).
+**`engineering_calc` lower bounds (round-1 L-CALC).** Tiny positive inputs answered null or absurd numbers (`copper_oz: 5e-324`, `height_mm: 5e-324`, `copper_oz: 1e-300` → 2.5e298 Ω). New lower bounds: `current_a` ≥ 1e-9, `temp_rise_c` ≥ 0.001, `copper_oz` ≥ 0.01, `length_mm`/`width_mm`/`height_mm`/`gap_mm` ≥ 1e-4, `target_ohm` ≥ 0.001, `ratio` 1e-6…1 − 1e-6 (also when computed from `vout_v / vin_v`). Any result field that still comes out infinite or not a number refuses the call (`invalid_argument` on `calculation`).
 
 **Meta-tools inside the panic guard (round-1 Low 5).** A panic in a meta-tool (`list_toolboxes`, `load_toolset`, `get_recent_calls`, `server_stats`, …) now answers `handler_panicked` like a domain tool, on stdio and HTTP.
 

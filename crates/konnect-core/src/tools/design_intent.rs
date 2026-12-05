@@ -6575,8 +6575,10 @@ fn handle_engineering_calc(args: &Value) -> anyhow::Result<CallToolResult> {
                     (None, Some(vin), Some(vout)) if vin > 0.0 => vout / vin,
                     _ => return Err(invalid("ratio", "give ratio, or vin_v and vout_v")),
                 };
-                if !(0.0..1.0).contains(&ratio) || ratio == 0.0 {
-                    return Err(invalid("ratio", "must be between 0 and 1"));
+                // The same range as a given ratio (round-1 L-CALC): a ratio
+                // from vout_v / vin_v of 1e-306 answered with a null error.
+                if !(1e-6..=1.0 - 1e-6).contains(&ratio) {
+                    return Err(invalid("ratio", "must be between 1e-6 and 1 − 1e-6 (vout_v / vin_v when ratio is not given)"));
                 }
                 serde_json::to_value(eecalc::divider(ratio, num("total_ohm").unwrap_or(100_000.0), eecalc::series(name).unwrap(), name, num("vin_v")))
             }
@@ -7674,10 +7676,17 @@ mod calc_input_tests {
             json!({"calculation": "divider", "ratio": 5e-324}),
             json!({"calculation": "trace_resistance", "length_mm": 10.0, "width_mm": 0.2, "copper_oz": 1e-300}),
             json!({"calculation": "divider", "ratio": 1.0}),
+            json!({"calculation": "divider", "vin_v": 1e6, "vout_v": 1e-300}),
+            json!({"calculation": "divider", "vin_v": 1.0, "vout_v": 1.0}),
         ] {
             let r = within(10, args.clone());
             assert!(r.is_error, "{args} must be refused: {:?}", r.content);
         }
+        // A ratio computed from vout_v / vin_v is held to the same range and
+        // refused on `ratio`, not left to the output guard.
+        let r = within(10, json!({"calculation": "divider", "vin_v": 1e6, "vout_v": 1e-300}));
+        let crate::mcp::protocol::ToolContent::Text { text } = &r.content[0] else { panic!() };
+        assert!(r.is_error && text.contains("\"field\":\"ratio\""), "{text}");
         let keys = ["current_a", "temp_rise_c", "copper_oz", "length_mm", "width_mm", "height_mm", "thickness_mm", "er", "gap_mm", "target_ohm", "total_ohm", "temp_c", "value", "ratio", "vin_v", "vout_v"];
         let base = [
             json!({"calculation": "width_for_current", "current_a": 1.0}),
