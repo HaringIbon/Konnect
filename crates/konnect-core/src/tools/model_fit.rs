@@ -1167,8 +1167,20 @@ pub(crate) fn edit_model_in_text(text: &str, reference: &str, index: usize, path
     };
     let f = konnect_schematic_editor::types::fmt_f64;
     let inner = format!("{indent}\t");
+    // Review E-L7: a replaced model keeps its other settings (`hide`,
+    // `opacity`, anything but the placement), verbatim and in order.
+    let kept: String = models
+        .get(index)
+        .map(|&(ms, me)| {
+            model_children(&block[ms..me])
+                .into_iter()
+                .filter(|(head, _)| !matches!(head.as_str(), "offset" | "at" | "scale" | "rotate"))
+                .map(|(_, child)| format!("\n{inner}{child}"))
+                .collect()
+        })
+        .unwrap_or_default();
     let model = format!(
-        "(model {}\n{inner}(offset\n{inner}\t(xyz {} {} {})\n{inner})\n{inner}(scale\n{inner}\t(xyz {} {} {})\n{inner})\n{inner}(rotate\n{inner}\t(xyz {} {} {})\n{inner})\n{indent})",
+        "(model {}{kept}\n{inner}(offset\n{inner}\t(xyz {} {} {})\n{inner})\n{inner}(scale\n{inner}\t(xyz {} {} {})\n{inner})\n{inner}(rotate\n{inner}\t(xyz {} {} {})\n{inner})\n{indent})",
         serde_json::to_string(path).unwrap_or_default(),
         f(p.offset[0]), f(p.offset[1]), f(p.offset[2]),
         f(p.scale[0]), f(p.scale[1]), f(p.scale[2]),
@@ -1185,6 +1197,48 @@ pub(crate) fn edit_model_in_text(text: &str, reference: &str, index: usize, path
     let out = apply_edits(text.to_string(), vec![edit]);
     konnect_sexp::parse_sexp(&out).context("the edited board does not parse")?;
     Ok(out)
+}
+
+/// The child lists of one `(model …)` block: (head, its text verbatim).
+fn model_children(model: &str) -> Vec<(String, String)> {
+    let bytes = model.as_bytes();
+    let (mut depth, mut in_str, mut esc, mut start) = (0usize, false, false, None);
+    let mut out = Vec::new();
+    for (i, b) in bytes.iter().enumerate() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if in_str {
+            match b {
+                b'\\' => esc = true,
+                b'"' => in_str = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => {
+                depth += 1;
+                if depth == 2 {
+                    start = Some(i);
+                }
+            }
+            b')' => {
+                if depth == 2 {
+                    if let Some(st) = start.take() {
+                        let child = &model[st..=i];
+                        let head: String = child[1..].chars().take_while(|c| !c.is_whitespace() && *c != '(' && *c != ')').collect();
+                        out.push((head, child.to_string()));
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn depth_at(text: &str, pos: usize) -> usize {
@@ -1740,3 +1794,21 @@ pub(crate) fn attribution_of(rows: &[Row]) -> Vec<String> {
 #[cfg(test)]
 #[path = "model_fit_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fix2c_tests {
+    use super::*;
+
+    /// Review E-L7: replacing a model keeps `(hide yes)` and `(opacity …)`.
+    #[test]
+    fn a_replaced_model_keeps_hide_and_opacity() {
+        let text = "(kicad_pcb\n\t(footprint \"R\"\n\t\t(layer \"F.Cu\")\n\t\t(at 1 1)\n\t\t(property \"Reference\" \"U1\")\n\t\t(model \"old (1).step\"\n\t\t\t(hide yes)\n\t\t\t(opacity 0.4)\n\t\t\t(offset\n\t\t\t\t(xyz 0 0 0)\n\t\t\t)\n\t\t\t(scale\n\t\t\t\t(xyz 1 1 1)\n\t\t\t)\n\t\t\t(rotate\n\t\t\t\t(xyz 0 0 0)\n\t\t\t)\n\t\t)\n\t)\n)\n";
+        let p = Placement { offset: [0.5, 0.0, 0.0], rotation_deg: [0.0, 0.0, 90.0], scale: [1.0; 3] };
+        let out = edit_model_in_text(text, "U1", 0, "new.step", &p).unwrap();
+        assert!(out.contains("(model \"new.step\"\n\t\t\t(hide yes)\n\t\t\t(opacity 0.4)\n\t\t\t(offset"), "{out}");
+        assert_eq!(out.matches("(offset").count(), 1);
+        assert!(out.contains("(xyz 0.5 0 0)") && out.contains("(xyz 0 0 90)"), "{out}");
+        let heads: Vec<String> = model_children("(model \"a (b)\" (hide yes) (offset (xyz 0 0 0)))").into_iter().map(|c| c.0).collect();
+        assert_eq!(heads, ["hide", "offset"]);
+    }
+}
