@@ -6506,12 +6506,17 @@ fn handle_engineering_calc(args: &Value) -> anyhow::Result<CallToolResult> {
     // numeric input also has an upper bound far beyond any board (and
     // `value` and `total_ohm` a lower one), so no formula or search sees a
     // number whose decade, product or square overflows.
+    // Round-1 review L-CALC: lower bounds were only "> 0", so a tiny
+    // positive input (5e-324) answered null or 1e298 Ω. Each lower bound is
+    // now far below any board (0.1 µm of geometry, 1 nA, 0.01 oz, 0.001 °C)
+    // yet keeps every formula's intermediate finite; the output guard below
+    // refuses anything that still is not.
     for (key, lower, inclusive, upper) in [
-        ("current_a", 0.0, false, 1e4), ("temp_rise_c", 0.0, false, 1e3), ("copper_oz", 0.0, false, 100.0),
-        ("length_mm", 0.0, false, 1e6), ("width_mm", 0.0, false, 1e4), ("height_mm", 0.0, false, 1e3),
-        ("thickness_mm", 0.0, true, 1e3), ("er", 1.0, true, 1e4), ("gap_mm", 0.0, false, 1e4),
-        ("target_ohm", 0.0, false, 1e6), ("total_ohm", 1e-3, true, 1e12), ("temp_c", -273.15, false, 1e4),
-        ("value", 1e-15, true, 1e15), ("ratio", 0.0, false, 1.0), ("vin_v", -1e6, true, 1e6), ("vout_v", -1e6, true, 1e6),
+        ("current_a", 1e-9, true, 1e4), ("temp_rise_c", 1e-3, true, 1e3), ("copper_oz", 0.01, true, 100.0),
+        ("length_mm", 1e-4, true, 1e6), ("width_mm", 1e-4, true, 1e4), ("height_mm", 1e-4, true, 1e3),
+        ("thickness_mm", 0.0, true, 1e3), ("er", 1.0, true, 1e4), ("gap_mm", 1e-4, true, 1e4),
+        ("target_ohm", 1e-3, true, 1e6), ("total_ohm", 1e-3, true, 1e12), ("temp_c", -273.15, false, 1e4),
+        ("value", 1e-15, true, 1e15), ("ratio", 1e-6, true, 1.0 - 1e-6), ("vin_v", -1e6, true, 1e6), ("vout_v", -1e6, true, 1e6),
     ] {
         if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
             let ok = v.as_f64().is_some_and(|x| x.is_finite() && (if inclusive { x >= lower } else { x > lower }) && x <= upper);
@@ -6580,9 +6585,49 @@ fn handle_engineering_calc(args: &Value) -> anyhow::Result<CallToolResult> {
         .unwrap_or(Value::Null))
     })();
     Ok(match value {
-        Ok(v) => CallToolResult::json(&json!({ "calculation": calc, "output": v })),
+        Ok(v) => match non_finite_outputs(&v, args) {
+            bad if bad.is_empty() => CallToolResult::json(&json!({ "calculation": calc, "output": v })),
+            bad => invalid(
+                "calculation",
+                &format!("the inputs give no finite result ({} came out infinite or not a number); check the inputs' units and size", bad.join(", ")),
+            ),
+        },
         Err(e) => e,
     })
+}
+
+/// Result fields that came out NaN or infinite (serde writes them as null),
+/// leaving out the optional ones whose input was not given.
+fn non_finite_outputs(output: &Value, args: &Value) -> Vec<String> {
+    let given = |key: &str| args.get(key).is_some_and(|v| !v.is_null());
+    let optional = |key: &str| match key {
+        "voltage_drop_v" | "power_w" => !given("current_a"),
+        "zdiff_ohm" | "gap_mm" => !given("gap_mm"),
+        "vout_v" | "divider_current_a" => !given("vin_v"),
+        "er_eff" => true,
+        _ => false,
+    };
+    fn walk(v: &Value, path: &str, optional: &dyn Fn(&str) -> bool, out: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => {
+                for (k, child) in map {
+                    if child.is_null() && !optional(k) {
+                        out.push(format!("{path}{k}"));
+                    } else {
+                        walk(child, &format!("{path}{k}."), optional, out);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|i| walk(i, path, optional, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&output["result"], "", &optional, &mut out);
+    if output.is_null() {
+        out.push("result".to_string());
+    }
+    out
 }
 
 fn project_arg(args: &Value) -> Result<PathBuf, CallToolResult> {
@@ -7600,6 +7645,64 @@ mod calc_input_tests {
         ] {
             let r = within(10, args.clone());
             assert!(r.is_error, "{args} must be refused: {:?}", r.content);
+        }
+    }
+
+    /// The output guard: a null result field is a NaN or infinity, except an
+    /// optional field whose input was not given.
+    #[test]
+    fn the_output_guard_names_non_finite_fields() {
+        let out = json!({"result": {"z0_ohm": null, "zdiff_ohm": null, "er_eff": null, "geometry": {"gap_mm": null, "width_mm": 0.2}}});
+        assert_eq!(super::non_finite_outputs(&out, &json!({})), vec!["z0_ohm".to_string()]);
+        let mut named = super::non_finite_outputs(&out, &json!({"gap_mm": 0.2}));
+        named.sort();
+        assert_eq!(named, vec!["geometry.gap_mm".to_string(), "z0_ohm".to_string(), "zdiff_ohm".to_string()]);
+        let ok = json!({"result": {"resistance_ohm": 0.1, "voltage_drop_v": null, "power_w": null}});
+        assert!(super::non_finite_outputs(&ok, &json!({})).is_empty());
+        assert_eq!(super::non_finite_outputs(&ok, &json!({"current_a": 1.0})).len(), 2);
+    }
+
+    /// Round-1 review L-CALC: tiny positive inputs answered null (NaN or
+    /// infinity) or absurd numbers. They are refused now, and no input in a
+    /// sweep of tiny and huge values answers with a null result field.
+    #[test]
+    fn tiny_positive_inputs_are_refused_not_answered_with_null() {
+        for args in [
+            json!({"calculation": "width_for_current", "current_a": 1.0, "copper_oz": 5e-324}),
+            json!({"calculation": "width_for_current", "current_a": 1.0, "temp_rise_c": 5e-324}),
+            json!({"calculation": "impedance", "width_mm": 0.2, "height_mm": 5e-324, "er": 4.4}),
+            json!({"calculation": "divider", "ratio": 5e-324}),
+            json!({"calculation": "trace_resistance", "length_mm": 10.0, "width_mm": 0.2, "copper_oz": 1e-300}),
+            json!({"calculation": "divider", "ratio": 1.0}),
+        ] {
+            let r = within(10, args.clone());
+            assert!(r.is_error, "{args} must be refused: {:?}", r.content);
+        }
+        let keys = ["current_a", "temp_rise_c", "copper_oz", "length_mm", "width_mm", "height_mm", "thickness_mm", "er", "gap_mm", "target_ohm", "total_ohm", "temp_c", "value", "ratio", "vin_v", "vout_v"];
+        let base = [
+            json!({"calculation": "width_for_current", "current_a": 1.0}),
+            json!({"calculation": "width_for_current", "current_a": 1.0, "method": "ipc2221", "layer": "inner"}),
+            json!({"calculation": "trace_resistance", "length_mm": 10.0, "width_mm": 0.2, "current_a": 1.0}),
+            json!({"calculation": "impedance", "width_mm": 0.2, "height_mm": 0.2, "er": 4.4, "gap_mm": 0.2}),
+            json!({"calculation": "impedance", "width_mm": 0.2, "height_mm": 0.5, "er": 4.4, "geometry": "stripline"}),
+            json!({"calculation": "width_for_impedance", "target_ohm": 50.0, "height_mm": 0.2, "er": 4.4}),
+            json!({"calculation": "standard_value", "value": 4700.0}),
+            json!({"calculation": "divider", "ratio": 0.5, "vin_v": 5.0}),
+        ];
+        for b in &base {
+            for key in keys {
+                for x in [5e-324, 1e-300, 1e-12, 1e-6, 1e-4, 1e-3, 0.01, 0.999999, 1e3, 1e6, 1e12, 1e15] {
+                    let mut args = b.clone();
+                    args[key] = json!(x);
+                    let r = within(10, args.clone());
+                    if r.is_error {
+                        continue;
+                    }
+                    let crate::mcp::protocol::ToolContent::Text { text } = &r.content[0] else { panic!() };
+                    let v: serde_json::Value = serde_json::from_str(text).unwrap();
+                    assert!(super::non_finite_outputs(&v["output"], &args).is_empty(), "{args} answered with a null: {v}");
+                }
+            }
         }
     }
 
