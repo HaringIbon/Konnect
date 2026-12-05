@@ -1894,6 +1894,24 @@ fn points_of(add: &[(String, f64, (f64, f64), (f64, f64))]) -> Vec<(f64, f64)> {
     pts
 }
 
+/// Pass 37 fix F4: the net filter for `tidy_routes` with the replayed nets
+/// left out (unless `include`), and the nets left out. An empty filter
+/// means every net, so leaving nets out of it names the others; when every
+/// net asked for is replayed, the filter names no net on the board.
+pub(crate) fn without_replayed(tree: &SexpNode, only: BTreeSet<String>, replayed: &BTreeSet<String>, include: bool) -> (BTreeSet<String>, Vec<String>) {
+    if include || replayed.is_empty() {
+        return (only, Vec::new());
+    }
+    let wanted: BTreeSet<String> = if only.is_empty() { crate::tools::route_lock::copper_items(tree).into_iter().map(|i| i.net).filter(|n| !n.is_empty()).collect() } else { only };
+    let left: Vec<String> = wanted.iter().filter(|n| replayed.contains(*n)).cloned().collect();
+    if left.is_empty() {
+        return (if wanted.is_empty() { BTreeSet::new() } else { wanted }, left);
+    }
+    let rest: BTreeSet<String> = wanted.into_iter().filter(|n| !replayed.contains(n)).collect();
+    // No net left: a name no board net has, so nothing is planned.
+    (if rest.is_empty() { BTreeSet::from(["\u{0}no net".to_string()]) } else { rest }, left)
+}
+
 /// `tidy_routes`: plan, judge by DRC and the intent, then commit live or
 /// write the saved file (KiCad closed).
 pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolContext) -> anyhow::Result<crate::mcp::protocol::CallToolResult> {
@@ -1929,6 +1947,9 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
     let sha_before = crate::tools::route_log::sha256_hex(&before);
     let read = tidy_memory_on(&board, &sha_before);
     let options = PlanOptions { propose_locked, any_angle: args["any_angle"].as_bool().unwrap_or(true), refused_edits: read.refused_edits.clone() };
+    // Pass 37 fix F4: the nets of a route-lock replay in effect hold
+    // accepted copper: left alone unless include_replayed.
+    let (only, skipped_replayed) = without_replayed(&tree, only, &crate::tools::route_log::since_replay(crate::tools::route_log::read(&file), &sha_before).1, args["include_replayed"].as_bool().unwrap_or(false));
     let (edits, skipped, reroutes) = tidy_plan_with(&tree, intent.as_ref(), &only, &options);
     // A net with a re-layable defect class but no planned edit and no
     // skipped row (its defect sits at a joint on a pad or via, which no
@@ -1975,7 +1996,7 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         // Every net skipped (boxed in, locked chains, a pair, refused
         // before, reported only, no edit) is settled on this board state.
         remember_tidy(&board, &sha_before, &tidy_memory_after_call(&read, &[], &skipped, &BTreeSet::new()));
-        return Ok(CallToolResult::json(&json!({"basis": basis, "dry_run": dry_run, "edits": [], "skipped": skipped, "needs_action": reroute_actions, "quality_before": quality_summary(&quality_before), "next_step": "nothing to tidy on unlocked, non-pair copper: every defect left is listed in skipped with why (locked, pair, boxed in, refused on this board, or reported only)"})));
+        return Ok(CallToolResult::json(&json!({"basis": basis, "dry_run": dry_run, "edits": [], "skipped": skipped, "skipped_replayed": skipped_replayed, "needs_action": reroute_actions, "quality_before": quality_summary(&quality_before), "next_step": "nothing to tidy on unlocked, non-pair copper: every defect left is listed in skipped with why (locked, pair, boxed in, refused on this board, or reported only)"})));
     }
     // Review L1: the per-net check runs before the DRC trial, so the trial
     // judges the set that is written.
@@ -2043,6 +2064,7 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         "edits": accepted.iter().map(edit_json).collect::<Vec<_>>(),
         "rejected": rejected.iter().map(|(e, why)| { let mut j = edit_json(e); j["why"] = json!(why); j }).collect::<Vec<_>>(),
         "skipped": skipped,
+        "skipped_replayed": skipped_replayed,
         "locked_proposals": proposals.iter().map(|e| { let mut j = edit_json(e); j["path"] = json!(e.add.iter().map(|s| json!({"layer": s.0, "width": s.1, "from": [r3(s.2.0), r3(s.2.1)], "to": [r3(s.3.0), r3(s.3.1)]})).collect::<Vec<_>>()); j["replaces_kiids"] = json!(e.remove); j }).collect::<Vec<_>>(),
         "needs_action": reroute_actions,
         "quality_before": quality_summary(&quality_before),

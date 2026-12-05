@@ -3321,3 +3321,38 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - Net names with `"` or `\` are now escaped in `intent: …` rule names and conditions (`"` → `\"`, `\` → `\\` in the file; `'` → `\'` in the condition). Before, a `"` made KiCad drop the whole rules file. `dru_rules` keys in `apply_design_intent`'s reply are the names as written in the file (escaped). Rule text for other names is unchanged.
 - `set_design_intent` (and loading a saved intent) refuses a net or pair name with a control character, a backslash right before `'`, or a trailing backslash: no KiCad condition can name it exactly.
 - `apply_design_intent` now proves the merged `.kicad_dru` loads in KiCad (as `apply_fab_rules` does). New reply field `kicad_accepts_rules` (true/false/null). False: refused with `invalid_argument`, nothing written (dry run: `error` in the plan). Null (no kicad-cli): a warning.
+
+## Unreleased (fork): the route lock (Pass 37)
+
+**New tools (2, `integration`; 257 registered, 264 with meta-tools):**
+- `save_route_lock`: `{board, output?, scope?: all|unlocked, inputs?: [{name, digest, nets?}], note?, route_seconds?, accept_drc_findings?}` → `{lock, bytes, scope, fingerprint: {sha256, parts}, copper: {sha256, items, nets, segments, arcs, vias, locked, outside_the_lock}, drc, inputs, touch_distance_mm}`. Errors: `invalid_argument` (bad `scope` or `inputs`; no copper in scope), `handler_error` reason `DRC findings` (errors or unconnected items without `accept_drc_findings`; the body holds the DRC summary).
+- `replay_route_lock`: `{board, lock?, mode?: replay|replay_untouched|check, expect_fingerprint?, inputs?, replace?}`.
+  - Replayed: `{status: replayed|replayed_untouched, basis: saved_file|live, fingerprint_matches, items_written, items_already_present, items_removed, nets_replayed, nets_to_route, copper: {lock_sha256, board_sha256, verified}, drc: {errors_before, errors_after, new_errors, unconnected_before, unconnected_after, live_gate}, seconds, checkpoint_before, undo, route_log, next_step}`.
+  - Mismatch (an error result; `mode: check` returns it as a normal result with `status: fingerprint_mismatch`): `{status, replayed: false, changed: false, lock_fingerprint, board_fingerprint, changed_parts: [{part, means, count, items: [{key, change, was, now}]}], touch_rule: {distance_mm, rule, source}, touched_nets: [{net, lock_items, dropped, why}], options: [{option: replay_untouched, available, nets_kept, items_kept, items_dropped, nets_to_route, estimate_s, apply_args}, {option: reroute_all, nets_to_route, items_dropped, estimate_s}], costs_basis, decision}`.
+  - Errors: `invalid_argument` (lock unreadable or edited, bad `mode` or `inputs`, `replay_untouched` without `expect_fingerprint`, live replay of items with attributes the API does not set); `conflict` (a stale `expect_fingerprint`, with the report for the board as it is; copper not in the lock without `replace`, with `existing_copper` and an `options` entry naming `replace`; the board file changed during the write); `handler_error` reason `fingerprint mismatch` (the report above), `replay DRC gate` (the offline trial failed; nothing written; `drc_trial`), or a verify or live-gate failure after the write (`rolled_back`, `checkpoint_before`, `mismatched_nets`, `differences`: per net, up to 4 nets, `lock_items`, `board_items`, `missing_on_board`, `not_in_lock`, 3 items each). A change that touches every net refuses `replay_untouched` with the report and no other option than `reroute_all`.
+  - `mode: check` → `status: would_replay` when the fingerprint matches.
+
+**Lock file (new convention):** `<board stem>.routelock.json` beside the board, JSON, `format: "konnect-route-lock/1"`. Written only by `save_route_lock`; any edit makes it unreadable (digests). Commit it with the board when the copper is accepted.
+
+**Route log:** new event kind `replay` (`tool: replay_route_lock`, `nets`, `open_nets`, `board_sha256`, `before_sha256`, `checkpoint`, `undo_entries`). `save_route_lock` and `replay_route_lock` are not logged as `tool` events.
+
+**`check_routability`:**
+- route-log memory (rip-ups, ladder, resample) starts at the replay in effect;
+- `rip_up_state` gains `replayed` (nets a replay wrote; never ripped, never in a rip set) and the `previous_state` schema accepts it;
+- with no open airwire and nothing to do, `recommendation` starts "Nothing to route" (it said "Fine: no metric is near its limit; autoroute.").
+
+### Pass 37 fix round (2026-12-04)
+
+- **`replay_route_lock`:**
+  - new argument `expect_foreign_sha` (string). `replace: true` without it, or with a digest that does not match the copper on the board now, is refused (`conflict`); nothing is ripped.
+  - the mismatch report's `replay_untouched` option never has `replace` in `apply_args`; it gains `would_rip: {items, nets, shown, foreign_sha}` (null when nothing would be ripped) and `replace_note`. The `conflict` refusal for copper not in the lock gains `would_rip` and drops its `options` entry.
+  - a failure after the write is no longer "refused" or a bare error: `handler_error` with `committed: true`, `failed_step` (`read_back`, `parse`, `verify`, `live_drc`, `live_drc_gate`), `rolled_back`, `recovery`, `checkpoint_before`, `replayed: false`, `needs_action` (restore_checkpoint, when not rolled back); `verify` and `live_drc_gate` keep `mismatched_nets`, `differences`, `drc_gate`.
+  - a replayed reply gains `replayed_nets_protection` (what keeps the replayed copper); `next_step` no longer says "protected".
+- **Lock file:** gains `lock_sha256` (one digest over the whole body). Locks saved before the fix round are refused: save the lock again. Coordinates and sizes outside 10 m and a `scope` other than `all`/`unlocked` are refused.
+- **Touched nets:** a pair or skew group is kept or dropped whole (reason "in a pair or skew group with …").
+- **Fingerprint:** zone outline `hatch` no longer counts; mask/paste-only Board Setup keys and layer user names are reported but touch no net; footprint keep-outs and copper graphics are footprint shapes; an outline change touches copper outside the new outline; a class change touches the members' neighbours. A lock saved before the fix round has another fingerprint for the same board where these apply (and is refused anyway, above).
+- **`apply_specctra_ses`:** imports only the job's nets (routing group; whole-board job minus the replayed nets unless `nets` names them). The dry run and the result gain `outside_job: {job, replayed_left_out, repeats_dropped, anomalies}`; `next_step` names anomalies.
+- **`tidy_routes`:** new argument `include_replayed` (default false); the reply gains `skipped_replayed`.
+- **`rip_up_nets`:** the reply gains `accepted_copper: {nets, note}` (null unless it rips or would rip replayed nets).
+- **Route log:** a failed replay after the write logs a `tool` event (`tool: replay_route_lock`). `since_replay` ends the replay for a net a later rip-up or import names.
+- **`konnect_ipc::builders::mm_to_nm`** rounds to the nearest nm (it truncated). Every live write through the builders can land 1 nm higher than before where the mm value was just under a whole nm.

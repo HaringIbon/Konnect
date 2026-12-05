@@ -199,7 +199,7 @@ fn tie_planner_then_fanout_then_precheck_compose_on_the_module() {
     let fanned = konnect_sexp::parse_sexp(&board_with_plan(&text, &plan)).unwrap();
     let model = BoardModel::read_with_intent(&fanned, &intent);
     let rules = NetRules::for_board(&path).unwrap();
-    let opts = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None, power_nets: Default::default(), lock_routing_nets: Default::default(), ladder: Default::default() };
+    let opts = Options { signal_layers: None, cell_mm: 1.0, efficiency: DEFAULT_LAYOUT_EFFICIENCY, efficiency_given: false, kicad_airwires: false, verbose: false, previous: None, power_nets: Default::default(), lock_routing_nets: Default::default(), ladder: Default::default(), replayed: Default::default() };
     let pre: Value = analyse(&model, &rules, &mst_airwires(&model), None, &opts).unwrap();
     assert_ne!(pre["verdict"], "doomed", "{}", pre["reasons"]);
     let actions: Vec<&str> = pre["needs_action"].as_array().unwrap().iter().filter_map(|a| a["action"].as_str()).collect();

@@ -132,6 +132,8 @@ pub(crate) struct LoneContext<'a> {
     /// Pass 35: a grouped pass of `group` after ripping up `rip` would be
     /// a job a tried canonical rung already ran (`ladder::basis_after_rip`).
     pub same_job: &'a dyn Fn(&BTreeSet<String>, &BTreeSet<String>) -> bool,
+    /// Pass 37: nets a route-lock replay wrote; never ripped as neighbours.
+    pub replayed: &'a BTreeSet<String>,
 }
 
 /// The narrowest copper dimension of the pads at the airwire's ends.
@@ -190,7 +192,7 @@ pub(crate) fn actions(model: &BoardModel, rules: &NetRules, open: &[&Airwire], r
             let nets_of = |r: &str| -> BTreeSet<String> { model.pads.iter().filter(|p| p.reference == r).filter_map(|p| p.net.clone()).collect() };
             let shared: Vec<String> = nets_of(&parts[0])
                 .intersection(&nets_of(&parts[1]))
-                .filter(|n| **n != w.net && !model.plane.nets.is_plane(n) && !supply_name(n) && !(ctx.supply)(n) && !(ctx.pair)(n) && (ctx.lock_routing.contains(*n) || !(ctx.locked)(n)) && !n.starts_with("unconnected-"))
+                .filter(|n| **n != w.net && !ctx.replayed.contains(*n) && !model.plane.nets.is_plane(n) && !supply_name(n) && !(ctx.supply)(n) && !(ctx.pair)(n) && (ctx.lock_routing.contains(*n) || !(ctx.locked)(n)) && !n.starts_with("unconnected-"))
                 .cloned()
                 .collect();
             if !shared.is_empty() {

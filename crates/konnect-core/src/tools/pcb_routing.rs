@@ -2331,8 +2331,12 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
             .cloned()
             .chain(walks.iter().map(|w| w.net.clone()))
             .collect();
+        // Pass 37 fix F4: the nets of a route-lock replay in effect whose
+        // accepted copper this rip-up takes.
+        let replayed = crate::tools::route_log::since_replay(crate::tools::route_log::read(&board_for_walk), &crate::tools::route_log::sha256_hex(&source)).1;
+        let accepted: BTreeSet<String> = selected.iter().map(|item| item.net.clone()).filter(|n| replayed.contains(n)).collect();
         if dry_run || selected.is_empty() {
-            return Ok((selected_nets, selected, kept_locked, walks, false, None, None));
+            return Ok((selected_nets, selected, kept_locked, walks, false, None, None, accepted));
         }
         let ids: Vec<String> = selected.iter().map(|item| item.uuid.clone()).collect();
         if ids.iter().any(String::is_empty) {
@@ -2352,11 +2356,11 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
         }
         // The board's hash after the rip-up, for the route log (re-review R2).
         let after_sha = client.save_document_to_string_in(document.clone()).ok().map(|t| crate::tools::route_log::sha256_hex(&t));
-        Ok((selected_nets, selected, kept_locked, walks, true, after_sha, checkpoint))
+        Ok((selected_nets, selected, kept_locked, walks, true, after_sha, checkpoint, accepted))
     })
     .await?;
     match result {
-        Ok((nets, selected, kept_locked, walks, deleted, after_sha, checkpoint)) => {
+        Ok((nets, selected, kept_locked, walks, deleted, after_sha, checkpoint, accepted)) => {
             // The route log records what was actually ripped (Pass 27 review
             // P2): check_routability reads it.
             let mut log_note = None;
@@ -2398,6 +2402,10 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
             "undo": if deleted { "one KiCad undo step ('Rip up nets')" } else { "nothing changed" },
             "checkpoint_before": checkpoint,
             "route_log_note": log_note,
+            "accepted_copper": if accepted.is_empty() { serde_json::Value::Null } else { json!({
+                "nets": accepted,
+                "note": format!("{} the accepted copper of {} net(s) replayed from the route lock (the replay in effect); {}", if deleted { "This rip-up took" } else { "This rip-up would take" }, accepted.len(), if deleted { "they are no longer the lock's: route them again, then save a new lock if the result is accepted" } else { "call with dry_run false only if that is meant" }),
+            }) },
         })))
         }
         Err(failure) => Ok(CallToolResult::error_kind(
@@ -3260,7 +3268,7 @@ fn item_net(description: &str) -> Option<String> {
 
 /// Per net, the unconnected items of a report (an item pair counts for each
 /// net it names, once).
-fn unconnected_by_net(report: &cli::DrcReport) -> BTreeMap<String, usize> {
+pub(crate) fn unconnected_by_net(report: &cli::DrcReport) -> BTreeMap<String, usize> {
     let mut out = BTreeMap::new();
     for v in report.unconnected_items.iter().flatten() {
         let nets: BTreeSet<String> = v.items.iter().filter_map(|i| item_net(&i.description)).collect();
@@ -3896,7 +3904,7 @@ async fn handle_add_via(
 /// buried none, through both; a micro via must touch an outer layer. A type
 /// that contradicts the span is refused rather than sent, because KiCad would
 /// store a via whose type and layers disagree.
-fn via_span(
+pub(crate) fn via_span(
     start: &str,
     end: &str,
     requested: Option<&str>,
@@ -4036,6 +4044,9 @@ async fn handle_plan_specctra_ses_import(
             &manifest_source,
             &ses_source,
         )?;
+        // Pass 37 fix F4: only the job's nets are imported.
+        let replayed = crate::tools::route_log::since_replay(crate::tools::route_log::read(&board_for_ipc), &crate::tools::route_log::sha256_hex(&before)).1;
+        plan.restrict_to_job(&before, net_filter.as_ref(), &replayed)?;
         if let Some(filter) = &net_filter {
             plan.retain_nets(filter)?;
         }
@@ -4062,6 +4073,7 @@ async fn handle_plan_specctra_ses_import(
                 "all_existing_fixed": plan.existing_routing_fixed
             },
             "routing_group": plan.routing_group,
+            "outside_job": plan.outside_job,
             "warning": (plan.tracks.is_empty() && plan.arcs.is_empty() && plan.vias.is_empty())
                 .then_some("The session has no routes (for the requested nets): the router routed nothing. apply_specctra_ses with accept 'per_net' reports each net as no_routes; 'all' refuses it."),
             "nets": plan.per_net().into_iter().map(|mut routes| {
@@ -4270,6 +4282,8 @@ struct ApplyEvidence {
     checkpoint: Option<String>,
     /// Session wires dropped as pad snaps (shorter than 10 µm, or no width).
     degenerate_wires_dropped: usize,
+    /// Pass 37 fix F4: session items outside the job (never imported).
+    outside_job: crate::specctra_ses::OutsideJob,
     /// Pass 34 final check N1: per rung offered since the previous import,
     /// its basis on the board the import left (`ladder::import_end_bases`).
     rung_end_bases: BTreeMap<String, String>,
@@ -4812,7 +4826,7 @@ fn drc_errors_by_rule(report: &cli::DrcReport) -> BTreeMap<String, usize> {
     counts
 }
 
-fn created_route_item_ids(items: &[prost_types::Any]) -> anyhow::Result<Vec<String>> {
+pub(crate) fn created_route_item_ids(items: &[prost_types::Any]) -> anyhow::Result<Vec<String>> {
     use konnect_ipc::gen::kiapi::board::types::{Arc, Track, Via};
 
     let mut ids = Vec::with_capacity(items.len());
@@ -4903,7 +4917,7 @@ fn write_import_outputs(candidate: &Path, board_text: &str, drc_output: &Path, d
 /// Units of nets kept or dropped together: the caller's `groups`, the pairs
 /// of the design intent, the pair and skew rules of the `.kicad_dru`, and
 /// `_P`/`_N`, `+`/`-` name pairs.
-fn import_groups(board: &Path, explicit: &[BTreeSet<String>], nets: &BTreeSet<String>) -> Vec<(BTreeSet<String>, &'static str)> {
+pub(crate) fn import_groups(board: &Path, explicit: &[BTreeSet<String>], nets: &BTreeSet<String>) -> Vec<(BTreeSet<String>, &'static str)> {
     use crate::tools::route_verdict as verdict;
     let mut groups: Vec<(BTreeSet<String>, &'static str)> = explicit.iter().map(|g| (g.clone(), "groups argument")).collect();
     let stem = board.with_extension("");
@@ -5185,6 +5199,9 @@ async fn handle_apply_specctra_ses(
             &manifest_source,
             &ses_source,
         )?;
+        // Pass 37 fix F4: only the job's nets are imported.
+        let replayed = crate::tools::route_log::since_replay(crate::tools::route_log::read(&board_for_ipc), &crate::tools::route_log::sha256_hex(&before)).1;
+        plan.restrict_to_job(&before, net_filter.as_ref(), &replayed)?;
         if let Some(filter) = &net_filter {
             plan.retain_nets(filter)?;
         }
@@ -5638,6 +5655,7 @@ async fn handle_apply_specctra_ses(
                 q
             }).unwrap_or(serde_json::Value::Null),
             degenerate_wires_dropped: plan.degenerate_wires_dropped,
+            outside_job: plan.outside_job.clone(),
             // The board before the import, as a checkpoint (Pass 28, F2).
             checkpoint: if kept_ids.is_empty() { None } else { crate::tools::board_history::write_checkpoint(&board_for_ipc, &before, "before-import", "live").ok() },
             // Pass 34 final check N1: each offered rung's basis on the board
@@ -5671,6 +5689,14 @@ async fn handle_apply_specctra_ses(
                 next_step.push_str(&format!(
                     " {} session wire(s) shorter than 10 µm (the router's pad snaps, not routes) were dropped.",
                     evidence.degenerate_wires_dropped
+                ));
+            }
+            if !evidence.outside_job.anomalies.is_empty() {
+                let nets: BTreeSet<&str> = evidence.outside_job.anomalies.iter().filter_map(|a| a["net"].as_str()).collect();
+                next_step.push_str(&format!(
+                    " The session held {} item(s) on net(s) outside the job ({}) that match no copper on the board: they were not imported (outside_job.anomalies).",
+                    evidence.outside_job.anomalies.len(),
+                    nets.into_iter().collect::<Vec<_>>().join(", ")
                 ));
             }
             // Pass 28, Low 4: nets the session had nothing for and that were
@@ -5738,6 +5764,7 @@ async fn handle_apply_specctra_ses(
                 "rounds": evidence.rounds,
                 "trial_drcs": evidence.trials,
                 "degenerate_wires_dropped": evidence.degenerate_wires_dropped,
+                "outside_job": evidence.outside_job,
                 "verified_by": "KiCad DRC of the board with the routes (unconnected items per net), not the router's log"
             },
             "groups": evidence.groups,

@@ -234,7 +234,7 @@ fn write_checkpoint_with(board: &Path, content: &str, label: &str, source: &str)
 }
 
 /// `YYYYMMDD-HHMMSS` in UTC, sortable.
-fn chrono_like_stamp() -> String {
+pub(crate) fn chrono_like_stamp() -> String {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let (days, rem) = (secs / 86_400, secs % 86_400);
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).

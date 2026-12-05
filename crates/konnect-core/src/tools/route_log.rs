@@ -17,6 +17,11 @@
 //!   group, its `order_seed`, the DSN's hash, the board it read in
 //!   `exported_sha256`); it reads the board only ([`reads_only`]);
 //! - `tool`: another Konnect tool call that may have changed the board;
+//! - `replay` (Pass 37): `replay_route_lock` wrote a route lock's copper
+//!   (`nets`: the replayed nets, `open_nets`: the lock's nets left to
+//!   route, `before_sha256`, `checkpoint`). The memory before a replay in
+//!   effect is not read ([`since_replay`]): the replayed copper is the
+//!   accepted copper, a new start for the pre-check and its ladder;
 //! - `pin_swap`: an applied `apply_pin_swaps` (Pass 29), with the board's
 //!   hash before and after and the swap, so a swap undone back to its
 //!   starting state is remembered as tried from it ([`tried_swaps`]).
@@ -546,7 +551,7 @@ const NOT_LOGGED: &[&str] = &[
     "get_component_list", "get_component_pads", "get_design_rules", "get_layer_list", "get_netclasses",
     "get_nets_list", "get_pad_position", "get_predefined_sizes", "list_board_footprint_graphics",
     "plan_bga_fanout", "plan_specctra_ses_import", "query_traces", "render_board_png", "run_design_review",
-    "score_placement", "set_active_layer",
+    "score_placement", "set_active_layer", "save_route_lock", "replay_route_lock",
 ];
 
 /// KiCad undo entries a call's response says it added: an explicit count
@@ -614,13 +619,56 @@ fn call_name(e: &Event) -> String {
         "pin_swap" => "apply_pin_swaps".into(),
         "precheck" => "check_routability".into(),
         "export" => "export_specctra_dsn".into(),
+        "replay" => "replay_route_lock".into(),
         other => other.into(),
     })
 }
 
 /// Events that change the board (a pre-check only reads it).
 fn changes_board(e: &Event) -> bool {
-    matches!(e.kind.as_str(), "rip_up" | "import" | "tool" | "pin_swap")
+    matches!(e.kind.as_str(), "rip_up" | "import" | "tool" | "pin_swap" | "replay")
+}
+
+/// Pass 37: the events from the route-lock replay in effect on the board
+/// whose hash is `board_sha256` (the replay event first), and the nets it
+/// replayed that no later rip-up or import (up to the board's place in the
+/// log) has changed. A replay is in effect unless the board is back in a state the
+/// log saw before it (an earlier event's hash, or the replay's own
+/// `before_sha256`), as `ladder::imports_in_effect` reads an import. With
+/// no replay in effect: every event, no nets. The pre-check reads only
+/// these events, so nothing before the replay (imports, samples, rungs,
+/// `lock_routing` locks) counts: a replayed board is never resampled, and
+/// no rung or rip-up is offered from a state the replay replaced.
+pub(crate) fn since_replay(events: Vec<Event>, board_sha256: &str) -> (Vec<Event>, BTreeSet<String>) {
+    let hashed = |h: &str| events.iter().any(|e| e.board_sha256.as_deref() == Some(h) || e.before_sha256.as_deref() == Some(h));
+    let current = if hashed(board_sha256) { Some(board_sha256.to_string()) } else { events.iter().rev().find_map(|e| e.board_sha256.clone()) };
+    let Some(h) = current else { return (events, BTreeSet::new()) };
+    let in_effect = events.iter().enumerate().rev().filter(|(_, e)| e.kind == "replay").find(|(k, e)| {
+        let is_result = e.board_sha256.as_deref() == Some(h.as_str());
+        let from_before = events[..*k].iter().any(|x| x.board_sha256.as_deref() == Some(h.as_str())) || e.before_sha256.as_deref() == Some(h.as_str());
+        is_result || !from_before
+    });
+    match in_effect.map(|(k, _)| k) {
+        Some(k) => {
+            // Pass 37 fix F8: a later rip-up or import of a replayed net
+            // ends the replay's effect for that net (its copper is no longer
+            // the lock's). Only the events up to the board's place in the
+            // log count: the last event that left the board as it is now
+            // (none after the replay: the replay's own result, or a state
+            // the log never saw, which every later event explains).
+            let upto = events.iter().rposition(|e| e.board_sha256.as_deref() == Some(h.as_str())).filter(|p| *p >= k).unwrap_or(events.len() - 1);
+            let mut nets: BTreeSet<String> = events[k].nets.iter().cloned().collect();
+            for e in &events[k + 1..=upto] {
+                if matches!(e.kind.as_str(), "rip_up" | "import") {
+                    for n in &e.nets {
+                        nets.remove(n);
+                    }
+                }
+            }
+            (events[k..].to_vec(), nets)
+        }
+        None => (events, BTreeSet::new()),
+    }
 }
 
 /// Swaps tried from the board state `board_sha256` (Pass 29): every logged
