@@ -1281,8 +1281,14 @@ mod fix2c_tests {
         let dir = tempfile::tempdir().unwrap();
         let db = seed(dir.path());
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        // A root that holds only two placements of one sheet: nothing else
+        // could make it not ready.
+        let sheet = |n: u32| format!(
+            "\t(sheet\n\t\t(at {x} 68.58)\n\t\t(size 40.64 5.08)\n\t\t(fields_autoplaced yes)\n\t\t(stroke\n\t\t\t(width 0.1524)\n\t\t\t(type solid)\n\t\t)\n\t\t(fill\n\t\t\t(color 0 0 0 0.0000)\n\t\t)\n\t\t(uuid \"28f12a69-adb8-432e-b16f-23450e62f64{n}\")\n\t\t(property \"Sheetname\" \"CH{n}\"\n\t\t\t(at {x} 67.8684 0)\n\t\t\t(effects\n\t\t\t\t(font\n\t\t\t\t\t(size 1.27 1.27)\n\t\t\t\t)\n\t\t\t\t(justify left bottom)\n\t\t\t)\n\t\t)\n\t\t(property \"Sheetfile\" \"channel_strip.kicad_sch\"\n\t\t\t(at {x} 74.2446 0)\n\t\t\t(effects\n\t\t\t\t(font\n\t\t\t\t\t(size 1.27 1.27)\n\t\t\t\t)\n\t\t\t\t(justify left top)\n\t\t\t)\n\t\t)\n\t\t(instances\n\t\t\t(project \"m\"\n\t\t\t\t(path \"/203cc2bf-f6fc-43f5-9a16-6804dfef98e8\"\n\t\t\t\t\t(page \"{n}\")\n\t\t\t\t)\n\t\t\t)\n\t\t)\n\t)\n",
+            x = 20 * n
+        );
         let sch = dir.path().join("mixer.kicad_sch");
-        std::fs::copy(fixtures.join("multichannel_mixer.kicad_sch"), &sch).unwrap();
+        std::fs::write(&sch, format!("(kicad_sch\n\t(version 20250114)\n\t(generator \"eeschema\")\n\t(uuid \"203cc2bf-f6fc-43f5-9a16-6804dfef98e8\")\n\t(paper \"A4\")\n\t(lib_symbols)\n{}{})\n", sheet(2), sheet(3))).unwrap();
         std::fs::copy(fixtures.join("multichannel_channel_strip.kicad_sch"), dir.path().join("channel_strip.kicad_sch")).unwrap();
         let ctx = ToolContext::new(
             crate::tools::ServerConfig { kicad_cli: String::new(), kicad_binary: String::new(), ipc_address: String::new(), project_dir: None,
@@ -1293,6 +1299,7 @@ mod fix2c_tests {
         let text = match r.content.first() { Some(crate::mcp::protocol::ToolContent::Text { text }) => text.clone(), other => panic!("{other:?}") };
         let body: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(body["ready_to_order"], false, "{body:#}");
+        assert_eq!(body["lines"].as_array().map(Vec::len), Some(0), "only the sheet keeps it from ready: {body:#}");
         assert!(text.contains("channel_strip.kicad_sch"), "{body:#}");
         assert_eq!(sourcing(&sch, &db, 1).unwrap().sheets_not_scanned.len(), 1);
     }
