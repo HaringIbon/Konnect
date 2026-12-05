@@ -54,15 +54,17 @@ pub fn tools() -> Vec<ToolDef> {
                 "boards": { "type": "integer", "minimum": 1, "maximum": 1000000, "default": 5, "description": "Boards to be assembled; stock must cover quantity × boards" },
                 "parts": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Explicit choices, reference → LCSC number (e.g. {\"J1\": \"C165948\"}); checked, not searched. Each reference gets its own choice, also inside one BOM line" },
                 "confirm": {
-                    "type": "object",
-                    "additionalProperties": {
+                    "type": "array",
+                    "items": {
                         "type": "object",
                         "properties": {
+                            "reference": { "type": "string", "description": "The symbol reference, e.g. J1" },
                             "lcsc": { "type": "string", "description": "The LCSC number confirmed (must be the reference's number)" },
                             "by": { "type": "string", "description": "Who checked it" },
                             "why": { "type": "string", "description": "What was checked, e.g. 'datasheet: HRO TYPE-C-31-M-12, footprint pads match'" }
                         },
-                        "required": ["lcsc", "by", "why"]
+                        "required": ["reference", "lcsc", "by", "why"],
+                        "additionalProperties": false
                     },
                     "description": "A person's confirmation per reference of a number the tool could not fully check (unchecked package or identity) or whose package/value/MPN comparison disagrees. Recorded in the symbol's LCSC_Confirmed field (dry_run=false); it clears only that number, and export_manufacturing_package honours it"
                 },
@@ -759,13 +761,20 @@ fn split_lines(lines: Vec<Line>, overrides: &BTreeMap<String, String>, confirm: 
     out
 }
 
-/// The `confirm` argument: reference → confirmation, each field present.
+/// The `confirm` argument, `[{reference, lcsc, by, why}]`: reference →
+/// confirmation, each field present, one entry per reference.
 fn parse_confirm(args: &Value) -> Result<BTreeMap<String, Confirmation>, String> {
     let mut out = BTreeMap::new();
     match args.get("confirm") {
         None | Some(Value::Null) => {}
-        Some(Value::Object(map)) => {
-            for (reference, v) in map {
+        Some(Value::Array(items)) => {
+            for v in items {
+                let Some(reference) = v["reference"].as_str().map(str::trim).filter(|r| !r.is_empty()) else {
+                    return Err("each entry needs a reference".into());
+                };
+                if out.contains_key(reference) {
+                    return Err(format!("{reference} is confirmed twice"));
+                }
                 let field = |k: &str| v[k].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
                 let (Some(lcsc), Some(by), Some(why)) = (field("lcsc"), field("by"), field("why")) else {
                     return Err(format!("{reference}: lcsc, by and why are all required"));
@@ -776,10 +785,10 @@ fn parse_confirm(args: &Value) -> Result<BTreeMap<String, Confirmation>, String>
                 if by.contains('|') {
                     return Err(format!("{reference}: 'by' may not contain '|'"));
                 }
-                out.insert(reference.clone(), Confirmation { lcsc: lcsc.to_ascii_uppercase(), by, why });
+                out.insert(reference.to_string(), Confirmation { lcsc: lcsc.to_ascii_uppercase(), by, why });
             }
         }
-        Some(_) => return Err("must be an object".into()),
+        Some(_) => return Err("must be an array of {reference, lcsc, by, why}".into()),
     }
     Ok(out)
 }
@@ -1198,9 +1207,11 @@ mod fix2c_tests {
         assert_eq!(Confirmation::parse("C1 | by:  | why: c"), None);
         let c = Confirmation { lcsc: "C5".into(), by: "x".into(), why: "y".into() };
         assert_eq!(Confirmation::parse(&c.field_text()), Some(c));
-        assert!(parse_confirm(&json!({"confirm": {"J1": {"lcsc": "C1", "by": "x"}}})).is_err());
-        assert!(parse_confirm(&json!({"confirm": {"J1": {"lcsc": "1", "by": "x", "why": "y"}}})).is_err());
-        assert!(parse_confirm(&json!({"confirm": {"J1": {"lcsc": "c7", "by": "x", "why": "y"}}})).unwrap()["J1"].lcsc == "C7");
+        assert!(parse_confirm(&json!({"confirm": [{"reference": "J1", "lcsc": "C1", "by": "x"}]})).is_err());
+        assert!(parse_confirm(&json!({"confirm": [{"reference": "J1", "lcsc": "1", "by": "x", "why": "y"}]})).is_err());
+        assert!(parse_confirm(&json!({"confirm": [{"lcsc": "C1", "by": "x", "why": "y"}]})).is_err());
+        assert!(parse_confirm(&json!({"confirm": [{"reference": "J1", "lcsc": "C1", "by": "x", "why": "y"}, {"reference": "J1", "lcsc": "C2", "by": "x", "why": "y"}]})).is_err());
+        assert!(parse_confirm(&json!({"confirm": [{"reference": "J1", "lcsc": "c7", "by": "x", "why": "y"}]})).unwrap()["J1"].lcsc == "C7");
     }
 
     fn symbol(reference: &str, value: &str, footprint: &str, fields: &[(&str, &str)], n: usize) -> String {
@@ -1247,7 +1258,7 @@ mod fix2c_tests {
         assert_eq!(c1["write"], "C14663");
         // Confirm J1 and write.
         let w = call(&h, json!({"schematic": sch, "parts": {"J1": "C165948"}, "dry_run": false,
-            "confirm": {"J1": {"lcsc": "C165948", "by": "tester", "why": "HRO TYPE-C-31-M-12 datasheet, pads match"}}})).await;
+            "confirm": [{"reference": "J1", "lcsc": "C165948", "by": "tester", "why": "HRO TYPE-C-31-M-12 datasheet, pads match"}]})).await;
         assert_eq!(w["ready_to_order"], true, "{w:#}");
         let text = std::fs::read_to_string(&sch).unwrap();
         assert!(text.contains("C165948 | by: tester | why: HRO TYPE-C-31-M-12 datasheet, pads match"), "the confirmation is recorded in the symbol: {w:#} {text}");

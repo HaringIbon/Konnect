@@ -3341,7 +3341,7 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - `parts` choices apply per reference; a BOM line whose references get different choices is split.
 - New per-line fields `checked`, `unchecked`, `write`, `confirmed`; `problems` now also holds identity mismatches. New status `unchecked`: the number is valid and in stock, but its package (no LCSC package known for the footprint) or identity (no MPN field, value not a part number) could not be compared. It is still written; `summary.unchecked` counts lines.
 - **Behaviour change:** `ready_to_order` is false while any line is `unchecked`, or a sheet placed more than once was not scanned. A number whose value or MPN disagrees with the part is now `rejected`/`problem`.
-- New argument `confirm: {reference: {lcsc, by, why}}`. With `dry_run: false` it is written to the symbol field `LCSC_Confirmed` as `C123 | by: … | why: …`. A recorded confirmation clears unchecked items and comparison mismatches for that number only (never not-in-database or stock); for another number the line shows `confirmed.not_applied`.
+- New argument `confirm: [{reference, lcsc, by, why}]` (one entry per reference). With `dry_run: false` it is written to the symbol field `LCSC_Confirmed` as `C123 | by: … | why: …`. A recorded confirmation clears unchecked items and comparison mismatches for that number only (never not-in-database or stock); for another number the line shows `confirmed.not_applied`.
 - A number found under `LCSC Part #`, `LCSC Part`, `LCSC#`, `JLCPCB Part #` or `JLC` is copied to `LCSC` (status `assign`).
 - `boards` maximum 1,000,000.
 

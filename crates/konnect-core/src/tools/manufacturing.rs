@@ -1452,7 +1452,7 @@ fn jlcpcb_part_checks(numbers: &std::collections::BTreeMap<String, String>, allo
         out.push(format!("JLCPCB BOM LCSC numbers that fail their check: {} — fix the number with assign_lcsc_parts, or have a person confirm it there (confirm) if the comparison is wrong", failed.join(" | ")));
     }
     if !unchecked.is_empty() {
-        out.push(format!("JLCPCB BOM LCSC numbers not fully checked: {} — check each part by hand and record it with assign_lcsc_parts confirm {{reference: {{lcsc, by, why}}}}", unchecked.join(" | ")));
+        out.push(format!("JLCPCB BOM LCSC numbers not fully checked: {} — check each part by hand and record it with assign_lcsc_parts confirm [{{reference, lcsc, by, why}}]", unchecked.join(" | ")));
     }
     if !unknown.is_empty() {
         out.push(format!("JLCPCB BOM numbers the LCSC check did not find on that symbol in the schematic's scanned sheets (not checked): {}", unknown.join(", ")));
