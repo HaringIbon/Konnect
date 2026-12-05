@@ -1261,8 +1261,39 @@ mod fix2c_tests {
         let src = sourcing(&sch, &db, 1).unwrap();
         assert_eq!(src.by_reference["J1"]["status"], "ok");
         assert_eq!(src.by_reference["C1"]["status"], "ok");
-        // E-L5: boards is bounded.
+        // E-L5: boards is bounded (the schema, and the handler itself).
         let r = h.handle_message(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "assign_lcsc_parts", "arguments": {"schematic": sch, "boards": u64::MAX}}})).await.unwrap().result.unwrap();
         assert_eq!(r["isError"], true, "{r}");
+        let ctx = ToolContext::new(
+            crate::tools::ServerConfig { kicad_cli: String::new(), kicad_binary: String::new(), ipc_address: String::new(), project_dir: None,
+                jlcpcb_db_path: Some(db.clone()), auto_load_toolsets: false, eager_toolsets: false },
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        );
+        let direct = handle_assign(&json!({"schematic": sch, "boards": MAX_BOARDS + 1}), &ctx).await.unwrap();
+        assert!(direct.is_error, "{direct:?}");
+        assert!(!handle_assign(&json!({"schematic": sch, "boards": MAX_BOARDS}), &ctx).await.unwrap().is_error);
+    }
+
+    /// E-L4: a sheet placed more than once is not looked at, so the
+    /// schematic is not ready to order.
+    #[tokio::test]
+    async fn an_unscanned_sheet_keeps_ready_to_order_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = seed(dir.path());
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let sch = dir.path().join("mixer.kicad_sch");
+        std::fs::copy(fixtures.join("multichannel_mixer.kicad_sch"), &sch).unwrap();
+        std::fs::copy(fixtures.join("multichannel_channel_strip.kicad_sch"), dir.path().join("channel_strip.kicad_sch")).unwrap();
+        let ctx = ToolContext::new(
+            crate::tools::ServerConfig { kicad_cli: String::new(), kicad_binary: String::new(), ipc_address: String::new(), project_dir: None,
+                jlcpcb_db_path: Some(db.clone()), auto_load_toolsets: false, eager_toolsets: false },
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        );
+        let r = handle_assign(&json!({"schematic": sch}), &ctx).await.unwrap();
+        let text = match r.content.first() { Some(crate::mcp::protocol::ToolContent::Text { text }) => text.clone(), other => panic!("{other:?}") };
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["ready_to_order"], false, "{body:#}");
+        assert!(text.contains("channel_strip.kicad_sch"), "{body:#}");
+        assert_eq!(sourcing(&sch, &db, 1).unwrap().sheets_not_scanned.len(), 1);
     }
 }
