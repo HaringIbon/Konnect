@@ -1237,19 +1237,14 @@ fn drop_nets(dsn: &str, nets: &[String]) -> Result<String> {
 
 /// The board's copper-to-edge clearance: the largest `edge_clearance` minimum
 /// in the project's `.kicad_dru` (the fab rules write one) or the
-/// `min_copper_edge_clearance` design setting in the `.kicad_pro`.
+/// `min_copper_edge_clearance` design setting in the `.kicad_pro`. The rules
+/// file is read by the shared `.kicad_dru` reader: units kept, `#` comment
+/// lines skipped (review D4, D6).
 fn board_edge_clearance_mm(board_path: &Path) -> f64 {
     let mut best: f64 = 0.0;
     if let Ok(dru) = std::fs::read_to_string(board_path.with_extension("kicad_dru")) {
-        let needle = "edge_clearance (min ";
-        let mut rest = dru.as_str();
-        while let Some(at) = rest.find(needle) {
-            let after = &rest[at + needle.len()..];
-            let number: String = after.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-            if let Ok(v) = number.parse::<f64>() {
-                best = best.max(v);
-            }
-            rest = after;
+        if let Some(v) = crate::tools::kicad_dru::edge_clearance_mm(&dru) {
+            best = best.max(v);
         }
     }
     if let Ok(pro) = std::fs::read_to_string(board_path.with_extension("kicad_pro")) {
@@ -2769,3 +2764,7 @@ mod edge_clearance_tests {
         assert_eq!(edge_clearance_keepouts(DSN, 0.0).unwrap(), DSN);
     }
 }
+
+#[cfg(test)]
+#[path = "review_d_native.rs"]
+mod review_d_native;
