@@ -1483,6 +1483,7 @@ fn mounting_hole_text_offset(drill_diameter_mm: f64) -> f64 {
 fn mounting_hole_pad(drill_diameter_mm: f64) -> konnect_ipc::IpcPadDefinition {
     let pad_size = mounting_hole_pad_size(drill_diameter_mm);
     konnect_ipc::IpcPadDefinition {
+        extras: Default::default(),
         number: String::new(),
         pad_type: "np_thru_hole".to_string(),
         shape: "circle".to_string(),

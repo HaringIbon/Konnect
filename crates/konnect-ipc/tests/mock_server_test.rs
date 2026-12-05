@@ -757,6 +757,7 @@ fn place_footprint_sends_graphics_children() {
     });
 
     let pads = vec![IpcPadDefinition {
+        extras: Default::default(),
         number: "1".to_string(),
         pad_type: "smd".to_string(),
         shape: "roundrect".to_string(),
@@ -1607,6 +1608,7 @@ fn footprint_with_a_pad_and_a_line(pad_uuid: &str, line_uuid: &str) -> prost_typ
         "U1",
         "NE555",
         &[konnect_ipc::IpcPadDefinition {
+            extras: Default::default(),
             number: "1".to_string(),
             pad_type: "smd".to_string(),
             shape: "rect".to_string(),

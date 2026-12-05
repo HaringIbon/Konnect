@@ -450,6 +450,9 @@ struct PreparedFootprint {
     /// footprint definition.
     description_and_keywords: konnect_ipc::gen::kiapi::board::types::FootprintAttributes,
     models: Vec<konnect_ipc::gen::kiapi::board::types::Footprint3DModel>,
+    /// The library's footprint-level rule overrides, net ties and private
+    /// layers (Fable review G-H1).
+    rules: super::library_footprint::FootprintRules,
     /// The library's zones, rule areas and keep-outs (Pass 30).
     zones: Vec<super::library_footprint::LibraryZone>,
     /// Why each library zone that cannot be placed is left out.
@@ -2093,7 +2096,7 @@ fn update_footprint_item(
     packed.value = konnect_ipc::wire::carry_unknown_fields(
         &item.value,
         packed.value,
-        konnect_ipc::wire::FOOTPRINT_INSTANCE_MAX_KNOWN_FIELD,
+        konnect_ipc::wire::FOOTPRINT_INSTANCE_KNOWN_FIELDS,
     )
     .context("KiCad sent a footprint Konnect cannot re-encode")?;
     Ok(packed)
@@ -2173,7 +2176,7 @@ fn apply_footprint_fields(
         // A pad KiCad 10.0.7+ sent keeps its teardrop, zone-layer and fab
         // property fields, which the vendored proto lacks (Pass 30).
         let mut packed = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
-        packed.value = konnect_ipc::wire::carry_unknown_fields(&child.value, packed.value, konnect_ipc::wire::PAD_MAX_KNOWN_FIELD)
+        packed.value = konnect_ipc::wire::carry_unknown_fields(&child.value, packed.value, konnect_ipc::wire::PAD_KNOWN_FIELDS)
             .with_context(|| format!("footprint {reference} has a pad Konnect cannot re-encode"))?;
         *child = packed;
     }
@@ -3326,6 +3329,7 @@ fn prepare_footprint_source(
     let attributes = super::library_footprint::attributes(&root).map_err(unsupported)?;
     let description_and_keywords = super::library_footprint::description_and_keywords(&root);
     let models = super::library_footprint::models(&root).map_err(unsupported)?;
+    let rules = super::library_footprint::footprint_rules(&root).map_err(unsupported)?;
     // Keep-outs and rule areas too (Pass 30); one this reader cannot place
     // exactly refuses the footprint rather than being dropped.
     let (zones, zones_skipped) = super::library_footprint::zones(&root);
@@ -3337,6 +3341,7 @@ fn prepare_footprint_source(
         attributes,
         description_and_keywords,
         models,
+        rules,
         zones,
         zones_skipped,
         width,
@@ -3357,6 +3362,7 @@ fn apply_library_data(
     part: &PreparedFootprint,
 ) -> Result<()> {
     footprint.attributes = Some(part.attributes.clone());
+    part.rules.apply(footprint)?;
     let definition = footprint
         .definition
         .as_mut()
@@ -4431,6 +4437,7 @@ mod tests {
             reference,
             "NE555",
             &[konnect_ipc::IpcPadDefinition {
+                extras: Default::default(),
                 number: "1".to_string(),
                 pad_type: "smd".to_string(),
                 shape: "rect".to_string(),
@@ -4712,6 +4719,7 @@ mod tests {
             "R1",
             "1k",
             &[konnect_ipc::IpcPadDefinition {
+                extras: Default::default(),
                 number: "1".to_string(),
                 pad_type: "smd".to_string(),
                 shape: "rect".to_string(),
@@ -4799,6 +4807,7 @@ mod tests {
                 "U1",
                 "MCU",
                 &[konnect_ipc::IpcPadDefinition {
+                    extras: Default::default(),
                     number: "EP".to_string(),
                     pad_type: "smd".to_string(),
                     shape: "rect".to_string(),
@@ -7370,6 +7379,7 @@ mod tests {
         let plan = plan_sync_with("n", &design, &board, &library, &RestoreZones::All);
         // Built: the zone sits on the footprint, turned 90°.
         let pad = |number: &str, x: f64| konnect_ipc::IpcPadDefinition {
+            extras: Default::default(),
             number: number.to_string(),
             pad_type: "smd".to_string(),
             shape: "rect".to_string(),
@@ -7781,6 +7791,7 @@ mod tests {
             .iter()
             .filter(|n| !n.is_empty())
             .map(|number| konnect_ipc::IpcPadDefinition {
+                extras: Default::default(),
                 number: number.clone(),
                 pad_type: "smd".to_string(),
                 shape: "rect".to_string(),

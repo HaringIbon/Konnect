@@ -610,6 +610,21 @@ enum CustomPadShapeZoneFillStrategy
   CPSZ_CONVEXHULL = 2;
 }
 
+// Since: 10.0.7
+enum PadFabricationProperty
+{
+  PFP_UNKNOWN = 0;
+  PFP_NONE = 1;
+  PFP_BGA = 2;
+  PFP_FIDUCIAL_GLOBAL = 3;
+  PFP_FIDUCIAL_LOCAL = 4;
+  PFP_TESTPOINT = 5;
+  PFP_HEATSINK = 6;
+  PFP_CASTELLATED = 7;
+  PFP_MECHANICAL = 8;
+  PFP_PRESSFIT = 9;
+}
+
 message ThermalSpokeSettings
 {
   kiapi.common.types.Distance width = 1;
@@ -660,6 +675,12 @@ message Pad
   // it will not change the object's parent
   // Since: 10.0.6
   kiapi.common.types.KIID parent = 13;
+
+  // Fields 14 (teardrop) and 15 (zone_layer_overrides) of KiCad 10.0.7+ are
+  // not declared here yet (Fable review G-M1).
+
+  // Since: 10.0.7
+  PadFabricationProperty fab_property = 16;
 }
 
 enum ZoneType

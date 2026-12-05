@@ -216,6 +216,121 @@ fn prepare_footprint_source(
     Ok(prepared)
 }
 
+/// The pad-level settings of a library pad beyond shape, size and drill
+/// (Fable review G-H1). Every clause KiCad 10 writes for a pad is either
+/// carried, known to be re-derived (net, pin name, ids), or refused by name:
+/// a setting the placement path cannot carry must not vanish without a word,
+/// because it changes the mask, paste or copper that is manufactured.
+fn pad_extras(pad: &konnect_sexp::SexpNode) -> anyhow::Result<konnect_ipc::IpcPadExtras> {
+    let number = pad.get(1).and_then(konnect_sexp::SexpNode::as_str).unwrap_or("");
+    let mut extras = konnect_ipc::IpcPadExtras::default();
+    let yes = |node: &konnect_sexp::SexpNode| {
+        // `(remove_unused_layers)` alone means yes in older files.
+        !matches!(node.get(1).and_then(konnect_sexp::SexpNode::as_str), Some("no"))
+    };
+    for child in pad.children().unwrap_or_default().iter().skip(4) {
+        let Some(tag) = child.head() else {
+            continue;
+        };
+        let number_of = |label: &str| {
+            child.get_f64(1).ok_or_else(|| {
+                anyhow::anyhow!("footprint pad '{number}' has an invalid {label}")
+            })
+        };
+        match tag {
+            "at" | "size" | "layers" | "roundrect_rratio" => {}
+            // Set by the board, not the library.
+            "uuid" | "tstamp" | "net" | "pinfunction" | "pintype" => {}
+            "drill" => {
+                if let Some(offset) = child.find("offset") {
+                    let (Some(x), Some(y)) = (offset.get_f64(1), offset.get_f64(2)) else {
+                        anyhow::bail!("footprint pad '{number}' has an invalid shape offset");
+                    };
+                    if x != 0.0 || y != 0.0 {
+                        extras.shape_offset = Some((x, y));
+                    }
+                }
+            }
+            "solder_mask_margin" => extras.solder_mask_margin = Some(number_of(tag)?),
+            "solder_paste_margin" => extras.solder_paste_margin = Some(number_of(tag)?),
+            "solder_paste_margin_ratio" => {
+                extras.solder_paste_margin_ratio = Some(number_of(tag)?)
+            }
+            "clearance" => extras.clearance = Some(number_of(tag)?),
+            "zone_connect" => {
+                let value = number_of(tag)?;
+                if ![0.0, 1.0, 2.0, 3.0].contains(&value) {
+                    anyhow::bail!("footprint pad '{number}' has zone_connect {value}; KiCad 10 knows 0 to 3");
+                }
+                extras.zone_connect = Some(value as u8);
+            }
+            "thermal_bridge_width" | "thermal_width" => {
+                extras.thermal_bridge_width = Some(number_of(tag)?)
+            }
+            "thermal_bridge_angle" => extras.thermal_bridge_angle = Some(number_of(tag)?),
+            "thermal_gap" => extras.thermal_gap = Some(number_of(tag)?),
+            "chamfer_ratio" => extras.chamfer_ratio = Some(number_of(tag)?),
+            "chamfer" => {
+                for corner in child.children().unwrap_or_default().iter().skip(1) {
+                    match corner.as_str() {
+                        Some("top_left") => extras.chamfer[0] = true,
+                        Some("top_right") => extras.chamfer[1] = true,
+                        Some("bottom_left") => extras.chamfer[2] = true,
+                        Some("bottom_right") => extras.chamfer[3] = true,
+                        other => anyhow::bail!(
+                            "footprint pad '{number}' has a chamfer corner this build does not know: {other:?}"
+                        ),
+                    }
+                }
+            }
+            "rect_delta" => {
+                let (Some(x), Some(y)) = (child.get_f64(1), child.get_f64(2)) else {
+                    anyhow::bail!("footprint pad '{number}' has an invalid rect_delta");
+                };
+                extras.rect_delta = Some((x, y));
+            }
+            "die_length" => extras.die_length = Some(number_of(tag)?),
+            "property" => {
+                let value = child.get(1).and_then(konnect_sexp::SexpNode::as_str).unwrap_or("");
+                if !matches!(
+                    value,
+                    "pad_prop_bga"
+                        | "pad_prop_fiducial_glob"
+                        | "pad_prop_fiducial_loc"
+                        | "pad_prop_testpoint"
+                        | "pad_prop_heatsink"
+                        | "pad_prop_castellated"
+                        | "pad_prop_mechanical"
+                        | "pad_prop_pressfit"
+                ) {
+                    anyhow::bail!(
+                        "footprint pad '{number}' has the property '{value}', which this build cannot place"
+                    );
+                }
+                extras.property = Some(value.to_string());
+            }
+            "remove_unused_layers" => extras.remove_unused_layers = yes(child),
+            "keep_end_layers" => extras.keep_end_layers = yes(child),
+            // KiCad switches teardrops off on a pad that is sent without
+            // them, so only enabled teardrops would be lost.
+            "teardrops" => {
+                let enabled = child.find("enabled").is_some_and(|node| {
+                    matches!(node.get(1).and_then(konnect_sexp::SexpNode::as_str), Some("yes" | "true"))
+                });
+                if enabled {
+                    anyhow::bail!(
+                        "footprint pad '{number}' has teardrops enabled, which KiCad 10's typed placement path cannot carry"
+                    );
+                }
+            }
+            other => anyhow::bail!(
+                "footprint pad '{number}' has the clause '{other}', which KiCad 10's typed placement path cannot carry; placing it would drop the setting without a word"
+            ),
+        }
+    }
+    Ok(extras)
+}
+
 pub(crate) fn extract_pad_definitions(
     source: &str,
 ) -> anyhow::Result<Vec<konnect_ipc::IpcPadDefinition>> {
@@ -269,6 +384,7 @@ pub(crate) fn extract_pad_definitions(
                 None => (None, None, false),
             };
             Ok(konnect_ipc::IpcPadDefinition {
+                extras: pad_extras(pad)?,
                 number: required(1, "number")?.to_string(),
                 pad_type: required(2, "type")?.to_string(),
                 shape,
@@ -980,7 +1096,31 @@ impl PreparedFootprintPlacement {
             rotation,
             layer,
         )?;
-        client.place_footprint_item(board, reference, self.extras.apply(item)?)
+        let item = self.extras.apply(item)?;
+        // The library's keep-outs and rule areas go with the footprint.
+        // Inner layer names come from the saved board; a board that cannot
+        // be read has none, and a zone on an inner layer then fails here
+        // rather than being dropped.
+        let inner_layers: Vec<String> = std::fs::read_to_string(board)
+            .ok()
+            .and_then(|text| konnect_sexp::parse_sexp(&text).ok())
+            .map(|tree| {
+                konnect_sexp::layers::copper(&konnect_sexp::layers::layers(&tree))
+                    .into_iter()
+                    .map(|layer| layer.name.clone())
+                    .filter(|name| name.starts_with("In"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pose = super::library_footprint::FootprintPose { x, y, rotation, bottom: false };
+        let item = self.extras.add_zones(item, pose, &inner_layers)?;
+        client.place_footprint_item(board, reference, item)
+    }
+
+    /// What became of the library footprint's zones (keep-outs, rule
+    /// areas), for the reply.
+    pub(crate) fn library_zones(&self) -> Option<serde_json::Value> {
+        self.extras.zones_report()
     }
 
     /// Insert exactly this footprint through the same atomic, duplicate-safe
@@ -2288,13 +2428,19 @@ async fn handle_place_component(
     .await?;
 
     match attempt {
-        BoardWrite::Ipc(fp) => Ok(CallToolResult::json(&json!({
-            "placed": fp.reference,
-            "footprint": fp.footprint,
-            "x": fp.position.x, "y": fp.position.y,
-            "rotation": fp.rotation, "layer": fp.layer,
-            "source": "ipc"
-        }))),
+        BoardWrite::Ipc(fp) => {
+            let mut reply = json!({
+                "placed": fp.reference,
+                "footprint": fp.footprint,
+                "x": fp.position.x, "y": fp.position.y,
+                "rotation": fp.rotation, "layer": fp.layer,
+                "source": "ipc"
+            });
+            if let Some(zones) = prepared.library_zones() {
+                reply["library_zones"] = zones;
+            }
+            Ok(CallToolResult::json(&reply))
+        }
         BoardWrite::Refused(result) => Ok(result),
         BoardWrite::File(reason) => {
             // No live KiCad on the other end of this transport: fall back to
@@ -4217,6 +4363,116 @@ mod tests {
         assert_eq!(pads[0].number, "1");
         assert_eq!(pads[0].shape, "roundrect");
         assert_eq!(pads[0].layers, ["F.Cu", "F.Paste", "F.Mask"]);
+    }
+
+    /// Fable review G-H1: every pad-level library setting reaches the item
+    /// sent to KiCad; a clause that cannot be carried is refused by name.
+    #[test]
+    fn pad_level_library_settings_are_carried_into_the_placed_item() {
+        use konnect_ipc::gen::kiapi::board::types as board;
+        use prost::Message;
+        let source = r#"(footprint "T"
+	(layer "F.Cu")
+	(pad "" smd circle (at 0 0) (size 1 1) (property pad_prop_fiducial_glob)
+		(layers "F.Cu" "F.Mask") (solder_mask_margin 0.5) (clearance 0.6))
+	(pad "2" smd roundrect (at 1 0) (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste")
+		(roundrect_rratio 0.25) (solder_paste_margin -0.05) (solder_paste_margin_ratio -0.1)
+		(zone_connect 2) (thermal_bridge_width 0.3) (thermal_gap 0.4) (die_length 1.5)
+		(property pad_prop_heatsink))
+	(pad "3" thru_hole oval (at 2 0 90) (size 1.2 2.4) (drill 0.8 (offset 0 0.6))
+		(layers "*.Cu" "*.Mask") (remove_unused_layers yes) (keep_end_layers yes)
+		(thermal_bridge_angle 45))
+	(pad "4" smd trapezoid (at 3 0) (size 1 1) (rect_delta 0 0.2) (layers "F.Cu"))
+	(pad "5" smd roundrect (at 4 0) (size 1 1) (layers "F.Cu") (roundrect_rratio 0)
+		(chamfer_ratio 0.2) (chamfer top_left bottom_right))
+	(pad "6" smd rect (at 5 0) (size 1 1) (layers "F.Cu") (teardrops (enabled no)))
+)"#;
+        let pads = extract_pad_definitions(source).unwrap();
+        assert_eq!(pads[0].extras.solder_mask_margin, Some(0.5));
+        assert_eq!(pads[0].extras.clearance, Some(0.6));
+        assert_eq!(pads[0].extras.property.as_deref(), Some("pad_prop_fiducial_glob"));
+        assert_eq!(pads[2].extras.shape_offset, Some((0.0, 0.6)));
+        assert_eq!(pads[5].extras, konnect_ipc::IpcPadExtras::default());
+
+        let item = KiCadIpcClient::build_footprint_item(
+            "L:T", "X1", "v", &pads, &[], &Default::default(), 10.0, 20.0, 0.0, "F.Cu",
+        )
+        .unwrap();
+        let footprint = board::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        let sent: Vec<board::Pad> = footprint
+            .definition
+            .unwrap()
+            .items
+            .iter()
+            .filter_map(|any| any.type_url.ends_with(".Pad").then(|| board::Pad::decode(any.value.as_slice()).unwrap()))
+            .collect();
+        assert_eq!(sent.len(), 6);
+        let stack = |i: usize| sent[i].pad_stack.clone().unwrap();
+        let nm = |d: &Option<konnect_ipc::gen::kiapi::common::types::Distance>| d.as_ref().map(|d| d.value_nm);
+
+        // Fiducial: mask margin on both sides, clearance, property.
+        for outer in [stack(0).front_outer_layers, stack(0).back_outer_layers] {
+            assert_eq!(nm(&outer.unwrap().solder_mask_settings.unwrap().solder_mask_margin), Some(500_000));
+        }
+        assert_eq!(nm(&sent[0].copper_clearance_override), Some(600_000));
+        assert_eq!(sent[0].fab_property, board::PadFabricationProperty::PfpFiducialGlobal as i32);
+        let zone = stack(0).zone_settings.unwrap();
+        assert_eq!(zone.zone_connection, board::ZoneConnectionStyle::ZcsInherited as i32, "no zone clause: the pad keeps inheriting");
+        assert_eq!(zone.thermal_spokes.unwrap().angle.unwrap().value_degrees, 45.0, "the file's default for a circle");
+
+        // Paste, zone connection, spokes, die length, heatsink.
+        let paste = stack(1).front_outer_layers.unwrap().solder_paste_settings.unwrap();
+        assert_eq!(nm(&paste.solder_paste_margin), Some(-50_000));
+        assert_eq!(paste.solder_paste_margin_ratio.unwrap().value, -0.1);
+        let zone = stack(1).zone_settings.unwrap();
+        assert_eq!(zone.zone_connection, board::ZoneConnectionStyle::ZcsFull as i32);
+        let spokes = zone.thermal_spokes.unwrap();
+        assert_eq!((nm(&spokes.width), nm(&spokes.gap)), (Some(300_000), Some(400_000)));
+        assert_eq!(spokes.angle.unwrap().value_degrees, 90.0, "the file's default for a non-circle");
+        assert_eq!(nm(&sent[1].pad_to_die_length), Some(1_500_000));
+        assert_eq!(sent[1].fab_property, board::PadFabricationProperty::PfpHeatsink as i32);
+
+        // Shape offset stays in the pad's frame; the position is the hole.
+        let copper = stack(2).copper_layers[0].clone();
+        let offset = copper.offset.unwrap();
+        assert_eq!((offset.x_nm, offset.y_nm), (0, 600_000));
+        let position = sent[2].position.clone().unwrap();
+        assert_eq!((position.x_nm, position.y_nm), (12_000_000, 20_000_000));
+        assert_eq!(stack(2).unconnected_layer_removal, board::UnconnectedLayerRemoval::UlrRemoveExceptStartAndEnd as i32);
+        let zone = stack(2).zone_settings.unwrap();
+        assert_eq!(zone.zone_connection, board::ZoneConnectionStyle::ZcsInherited as i32);
+        assert_eq!(zone.thermal_spokes.unwrap().angle.unwrap().value_degrees, 45.0);
+
+        assert_eq!(stack(3).zone_settings.unwrap().thermal_spokes.unwrap().angle.unwrap().value_degrees, 90.0, "a trapezoid: the file's default, not KiCad's fallback of 45");
+        let delta = stack(3).copper_layers[0].trapezoid_delta.clone().unwrap();
+        assert_eq!((delta.x_nm, delta.y_nm), (0, 200_000));
+        let chamfered = stack(4).copper_layers[0].clone();
+        assert_eq!(chamfered.shape, board::PadStackShape::PssChamferedrect as i32, "roundrect with a chamfer clause");
+        assert_eq!(chamfered.chamfer_ratio, 0.2);
+        let corners = chamfered.chamfered_corners.unwrap();
+        assert_eq!((corners.top_left, corners.top_right, corners.bottom_left, corners.bottom_right), (true, false, false, true));
+
+        // An ordinary pad is sent as before, with the property explicit.
+        assert!(stack(5).front_outer_layers.is_none());
+        let zone = stack(5).zone_settings.unwrap();
+        assert_eq!(zone.zone_connection, board::ZoneConnectionStyle::ZcsInherited as i32);
+        let spokes = zone.thermal_spokes.unwrap();
+        assert!(spokes.width.is_none() && spokes.gap.is_none());
+        assert!(sent[5].copper_clearance_override.is_none());
+        assert_eq!(sent[5].fab_property, board::PadFabricationProperty::PfpNone as i32);
+        assert_eq!(stack(5).unconnected_layer_removal, board::UnconnectedLayerRemoval::UlrKeep as i32);
+
+        // What cannot be carried is refused by name, not dropped.
+        for (clause, word) in [
+            ("(tenting (front yes))", "tenting"),
+            ("(teardrops (enabled yes))", "teardrops"),
+            ("(property pad_prop_new)", "pad_prop_new"),
+            ("(zone_connect 7)", "zone_connect"),
+        ] {
+            let bad = format!("(footprint \"T\" (layer \"F.Cu\") (pad \"9\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") {clause}))");
+            let error = extract_pad_definitions(&bad).unwrap_err().to_string();
+            assert!(error.contains(word) && error.contains("'9'"), "{error}");
+        }
     }
 
     #[test]

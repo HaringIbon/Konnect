@@ -137,6 +137,130 @@ pub(crate) fn models(root: &SexpNode) -> Result<Vec<kiapi::board::types::Footpri
         .collect()
 }
 
+/// The footprint-level rule overrides of a library footprint: its own
+/// clearance, mask and paste margins, zone connection, net-tie pad groups and
+/// private layers (Fable review G-H1: placement dropped them, so a net-tie
+/// footprint from the library was no net tie on the board, and KiCad flagged
+/// the footprint as different from its library).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct FootprintRules {
+    clearance: Option<f64>,
+    solder_mask_margin: Option<f64>,
+    solder_paste_margin: Option<f64>,
+    solder_paste_margin_ratio: Option<f64>,
+    zone_connect: Option<u8>,
+    net_ties: Vec<Vec<String>>,
+    private_layers: Vec<String>,
+}
+
+pub(crate) fn footprint_rules(root: &SexpNode) -> Result<FootprintRules> {
+    let mut rules = FootprintRules::default();
+    for child in root.children().unwrap_or_default() {
+        let Some(tag) = child.head() else {
+            continue;
+        };
+        let number = || {
+            child
+                .get_f64(1)
+                .with_context(|| format!("footprint has an invalid {tag}"))
+        };
+        match tag {
+            "clearance" => rules.clearance = Some(number()?),
+            "solder_mask_margin" => rules.solder_mask_margin = Some(number()?),
+            "solder_paste_margin" => rules.solder_paste_margin = Some(number()?),
+            "solder_paste_margin_ratio" | "solder_paste_ratio" => {
+                rules.solder_paste_margin_ratio = Some(number()?)
+            }
+            "zone_connect" => {
+                let value = number()?;
+                if ![0.0, 1.0, 2.0, 3.0].contains(&value) {
+                    bail!("footprint has zone_connect {value}; KiCad 10 knows 0 to 3");
+                }
+                rules.zone_connect = Some(value as u8);
+            }
+            "net_tie_pad_groups" => {
+                for group in child.children().unwrap_or_default().iter().skip(1) {
+                    let pads: Vec<String> = group
+                        .as_str()
+                        .context("footprint net_tie_pad_groups contains a non-atom")?
+                        .split(',')
+                        .map(|pad| pad.trim().to_string())
+                        .filter(|pad| !pad.is_empty())
+                        .collect();
+                    if !pads.is_empty() {
+                        rules.net_ties.push(pads);
+                    }
+                }
+            }
+            "private_layers" => {
+                for layer in child.children().unwrap_or_default().iter().skip(1) {
+                    let name = layer
+                        .as_str()
+                        .context("footprint private_layers contains a non-atom")?;
+                    konnect_ipc::builders::try_layer_from_name(name)
+                        .with_context(|| format!("footprint private layer '{name}'"))?;
+                    rules.private_layers.push(name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(rules)
+}
+
+impl FootprintRules {
+    /// Put the rules on a footprint built by `build_footprint_item`. KiCad
+    /// reads the overrides from the instance, the net ties and private
+    /// layers from the definition (docdb `kicad-10-0-8-footprint`,
+    /// `FOOTPRINT::Deserialize`).
+    pub(crate) fn apply(&self, footprint: &mut kiapi::board::types::FootprintInstance) -> Result<()> {
+        use kiapi::board::types as board;
+        if self.clearance.is_some()
+            || self.solder_mask_margin.is_some()
+            || self.solder_paste_margin.is_some()
+            || self.solder_paste_margin_ratio.is_some()
+            || self.zone_connect.is_some()
+        {
+            footprint.overrides = Some(board::FootprintDesignRuleOverrides {
+                solder_mask: self.solder_mask_margin.map(|margin| board::SolderMaskOverrides {
+                    solder_mask_margin: Some(konnect_ipc::builders::distance(margin)),
+                }),
+                solder_paste: (self.solder_paste_margin.is_some()
+                    || self.solder_paste_margin_ratio.is_some())
+                .then(|| board::SolderPasteOverrides {
+                    solder_paste_margin: self.solder_paste_margin.map(konnect_ipc::builders::distance),
+                    solder_paste_margin_ratio: self
+                        .solder_paste_margin_ratio
+                        .map(|value| kiapi::common::types::Ratio { value }),
+                }),
+                copper_clearance: self.clearance.map(konnect_ipc::builders::distance),
+                zone_connection: match self.zone_connect {
+                    Some(0) => board::ZoneConnectionStyle::ZcsNone,
+                    Some(1) => board::ZoneConnectionStyle::ZcsThermal,
+                    Some(2) => board::ZoneConnectionStyle::ZcsFull,
+                    Some(3) => board::ZoneConnectionStyle::ZcsPthThermal,
+                    _ => board::ZoneConnectionStyle::ZcsInherited,
+                } as i32,
+            });
+        }
+        let definition = footprint
+            .definition
+            .as_mut()
+            .context("built footprint has no definition")?;
+        definition.net_ties = self
+            .net_ties
+            .iter()
+            .map(|pads| board::NetTieDefinition { pad_number: pads.clone() })
+            .collect();
+        definition.private_layers = self
+            .private_layers
+            .iter()
+            .map(|name| konnect_ipc::builders::layer_from_name(name) as i32)
+            .collect();
+        Ok(())
+    }
+}
+
 /// What a footprint carries besides pads, drawings and fields, read once so
 /// every placement path can put it on the built item. Before this, only
 /// `update_pcb_from_schematic` (#789) applied it; `place_component`,
@@ -147,17 +271,68 @@ pub(crate) struct LibraryExtras {
     attributes: kiapi::board::types::FootprintAttributes,
     description_and_keywords: kiapi::board::types::FootprintAttributes,
     models: Vec<kiapi::board::types::Footprint3DModel>,
+    rules: FootprintRules,
+    /// The library's keep-outs and rule areas, and why each one that cannot
+    /// be placed is left out (Pass 30 gave these to the schematic sync;
+    /// `place_component` used to drop them without a word).
+    zones: Vec<LibraryZone>,
+    zones_skipped: Vec<String>,
 }
 
 impl LibraryExtras {
+    /// Put the library's zones on a placed footprint item. `inner_layers`
+    /// are the board's inner copper layer names.
+    pub(crate) fn add_zones(
+        &self,
+        item: prost_types::Any,
+        pose: FootprintPose,
+        inner_layers: &[String],
+    ) -> Result<prost_types::Any> {
+        use prost::Message;
+        if self.zones.is_empty() {
+            return Ok(item);
+        }
+        let mut footprint =
+            kiapi::board::types::FootprintInstance::decode(item.value.as_slice())?;
+        let definition = footprint
+            .definition
+            .as_mut()
+            .context("built footprint has no definition")?;
+        for zone in &self.zones {
+            let zone = zone.to_zone(pose, inner_layers)?;
+            definition
+                .items
+                .push(konnect_ipc::builders::pack_any(&zone, "kiapi.board.types.Zone"));
+        }
+        Ok(konnect_ipc::builders::pack_any(
+            &footprint,
+            "kiapi.board.types.FootprintInstance",
+        ))
+    }
+
+    /// What became of the library's zones, for the tool's reply; `None`
+    /// when the footprint has none.
+    pub(crate) fn zones_report(&self) -> Option<serde_json::Value> {
+        (!self.zones.is_empty() || !self.zones_skipped.is_empty()).then(|| {
+            serde_json::json!({
+                "added": self.zones.iter().map(|zone| zone.name.clone()).collect::<Vec<_>>(),
+                "not_added": self.zones_skipped,
+            })
+        })
+    }
+
     /// Read from a footprint's S-expression (a library `.kicad_mod`, or the
     /// `(footprint …)` Konnect writes for inline geometry).
     pub(crate) fn from_source(source: &str) -> Result<Self> {
         let root = konnect_sexp::parse_sexp(source).context("invalid footprint S-expression")?;
+        let (zones, zones_skipped) = zones(&root);
         Ok(Self {
             attributes: attributes(&root)?,
             description_and_keywords: description_and_keywords(&root),
             models: models(&root)?,
+            rules: footprint_rules(&root)?,
+            zones,
+            zones_skipped,
         })
     }
 
@@ -167,6 +342,7 @@ impl LibraryExtras {
         let mut footprint =
             kiapi::board::types::FootprintInstance::decode(item.value.as_slice())?;
         footprint.attributes = Some(self.attributes.clone());
+        self.rules.apply(&mut footprint)?;
         let definition = footprint
             .definition
             .as_mut()

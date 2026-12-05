@@ -3096,3 +3096,30 @@ Report: `reviews/pass36-report.md`, section "Fix round 2 (2026-12-04)".
 - The JLCPCB assembly export still needs a live KiCad for CPL midpoints; offline the BOM checks run only through the harness.
 - `routability::NetRules::with_dru` and `route_verdict::dru_groups` still read `.kicad_dru` themselves (comment lines with unbalanced parens break `with_dru`); `integration.rs` does not show `diagnostics_note`; D3 (route_log.rs) not done.
 - The three boards now have unchecked parts (connectors, switches, crystals, a QSOP, red LEDs by colour name) and two package-name mismatches (eth U7, U9): they need a person's `confirm` before the export reads complete.
+
+## Review fixes round 2b, part 1: placement keeps the library's pad settings (Fable G-H1)
+
+Placing a footprint (`place_component`, `batch_place_components`, `duplicate_component`, the Add path of `update_pcb_from_schematic`) built each pad from number, type, shape, position, size, drill, layers and round-rect ratio only. Every other pad clause of the library was dropped without a word. On the eth board the six fiducials lost their 2 mm mask opening, their clearance and their fiducial property.
+
+| Where | Change |
+|---|---|
+| `konnect_ipc::IpcPadExtras` (new), `IpcPadDefinition.extras` | Carries `solder_mask_margin`, `solder_paste_margin`, `solder_paste_margin_ratio`, `clearance`, `zone_connect`, `thermal_bridge_width`, `thermal_bridge_angle`, `thermal_gap`, `chamfer_ratio` + `chamfer`, `rect_delta`, the shape offset in `(drill … (offset x y))`, `die_length`, `(property pad_prop_…)`, `remove_unused_layers`, `keep_end_layers`. |
+| `pcb_components::extract_pad_definitions` | Reads those clauses. A pad clause it does not know, a property it does not know, or enabled teardrops refuses the footprint by name (custom-shape pads were already refused). `net`, `pinfunction`, `pintype`, ids are skipped: the board sets them. |
+| `KiCadIpcClient::build_footprint_item` | Sends them: mask/paste on both outer layers, clearance override, zone connection, spokes, chamfered shape (`roundrect` + `chamfer` is KiCad's chamfered rectangle), trapezoid delta, shape offset (in the pad's frame; it used to be zeroed), die length, fabrication property, unused-layer mode. The spoke angle is always written out (the file's default: 45° for a circle, else 90°), because KiCad's own fallback differs for a trapezoid. |
+| `board_types.proto` | `Pad.fab_property` (16) and `PadFabricationProperty` declared (KiCad 10.0.7+). `wire::KnownFields` replaces the "highest known field" constants, so 14 and 15 are still carried as bytes and 16 is not carried twice. A pad decoded, edited and sent back now keeps its property without the carry. |
+| `library_footprint::FootprintRules` (new) | Footprint-level `clearance`, `solder_mask_margin`, `solder_paste_margin`, `solder_paste_margin_ratio`, `zone_connect`, `net_tie_pad_groups`, `private_layers` reach the board on both placement paths (a library net tie used to be no net tie on the board). |
+| `place_component` | The library's keep-outs and rule areas are placed with the footprint (the schematic sync has done so since Pass 30). The reply lists them in `library_zones: {added, not_added}`. |
+
+### Live check (KiCad 10.0.8, `reviews/review-fixes-2b-artefacts/gh1_live.py`)
+Fifteen stock footprints placed, saved, then KiCad's own DRC asked which differ from the library (`lib_footprint_mismatch`).
+- Before (00c690b): 13 of 15 differ (all but the two ordinary controls).
+- After: 11 of 15 identical. Every pad of all 15 is identical to the library (`fpdiff.py`).
+
+### Known limits
+- Four of the fifteen still differ for reasons that are not pad settings: a closed `fp_poly` that repeats its first point comes back from KiCad without the repeat (HDC2080, ESP32-S2-MINI-1), and three footprints with a keep-out zone (cause not found; the zone is on the board).
+- `update_footprints_from_library` (typed refresh) still refuses these pad clauses; it does not use the new reader yet.
+- Teardrops (`Pad.teardrop`, 14) and zone layer overrides (15) are not declared; enabled library teardrops refuse the footprint.
+- A footprint already on a board is not repaired: place it again, or set the pad values in KiCad.
+
+### Tests
+- `pcb_components::tests::pad_level_library_settings_are_carried_into_the_placed_item`, `wire::tests::*`.

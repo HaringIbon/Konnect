@@ -4092,6 +4092,7 @@ impl KiCadIpcClient {
                 // are not the textbook rotation matrix (Y axis points down).
                 let (board_x, board_y) =
                     konnect_sexp::geometry::transform_pad(pad.x, pad.y, x, y, rotation);
+                let extras = &pad.extras;
                 let mut layers = Vec::new();
                 for name in &pad.layers {
                     match name.as_str() {
@@ -4121,6 +4122,13 @@ impl KiCadIpcClient {
                     "chamfered_rect" => kiapi::board::types::PadStackShape::PssChamferedrect,
                     _ => kiapi::board::types::PadStackShape::PssRectangle,
                 };
+                // KiCad's file has no chamfered shape of its own: a
+                // `roundrect` pad with a `chamfer` clause is one.
+                let shape = if pad.shape == "roundrect" && extras.chamfer.contains(&true) {
+                    kiapi::board::types::PadStackShape::PssChamferedrect
+                } else {
+                    shape
+                };
                 // Always F_Cu: it is KiCad's ALL_LAYERS sentinel for a
                 // PST_NORMAL stack, not a statement about which side the pad
                 // is on (that is `layers`). PADSTACK::unpackCopperLayer
@@ -4132,9 +4140,75 @@ impl KiCadIpcClient {
                     size: Some(crate::builders::vec2(pad.size_x, pad.size_y)),
                     corner_rounding_ratio: pad.roundrect_ratio,
                     custom_anchor_shape: shape as i32,
-                    offset: Some(crate::builders::vec2(0.0, 0.0)),
+                    // The shape's offset from the pad position (the hole
+                    // centre), in the pad's own frame; KiCad turns it with
+                    // the pad (Fable review G-H1: it used to be zeroed).
+                    offset: Some(match extras.shape_offset {
+                        Some((ox, oy)) => crate::builders::vec2(ox, oy),
+                        None => crate::builders::vec2(0.0, 0.0),
+                    }),
+                    chamfer_ratio: extras.chamfer_ratio.unwrap_or(0.0),
+                    chamfered_corners: extras.chamfer.contains(&true).then(|| {
+                        kiapi::board::types::ChamferedRectCorners {
+                            top_left: extras.chamfer[0],
+                            top_right: extras.chamfer[1],
+                            bottom_left: extras.chamfer[2],
+                            bottom_right: extras.chamfer[3],
+                        }
+                    }),
+                    trapezoid_delta: extras
+                        .rect_delta
+                        .map(|(dx, dy)| crate::builders::vec2(dx, dy)),
                     ..Default::default()
                 };
+                // Mask and paste overrides: KiCad's file has one value per
+                // pad, its message one per side; both sides get it.
+                let outer = (extras.solder_mask_margin.is_some()
+                    || extras.solder_paste_margin.is_some()
+                    || extras.solder_paste_margin_ratio.is_some())
+                .then(|| kiapi::board::types::PadStackOuterLayer {
+                    solder_mask_settings: extras.solder_mask_margin.map(|margin| {
+                        kiapi::board::types::SolderMaskOverrides {
+                            solder_mask_margin: Some(crate::builders::distance(margin)),
+                        }
+                    }),
+                    solder_paste_settings: (extras.solder_paste_margin.is_some()
+                        || extras.solder_paste_margin_ratio.is_some())
+                    .then(|| kiapi::board::types::SolderPasteOverrides {
+                        solder_paste_margin: extras
+                            .solder_paste_margin
+                            .map(crate::builders::distance),
+                        solder_paste_margin_ratio: extras
+                            .solder_paste_margin_ratio
+                            .map(|value| kiapi::common::types::Ratio { value }),
+                    }),
+                    ..Default::default()
+                });
+                // Zone connection. Always sent, with the spoke angle
+                // written out: KiCad reads the angle only from this message,
+                // and its own fallback (45 degrees for anything but a
+                // rectangle, oval or rounded rectangle) is not the file's
+                // default (45 for a circle, else 90), so a trapezoid pad
+                // sent without it came back with an angle the library does
+                // not have.
+                let zone_settings = Some(kiapi::board::types::ZoneConnectionSettings {
+                    zone_connection: match extras.zone_connect {
+                        Some(0) => kiapi::board::types::ZoneConnectionStyle::ZcsNone,
+                        Some(1) => kiapi::board::types::ZoneConnectionStyle::ZcsThermal,
+                        Some(2) => kiapi::board::types::ZoneConnectionStyle::ZcsFull,
+                        Some(3) => kiapi::board::types::ZoneConnectionStyle::ZcsPthThermal,
+                        _ => kiapi::board::types::ZoneConnectionStyle::ZcsInherited,
+                    } as i32,
+                    thermal_spokes: Some(kiapi::board::types::ThermalSpokeSettings {
+                        width: extras.thermal_bridge_width.map(crate::builders::distance),
+                        angle: Some(kiapi::common::types::Angle {
+                            value_degrees: extras.thermal_bridge_angle.unwrap_or(
+                                if pad.shape == "circle" { 45.0 } else { 90.0 },
+                            ),
+                        }),
+                        gap: extras.thermal_gap.map(crate::builders::distance),
+                    }),
+                });
                 let drill = pad
                     .drill_x
                     .map(|drill_x| kiapi::board::types::DrillProperties {
@@ -4155,8 +4229,19 @@ impl KiCadIpcClient {
                     r#type: kiapi::board::types::PadStackType::PstNormal as i32,
                     layers,
                     drill,
-                    unconnected_layer_removal: kiapi::board::types::UnconnectedLayerRemoval::UlrKeep
-                        as i32,
+                    unconnected_layer_removal: match (
+                        extras.remove_unused_layers,
+                        extras.keep_end_layers,
+                    ) {
+                        (false, _) => kiapi::board::types::UnconnectedLayerRemoval::UlrKeep,
+                        (true, false) => kiapi::board::types::UnconnectedLayerRemoval::UlrRemove,
+                        (true, true) => {
+                            kiapi::board::types::UnconnectedLayerRemoval::UlrRemoveExceptStartAndEnd
+                        }
+                    } as i32,
+                    front_outer_layers: outer,
+                    back_outer_layers: outer,
+                    zone_settings,
                     copper_layers: vec![copper],
                     angle: Some(kiapi::common::types::Angle {
                         value_degrees: rotation + pad.rotation,
@@ -4175,6 +4260,35 @@ impl KiCadIpcClient {
                     pad_stack: Some(stack),
                     position: Some(crate::builders::vec2(board_x, board_y)),
                     locked: kiapi::common::types::LockedState::LsUnlocked as i32,
+                    copper_clearance_override: extras.clearance.map(crate::builders::distance),
+                    pad_to_die_length: extras.die_length.map(crate::builders::distance),
+                    // Always explicit: KiCad 10.0.7+ sets the property from
+                    // this field unconditionally.
+                    fab_property: match extras.property.as_deref() {
+                        Some("pad_prop_bga") => kiapi::board::types::PadFabricationProperty::PfpBga,
+                        Some("pad_prop_fiducial_glob") => {
+                            kiapi::board::types::PadFabricationProperty::PfpFiducialGlobal
+                        }
+                        Some("pad_prop_fiducial_loc") => {
+                            kiapi::board::types::PadFabricationProperty::PfpFiducialLocal
+                        }
+                        Some("pad_prop_testpoint") => {
+                            kiapi::board::types::PadFabricationProperty::PfpTestpoint
+                        }
+                        Some("pad_prop_heatsink") => {
+                            kiapi::board::types::PadFabricationProperty::PfpHeatsink
+                        }
+                        Some("pad_prop_castellated") => {
+                            kiapi::board::types::PadFabricationProperty::PfpCastellated
+                        }
+                        Some("pad_prop_mechanical") => {
+                            kiapi::board::types::PadFabricationProperty::PfpMechanical
+                        }
+                        Some("pad_prop_pressfit") => {
+                            kiapi::board::types::PadFabricationProperty::PfpPressfit
+                        }
+                        _ => kiapi::board::types::PadFabricationProperty::PfpNone,
+                    } as i32,
                     ..Default::default()
                 };
                 crate::builders::pack_any(&item, "kiapi.board.types.Pad")
@@ -6375,6 +6489,7 @@ mod footprint_graphics_tests {
         use crate::builders::tests::assert_normal_padstack_is_unpackable;
 
         let pad = |layer: &str| IpcPadDefinition {
+            extras: Default::default(),
             number: "1".to_string(),
             pad_type: "smd".to_string(),
             shape: "rect".to_string(),
@@ -6521,6 +6636,7 @@ mod footprint_graphics_tests {
         assert!(error.contains("fp_line"), "{error}");
 
         let pad = vec![IpcPadDefinition {
+            extras: Default::default(),
             number: "1".to_string(),
             pad_type: "smd".to_string(),
             shape: "rect".to_string(),
@@ -6547,6 +6663,7 @@ mod footprint_graphics_tests {
         // The wildcards KiCAD itself writes are expanded, not mapped, so they
         // must keep working.
         let through_hole = vec![IpcPadDefinition {
+            extras: Default::default(),
             layers: vec!["*.Cu".to_string(), "*.Mask".to_string()],
             ..pad[0].clone()
         }];
