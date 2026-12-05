@@ -205,6 +205,18 @@ fn a_pair_split_apart_for_most_of_its_length_is_not_passed() {
     let z = impedance(&body, "USB_D_P");
     assert_eq!(z.status, "pass", "{:?}", z.measured);
     assert!((z.measured["uncoupled_mm"].as_f64().unwrap() - 5.0).abs() < 0.1, "{:?}", z.measured);
+    // A short pair, 10 mm, apart for 6 mm: within the 6.35 mm allowance but
+    // under half modelled, so unverified as before review B-F6.
+    let body = format!(
+        "{planes} {} {} {} {}",
+        seg("USB_D_P", "F.Cu", w, (1.0, 10.0), (11.0, 10.0)),
+        seg("USB_D_N", "F.Cu", w, (1.0, 10.0 + pitch), (5.0, 10.0 + pitch)),
+        seg("USB_D_N", "F.Cu", w, (5.0, 10.0 + pitch), (5.0, 13.0)),
+        seg("USB_D_N", "F.Cu", w, (5.0, 13.0), (11.0, 13.0)),
+    );
+    let z = impedance(&body, "USB_D_P");
+    assert_eq!(z.status, "unverified", "{:?}", z.measured);
+    assert!(z.measured["uncoupled_mm"].as_f64().unwrap() < UNCOUPLED_ALLOWANCE_MM, "{:?}", z.measured);
 }
 
 /// B-F5: the void a via of the net itself needs in the plane is the

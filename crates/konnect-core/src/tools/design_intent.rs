@@ -4801,18 +4801,19 @@ const UNCOUPLED_BASIS: &str = "TI SPRAAR7J §3.3 (docdb ti-spraar7j): pairs run 
 const NO_PLANE_BASIS: &str = "TI SPRAAR7J §2.4 (docdb ti-spraar7j): high-speed signals are routed over a solid reference plane, not across a plane split or a void";
 
 impl ImpedanceProfile {
-    /// Fail when more than 10 % of the judged, modelled length is out of
-    /// tolerance, length over no plane counted as out of tolerance; then
-    /// unverified when any length has no model, when uncoupled length passes
-    /// the allowance, or when nothing could be modelled.
+    /// Fail when more than 10 % of the modelled length is out of tolerance,
+    /// length over no plane counted as out of tolerance. Then unverified
+    /// when less than half the judged length could be modelled (the rule
+    /// before review B-F6, kept so no check got looser), when any length has
+    /// no model, or when uncoupled length passes the allowance.
     fn status(&self) -> &'static str {
         let out = self.out_of_tolerance_mm + self.no_plane_mm;
-        let judged = self.in_tolerance_mm + out;
-        if judged <= 0.0 {
+        let modelled = self.in_tolerance_mm + out;
+        if modelled <= 0.0 {
             "unverified"
-        } else if out > 0.1 * judged {
+        } else if out > 0.1 * modelled {
             "fail"
-        } else if self.no_model_mm > 0.0 || self.uncoupled_mm > UNCOUPLED_ALLOWANCE_MM {
+        } else if modelled < 0.5 * self.judged_mm || self.no_model_mm > 0.0 || self.uncoupled_mm > UNCOUPLED_ALLOWANCE_MM {
             "unverified"
         } else {
             "pass"
@@ -5430,7 +5431,7 @@ fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
                 measured: serde_json::to_value(&z).unwrap_or(Value::Null),
                 required: json!({"target_ohm": target, "tolerance_pct": n.impedance_tolerance_pct.unwrap_or(10.0), "pair_with": n.pair}),
                 detail: format!(
-                    "per segment on its own layer's model ({stack_note}); the reference planes are sampled every 0.1 mm against the filled copper of plane nets (no_plane_mm: over a split or void, counted as out of tolerance, {NO_PLANE_BASIS}; transition_mm: inside the plane's clearance around the net's own via or through-hole pad, reported, not judged); a pair is measured edge to edge against the partner's parallel overlapping segments; copper within one pin pitch of its own pads is the package escape (escape_mm, reported, not judged); fails when over 10 % of the judged length is out of tolerance or over no plane; unverified when any length has no model or an unfilled plane zone (no_model_mm), or when uncoupled length (escape excluded) exceeds {UNCOUPLED_ALLOWANCE_MM} mm ({UNCOUPLED_BASIS})"
+                    "per segment on its own layer's model ({stack_note}); the reference planes are sampled every 0.1 mm against the filled copper of plane nets (no_plane_mm: over a split or void, counted as out of tolerance, {NO_PLANE_BASIS}; transition_mm: inside the plane's clearance around the net's own via or through-hole pad, reported, not judged); a pair is measured edge to edge against the partner's parallel overlapping segments; copper within one pin pitch of its own pads is the package escape (escape_mm, reported, not judged); fails when over 10 % of the modelled length is out of tolerance or over no plane; unverified when under half the judged length (judged_mm: total less escape and transition) can be modelled, when any length has no model or an unfilled plane zone (no_model_mm), or when uncoupled length (escape excluded) exceeds {UNCOUPLED_ALLOWANCE_MM} mm ({UNCOUPLED_BASIS})"
                 ),
             });
         }
