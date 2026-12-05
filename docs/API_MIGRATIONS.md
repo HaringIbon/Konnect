@@ -3306,7 +3306,7 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - **New reply field `clearance_rules_over_net_classes`** (`[{rule, condition, min_mm}]`, with a warning): every rule left in the file that sets a `clearance` and so replaces class clearances where it matches (custom, board-min, intent and user rules).
 - Tool description updated.
 
-**`engineering_calc`: input ranges (B-F1).** Every numeric input must be finite and within a range; outside it the call is `invalid_argument` naming the field: `value` 1e-15…1e15, `total_ohm` 0.001…1e12, `ratio` (0, 1], `vin_v`/`vout_v` ±1e6, `current_a` ≤ 1e4, `temp_rise_c` ≤ 1000, `copper_oz` ≤ 100, `length_mm` ≤ 1e6, `width_mm`/`gap_mm` ≤ 1e4, `height_mm`/`thickness_mm` ≤ 1000, `er` 1…1e4, `target_ohm` ≤ 1e6, `temp_c` ≤ 1e4. Before, `value: 1e308`, `value: 5e-324` or `total_ohm: 1e308` hung the server or aborted it on memory. The schema gives `minimum`/`maximum` for `value` and `total_ohm`.
+**`engineering_calc`: input ranges (B-F1).** Every numeric input must be finite and within a range; outside it the call is `invalid_argument` naming the field: `value` 1e-15…1e15, `total_ohm` 0.001…1e12, `ratio` (0, 1) (1.0 itself was refused; corrected in round 2a, which also sets lower bounds), `vin_v`/`vout_v` ±1e6, `current_a` ≤ 1e4, `temp_rise_c` ≤ 1000, `copper_oz` ≤ 100, `length_mm` ≤ 1e6, `width_mm`/`gap_mm` ≤ 1e4, `height_mm`/`thickness_mm` ≤ 1000, `er` 1…1e4, `target_ohm` ≤ 1e6, `temp_c` ≤ 1e4. Before, `value: 1e308`, `value: 5e-324` or `total_ohm: 1e308` hung the server or aborted it on memory. The schema gives `minimum`/`maximum` for `value` and `total_ohm`.
 
 **`esd_channels` swap groups: at most 8 channels (E-H1).**
 - `set_design_intent` refuses a group with more than 8 channels (`invalid_argument` on `swap_groups`: "at most 8 channels (N given) …"). A group already saved with more is disabled when resolved (its `error` gives the reason) instead of hanging every `check_routability`, `suggest_pin_swaps` and `apply_pin_swaps`.
@@ -3314,10 +3314,48 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 
 **All tools: a panic is an error, not a dead server (F-PANIC1).**
 - New error kind `handler_panicked` (`{"kind": "handler_panicked", "tool", "reason"}`, reason = panic message and source location). The message says the server is still running and that whether the tool changed anything is unknown: inspect before retrying. Before, any panic in a handler ended the stdio server.
-- A panic in message handling outside a tool answers that request with JSON-RPC error -32603.
+- A panic in message handling outside a tool answers that request with JSON-RPC error -32603 over stdio; over HTTP the connection is closed with no response (the server keeps running). Meta-tools are inside the tool guard from round 2a on.
 - `check_routability`: `previous_state.round` u64::MAX now saturates (it overflowed: a panic in debug builds, a wrap to 0 in release).
 
 **Design-intent rule text (B-F3).**
 - Net names with `"` or `\` are now escaped in `intent: …` rule names and conditions (`"` → `\"`, `\` → `\\` in the file; `'` → `\'` in the condition). Before, a `"` made KiCad drop the whole rules file. `dru_rules` keys in `apply_design_intent`'s reply are the names as written in the file (escaped). Rule text for other names is unchanged.
 - `set_design_intent` (and loading a saved intent) refuses a net or pair name with a control character, a backslash right before `'`, or a trailing backslash: no KiCad condition can name it exactly.
 - `apply_design_intent` now proves the merged `.kicad_dru` loads in KiCad (as `apply_fab_rules` does). New reply field `kicad_accepts_rules` (true/false/null). False: refused with `invalid_argument`, nothing written (dry run: `error` in the plan). Null (no kicad-cli): a warning.
+
+## Unreleased (fork): whole-fork review fixes, round 2a (A-2, A-6, A-7, A-8, B-F4 to B-F7, round-1 leftovers)
+
+**Saved-file writers follow a symlinked document (A-7).** All revision-checked writers (board, schematic, project, rules files) now resolve a file symlink and edit the real file; the link stays a link. Before, the write replaced the link with a plain file and left the real board unchanged while reporting success. A dangling link, or a link to something that is not a file, is refused. Upstream `konnect-sexp` behaviour change: `write_atomic` through a symlink used to replace the link.
+
+**Document lock wait is bounded.** Konnect's advisory lock on a document is waited for at most `KONNECT_LOCK_WAIT_S` seconds (default 30). Then the write is refused with a new `konnect-sexp` error `LockTimeout { path, waited_s }` ("… stayed held by another process for N s, so nothing was written"). Before, a hung second Konnect process blocked every writer for ever.
+
+**`rename_project` refuses while KiCad holds the project (A-2).** Same refusal as the board writers when KiCad's `.lck` for the project is present, dry run included.
+
+**`editor_not_ready` only for plain refusals (A-6).** KiCad's not-ready code in an error now becomes `editor_not_ready` ("nothing was done; retry") only when the error kind is `handler_error`, `stale_target` or `editor_unavailable`, and the body does not say `committed`/`applied`/`written: true`. `mutation_outcome_uncertain`, unknown-outcome, recovered and conflict kinds keep their kind. Agents that retried on `editor_not_ready` keep working; those that saw an uncertain outcome rewritten to it now see the real kind.
+
+**IPC wire decoding (A-8).** A protobuf field length beyond the buffer (or one that overflows) is an error, not a panic.
+
+**`check_design_intent`: length and skew (B-F4).**
+- A length check passes only when the routed copper joins every pad of the net. Partly routed: `unverified` (or `fail` when the routed length is already over the maximum). A skew check is `unverified` while either half has pads not joined.
+- New measured fields: `pads_joined` (bool), `unjoined_pads` (the smaller cut-off group, at most 10 `REF.PAD` names).
+
+**`check_design_intent`: impedance (B-F5, B-F6).**
+- The reference plane is sampled every 0.1 mm along each segment (was: the midpoint) against the **filled** copper of **plane nets** on the reference layers (was: any zone outline). Plane nets: intent nets with role `plane`, else the board's plane nets, else all zone nets. A plane zone that has no fill makes that length `no_model_mm` (unverified: refill the zones).
+- Near the net's own vias and THT pads, within the plane zone's pad clearance + 0.1 mm, the plane is cleared by design: that length is `transition_mm`, reported and not judged.
+- Length over a split or void (`no_plane_mm`) counts as out of tolerance (TI SPRAAR7J §2.4). Status: `fail` when out of tolerance + no plane is over 10 % of the modelled length; then `unverified` when under half the judged length is modelled (as before), when any length has no model, or when the pair runs uncoupled for more than 6.35 mm outside the package escape (TI SPRAAR7J §3.3: break-out within 0.25 in); else `pass`. A pair segment with no partner beside it is uncoupled along its whole length, near the pins too (as before).
+- New measured fields: `no_model_mm`, `no_plane_mm`, `transition_mm`, `judged_mm` (total less escape and transition), `uncoupled_fraction`, `no_plane_fraction`. `unmodelled_mm` is now `no_model_mm + no_plane_mm`.
+- Effect on the repository boards (scratch re-check, `reviews/review-fixes-2a-artefacts/board-recheck/`): eth_board `/USB2_D_N` and `/USB2_D_P` impedance pass → unverified (6.72 and 6.97 mm uncoupled, over 6.35 mm). Nothing else changed.
+
+**`apply_design_intent` writes both files or neither (B-F7).** The project file and the `.kicad_dru` are committed in one durable transaction. A file changed on disk since it was read refuses both (`conflict`, "wrote neither the project file nor the rules file; retry"). An interrupted commit is `mutation_outcome_uncertain` and names its journal file. Before, a failure after the project write left it half-applied while saying nothing was written.
+
+**Design-intent net classes and rules (round-1 leftovers).**
+- No more `intent: clearance <net>` rule. The `intent_<net>` net class carries `clearance_mm`. The rule replaced the other net's class clearance where it matched: an intent net at 0.5 mm next to a 1.0 mm HV net was checked at 0.5 (kicad-cli 10.0.8). Re-run `apply_design_intent` to drop the old rule; the managed rules are rewritten as a set.
+- `netclass_patterns` for intent nets are regex-escaped (`A.B` → `A\.B`). KiCad matches a pattern as a wildcard or a regex, whole name, case-sensitive, so `A.B` also took `AxB`. Re-run `apply_design_intent`; the old unescaped pattern is replaced.
+- `set_design_intent` (and loading a saved intent) refuses net or pair names with `*` or `?`: rule conditions treat them as wildcards with no escape. A saved intent with such a name no longer loads: tools that refuse an invalid intent say so; the F-INT1 tools that read the intent quietly (round 1, L-LOAD) run with no intent. Rename the net in the intent.
+- `apply_design_intent` refuses (dry run: `error` and `case_twins` in the plan) when a board net differs from an intent net only by case: rule conditions compare names ignoring case, so the rule would also hit the other net.
+- Two intent nets that map to the same class name are refused; nothing is written.
+
+**`engineering_calc` lower bounds (round-1 L-CALC).** Tiny positive inputs answered null or absurd numbers (`copper_oz: 5e-324`, `height_mm: 5e-324`, `copper_oz: 1e-300` → 2.5e298 Ω). New lower bounds: `current_a` ≥ 1e-9, `temp_rise_c` ≥ 0.001, `copper_oz` ≥ 0.01, `length_mm`/`width_mm`/`height_mm`/`gap_mm` ≥ 1e-4, `target_ohm` ≥ 0.001, `ratio` 1e-6…1 − 1e-6. Any result field that still comes out infinite or not a number refuses the call (`invalid_argument` on `calculation`).
+
+**Meta-tools inside the panic guard (round-1 Low 5).** A panic in a meta-tool (`list_toolboxes`, `load_toolset`, `get_recent_calls`, `server_stats`, …) now answers `handler_panicked` like a domain tool, on stdio and HTTP.
+
+**Correction to round 1 (E-H1 entry).** "The configurations kept are the same as before" is not always true: a 7-channel reversible group with three pairs listed apart stops at 200,000 visits with 224 configurations, where cdc3b72 kept 256 (reported as `search_stopped`).

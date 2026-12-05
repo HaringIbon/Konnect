@@ -2960,3 +2960,40 @@ Report: `reviews/pass36-report.md`, section "Fix round 2 (2026-12-04)".
 - Where a class clearance and a fab floor are both broken, KiCad reports two markers for one gap.
 - Out-of-memory aborts cannot be caught (F-PANIC1); a tool that panics part-way through a multi-step change may leave some of it done (the reply says so).
 - Intent rule-name collisions (`X inner` vs `X`'s inner rule; pair keys joined by `/`) and `specctra/native.rs`'s reading of escaped intent rule names are not addressed.
+
+## Whole-fork review fixes, round 2a (2026-12-05)
+
+**Problem:** the whole-fork Rust review (`reviews/rust-full-review/`) chunks A (write safety) and B (design intent), plus the round-1 leftovers. Writes through a symlinked board left the real board untouched (A-7); `rename_project` ignored KiCad's project lock (A-2); uncertain outcomes were rewritten to "nothing was done; retry" (A-6); a huge wire length panicked (A-8); length/skew passed on partly routed nets (B-F4); the impedance check sampled the plane at segment midpoints against zone outlines and allowed up to 49 % uncoupled or plane-less length (B-F5, B-F6); `apply_design_intent` could be left half-applied (B-F7). Chunks D and E are fixed on a separate branch (round 2b).
+- **Branch:** `review-fixes-2a` in `Konnect-fix2a`, from `safe-writes` 388270d.
+- **Report:** `reviews/review-fixes-2a-report.md`; experiments, board re-check, mutation log in `reviews/review-fixes-2a-artefacts/`.
+
+### What changed
+
+| Item | Change |
+|---|---|
+| `konnect-sexp` writer (A-7) | `resolve_document_path` follows a file symlink (canonicalize) for every revision-checked writer and `read_consistent`; one lock for link and target; dangling links and links to non-files refused. Upstream test inverted: the write edits the target and keeps the link. |
+| `konnect-sexp` lock | `lock_document(path, Shared/Exclusive)` polls `try_lock` with 5–200 ms backoff up to `KONNECT_LOCK_WAIT_S` (30 s), then `SexpError::LockTimeout { path, waited_s }`. Used by all writers, `write_new_atomic` and transaction `lock_entries`. |
+| `project::handle_rename_project` (A-2) | `refuse_if_project_locked_by_kicad` after the collision check, dry run too. |
+| `mcp::error::normalize_editor_not_ready` (A-6) | Rewrites only `handler_error`, `stale_target`, `editor_unavailable`, and never a body saying `committed`/`applied`/`written: true`. |
+| `konnect-ipc::wire::fields` (A-8) | Field skip computed per wire type with `checked_add`; out of range is an error. |
+| `design_intent::check_board` length/skew (B-F4) | `unjoined_pads` (net graph BFS over the net's copper, pads, vias): partly routed → unverified (fail if already over max); skew unverified while either half is partly routed. Measured `pads_joined`, `unjoined_pads`. |
+| `design_intent::impedance_profile` (B-F5, B-F6) | `PlaneCopper` (filled copper of plane nets per layer, unfilled plane zones, `connect_pads` clearance) sampled every 0.1 mm; `Transitions` (own vias and THT pads, clearance + 0.1 mm) are `transition_mm`; `no_plane_mm` counts as out of tolerance; uncoupled length beyond 6.35 mm (TI SPRAAR7J §3.3) unverified; the old "under half modelled → unverified" rule kept; escape allowance only on coupled segments, as before. New fields `no_model_mm`, `no_plane_mm`, `transition_mm`, `judged_mm`, `uncoupled_fraction`, `no_plane_fraction`. `escape_fraction` removed. |
+| `design_intent::commit_intent_files` (B-F7) | `.kicad_pro` and `.kicad_dru` committed with `try_commit_file_transaction`; conflict before the journal → `conflict` (wrote neither); after → `mutation_outcome_uncertain` naming the journal. |
+| Intent rules and classes (round-1 leftovers) | `intent: clearance` rule removed (the class carries it; kicad-cli experiment `intent-clearance/`); `netclass_pattern` regex-escapes the net name; `unwritable_in_rules` refuses `*` and `?`; `case_twins` refusal in `apply_design_intent`; `merge_netclasses` refuses two nets on one class name. |
+| `engineering_calc` (round-1 L-CALC) | Lower bounds on every physical input; `non_finite_outputs` guard refuses a null (NaN/inf) result field. |
+| `mcp::handler` (round-1 Low 5) | Meta-tool dispatch wrapped in the same `CatchUnwind`; shared `handler_panicked`. |
+
+### Tests
+- A: `write_safety_tests::*` (6), `konnect-sexp` `writers_follow_a_file_symlink_to_the_real_document`, `a_dangling_document_link_is_refused`, `a_held_document_lock_times_out_instead_of_hanging`, `atomic_write_through_a_symlink_edits_its_target_and_keeps_the_link`; `konnect-ipc` `a_huge_field_length_is_an_error_not_a_panic`.
+- B: `design_intent::checks_tests::*` (10: partial length, partial skew, sampled plane, plane-net fills only, split pair, via transition, both-or-neither apply, clearance in class only, exact patterns, case twins); `calc_input_tests::tiny_positive_inputs_are_refused_not_answered_with_null`, `the_output_guard_names_non_finite_fields`; `panic_boundary_tests::a_panicking_meta_tool_is_an_error_and_the_server_keeps_answering`.
+- Mutations: every fix has at least one killed mutation (`reviews/review-fixes-2a-artefacts/mutations.log`).
+
+### Board re-check (check_design_intent, saved files, 388270d vs round 2a)
+- eth_board: impedance `/USB2_D_N` pass → unverified (uncoupled 6.719 mm of 15.719 judged), `/USB2_D_P` pass → unverified (6.972 of 15.972). All other checks unchanged; no board has any no-plane length; all length/skew checks have every pad joined.
+- stm32_demo, stm32_nrf_module: no change.
+
+### Known limits
+- The round-1 known limit on the intent `clearance` rule is resolved (rule removed).
+- The FORK_CHANGES round-1 row for `mcp::panic_guard` says other panics answer -32603: that holds over stdio; over HTTP the connection is closed (server keeps running).
+- The engineering_calc output guard is defence in depth: no input inside the new bounds reaches it (sweep test), so its wiring in the handler has no test that can fail.
+- Uncoupled length is measured only on the plane part of the route; transitions and escape are not judged.
