@@ -47,21 +47,22 @@ pub fn fields(bytes: &[u8]) -> Result<Vec<(u32, std::ops::Range<usize>)>> {
         let start = at;
         let tag = varint(bytes, &mut at)?;
         let number = u32::try_from(tag >> 3)?;
-        match tag & 7 {
+        let skip = match tag & 7 {
             0 => {
                 varint(bytes, &mut at)?;
+                0
             }
-            1 => at += 8,
-            2 => {
-                let len = usize::try_from(varint(bytes, &mut at)?)?;
-                at += len;
-            }
-            5 => at += 4,
+            1 => 8,
+            // A length from the wire is untrusted: it may be near u64::MAX,
+            // so it is never added unchecked (review A-8).
+            2 => usize::try_from(varint(bytes, &mut at)?).unwrap_or(usize::MAX),
+            5 => 4,
             other => bail!("unsupported wire type {other} in field {number}"),
-        }
-        if at > bytes.len() {
-            bail!("field {number} runs past the end of the message");
-        }
+        };
+        at = match at.checked_add(skip) {
+            Some(end) if end <= bytes.len() => end,
+            _ => bail!("field {number} runs past the end of the message"),
+        };
         out.push((number, start..at));
     }
     Ok(out)
@@ -103,6 +104,31 @@ mod tests {
         let mut bytes = board::Pad { number: "EP".into(), ..Default::default() }.encode_to_vec();
         bytes.extend_from_slice(&FAB_HEATSINK);
         bytes
+    }
+
+    /// Review A-8: a length-delimited field whose length is near u64::MAX
+    /// is an error, not an overflow panic (debug) or a wrapped offset that a
+    /// later slice panics on (release).
+    #[test]
+    fn a_huge_field_length_is_an_error_not_a_panic() {
+        // field 20, wire type 2, length u64::MAX
+        let bytes = [0xa2u8, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
+        let outcome = std::panic::catch_unwind(|| carry_unknown_fields(&bytes, Vec::new(), 17));
+        assert!(matches!(outcome, Ok(Err(_))), "a malformed length must be an error, not a panic");
+        // usize::MAX - 1 after a two-byte tag and a ten-byte varint.
+        let mut near = vec![0xa2u8, 0x01];
+        let mut v = (usize::MAX - 1) as u64;
+        while v >= 0x80 {
+            near.push((v as u8) | 0x80);
+            v >>= 7;
+        }
+        near.push(v as u8);
+        assert!(std::panic::catch_unwind(|| fields(&near)).is_ok_and(|r| r.is_err()));
+        // A truncated fixed64 is refused too.
+        assert!(fields(&[0x09, 0x01, 0x02]).is_err());
+        // A well-formed message still splits.
+        let ok = [0x08u8, 0x01, 0x12, 0x02, b'h', b'i'];
+        assert_eq!(fields(&ok).unwrap(), vec![(1, 0..2), (2, 2..6)]);
     }
 
     #[test]

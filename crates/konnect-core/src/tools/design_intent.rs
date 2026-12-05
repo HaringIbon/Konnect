@@ -1265,9 +1265,46 @@ pub(crate) fn unwritable_in_rules(name: &str) -> Option<&'static str> {
         Some("it contains a control character (a line break or tab), which a KiCad rules-file string cannot hold")
     } else if name.contains("\\'") || name.ends_with('\\') {
         Some("a backslash right before a ' (or at the end) is read by KiCad's rule conditions as an escaped quote, so no condition can name it exactly")
+    } else if name.contains(['*', '?']) {
+        // Round-1 review Low 6, proved with kicad-cli 10.0.8
+        // (reviews/review-fixes-2a-artefacts/intent-clearance): a rule for
+        // `D*` fired on D1 … D7 and DX.
+        Some("KiCad reads * and ? in a rule condition as wildcards, so the rules for this net would also apply to other nets")
     } else {
         None
     }
+}
+
+/// A netclass pattern that matches exactly `net`: every regular-expression
+/// metacharacter escaped with a backslash.
+fn netclass_pattern(net: &str) -> String {
+    let mut out = String::with_capacity(net.len());
+    for c in net.chars() {
+        if "\\.+*?()[]{}|^$".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Board nets that KiCad's rule conditions would also take for an intent
+/// net: KiCad compares `A.NetName == '…'` ignoring case (round-1 review
+/// Low 6; kicad-cli 10.0.8: a rule for `W` fired on `w`). Pairs (intent net,
+/// board net).
+fn case_twins(intent: &DesignIntent, board: &SexpNode) -> Vec<(String, String)> {
+    let nets = konnect_sexp::net::collect_net_keys(board);
+    let mut out = Vec::new();
+    for name in intent.nets.keys() {
+        for other in &nets {
+            if other != name && other.to_lowercase() == name.to_lowercase() {
+                out.push((name.clone(), other.clone()));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// One managed rule, keyed by its name as written between the quotes in
@@ -1324,9 +1361,13 @@ fn dru_rules(intent: &DesignIntent, reqs: &[NetRequirement]) -> BTreeMap<String,
         if let Some(length) = r.max_length_mm {
             insert_rule(&mut rules, &format!("{RULE_PREFIX}length {net}"), None, &format!("A.NetName == '{}'", quoted(net)), &format!("  (constraint length (max {}))", mm(length)));
         }
-        if let Some(clearance) = r.clearance_mm {
-            insert_rule(&mut rules, &format!("{RULE_PREFIX}clearance {net}"), None, &format!("A.NetName == '{}' && B.NetName != '{}'", quoted(net), quoted(net)), &format!("  (constraint clearance (min {}))", mm(clearance)));
-        }
+        // No `intent: clearance` rule (round-1 leftover): a matching custom
+        // `clearance` rule replaces both nets' class clearances, so it
+        // checked an intent net next to an HV net at the intent value instead
+        // of the HV class's larger one (kicad-cli 10.0.8,
+        // reviews/review-fixes-2a-artefacts/intent-clearance, C1). The
+        // `intent_<net>` class carries `clearance_mm`, and KiCad checks the
+        // larger of the two classes' clearances.
     }
     rules
 }
@@ -1674,6 +1715,11 @@ fn merge_netclasses(project: &mut Value, intent: &DesignIntent, reqs: &[NetRequi
             continue;
         }
         let class_name = format!("intent_{}", r.net.replace(['/', ' '], "_"));
+        // Round-1 review L3: `/A/B` and `_A_B` (or `A B` and `A_B`) would
+        // share one class.
+        if let Some((other, _, _)) = wanted.iter().find(|(_, c, _)| *c == class_name) {
+            bail!("intent nets '{other}' and '{}' would both get net class '{class_name}' ('/' and ' ' become '_'); rename one in the intent", r.net);
+        }
         let mut class = default.clone();
         class["name"] = json!(class_name);
         class["priority"] = json!(0);
@@ -1698,10 +1744,14 @@ fn merge_netclasses(project: &mut Value, intent: &DesignIntent, reqs: &[NetRequi
     let intent_nets: BTreeSet<&str> = wanted.iter().map(|(n, _, _)| n.as_str()).collect();
     patterns.retain(|p| {
         !(p["netclass"].as_str().is_some_and(|n| n.starts_with("intent_"))
-            || p["pattern"].as_str().is_some_and(|n| intent_nets.contains(n)))
+            || p["pattern"].as_str().is_some_and(|n| intent_nets.contains(n) || intent_nets.iter().any(|net| netclass_pattern(net) == n)))
     });
-    // Intent patterns go first so they win over broader user patterns.
-    let mut new_patterns: Vec<Value> = wanted.iter().map(|(net, class, _)| json!({ "netclass": class, "pattern": net })).collect();
+    // Intent patterns go first so they win over broader user patterns. KiCad
+    // matches a pattern as a wildcard or a regular expression (whole name,
+    // case-sensitive): `A.B` also took AxB and `P+` took PP, while the
+    // escaped `A\.B` and `P\+` take only their own net (kicad-cli 10.0.8,
+    // reviews/review-fixes-2a-artefacts/intent-clearance/patterns-result.txt).
+    let mut new_patterns: Vec<Value> = wanted.iter().map(|(net, class, _)| json!({ "netclass": class, "pattern": netclass_pattern(net) })).collect();
     new_patterns.append(patterns);
     *patterns = new_patterns;
     Ok(wanted.into_iter().map(|(_, class, _)| class).collect())
@@ -2300,6 +2350,28 @@ fn net_graph(net: &str, copper: &NetCopper, pads: &[CopperPad], vias: &[konnect_
         pos[first_pad + k] = c;
     }
     NetGraph { edges, adj, pads: pad_nodes, layer, pos }
+}
+
+/// The pads of `net` that its routed tracks and vias do not join to the
+/// rest (`REF.PAD`, at most 10 named): empty when the copper joins them all,
+/// or when the net has fewer than two pads. Zones are not modelled, so a net
+/// joined only through a pour is reported as not joined (review B-F4).
+fn unjoined_pads(net: &str, copper: &NetCopper, pads: &[CopperPad], vias: &[konnect_sexp::board::Via], layers: &LayerStack) -> Vec<String> {
+    let graph = net_graph(net, copper, pads, vias, layers);
+    let Some(&(_, first)) = graph.pads.first() else { return Vec::new() };
+    let (dist, _) = graph.shortest(&[first], |_| 1.0);
+    let mut open: Vec<String> = graph.pads.iter().filter(|(_, node)| !dist[*node].is_finite()).map(|(name, _)| name.clone()).collect();
+    if open.is_empty() {
+        return open;
+    }
+    // Name the side that is cut off: the smaller group, with the first pad's
+    // group named instead when that is smaller.
+    if open.len() * 2 > graph.pads.len() {
+        open = graph.pads.iter().filter(|(_, node)| dist[*node].is_finite()).map(|(name, _)| name.clone()).collect();
+    }
+    open.sort();
+    open.truncate(10);
+    open
 }
 
 /// Worst-case voltage drop from `source` to each pad of the net through the
@@ -4624,10 +4696,27 @@ struct ImpedanceProfile {
     total_mm: f64,
     in_tolerance_mm: f64,
     out_of_tolerance_mm: f64,
-    /// No reference model for the layer, or no plane under the segment.
+    /// No reference model for the layer, or no plane under the segment:
+    /// `no_model_mm` + `no_plane_mm`.
     unmodelled_mm: f64,
-    /// Pair segments with no parallel partner segment beside them.
+    /// No model for the layer, or a plane zone with no fill in the file
+    /// there: the impedance is unknown.
+    no_model_mm: f64,
+    /// Over no filled copper of a plane net on a reference layer (a split or
+    /// a void), outside the transition: counted as out of tolerance (review
+    /// B-F5; TI SPRAAR7J §2.4).
+    no_plane_mm: f64,
+    /// Over the void a via or through-hole pad of the net itself cuts in the
+    /// plane (the plane's own clearance around it): reported, not judged.
+    transition_mm: f64,
+    /// Pair copper with no parallel partner segment beside it (escape
+    /// excluded): reported; beyond [`UNCOUPLED_ALLOWANCE_MM`] unverified.
     uncoupled_mm: f64,
+    /// The length the check judges: total less escape and transition.
+    judged_mm: f64,
+    /// `uncoupled_mm` and `no_plane_mm` as fractions of `judged_mm`.
+    uncoupled_fraction: f64,
+    no_plane_fraction: f64,
     /// Modelled, but outside the formula's fitted range.
     outside_fit_mm: f64,
     z_min_ohm: Option<f64>,
@@ -4701,37 +4790,140 @@ fn point_outline_distance(p: (f64, f64), outline: &[(f64, f64)]) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-/// The fraction of segment `a`–`b` on `layer` that lies in an escape zone,
-/// sampled every 0.01 mm.
-fn escape_fraction(a: (f64, f64), b: (f64, f64), layer: &str, zones: &[EscapeZone]) -> f64 {
-    let zones: Vec<&EscapeZone> = zones.iter().filter(|z| !z.smd || z.layer == layer).collect();
-    if zones.is_empty() {
-        return 0.0;
-    }
-    let len = (b.0 - a.0).hypot(b.1 - a.1);
-    let n = ((len / 0.01).ceil() as usize).clamp(1, 20_000);
-    let inside = (0..n)
-        .filter(|i| {
-            let t = (*i as f64 + 0.5) / n as f64;
-            let p = (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
-            zones.iter().any(|z| point_outline_distance(p, &z.outline) <= z.pitch + 1e-9)
-        })
-        .count();
-    inside as f64 / n as f64
-}
+/// Uncoupled pair length (escape excluded) that still passes: 0.25 in.
+/// TI SPRAAR7J §3.3 (docdb ti-spraar7j): pairs are routed together,
+/// symmetric and parallel; deviations occur naturally at package escape and
+/// connector pins, "must be as short as possible", and break-out must lie
+/// within 0.25 in of the package. Beyond that the coupled-line model covers
+/// too little of the pair to call its impedance met (review B-F6).
+const UNCOUPLED_ALLOWANCE_MM: f64 = 6.35;
+const UNCOUPLED_BASIS: &str = "TI SPRAAR7J §3.3 (docdb ti-spraar7j): pairs run together, symmetric and parallel; deviations at package escape and connector pins must be as short as possible, break-out within 0.25 in (6.35 mm)";
+const NO_PLANE_BASIS: &str = "TI SPRAAR7J §2.4 (docdb ti-spraar7j): high-speed signals are routed over a solid reference plane, not across a plane split or a void";
 
 impl ImpedanceProfile {
+    /// Fail when more than 10 % of the modelled length is out of tolerance,
+    /// length over no plane counted as out of tolerance. Then unverified
+    /// when less than half the judged length could be modelled (the rule
+    /// before review B-F6, kept so no check got looser), when any length has
+    /// no model, or when uncoupled length passes the allowance.
     fn status(&self) -> &'static str {
-        let modelled = self.in_tolerance_mm + self.out_of_tolerance_mm;
-        let total = self.total_mm - self.escape_mm.unwrap_or(0.0);
-        if modelled < 0.5 * total || modelled <= 0.0 {
+        let out = self.out_of_tolerance_mm + self.no_plane_mm;
+        let modelled = self.in_tolerance_mm + out;
+        if modelled <= 0.0 {
             "unverified"
-        } else if self.out_of_tolerance_mm > 0.1 * modelled {
+        } else if out > 0.1 * modelled {
             "fail"
+        } else if modelled < 0.5 * self.judged_mm || self.no_model_mm > 0.0 || self.uncoupled_mm > UNCOUPLED_ALLOWANCE_MM {
+            "unverified"
         } else {
             "pass"
         }
     }
+}
+
+/// Reference copper per copper layer: the fills of plane nets, the outlines
+/// of plane-net zones that have no fill in the file, and the largest pad
+/// clearance of those zones (the void they leave around another net's via
+/// or hole). Review B-F5: the plane is the filled copper of a plane net,
+/// not any net's zone outline.
+#[derive(Default)]
+struct PlaneCopper {
+    layers: BTreeMap<String, PlaneLayerCopper>,
+}
+
+#[derive(Default)]
+struct PlaneLayerCopper {
+    fills: Vec<Vec<Pt>>,
+    unfilled: Vec<Vec<Pt>>,
+    clearance: f64,
+}
+
+/// KiCad's default zone clearance (Board Setup, zone properties): used when
+/// a plane zone names none.
+const DEFAULT_ZONE_CLEARANCE_MM: f64 = 0.5;
+
+impl PlaneCopper {
+    /// Plane nets, in the order `plane_layers` takes them: the intent's
+    /// `plane` nets; else the nets the Tier 2 plane rule finds
+    /// (`plane_status`); else every net with a zone.
+    fn read(tree: &SexpNode, intent: &DesignIntent, zones: &BTreeMap<String, ZoneLayers>) -> Self {
+        let mut nets: BTreeSet<String> = intent.nets.iter().filter(|(_, n)| n.role == "plane").map(|(k, _)| k.clone()).collect();
+        if nets.is_empty() {
+            nets.extend(crate::tools::plane_status::PlaneNets::read(tree, intent).nets.into_keys());
+        }
+        if nets.is_empty() {
+            nets = zones.keys().cloned().collect();
+        }
+        let mut out = PlaneCopper::default();
+        for net in &nets {
+            let Some(z) = zones.get(net) else { continue };
+            for (layer, fills) in &z.fills {
+                out.layers.entry(layer.clone()).or_default().fills.extend(fills.iter().cloned());
+            }
+            for (layer, outlines) in &z.outlines {
+                if !z.fills.contains_key(layer) {
+                    out.layers.entry(layer.clone()).or_default().unfilled.extend(outlines.iter().cloned());
+                }
+            }
+        }
+        let table = konnect_sexp::board::net_table(tree);
+        for zone in tree.find_all("zone") {
+            if !table.item_net(zone).is_some_and(|n| nets.contains(&n)) {
+                continue;
+            }
+            let clearance = zone.find("connect_pads").and_then(|c| c.find_f64("clearance")).unwrap_or(DEFAULT_ZONE_CLEARANCE_MM);
+            let mut layers: Vec<String> = Vec::new();
+            for tag in ["layers", "layer"] {
+                if let Some(node) = zone.find(tag) {
+                    layers.extend(node.children().unwrap_or_default().iter().skip(1).filter_map(SexpNode::as_str).map(str::to_string));
+                }
+            }
+            for l in layers {
+                if let Some(entry) = out.layers.get_mut(&l) {
+                    entry.clearance = entry.clearance.max(clearance);
+                }
+            }
+        }
+        for entry in out.layers.values_mut() {
+            if entry.clearance <= 0.0 {
+                entry.clearance = DEFAULT_ZONE_CLEARANCE_MM;
+            }
+        }
+        out
+    }
+}
+
+/// Where a net's own vias and through-hole pads cut the plane: each via
+/// (centre, radius) and each through-hole pad outline.
+struct Transitions {
+    vias: Vec<((f64, f64), f64)>,
+    pads: Vec<Vec<(f64, f64)>>,
+}
+
+impl Transitions {
+    fn of(net: &str, pads: &[CopperPad], vias: &[konnect_sexp::board::Via]) -> Self {
+        Transitions {
+            vias: vias.iter().filter(|v| v.net.as_deref() == Some(net)).map(|v| ((v.x, v.y), v.size / 2.0)).collect(),
+            pads: pads.iter().filter(|p| !p.smd && p.net.as_deref() == Some(net)).map(|p| p.outline.clone()).collect(),
+        }
+    }
+
+    /// Whether `p` lies within the plane's clearance (plus 0.1 mm) of the
+    /// net's own via or through-hole pad copper.
+    fn near(&self, p: (f64, f64), clearance: f64) -> bool {
+        let reach = clearance + 0.1;
+        self.vias.iter().any(|(c, r)| (p.0 - c.0).hypot(p.1 - c.1) <= r + reach)
+            || self.pads.iter().any(|o| point_in_polygon(p, o) || point_outline_distance(p, o) <= reach)
+    }
+}
+
+/// How the points along a segment stand against its reference planes.
+#[derive(Clone, Copy, PartialEq)]
+enum Under {
+    Plane,
+    Unfilled,
+    Transition,
+    NoPlane,
 }
 
 /// How the partner net runs beside `(a, b)` on the same layer: the
@@ -4802,7 +4994,8 @@ fn model_height(model: &crate::tools::layer_stack::LineModel) -> f64 {
 fn impedance_profile(
     layers: &LayerStack,
     planes: &BTreeSet<String>,
-    zones: &[konnect_sexp::board::ZoneOutline],
+    plane_copper: &PlaneCopper,
+    transitions: &Transitions,
     copper: &NetCopper,
     partner: Option<&NetCopper>,
     target: f64,
@@ -4815,8 +5008,22 @@ fn impedance_profile(
             p.reasons.push(reason);
         }
     };
-    let covered = |layer: &str, point: (f64, f64)| {
-        zones.iter().any(|z| z.net.is_some() && z.layers.iter().any(|l| l == layer) && point_in_polygon(point, &z.points))
+    // The reference copper under `point` on `layer` (review B-F5: sampled
+    // along the segment against the plane nets' fills, not at its midpoint
+    // against any zone outline).
+    let under = |layer: &str, point: (f64, f64)| -> Under {
+        let Some(c) = plane_copper.layers.get(layer) else {
+            return if transitions.near(point, DEFAULT_ZONE_CLEARANCE_MM) { Under::Transition } else { Under::NoPlane };
+        };
+        if c.fills.iter().any(|f| point_in_polygon(point, f)) {
+            Under::Plane
+        } else if transitions.near(point, c.clearance) {
+            Under::Transition
+        } else if c.unfilled.iter().any(|o| point_in_polygon(point, o)) {
+            Under::Unfilled
+        } else {
+            Under::NoPlane
+        }
     };
     for (a, b, w, layer) in &copper.segments {
         let len = (b.0 - a.0).hypot(b.1 - a.1);
@@ -4824,13 +5031,11 @@ fn impedance_profile(
         let model = match layers.model(layer, planes) {
             Ok(m) => m,
             Err(reason) => {
-                p.unmodelled_mm += len;
+                p.no_model_mm += len;
                 note(&mut p, reason);
                 continue;
             }
         };
-        // The plane must actually lie under (and over) the segment.
-        let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
         let idx = layers.index(layer).unwrap_or(0);
         let refs: Vec<&str> = [idx.checked_sub(1), Some(idx + 1)]
             .into_iter()
@@ -4839,36 +5044,77 @@ fn impedance_profile(
             .map(|c| c.0.as_str())
             .filter(|l| planes.contains(*l))
             .collect();
-        if let Some(missing) = refs.iter().find(|l| !covered(l, mid)) {
-            p.unmodelled_mm += len;
-            note(&mut p, format!("no plane zone on {missing} under the segment at ({:.2}, {:.2})", mid.0, mid.1));
-            continue;
+        // Samples every 0.1 mm (at most 20,000 per segment): escape first,
+        // then the worst reference layer at the point.
+        let n = ((len / 0.1).ceil() as usize).clamp(1, 20_000);
+        let escape_zones: Vec<&EscapeZone> = if partner.is_some() { escape.iter().filter(|z| !z.smd || z.layer == layer.as_str()).collect() } else { Vec::new() };
+        let (mut esc, mut plane, mut unfilled, mut transition, mut none) = (0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut first_void: Option<((f64, f64), &str)> = None;
+        let mut first_unfilled: Option<&str> = None;
+        for k in 0..n {
+            let t = (k as f64 + 0.5) / n as f64;
+            let pt = (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
+            if escape_zones.iter().any(|z| point_outline_distance(pt, &z.outline) <= z.pitch + 1e-9) {
+                esc += 1;
+                continue;
+            }
+            let states: Vec<(Under, &str)> = refs.iter().map(|l| (under(l, pt), *l)).collect();
+            if let Some((_, l)) = states.iter().find(|(u, _)| *u == Under::NoPlane) {
+                none += 1;
+                first_void.get_or_insert((pt, l));
+            } else if let Some((_, l)) = states.iter().find(|(u, _)| *u == Under::Unfilled) {
+                unfilled += 1;
+                first_unfilled.get_or_insert(l);
+            } else if states.iter().any(|(u, _)| *u == Under::Transition) {
+                transition += 1;
+            } else {
+                plane += 1;
+            }
         }
-        let (gap, modelled_len) = match partner {
+        let part = |count: usize| count as f64 / n as f64 * len;
+        if let Some((pt, l)) = first_void {
+            note(&mut p, format!("no filled plane-net copper on {l} under the segment at ({:.2}, {:.2}) ({} mm of it)", pt.0, pt.1, r3(part(none))));
+        }
+        if let Some(l) = first_unfilled {
+            note(&mut p, format!("the plane zone on {l} has no fill in the file under the segment: refill zones, save, and check again"));
+        }
+        p.no_plane_mm += part(none);
+        p.no_model_mm += part(unfilled);
+        p.transition_mm += part(transition);
+        let escaped_len = part(esc);
+        let plane_len = part(plane);
+        // Coupling over the segment as a whole, spread evenly over the part
+        // that has its plane.
+        let (gap, coupled_fraction) = match partner {
             Some(other) => match coupled_gap(*a, *b, *w, layer, other, 3.0 * model_height(&model)) {
                 Some((g, overlap)) => {
-                    p.uncoupled_mm += (len - overlap).max(0.0);
                     p.gap_min_mm = Some(p.gap_min_mm.map_or(g, |m: f64| m.min(g)));
                     p.gap_max_mm = Some(p.gap_max_mm.map_or(g, |m: f64| m.max(g)));
-                    (Some(g), overlap.min(len))
+                    (Some(g), (overlap / len).min(1.0))
                 }
-                None => {
-                    p.uncoupled_mm += len;
-                    continue;
-                }
+                None => (None, 0.0),
             },
-            None => (None, len),
+            None => (None, 1.0),
         };
+        if partner.is_some() {
+            p.uncoupled_mm += plane_len * (1.0 - coupled_fraction);
+        }
+        if partner.is_some() && gap.is_none() {
+            // A segment with no partner beside it is uncoupled along its
+            // whole length, near the pins too: the escape allowance applies
+            // to coupled copper only, as before review B-F6.
+            p.uncoupled_mm += escaped_len;
+            continue;
+        }
         let z = model.impedance(*w, gap);
         // A pair's escape at the pins: reported, not judged (board run #17).
-        let escaped = if partner.is_some() { escape_fraction(*a, *b, layer, escape) } else { 0.0 };
-        if escaped > 0.0 {
-            p.escape_mm = Some(p.escape_mm.unwrap_or(0.0) + escaped * len);
+        if escaped_len > 0.0 {
+            p.escape_mm = Some(p.escape_mm.unwrap_or(0.0) + escaped_len);
             let (lo, hi) = p.escape_z_ohm.unwrap_or((z.z_ohm, z.z_ohm));
             p.escape_z_ohm = Some((lo.min(z.z_ohm), hi.max(z.z_ohm)));
             p.escape_basis = Some(ESCAPE_BASIS);
         }
-        let modelled_len = modelled_len * (1.0 - escaped);
+        let modelled_len = plane_len * coupled_fraction;
         if modelled_len <= 1e-9 {
             continue;
         }
@@ -4883,9 +5129,35 @@ fn impedance_profile(
             p.out_of_tolerance_mm += modelled_len;
         }
     }
-    for v in [&mut p.total_mm, &mut p.in_tolerance_mm, &mut p.out_of_tolerance_mm, &mut p.unmodelled_mm, &mut p.uncoupled_mm, &mut p.outside_fit_mm] {
+    p.unmodelled_mm = p.no_model_mm + p.no_plane_mm;
+    p.judged_mm = (p.total_mm - p.escape_mm.unwrap_or(0.0) - p.transition_mm).max(0.0);
+    if p.judged_mm > 0.0 {
+        p.uncoupled_fraction = p.uncoupled_mm / p.judged_mm;
+        p.no_plane_fraction = p.no_plane_mm / p.judged_mm;
+    }
+    if p.uncoupled_mm > UNCOUPLED_ALLOWANCE_MM {
+        let reason = format!("{} mm of the pair runs without its partner beside it (escape excluded), more than the {UNCOUPLED_ALLOWANCE_MM} mm allowance ({UNCOUPLED_BASIS})", r3(p.uncoupled_mm));
+        note(&mut p, reason);
+    }
+    if p.no_plane_mm > 0.0 {
+        note(&mut p, format!("length over no plane counts as out of tolerance ({NO_PLANE_BASIS})"));
+    }
+    for v in [
+        &mut p.total_mm,
+        &mut p.in_tolerance_mm,
+        &mut p.out_of_tolerance_mm,
+        &mut p.unmodelled_mm,
+        &mut p.no_model_mm,
+        &mut p.no_plane_mm,
+        &mut p.transition_mm,
+        &mut p.uncoupled_mm,
+        &mut p.judged_mm,
+        &mut p.outside_fit_mm,
+    ] {
         *v = r3(*v);
     }
+    p.uncoupled_fraction = r3(p.uncoupled_fraction);
+    p.no_plane_fraction = r3(p.no_plane_fraction);
     p.escape_mm = p.escape_mm.map(r3);
     p.escape_z_ohm = p.escape_z_ohm.map(|(a, b)| ((a * 100.0).round() / 100.0, (b * 100.0).round() / 100.0));
     p
@@ -4916,6 +5188,7 @@ fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
     let mut tie_graphs: HashMap<String, NetGraph> = HashMap::new();
     let copper_names: Vec<String> = layers.copper.iter().map(|c| c.0.clone()).collect();
     let fills = zone_copper(tree, &copper_names);
+    let plane_copper = PlaneCopper::read(tree, intent, &fills);
     for tie in &intent.ties {
         let limits = tie_limits(tie, &layers, &planes);
         let subject = format!("{} → {}{}", tie.part, tie.to, tie.pin.as_deref().map(|p| format!(".{p}")).unwrap_or_default());
@@ -5062,13 +5335,29 @@ fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
         }
         if let Some(max) = r.max_length_mm {
             let l = length(&net_copper.segments);
+            // Review B-F4: "routed" means the copper joins every pad of the
+            // net, not "has a segment". A partial route's length is a lower
+            // bound: over the limit it already fails, under it proves nothing.
+            let open = if routed { unjoined_pads(&r.net, net_copper, &pads, &vias, &layers) } else { Vec::new() };
             checks.push(Check {
                 kind: "length",
                 subject: r.net.clone(),
-                status: if !routed { "unverified" } else if l <= max { "pass" } else { "fail" },
-                measured: json!({"routed_length_mm": r3(l)}),
+                status: if !routed {
+                    "unverified"
+                } else if l > max {
+                    "fail"
+                } else if !open.is_empty() {
+                    "unverified"
+                } else {
+                    "pass"
+                },
+                measured: json!({"routed_length_mm": r3(l), "pads_joined": open.is_empty(), "unjoined_pads": open}),
                 required: json!({"max_mm": max}),
-                detail: "sum of routed segment and arc lengths (vias excluded)".to_string(),
+                detail: if open.is_empty() {
+                    "sum of routed segment and arc lengths (vias excluded)".to_string()
+                } else {
+                    format!("sum of routed segment and arc lengths (vias excluded); the routed copper does not join {} of the net's pads (tracks and vias only, zones not modelled), so the length is partial: a pass needs the whole route", open.len())
+                },
             });
         }
         if let (Some(max_skew), Some(partner)) = (r.max_skew_mm, n.pair.as_ref()) {
@@ -5076,13 +5365,24 @@ fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
                 let other = copper.get(partner).unwrap_or(&empty);
                 let skew = (length(&net_copper.segments) - length(&other.segments)).abs();
                 let both = routed && !other.segments.is_empty();
+                // Review B-F4: both halves must join their pads, else the
+                // difference compares partial lengths.
+                let mut open: Vec<String> = Vec::new();
+                if both {
+                    open.extend(unjoined_pads(&r.net, net_copper, &pads, &vias, &layers));
+                    open.extend(unjoined_pads(partner, other, &pads, &vias, &layers));
+                }
                 checks.push(Check {
                     kind: "skew",
                     subject: format!("{}/{}", r.net, partner),
-                    status: if !both { "unverified" } else if skew <= max_skew { "pass" } else { "fail" },
-                    measured: json!({"skew_mm": r3(skew)}),
+                    status: if !both || !open.is_empty() { "unverified" } else if skew <= max_skew { "pass" } else { "fail" },
+                    measured: json!({"skew_mm": r3(skew), "pads_joined": both && open.is_empty(), "unjoined_pads": open}),
                     required: json!({"max_mm": max_skew}),
-                    detail: "difference of routed lengths".to_string(),
+                    detail: if open.is_empty() {
+                        "difference of routed lengths".to_string()
+                    } else {
+                        format!("difference of routed lengths; {} pad(s) of the pair are not joined by its routed copper (tracks and vias only), so the lengths are partial", open.len())
+                    },
                 });
             }
         }
@@ -5122,7 +5422,8 @@ fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
         if let (Some(target), true) = (n.impedance_ohm, routed) {
             let partner = n.pair.as_ref().map(|p| copper.get(p).unwrap_or(&empty));
             let escape = if partner.is_some() { escape_zones(&pads, &r.net) } else { Vec::new() };
-            let z = impedance_profile(&layers, &planes, &zones, net_copper, partner, target, n.impedance_tolerance_pct.unwrap_or(10.0) / 100.0, &escape);
+            let transitions = Transitions::of(&r.net, &pads, &vias);
+            let z = impedance_profile(&layers, &planes, &plane_copper, &transitions, net_copper, partner, target, n.impedance_tolerance_pct.unwrap_or(10.0) / 100.0, &escape);
             checks.push(Check {
                 kind: "impedance",
                 subject: r.net.clone(),
@@ -5130,7 +5431,7 @@ fn check_board(tree: &SexpNode, intent: &DesignIntent) -> Vec<Check> {
                 measured: serde_json::to_value(&z).unwrap_or(Value::Null),
                 required: json!({"target_ohm": target, "tolerance_pct": n.impedance_tolerance_pct.unwrap_or(10.0), "pair_with": n.pair}),
                 detail: format!(
-                    "per segment on its own layer's model ({stack_note}); a pair is measured edge to edge against the partner's parallel overlapping segments; copper within one pin pitch of its own pads is the package escape (escape_mm, reported, not judged); fails when over 10 % of the modelled length is out of tolerance, unverified when under half the length can be modelled"
+                    "per segment on its own layer's model ({stack_note}); the reference planes are sampled every 0.1 mm against the filled copper of plane nets (no_plane_mm: over a split or void, counted as out of tolerance, {NO_PLANE_BASIS}; transition_mm: inside the plane's clearance around the net's own via or through-hole pad, reported, not judged); a pair is measured edge to edge against the partner's parallel overlapping segments; copper within one pin pitch of its own pads is the package escape (escape_mm, reported, not judged); fails when over 10 % of the modelled length is out of tolerance or over no plane; unverified when under half the judged length (judged_mm: total less escape and transition) can be modelled, when any length has no model or an unfilled plane zone (no_model_mm), or when uncoupled length (escape excluded) exceeds {UNCOUPLED_ALLOWANCE_MM} mm ({UNCOUPLED_BASIS})"
                 ),
             });
         }
@@ -6205,12 +6506,17 @@ fn handle_engineering_calc(args: &Value) -> anyhow::Result<CallToolResult> {
     // numeric input also has an upper bound far beyond any board (and
     // `value` and `total_ohm` a lower one), so no formula or search sees a
     // number whose decade, product or square overflows.
+    // Round-1 review L-CALC: lower bounds were only "> 0", so a tiny
+    // positive input (5e-324) answered null or 1e298 Ω. Each lower bound is
+    // now far below any board (0.1 µm of geometry, 1 nA, 0.01 oz, 0.001 °C)
+    // yet keeps every formula's intermediate finite; the output guard below
+    // refuses anything that still is not.
     for (key, lower, inclusive, upper) in [
-        ("current_a", 0.0, false, 1e4), ("temp_rise_c", 0.0, false, 1e3), ("copper_oz", 0.0, false, 100.0),
-        ("length_mm", 0.0, false, 1e6), ("width_mm", 0.0, false, 1e4), ("height_mm", 0.0, false, 1e3),
-        ("thickness_mm", 0.0, true, 1e3), ("er", 1.0, true, 1e4), ("gap_mm", 0.0, false, 1e4),
-        ("target_ohm", 0.0, false, 1e6), ("total_ohm", 1e-3, true, 1e12), ("temp_c", -273.15, false, 1e4),
-        ("value", 1e-15, true, 1e15), ("ratio", 0.0, false, 1.0), ("vin_v", -1e6, true, 1e6), ("vout_v", -1e6, true, 1e6),
+        ("current_a", 1e-9, true, 1e4), ("temp_rise_c", 1e-3, true, 1e3), ("copper_oz", 0.01, true, 100.0),
+        ("length_mm", 1e-4, true, 1e6), ("width_mm", 1e-4, true, 1e4), ("height_mm", 1e-4, true, 1e3),
+        ("thickness_mm", 0.0, true, 1e3), ("er", 1.0, true, 1e4), ("gap_mm", 1e-4, true, 1e4),
+        ("target_ohm", 1e-3, true, 1e6), ("total_ohm", 1e-3, true, 1e12), ("temp_c", -273.15, false, 1e4),
+        ("value", 1e-15, true, 1e15), ("ratio", 1e-6, true, 1.0 - 1e-6), ("vin_v", -1e6, true, 1e6), ("vout_v", -1e6, true, 1e6),
     ] {
         if let Some(v) = args.get(key).filter(|v| !v.is_null()) {
             let ok = v.as_f64().is_some_and(|x| x.is_finite() && (if inclusive { x >= lower } else { x > lower }) && x <= upper);
@@ -6269,8 +6575,10 @@ fn handle_engineering_calc(args: &Value) -> anyhow::Result<CallToolResult> {
                     (None, Some(vin), Some(vout)) if vin > 0.0 => vout / vin,
                     _ => return Err(invalid("ratio", "give ratio, or vin_v and vout_v")),
                 };
-                if !(0.0..1.0).contains(&ratio) || ratio == 0.0 {
-                    return Err(invalid("ratio", "must be between 0 and 1"));
+                // The same range as a given ratio (round-1 L-CALC): a ratio
+                // from vout_v / vin_v of 1e-306 answered with a null error.
+                if !(1e-6..=1.0 - 1e-6).contains(&ratio) {
+                    return Err(invalid("ratio", "must be between 1e-6 and 1 − 1e-6 (vout_v / vin_v when ratio is not given)"));
                 }
                 serde_json::to_value(eecalc::divider(ratio, num("total_ohm").unwrap_or(100_000.0), eecalc::series(name).unwrap(), name, num("vin_v")))
             }
@@ -6279,9 +6587,49 @@ fn handle_engineering_calc(args: &Value) -> anyhow::Result<CallToolResult> {
         .unwrap_or(Value::Null))
     })();
     Ok(match value {
-        Ok(v) => CallToolResult::json(&json!({ "calculation": calc, "output": v })),
+        Ok(v) => match non_finite_outputs(&v, args) {
+            bad if bad.is_empty() => CallToolResult::json(&json!({ "calculation": calc, "output": v })),
+            bad => invalid(
+                "calculation",
+                &format!("the inputs give no finite result ({} came out infinite or not a number); check the inputs' units and size", bad.join(", ")),
+            ),
+        },
         Err(e) => e,
     })
+}
+
+/// Result fields that came out NaN or infinite (serde writes them as null),
+/// leaving out the optional ones whose input was not given.
+fn non_finite_outputs(output: &Value, args: &Value) -> Vec<String> {
+    let given = |key: &str| args.get(key).is_some_and(|v| !v.is_null());
+    let optional = |key: &str| match key {
+        "voltage_drop_v" | "power_w" => !given("current_a"),
+        "zdiff_ohm" | "gap_mm" => !given("gap_mm"),
+        "vout_v" | "divider_current_a" => !given("vin_v"),
+        "er_eff" => true,
+        _ => false,
+    };
+    fn walk(v: &Value, path: &str, optional: &dyn Fn(&str) -> bool, out: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => {
+                for (k, child) in map {
+                    if child.is_null() && !optional(k) {
+                        out.push(format!("{path}{k}"));
+                    } else {
+                        walk(child, &format!("{path}{k}."), optional, out);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|i| walk(i, path, optional, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&output["result"], "", &optional, &mut out);
+    if output.is_null() {
+        out.push("result".to_string());
+    }
+    out
 }
 
 fn project_arg(args: &Value) -> Result<PathBuf, CallToolResult> {
@@ -6500,7 +6848,22 @@ async fn handle_apply_design_intent(args: &Value, ctx: &ToolContext) -> anyhow::
     let dru_path = stem.with_extension("kicad_dru");
     let pro_text = std::fs::read_to_string(&pro_path).with_context(|| format!("read {}", pro_path.display()))?;
     let mut project: Value = serde_json::from_str(&pro_text).with_context(|| format!("parse {}", pro_path.display()))?;
-    let classes = merge_netclasses(&mut project, &intent, &reqs)?;
+    let classes = match merge_netclasses(&mut project, &intent, &reqs) {
+        Ok(c) => c,
+        Err(e) => return Ok(invalid("project", &format!("{e:#}. Nothing was written."))),
+    };
+    let twins = board_tree.as_ref().map(|b| case_twins(&intent, b)).unwrap_or_default();
+    if !twins.is_empty() {
+        let list: Vec<String> = twins.iter().map(|(a, b)| format!("'{a}' would also hit '{b}'")).collect();
+        let message = format!(
+            "KiCad compares net names in rule conditions ignoring case, so the intent rules would also apply to other nets on the board: {}. Rename one net of each pair (in the schematic) or drop it from the intent. Nothing was written.",
+            list.join("; ")
+        );
+        if dry_run {
+            return Ok(CallToolResult::json(&json!({"dry_run": true, "error": message, "case_twins": twins})));
+        }
+        return Ok(invalid("project", &message));
+    }
     let dru_text = std::fs::read_to_string(&dru_path).ok();
     let new_dru = arrange_managed(&merge_dru(dru_text.as_deref(), &rules));
     let mut warnings: Vec<String> = reqs.iter().flat_map(|r| r.warnings.iter().map(move |w| format!("{}: {w}", r.net))).collect();
@@ -6535,15 +6898,66 @@ async fn handle_apply_design_intent(args: &Value, ctx: &ToolContext) -> anyhow::
         return Ok(refusal);
     }
     let pro_new = serde_json::to_string_pretty(&project)? + "\n";
-    if let Some(refusal) = crate::tools::pcb_board::write_project_if_unchanged(&pro_path, "apply_design_intent", pro_text, pro_new)? {
-        return Ok(refusal);
-    }
-    if let Some(refusal) = write_checked(&dru_path, dru_text.as_deref(), &new_dru, "apply_design_intent")? {
-        return Ok(refusal);
+    // Review B-F7: both files in one durable transaction (konnect-sexp's
+    // write-ahead journal), so the net classes are never written without
+    // their rules. A file that changed since it was read refuses both.
+    #[cfg(test)]
+    crate::tools::pcb_board::board_write_hook::run(&dru_path);
+    match commit_intent_files(&pro_path, &pro_text, &pro_new, &dru_path, dru_text.as_deref(), &new_dru) {
+        Ok(()) => {}
+        Err(refusal) => return Ok(refusal),
     }
     let mut done = plan;
     done["written"] = json!([pro_path, dru_path]);
     Ok(CallToolResult::json(&done))
+}
+
+/// Write the project file and the rules file together or not at all.
+/// Unchanged files are left out of the transaction.
+fn commit_intent_files(pro_path: &Path, pro_text: &str, pro_new: &str, dru_path: &Path, dru_text: Option<&str>, new_dru: &str) -> Result<(), CallToolResult> {
+    let mut transitions = Vec::new();
+    if pro_new != pro_text {
+        transitions.push(konnect_sexp::FileTransition::replace(pro_path, pro_text, pro_new));
+    }
+    match dru_text {
+        Some(old) if old == new_dru => {}
+        Some(old) => transitions.push(konnect_sexp::FileTransition::replace(dru_path, old, new_dru)),
+        None => transitions.push(konnect_sexp::FileTransition::create(dru_path, new_dru)),
+    }
+    if transitions.is_empty() {
+        return Ok(());
+    }
+    let dir = pro_path.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let paths = vec![pro_path.display().to_string(), dru_path.display().to_string()];
+    match konnect_sexp::try_commit_file_transaction(&dir, transitions) {
+        Ok(_) => Ok(()),
+        Err(failure) => match (failure.journal, failure.error) {
+            (None, konnect_sexp::SexpError::Conflict { path } | konnect_sexp::SexpError::TransactionConflict { path, .. }) => Err(CallToolResult::error_kind(
+                ToolErrorKind::Conflict { paths },
+                format!(
+                    "{} changed after Konnect read it, so apply_design_intent wrote neither the project file nor the rules file; retry.",
+                    path.display()
+                ),
+            )),
+            (None, error) => Err(CallToolResult::error_kind(
+                ToolErrorKind::HandlerError { reason: error.to_string() },
+                format!("apply_design_intent wrote neither the project file nor the rules file: {error}"),
+            )),
+            (Some(journal), error) => Err(CallToolResult::error_kind(
+                ToolErrorKind::MutationOutcomeUncertain {
+                    operation: "apply_design_intent".to_string(),
+                    path: dir.display().to_string(),
+                    reason: error.to_string(),
+                },
+                format!(
+                    "apply_design_intent started writing {} and {} but did not finish ({error}). Its journal {} records both files; the next Konnect write in this folder rolls it forward, or leaves the files as they are and reports a conflict if one changed. Inspect both files before retrying.",
+                    pro_path.display(),
+                    dru_path.display(),
+                    journal.display()
+                ),
+            )),
+        },
+    }
 }
 
 async fn read_intent_board(args: &Value, ctx: &ToolContext, what: &str) -> anyhow::Result<Result<(DesignIntent, PathBuf, SexpNode, String), CallToolResult>> {
@@ -6813,9 +7227,12 @@ mod tests {
             let tree = konnect_sexp::parse_sexp(&format!("(root {dru})")).unwrap_or_else(|e| panic!("{net}: {e:?}\n{dru}"));
             let rules: Vec<_> = tree.children().unwrap_or(&[]).iter().filter(|c| c.head() == Some("rule")).collect();
             let names: Vec<String> = rules.iter().filter_map(|c| c.children().and_then(|k| k.get(1)).and_then(|a| a.as_str()).map(str::to_string)).collect();
-            for kind in ["width", "length", "clearance"] {
+            for kind in ["width", "length"] {
                 assert!(names.iter().any(|n| n == &format!("intent: {kind} {net}")), "{net}: rule names as parsed: {names:?}\n{dru}");
             }
+            // No clearance rule: the intent_<net> class carries clearance_mm
+            // (a clearance rule would replace the other net's class clearance).
+            assert!(!names.iter().any(|n| n.starts_with("intent: clearance")), "{names:?}");
             // Each condition, read back, names the net with only ' escaped
             // (KiCad's expression tokenizer knows `\'` and nothing else).
             let expected = format!("A.NetName == '{}'", net.replace('\'', "\\'"));
@@ -6823,7 +7240,7 @@ mod tests {
             assert_eq!(width.find("condition").and_then(|c| c.get(1)).and_then(|a| a.as_str()), Some(expected.as_str()), "{dru}");
             // Re-merging finds the escaped names: idempotent, and stale ones go.
             assert_eq!(merge_dru(Some(&dru), &dru_rules(&i, &reqs)), dru);
-            assert_eq!(managed_rule_names(&dru, RULE_PREFIX).len(), 3, "{:?}", managed_rule_names(&dru, RULE_PREFIX));
+            assert_eq!(managed_rule_names(&dru, RULE_PREFIX).len(), 2, "{:?}", managed_rule_names(&dru, RULE_PREFIX));
             let emptied = merge_dru(Some(&dru), &BTreeMap::new());
             assert!(managed_rule_names(&emptied, RULE_PREFIX).is_empty(), "{emptied}");
         }
@@ -6833,7 +7250,7 @@ mod tests {
     /// set, with the reason.
     #[test]
     fn net_names_a_rule_condition_cannot_spell_are_refused() {
-        for (net, why) in [("a\\'b", "escaped quote"), ("X\\", "escaped quote"), ("L1\nL2", "control character")] {
+        for (net, why) in [("a\\'b", "escaped quote"), ("X\\", "escaped quote"), ("L1\nL2", "control character"), ("D*", "wildcards"), ("N?", "wildcards")] {
             let mut i = DesignIntent { schema: 1, ..Default::default() };
             i.nets.insert(net.into(), NetIntent { role: "signal".into(), ..Default::default() });
             let e = i.validate().unwrap_err();
@@ -6990,8 +7407,10 @@ mod per_layer_tests {
         konnect_sexp::parse_sexp(&format!(
             r#"(kicad_pcb (general (thickness 1.6))
               (layers (0 "F.Cu" signal) (4 "In1.Cu" signal) (6 "In2.Cu" signal) (2 "B.Cu" signal))
-              (zone (net "GND") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 30 0) (xy 30 50) (xy 0 50))))
-              (zone (net "+3V3") (layer "In2.Cu") (polygon (pts (xy 0 0) (xy 60 0) (xy 60 50) (xy 0 50))))
+              (zone (net "GND") (layer "In1.Cu") (polygon (pts (xy 0 0) (xy 30 0) (xy 30 50) (xy 0 50)))
+                (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 30 0) (xy 30 50) (xy 0 50))))
+              (zone (net "+3V3") (layer "In2.Cu") (polygon (pts (xy 0 0) (xy 60 0) (xy 60 50) (xy 0 50)))
+                (filled_polygon (layer "In2.Cu") (pts (xy 0 0) (xy 60 0) (xy 60 50) (xy 0 50))))
               {segments})"#
         ))
         .unwrap()
@@ -7044,12 +7463,21 @@ mod per_layer_tests {
             ]
             .join("\n"))
         };
+        // Review B-F6: this asserted `pass` with 9 of 28 mm (32 %) over no
+        // plane. Length over no plane now counts as out of tolerance (TI
+        // SPRAAR7J §2.4), so the pair fails, with the measured lengths.
         let good = check_board(&routed(pitch), &intent());
         let z = good.iter().find(|c| c.kind == "impedance" && c.subject == "USB_D_P").unwrap();
-        assert_eq!(z.status, "pass", "{:?}", z.measured);
+        assert_eq!(z.status, "fail", "{:?}", z.measured);
         assert!((z.measured["in_tolerance_mm"].as_f64().unwrap() - 19.0).abs() < 1e-6);
+        assert!((z.measured["no_plane_mm"].as_f64().unwrap() - 9.0).abs() < 1e-6, "{:?}", z.measured);
         assert!((z.measured["unmodelled_mm"].as_f64().unwrap() - 9.0).abs() < 1e-6);
+        assert!((z.measured["no_plane_fraction"].as_f64().unwrap() - 9.0 / 28.0).abs() < 1e-3, "{:?}", z.measured);
         assert!((z.measured["gap_min_mm"].as_f64().unwrap() - 0.15).abs() < 1e-6);
+        // Over the plane only: pass.
+        let on_plane = board(&[seg("USB_D_P", "F.Cu", w, (1.0, 10.0), (20.0, 10.0)), seg("USB_D_N", "F.Cu", w, (1.0, 10.0 + pitch), (20.0, 10.0 + pitch))].join("\n"));
+        let z = check_board(&on_plane, &intent()).into_iter().find(|c| c.kind == "impedance" && c.subject == "USB_D_P").unwrap();
+        assert_eq!(z.status, "pass", "{:?}", z.measured);
         // The same widths 0.6 mm apart: the rule's gap no longer stands in for
         // the routed one, so Zdiff is out of tolerance.
         let wide = check_board(&routed(w + 0.6), &intent());
@@ -7219,6 +7647,71 @@ mod calc_input_tests {
         ] {
             let r = within(10, args.clone());
             assert!(r.is_error, "{args} must be refused: {:?}", r.content);
+        }
+    }
+
+    /// The output guard: a null result field is a NaN or infinity, except an
+    /// optional field whose input was not given.
+    #[test]
+    fn the_output_guard_names_non_finite_fields() {
+        let out = json!({"result": {"z0_ohm": null, "zdiff_ohm": null, "er_eff": null, "geometry": {"gap_mm": null, "width_mm": 0.2}}});
+        assert_eq!(super::non_finite_outputs(&out, &json!({})), vec!["z0_ohm".to_string()]);
+        let mut named = super::non_finite_outputs(&out, &json!({"gap_mm": 0.2}));
+        named.sort();
+        assert_eq!(named, vec!["geometry.gap_mm".to_string(), "z0_ohm".to_string(), "zdiff_ohm".to_string()]);
+        let ok = json!({"result": {"resistance_ohm": 0.1, "voltage_drop_v": null, "power_w": null}});
+        assert!(super::non_finite_outputs(&ok, &json!({})).is_empty());
+        assert_eq!(super::non_finite_outputs(&ok, &json!({"current_a": 1.0})).len(), 2);
+    }
+
+    /// Round-1 review L-CALC: tiny positive inputs answered null (NaN or
+    /// infinity) or absurd numbers. They are refused now, and no input in a
+    /// sweep of tiny and huge values answers with a null result field.
+    #[test]
+    fn tiny_positive_inputs_are_refused_not_answered_with_null() {
+        for args in [
+            json!({"calculation": "width_for_current", "current_a": 1.0, "copper_oz": 5e-324}),
+            json!({"calculation": "width_for_current", "current_a": 1.0, "temp_rise_c": 5e-324}),
+            json!({"calculation": "impedance", "width_mm": 0.2, "height_mm": 5e-324, "er": 4.4}),
+            json!({"calculation": "divider", "ratio": 5e-324}),
+            json!({"calculation": "trace_resistance", "length_mm": 10.0, "width_mm": 0.2, "copper_oz": 1e-300}),
+            json!({"calculation": "divider", "ratio": 1.0}),
+            json!({"calculation": "divider", "vin_v": 1e6, "vout_v": 1e-300}),
+            json!({"calculation": "divider", "vin_v": 1.0, "vout_v": 1.0}),
+        ] {
+            let r = within(10, args.clone());
+            assert!(r.is_error, "{args} must be refused: {:?}", r.content);
+        }
+        // A ratio computed from vout_v / vin_v is held to the same range and
+        // refused on `ratio`, not left to the output guard.
+        let r = within(10, json!({"calculation": "divider", "vin_v": 1e6, "vout_v": 1e-300}));
+        let crate::mcp::protocol::ToolContent::Text { text } = &r.content[0] else { panic!() };
+        assert!(r.is_error && text.contains("\"field\":\"ratio\""), "{text}");
+        let keys = ["current_a", "temp_rise_c", "copper_oz", "length_mm", "width_mm", "height_mm", "thickness_mm", "er", "gap_mm", "target_ohm", "total_ohm", "temp_c", "value", "ratio", "vin_v", "vout_v"];
+        let base = [
+            json!({"calculation": "width_for_current", "current_a": 1.0}),
+            json!({"calculation": "width_for_current", "current_a": 1.0, "method": "ipc2221", "layer": "inner"}),
+            json!({"calculation": "trace_resistance", "length_mm": 10.0, "width_mm": 0.2, "current_a": 1.0}),
+            json!({"calculation": "impedance", "width_mm": 0.2, "height_mm": 0.2, "er": 4.4, "gap_mm": 0.2}),
+            json!({"calculation": "impedance", "width_mm": 0.2, "height_mm": 0.5, "er": 4.4, "geometry": "stripline"}),
+            json!({"calculation": "width_for_impedance", "target_ohm": 50.0, "height_mm": 0.2, "er": 4.4}),
+            json!({"calculation": "standard_value", "value": 4700.0}),
+            json!({"calculation": "divider", "ratio": 0.5, "vin_v": 5.0}),
+        ];
+        for b in &base {
+            for key in keys {
+                for x in [5e-324, 1e-300, 1e-12, 1e-6, 1e-4, 1e-3, 0.01, 0.999999, 1e3, 1e6, 1e12, 1e15] {
+                    let mut args = b.clone();
+                    args[key] = json!(x);
+                    let r = within(10, args.clone());
+                    if r.is_error {
+                        continue;
+                    }
+                    let crate::mcp::protocol::ToolContent::Text { text } = &r.content[0] else { panic!() };
+                    let v: serde_json::Value = serde_json::from_str(text).unwrap();
+                    assert!(super::non_finite_outputs(&v["output"], &args).is_empty(), "{args} answered with a null: {v}");
+                }
+            }
         }
     }
 
@@ -7685,6 +8178,7 @@ mod drc_oracle {
         b += &t("A", 61.1, "F.Cu"); // (a) pad gap 0.50 < HV 1.0
         b += &(via(20.0, 70.0, 0.6, 0.3, id("D1") as u32) + &via(20.75, 70.0, 0.6, 0.3, id("D2") as u32)); // (b) vias gap 0.15
         b += &(t("S", 80.0, "F.Cu") + &seg(20.0, 80.0, 20.0, 83.0, 0.2, "F.Cu", id("S") as u32)); // one net: nothing
+        b += &(t("I", 90.0, "F.Cu") + &t("HV1", 90.9, "F.Cu")); // (e) gap 0.70: over intent 0.5, under HV 1.0
         b += ")\n";
         let found = drc_rows(&b, &dru, &project);
         let at = |y: f64| -> Vec<&String> { found.iter().filter(|(_, fy)| (fy - y).abs() < 4.0).map(|(d, _)| d).collect() };
@@ -7696,7 +8190,12 @@ mod drc_oracle {
         // left only the two inner ones to the class.
         assert_eq!(at(70.0).iter().filter(|d| d.contains("netclass 'Default'")).count(), 4, "(b) Default 0.2 mm between vias on every layer: {:?}", at(70.0));
         assert!(has(30.0, "rule 'fab: jlcpcb track spacing, outer'"), "(c) the fab floor under a looser class: {:?}", at(30.0));
-        assert!(has(40.0, "rule 'intent: clearance I'"), "(d) the intent clearance: {:?}", at(40.0));
+        // Round 2a: the intent clearance lives in the `intent_I` class only;
+        // there is no `intent: clearance` rule to replace the other net's
+        // class clearance (e).
+        assert!(has(40.0, "netclass 'intent_I'"), "(d) the intent clearance: {:?}", at(40.0));
+        assert!(!dru.contains("intent: clearance"), "{dru}");
+        assert!(has(90.0, "netclass 'HV'"), "(e) HV 1.0 mm still applies next to an intent net: {:?}", at(90.0));
         assert!(at(50.0).is_empty(), "(d) the custom rule overrides class and floor: {:?}", at(50.0));
         assert!(at(80.0).is_empty(), "one net touching itself: {:?}", at(80.0));
     }
@@ -9836,3 +10335,7 @@ mod third_review_tests {
         assert!(c.detail.contains("no net the part shares with the target is judged (GND: the crystal's ground") && !c.detail.contains("plane net"), "{}", c.detail);
     }
 }
+
+#[cfg(test)]
+#[path = "design_intent_checks_tests.rs"]
+mod checks_tests;

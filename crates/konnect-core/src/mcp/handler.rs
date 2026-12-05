@@ -344,9 +344,13 @@ impl McpHandler {
                 return schema_argument_error(&error);
             }
         }
-        if let Some(result) =
-            meta_tools::handle_meta_tool_with_reload(name, args, &self.ctx, &self.reload).await
-        {
+        // Round-1 review Low 5: meta-tools ran outside the F-PANIC1 guard,
+        // so a panic in one ended the stdio server. They get the same guard.
+        let meta = match crate::mcp::panic_guard::CatchUnwind::new(Box::pin(meta_tools::handle_meta_tool_with_reload(name, args, &self.ctx, &self.reload))).await {
+            Ok(meta) => meta,
+            Err(payload) => return handler_panicked(name, payload.as_ref()),
+        };
+        if let Some(result) = meta {
             if name == "load_toolset" || name == "unload_toolset" {
                 self.notify_tools_list_changed().await;
             }
@@ -398,20 +402,7 @@ impl McpHandler {
             // error naming the tool, instead of ending the server.
             let outcome = match crate::mcp::panic_guard::CatchUnwind::new((tool_def.handler)(args, self.ctx.clone())).await {
                 Ok(outcome) => outcome,
-                Err(payload) => {
-                    let reason = crate::mcp::panic_guard::describe(payload.as_ref());
-                    warn!(tool = %name, panic = %reason, "tool handler panicked; caught at the tool-call boundary");
-                    return (
-                        CallToolResult::error_kind(
-                            ToolErrorKind::HandlerPanicked { tool: name.to_string(), reason: reason.clone() },
-                            format!(
-                                "Tool '{name}' panicked: {reason}. This is a Konnect bug; the server caught the panic and is still running. Whether '{name}' changed anything before it stopped is unknown: inspect the board, schematic or files it works on (or restore a checkpoint) before retrying."
-                            ),
-                        ),
-                        CallStatus::Error,
-                        Some("handler_panicked".to_string()),
-                    );
-                }
+                Err(payload) => return handler_panicked(name, payload.as_ref()),
             };
             return match outcome {
                 Ok(result) => {
@@ -3570,6 +3561,23 @@ mod rip_up_state_dispatch_tests {
     }
 }
 
+/// The answer to a tool call whose handler panicked (review F-PANIC1),
+/// for domain tools and meta-tools alike.
+fn handler_panicked(name: &str, payload: &(dyn std::any::Any + Send)) -> (CallToolResult, CallStatus, Option<String>) {
+    let reason = crate::mcp::panic_guard::describe(payload);
+    warn!(tool = %name, panic = %reason, "tool handler panicked; caught at the tool-call boundary");
+    (
+        CallToolResult::error_kind(
+            ToolErrorKind::HandlerPanicked { tool: name.to_string(), reason: reason.clone() },
+            format!(
+                "Tool '{name}' panicked: {reason}. This is a Konnect bug; the server caught the panic and is still running. Whether '{name}' changed anything before it stopped is unknown: inspect the board, schematic or files it works on (or restore a checkpoint) before retrying."
+            ),
+        ),
+        CallStatus::Error,
+        Some("handler_panicked".to_string()),
+    )
+}
+
 #[cfg(test)]
 mod panic_boundary_tests {
     //! Review F-PANIC1: a panicking tool handler answers with an error
@@ -3617,5 +3625,19 @@ mod panic_boundary_tests {
         assert_ne!(r["result"]["isError"], true, "{r}");
         let list = serde_json::to_value(h.handle_message(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})).await.unwrap()).unwrap();
         assert!(list["result"]["tools"].as_array().is_some_and(|t| !t.is_empty()), "{list}");
+    }
+
+    /// Round-1 review Low 5: a panicking meta-tool is caught the same way.
+    #[tokio::test]
+    async fn a_panicking_meta_tool_is_an_error_and_the_server_keeps_answering() {
+        let h = handler().await;
+        let r = tool_call(&h, 1, "panics_as_meta_tool_for_tests", json!({})).await;
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["error"]["kind"], "handler_panicked", "{body}");
+        assert_eq!(body["error"]["tool"], "panics_as_meta_tool_for_tests");
+        assert!(body["error"]["reason"].as_str().unwrap().contains("boom from the meta-tool"), "{body}");
+        let r = tool_call(&h, 2, "get_active_toolsets", json!({})).await;
+        assert_ne!(r["result"]["isError"], true, "{r}");
     }
 }

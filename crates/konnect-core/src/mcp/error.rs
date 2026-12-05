@@ -218,8 +218,14 @@ impl CallToolResult {
 /// KiCad's `AS_NOT_READY` reached callers as `stale_target`,
 /// `editor_unavailable`, `handler_error` or plain text depending on the tool,
 /// so an agent could not tell a transient start-up wait from a real failure.
-/// Any error result mentioning it becomes `editor_not_ready` with a retry
+/// An error result mentioning it becomes `editor_not_ready` with a retry
 /// hint; the original kind and message are kept.
+///
+/// Only plain refusals are rewritten: untyped text, `handler_error`,
+/// `stale_target` and `editor_unavailable`, and only when the body does not
+/// say a write was committed. Uncertain, unknown, recovered, conflict or
+/// panic outcomes keep their kind, because "Nothing was done; retry" would
+/// be false for them (review A-6).
 pub fn normalize_editor_not_ready(result: CallToolResult) -> CallToolResult {
     if !result.is_error {
         return result;
@@ -234,11 +240,15 @@ pub fn normalize_editor_not_ready(result: CallToolResult) -> CallToolResult {
         .collect();
     let not_ready = text.contains("AS_NOT_READY") || text.contains("not ready to reply");
     let original_kind = extract_error_kind(&result).unwrap_or_else(|| "handler_error".into());
-    if !not_ready || original_kind == "editor_not_ready" {
+    const PLAIN_REFUSALS: [&str; 3] = ["handler_error", "stale_target", "editor_unavailable"];
+    if !not_ready || !PLAIN_REFUSALS.contains(&original_kind.as_str()) {
         return result;
     }
-    let message = serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
+    let body = serde_json::from_str::<serde_json::Value>(&text).ok();
+    if body.as_ref().is_some_and(says_committed) {
+        return result;
+    }
+    let message = body
         .and_then(|v| v["message"].as_str().map(str::to_string))
         .unwrap_or(text);
     CallToolResult::error_kind(
@@ -248,6 +258,15 @@ pub fn normalize_editor_not_ready(result: CallToolResult) -> CallToolResult {
              modal dialog). Nothing was done; retry this call in about 15 s. ({message})"
         ),
     )
+}
+
+/// Whether a tool's JSON body says it committed or applied a write, at its
+/// top level or in its `error` object.
+fn says_committed(body: &serde_json::Value) -> bool {
+    let flag = |v: &serde_json::Value| {
+        ["committed", "applied", "written"].iter().any(|key| v[key].as_bool() == Some(true))
+    };
+    flag(body) || flag(&body["error"])
 }
 
 /// Extract the `kind` discriminant from a structured error result, if any.
