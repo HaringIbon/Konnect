@@ -203,7 +203,10 @@ fn a_peripheral_group_moves_its_signals_jointly_on_one_instance() {
     assert!(notes.iter().any(|n| n.contains("NOT checked: no pin_data.datasheet")), "{notes:?}");
     // Two nets on one pad, or a pad outside the configurations, are refused.
     let bad = json!({"assignments": [{"pad": "U1.2", "net": "/TX", "group": "uart"}, {"pad": "U1.3", "net": null, "group": "uart"}]});
-    assert!(validate(&bad, std::slice::from_ref(d)).unwrap_err().contains("configurations"));
+    // Round-1 review Low 3: checked directly against ST's functions, not
+    // by membership in the sample of alternatives.
+    let why = validate(&bad, std::slice::from_ref(d)).unwrap_err();
+    assert!(why.contains("carries its function"), "{why}");
 }
 
 #[test]
@@ -1434,5 +1437,320 @@ fn esd_orders_are_walked_in_the_old_order() {
         let model = model_of(&row_board(2 * k), &intent);
         let d = prepare(&intent, &model, Path::new("."), None).domains.into_iter().next().unwrap();
         assert_eq!(d.configs, old_configs(k, reversible), "k={k} reversible={reversible}");
+    }
+}
+
+// ─── Review fixes 2c: overlapping groups, analog/EXTI/supply, ESD validity ──
+
+/// U9 with pads 1..=n carrying the given nets (None: free).
+fn named_row_board(nets: &[Option<&str>]) -> String {
+    let pads: String = nets
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let net = n.map(str::to_string).unwrap_or_else(|| format!("unconnected-(U9-P{}-Pad{})", i + 1, i + 1));
+            format!("(pad \"{}\" smd rect (at {} 0) (size 0.4 1) (layers \"F.Cu\") (net \"{net}\") (uuid \"p{}\"))", i + 1, (i + 1) as f64 * 0.8, i + 1)
+        })
+        .collect();
+    format!("(kicad_pcb (version 20260206) (generator \"pcbnew\") {LAYERS} (gr_rect (start -5 -5) (end 30 5) (layer \"Edge.Cuts\")) (footprint \"Row\" (layer \"F.Cu\") (at 0 0) (property \"Reference\" \"U9\") {pads}))")
+}
+
+/// An MCU XML: (position, port pin, extra signals), plus optional power pins.
+fn mcu_xml(pins: &[(&str, &str, &[&str])], power: &[(&str, &str)]) -> String {
+    let mut out = String::from("<Mcu RefName=\"T\">");
+    for (pos, name, signals) in pins {
+        out.push_str(&format!("<Pin Name=\"{name}\" Position=\"{pos}\" Type=\"I/O\">"));
+        for s in signals.iter().chain(std::iter::once(&"GPIO")) {
+            out.push_str(&format!("<Signal Name=\"{s}\"/>"));
+        }
+        out.push_str("</Pin>");
+    }
+    for (pos, name) in power {
+        out.push_str(&format!("<Pin Name=\"{name}\" Position=\"{pos}\" Type=\"Power\"/>"));
+    }
+    out.push_str("</Mcu>");
+    out
+}
+
+fn gpio_group(pads: &[&str]) -> SwapGroup {
+    SwapGroup {
+        id: "gpio".into(),
+        kind: "gpio".into(),
+        part: "U9".into(),
+        pads: pads.iter().map(|p| p.to_string()).collect(),
+        pin_data: Some(PinDataFiles { mcu: "mcu.xml".into(), gpio: None, datasheet: None }),
+        source: "test".into(),
+        ..Default::default()
+    }
+}
+
+fn assign(pairs: &[(&str, Option<&str>)], group: &str) -> Value {
+    json!({"assignments": pairs.iter().map(|(pad, net)| json!({"pad": format!("U9.{pad}"), "net": net, "group": group})).collect::<Vec<_>>()})
+}
+
+/// Review E-M1 (the stm32_nrf_module shape: stm_gpio and stm_uart share
+/// pads): a net the uart group binds to USART1_TX moves in the gpio group
+/// only to pads that carry USART1_TX and that the uart group lists; the
+/// gpio group's other nets still move freely, and the limit names the net.
+#[test]
+fn a_gpio_group_keeps_a_peripheral_net_on_pins_with_its_function() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1 PA9 (USART1_TX), 2 PC13, 3 PB6 (USART1_TX), 4 PB7, 5 PA2 (USART1_TX, not listed by uart).
+    std::fs::write(
+        dir.path().join("mcu.xml"),
+        mcu_xml(&[("1", "PA9", &["USART1_TX"]), ("2", "PC13", &[]), ("3", "PB6", &["USART1_TX"]), ("4", "PB7", &[]), ("5", "PA2", &["USART1_TX"])], &[]),
+    )
+    .unwrap();
+    let text = named_row_board(&[Some("/TX"), Some("/LED"), None, Some("/BTN"), None]);
+    let uart = SwapGroup {
+        id: "uart".into(),
+        kind: "peripheral".into(),
+        part: "U9".into(),
+        signals: [("/TX".to_string(), "USART1_TX".to_string())].into(),
+        pin_data: Some(PinDataFiles { mcu: "mcu.xml".into(), gpio: None, datasheet: None }),
+        pads: vec!["1".into(), "3".into()],
+        source: "test".into(),
+        ..Default::default()
+    };
+    // The gpio group has no pin data of its own: the uart group's is used.
+    let mut gpio = gpio_group(&["1", "2", "3", "4", "5"]);
+    gpio.pin_data = None;
+    let intent = intent_with(vec![uart, gpio]);
+    let model = model_of(&text, &intent);
+    let p = prepare(&intent, &model, dir.path(), None);
+    let g = p.domains.iter().find(|d| d.group.id == "gpio").unwrap();
+    assert!(g.error.is_none(), "{:?}", g.error);
+    assert_eq!(g.allowed.get("/TX").map(|s| s.iter().cloned().collect::<Vec<_>>()), Some(vec!["1".to_string(), "3".to_string()]));
+    assert_eq!(g.limits["bound_by_other_groups"]["nets"]["/TX"]["signal"], "USART1_TX", "{}", g.limits);
+    assert!(g.refused.iter().any(|r| r["bound_by"] == "uart" && r["reason"].as_str().unwrap().contains("U9.3")), "{:?}", g.refused);
+    // Off its function: refused, naming the group and the signal.
+    let why = validate(&assign(&[("1", Some("/LED")), ("2", Some("/TX"))], "gpio"), &p.domains).unwrap_err();
+    assert!(why.contains("USART1_TX") && why.contains("uart"), "{why}");
+    // A pin with USART1_TX that the uart group does not list: refused too.
+    assert!(validate(&assign(&[("1", None), ("5", Some("/TX"))], "gpio"), &p.domains).is_err());
+    // Onto the other USART1_TX pin the uart group lists: allowed.
+    validate(&assign(&[("1", None), ("3", Some("/TX"))], "gpio"), &p.domains).unwrap();
+    // Plain GPIO nets still move anywhere in the group.
+    validate(&assign(&[("2", Some("/BTN")), ("4", Some("/LED"))], "gpio"), &p.domains).unwrap();
+    // A group that names no peripheral net says it checked.
+    let lone = intent_with(vec![gpio_group(&["2", "4"])]);
+    let lone_p = prepare(&lone, &model_of(&text, &lone), dir.path(), None);
+    assert!(lone_p.domains[0].limits["bound_by_other_groups"].as_str().unwrap().starts_with("checked"));
+}
+
+/// Review E-M1: the real module intent's overlap. Only runs when the
+/// module's ST pin data is on this machine (it reads the docs copies the
+/// intent names, as the board's own tools do); prints the skip otherwise.
+#[test]
+fn the_module_intents_overlapping_uart_and_gpio_groups_agree() {
+    let docs = std::path::Path::new("/home/ubuntu/Projects/kicad/docs");
+    let mcu = docs.join("raw/st-open-pin-data-stm32f072c8tx.xml");
+    if !mcu.exists() {
+        eprintln!("SKIPPED: {} is not on this machine", mcu.display());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(&mcu, dir.path().join("mcu.xml")).unwrap();
+    // The module's groups (stm32_nrf_module.intent.json), without the
+    // datasheet (5 V tolerance is not the subject here).
+    let files = PinDataFiles { mcu: "mcu.xml".into(), gpio: None, datasheet: None };
+    let gpio = SwapGroup { pads: ["2", "20", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "21", "22", "26", "27", "28", "29", "30", "31", "38", "39", "40", "41", "45", "46"].iter().map(|s| s.to_string()).collect(), pin_data: Some(files.clone()), signal_level_v: Some(3.3), ..gpio_group(&[]) };
+    let uart = SwapGroup {
+        id: "stm_uart".into(),
+        kind: "peripheral".into(),
+        part: "U9".into(),
+        pads: ["42", "43", "30", "31", "12", "13", "21", "22", "10", "11", "38"].iter().map(|s| s.to_string()).collect(),
+        signals: [("/NRF_RX".to_string(), "USART1_TX".to_string()), ("/NRF_TX".to_string(), "USART1_RX".to_string())].into(),
+        instances: vec!["USART1".into(), "USART2".into(), "USART3".into(), "USART4".into()],
+        pin_data: Some(files),
+        source: "test".into(),
+        ..Default::default()
+    };
+    // 48 pads; the uart nets on PA9 (30) and PA10 (31) as on the module
+    // after a remap, two plain GPIO nets elsewhere.
+    let mut nets: Vec<Option<&str>> = vec![None; 48];
+    nets[29] = Some("/NRF_RX");
+    nets[30] = Some("/NRF_TX");
+    nets[1] = Some("/STATUS_LED");
+    nets[19] = Some("/NRF_IRQ");
+    let intent = intent_with(vec![gpio, uart]);
+    let model = model_of(&named_row_board(&nets), &intent);
+    let p = prepare(&intent, &model, dir.path(), None);
+    let g = p.domains.iter().find(|d| d.group.id == "gpio").unwrap();
+    let u = p.domains.iter().find(|d| d.group.id == "stm_uart").unwrap();
+    assert!(g.error.is_none() && u.error.is_none(), "{:?} {:?}", g.error, u.error);
+    // The reviewer's case: /NRF_RX (USART1_TX on PA9) to PC13 (pad 2).
+    let why = validate(&assign(&[("30", Some("/STATUS_LED")), ("2", Some("/NRF_RX"))], "gpio"), &p.domains).unwrap_err();
+    assert!(why.contains("USART1_TX"), "{why}");
+    // Every pad the gpio group still lets /NRF_RX take carries USART1_TX
+    // and is listed by stm_uart.
+    let st = g.st.as_ref().unwrap();
+    for pad in &g.allowed["/NRF_RX"] {
+        assert!(st.by_position(pad).unwrap().has_signal("USART1_TX") && u.group.pads.contains(pad), "pad {pad}");
+    }
+    // The F072 has VDDIO2: the supply domain is said to be not checked.
+    assert!(g.limits["supply_domain"].as_str().unwrap().starts_with("NOT checked") && g.limits["supply_domain"].as_str().unwrap().contains("VDDIO2"), "{}", g.limits);
+    // Proposals never break the uart's function either.
+    let mut model = model;
+    let rules = crate::tools::routability::NetRules::from_project(None);
+    let tried = BTreeSet::new();
+    let history = Default::default();
+    let placeholder = |k: &PadKey| format!("unconnected-({}-Pad{})", k.0, k.1);
+    let s = suggest(&mut model, &rules, p.domains.clone(), &SuggestOptions { tried: &tried, allow_rip_up: true, budget: 12, only: None, placeholder: &placeholder, history: &history }).unwrap();
+    for v in &s.ranked {
+        let args = json!({"assignments": v.candidate.changes.iter().map(|(k, n)| json!({"pad": format!("{}.{}", k.0, k.1), "net": n, "group": v.candidate.group_of[k]})).collect::<Vec<_>>()});
+        validate(&args, &p.domains).unwrap_or_else(|e| panic!("a proposal the validator refuses: {e}"));
+    }
+}
+
+/// Review E-M2: an analog net keeps its ADC function; a digital net on an
+/// ADC pin does not have to; the limits say what was checked.
+#[test]
+fn an_analog_net_keeps_an_adc_pin_and_the_limits_say_what_was_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1 PA0 (ADC_IN0), 2 PA1 (ADC_IN1), 3 PB8, 4 PB9.
+    std::fs::write(dir.path().join("mcu.xml"), mcu_xml(&[("1", "PA0", &["ADC_IN0"]), ("2", "PA1", &["ADC_IN1"]), ("3", "PB8", &[]), ("4", "PB9", &[])], &[])).unwrap();
+    let text = named_row_board(&[Some("/LEVEL_ADC"), Some("/LED"), None, None]);
+    let intent = intent_with(vec![gpio_group(&["1", "2", "3", "4"])]);
+    let p = prepare(&intent, &model_of(&text, &intent), dir.path(), None);
+    let d = &p.domains[0];
+    assert!(d.error.is_none(), "{:?}", d.error);
+    let why = validate(&assign(&[("1", None), ("3", Some("/LEVEL_ADC"))], "gpio"), &p.domains).unwrap_err();
+    assert!(why.contains("ADC input") && why.contains("PB8"), "{why}");
+    // Onto the other ADC pin: allowed (swapped with the LED).
+    validate(&assign(&[("1", Some("/LED")), ("2", Some("/LEVEL_ADC"))], "gpio"), &p.domains).unwrap();
+    // The LED on PA1 (an ADC pin) may go to a pin without ADC.
+    validate(&assign(&[("2", None), ("4", Some("/LED"))], "gpio"), &p.domains).unwrap();
+    for key in ["analog", "exti", "supply_domain"] {
+        assert!(d.limits[key].is_string(), "limits.{key} missing: {}", d.limits);
+    }
+    assert!(d.limits["analog"].as_str().unwrap().starts_with("checked for nets named as analog"));
+    assert!(d.limits["exti"].as_str().unwrap().starts_with("checked"));
+    assert!(d.limits["supply_domain"].as_str().unwrap().starts_with("checked: ST's pin data lists no second I/O supply"));
+    // Without pin data nothing of this is known, and the limits say so.
+    let mut bare = gpio_group(&["1", "2", "3", "4"]);
+    bare.pin_data = None;
+    let intent = intent_with(vec![bare]);
+    let p = prepare(&intent, &model_of(&text, &intent), dir.path(), None);
+    for key in ["analog", "exti", "supply_domain"] {
+        assert!(p.domains[0].limits[key].as_str().unwrap().starts_with("NOT checked"), "{key}: {}", p.domains[0].limits);
+    }
+    // A part with VDDIO2.
+    std::fs::write(dir.path().join("mcu.xml"), mcu_xml(&[("1", "PA0", &["ADC_IN0"]), ("2", "PA1", &[]), ("3", "PB8", &[]), ("4", "PB9", &[])], &[("36", "VDDIO2")])).unwrap();
+    let intent = intent_with(vec![gpio_group(&["1", "2", "3", "4"])]);
+    let p = prepare(&intent, &model_of(&text, &intent), dir.path(), None);
+    let s = p.domains[0].limits["supply_domain"].as_str().unwrap().to_string();
+    assert!(s.starts_with("NOT checked") && s.contains("VDDIO2 on pin 36"), "{s}");
+}
+
+/// Review E-M2: two interrupt nets never newly share an STM32 EXTI line,
+/// also with an interrupt net outside the group.
+#[test]
+fn two_interrupt_nets_never_newly_share_an_exti_line() {
+    let dir = tempfile::tempdir().unwrap();
+    // 1 PA3, 2 PB3, 3 PA4, 4 PB5, 5 PC5 (outside the group).
+    std::fs::write(dir.path().join("mcu.xml"), mcu_xml(&[("1", "PA3", &[]), ("2", "PB3", &[]), ("3", "PA4", &[]), ("4", "PB5", &[]), ("5", "PC5", &[])], &[])).unwrap();
+    let text = named_row_board(&[Some("/IMU_INT1"), None, Some("/NRF_IRQ"), Some("/LED"), Some("/ALERT")]);
+    let intent = intent_with(vec![gpio_group(&["1", "2", "3", "4"])]);
+    let p = prepare(&intent, &model_of(&text, &intent), dir.path(), None);
+    assert!(p.domains[0].error.is_none(), "{:?}", p.domains[0].error);
+    // /NRF_IRQ from PA4 to PB3: shares EXTI3 with /IMU_INT1 on PA3.
+    let why = validate(&assign(&[("3", None), ("2", Some("/NRF_IRQ"))], "gpio"), &p.domains).unwrap_err();
+    assert!(why.contains("EXTI line 3") && why.contains("/IMU_INT1") && why.contains("/NRF_IRQ"), "{why}");
+    // To PB5: shares EXTI5 with /ALERT on PC5, a pad outside the group.
+    let why = validate(&assign(&[("3", Some("/LED")), ("4", Some("/NRF_IRQ"))], "gpio"), &p.domains).unwrap_err();
+    assert!(why.contains("EXTI line 5") && why.contains("/ALERT"), "{why}");
+    // A plain net may share a line with an interrupt net.
+    validate(&assign(&[("4", None), ("2", Some("/LED"))], "gpio"), &p.domains).unwrap();
+    // Names: interrupts and not.
+    for n in ["/NRF_IRQ", "/IMU_INT1", "INT", "/nINT", "/ACC_DRDY", "/WAKEUP", "/EXTI4", "/TEMP_ALERT"] {
+        assert!(super::groups::interrupt_net(n), "{n}");
+    }
+    for n in ["/INTERNAL", "/LED", "/PRINT", "/MINT", "/SDA"] {
+        assert!(!super::groups::interrupt_net(n), "{n}");
+    }
+    assert_eq!(super::groups::exti_line("PC13"), Some(13));
+    assert_eq!(super::groups::exti_line("P0.13"), None);
+    assert_eq!(super::groups::exti_line("PA"), None);
+}
+
+/// Round-1 review Low 3: a legal ESD swap outside the sample of 256 kept
+/// alternatives is accepted (8 reversible channels: the sample holds only
+/// flips of the listed order, so trading channels 1 and 2 was refused with
+/// "this is not one of the 256 configurations"). Illegal ones are refused
+/// with a true reason.
+#[test]
+fn a_legal_esd_swap_outside_the_sample_is_accepted() {
+    let k = 8;
+    let intent = intent_with(vec![esd_group(k, true)]);
+    let model = model_of(&row_board(2 * k), &intent);
+    let p = prepare(&intent, &model, Path::new("."), None);
+    let d = &p.domains[0];
+    let moved = |c: &super::groups::Config| c.get("1") != Some(&Some("/S1".to_string())) && c.get("1") != Some(&Some("/S2".to_string()));
+    assert!(!d.configs.iter().any(moved), "the sample never moves channel 1 (the reason for this test)");
+    let swap = json!({"assignments": [
+        {"pad": "U9.1", "net": "/S3", "group": "esd"}, {"pad": "U9.2", "net": "/S4", "group": "esd"},
+        {"pad": "U9.3", "net": "/S1", "group": "esd"}, {"pad": "U9.4", "net": "/S2", "group": "esd"}]});
+    validate(&swap, &p.domains).unwrap();
+    // Traded and one of them reversed: allowed (reversible).
+    let swap = json!({"assignments": [
+        {"pad": "U9.1", "net": "/S4", "group": "esd"}, {"pad": "U9.2", "net": "/S3", "group": "esd"},
+        {"pad": "U9.3", "net": "/S1", "group": "esd"}, {"pad": "U9.4", "net": "/S2", "group": "esd"}]});
+    validate(&swap, &p.domains).unwrap();
+    // Half a channel moved: refused, saying why.
+    let bad = json!({"assignments": [{"pad": "U9.1", "net": "/S3", "group": "esd"}, {"pad": "U9.3", "net": "/S1", "group": "esd"}]});
+    let why = validate(&bad, &p.domains).unwrap_err();
+    assert!(why.contains("does not carry any current channel's nets") && !why.contains("256"), "{why}");
+    // Not reversible: a reversed channel is refused.
+    let intent = intent_with(vec![esd_group(3, false)]);
+    let p = prepare(&intent, &model_of(&row_board(6), &intent), Path::new("."), None);
+    let flip = json!({"assignments": [{"pad": "U9.1", "net": "/S2", "group": "esd"}, {"pad": "U9.2", "net": "/S1", "group": "esd"}]});
+    assert!(validate(&flip, &p.domains).unwrap_err().contains("not reversible"));
+}
+
+/// Round-1 review Low 3: the direct check agrees with the full walk (no
+/// cap) on every channel order and flip, differential pairs included.
+#[test]
+fn the_direct_esd_check_agrees_with_the_full_walk() {
+    // Channel 0 = /S1,/S2 -> /X_P,/S2; channel 1 = /X_N,/S4: a name pair.
+    for (k, reversible, pair) in [(3, true, false), (4, true, true), (4, false, true), (5, false, true), (4, true, false)] {
+        let mut text = row_board(2 * k);
+        if pair {
+            text = text.replace("(net \"/S1\")", "(net \"/X_P\")").replace("(net \"/S3\")", "(net \"/X_N\")");
+        }
+        let intent = intent_with(vec![esd_group(k, reversible)]);
+        let model = model_of(&text, &intent);
+        let p = prepare(&intent, &model, Path::new("."), None);
+        let d = &p.domains[0];
+        assert_eq!(d.linked_channels.is_empty(), !pair, "k={k}");
+        let channels = &d.group.channels;
+        let rows: Vec<Vec<Option<String>>> = channels.iter().map(|ch| ch.iter().map(|p| d.current[p].clone()).collect()).collect();
+        let mut perm: Vec<usize> = (0..k).collect();
+        let mut seen = 0;
+        loop {
+            for mask in 0..(1usize << k) {
+                let mut c = super::groups::Config::new();
+                for (slot, &src) in perm.iter().enumerate() {
+                    let mut row = rows[src].clone();
+                    if mask & (1 << src) != 0 {
+                        row.reverse();
+                    }
+                    for (pad, net) in channels[slot].iter().zip(row) {
+                        c.insert(pad.clone(), net);
+                    }
+                }
+                let slot_of = |x: usize| perm.iter().position(|&s| s == x).unwrap();
+                let flipped = |x: usize| mask & (1 << x) != 0;
+                let legal = (reversible || mask == 0)
+                    && d.linked_channels.iter().all(|&(i, j)| flipped(i) == flipped(j) && (slot_of(i) != i) == (slot_of(j) != j) && !(k >= 4 && slot_of(i).abs_diff(slot_of(j)) != 1));
+                assert_eq!(d.check_config(&c).is_ok(), legal, "k={k} reversible={reversible} perm={perm:?} mask={mask:b}: {:?}", d.check_config(&c));
+                seen += 1;
+            }
+            let Some(i) = perm.windows(2).rposition(|w| w[0] < w[1]) else { break };
+            let j = perm.iter().rposition(|&x| x > perm[i]).unwrap();
+            perm.swap(i, j);
+            perm[i + 1..].reverse();
+        }
+        assert!(seen > 0);
     }
 }

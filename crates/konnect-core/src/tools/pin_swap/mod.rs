@@ -14,6 +14,8 @@ pub(crate) mod schematic;
 pub(crate) mod st_pin_data;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod review_e_tests;
 
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
@@ -740,16 +742,15 @@ pub(crate) fn validate(args: &Value, domains: &[Domain]) -> Result<(Changes, BTr
                 if now.len() != now_set.len() || now_set != before {
                     return Err(format!("group '{id}': the nets must be permuted among its pads (before: {:?}; after: {:?})", before, now));
                 }
-                // Review M4: the electrical limits (5 V tolerance, speed).
-                if let Some((pad, net)) = after.iter().find_map(|(p, n)| n.as_ref().filter(|n| !d.admits(n, p)).map(|n| (p.clone(), n.clone()))) {
-                    return Err(format!("group '{id}': {net} may not sit on {}.{pad}: {}", d.group.part, d.refused.iter().find(|r| r["net"] == json!(net)).and_then(|r| r["reason"].as_str()).unwrap_or("its electrical limits exclude that pin")));
-                }
+                // Review M4, E-M1, E-M2: the electrical limits (5 V
+                // tolerance, speed, analog function), another group's
+                // function on the same part, EXTI lines.
+                d.check_config(&after).map_err(|why| format!("group '{id}': {why}"))?;
             }
             _ => {
-                if !d.configs.contains(&after) {
-                    let pair = if d.group.kind == "esd_channels" && !d.linked_channels.is_empty() { "; flipping or moving one channel of a differential pair without the other is refused (D3)" } else { "" };
-                    return Err(format!("group '{id}': this is not one of the {} configurations its {} allow{pair}", d.configs.len(), if d.group.kind == "peripheral" { "ST pin data, listed pads, instances and electrical limits" } else { "channels" }));
-                }
+                // Round-1 review Low 3: checked directly, not by membership
+                // in the capped sample of alternatives.
+                d.check_config(&after).map_err(|why| format!("group '{id}': {why}"))?;
             }
         }
     }
