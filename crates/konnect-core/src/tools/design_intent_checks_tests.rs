@@ -397,3 +397,27 @@ async fn apply_design_intent_refuses_nets_that_differ_only_by_case() {
     assert_eq!(std::fs::read_to_string(&pro).unwrap(), pro_before);
     assert!(!dir.path().join("p.kicad_dru").exists());
 }
+
+/// B-F6 follow-up (board re-check): a pair segment with no partner beside it
+/// is uncoupled along its whole length, near the IC pins too. Only coupled
+/// copper near the pins is the escape (as before B-F6).
+#[test]
+fn an_unpartnered_segment_at_the_pins_is_uncoupled_not_escape() {
+    let full = rect(0.0, 0.0, 50.0, 50.0);
+    let planes = format!("{} {}", zone("GND", "In1.Cu", &full, Some(&full)), zone("+3V3", "In2.Cu", &full, Some(&full)));
+    let w = pair_width(&planes);
+    let u3 = part("U3", (5.0, 10.0), &[("4", "USB_D_P", 0.0, 0.0), ("5", "USB_D_N", 0.0, 0.635), ("6", "X", 0.0, 1.27)]);
+    // P leaves along y 10; N leaves the other way and never runs beside P.
+    let body = format!(
+        "{planes} {u3} {} {} {}",
+        seg("USB_D_P", "F.Cu", w, (5.0, 10.0), (30.0, 10.0)),
+        seg("USB_D_N", "F.Cu", w, (5.0, 10.635), (2.0, 10.635)),
+        seg("USB_D_N", "F.Cu", w, (2.0, 10.635), (2.0, 30.0)),
+    );
+    let z = impedance(&body, "USB_D_N");
+    let total = z.measured["total_mm"].as_f64().unwrap();
+    let uncoupled = z.measured["uncoupled_mm"].as_f64().unwrap();
+    assert!((uncoupled - total).abs() < 0.05, "all of N is uncoupled: {:?}", z.measured);
+    assert!(z.measured["escape_mm"].as_f64().unwrap_or(0.0) < 1e-9, "{:?}", z.measured);
+    assert_ne!(z.status, "pass", "{:?}", z.measured);
+}

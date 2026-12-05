@@ -8178,6 +8178,7 @@ mod drc_oracle {
         b += &t("A", 61.1, "F.Cu"); // (a) pad gap 0.50 < HV 1.0
         b += &(via(20.0, 70.0, 0.6, 0.3, id("D1") as u32) + &via(20.75, 70.0, 0.6, 0.3, id("D2") as u32)); // (b) vias gap 0.15
         b += &(t("S", 80.0, "F.Cu") + &seg(20.0, 80.0, 20.0, 83.0, 0.2, "F.Cu", id("S") as u32)); // one net: nothing
+        b += &(t("I", 90.0, "F.Cu") + &t("HV1", 90.9, "F.Cu")); // (e) gap 0.70: over intent 0.5, under HV 1.0
         b += ")\n";
         let found = drc_rows(&b, &dru, &project);
         let at = |y: f64| -> Vec<&String> { found.iter().filter(|(_, fy)| (fy - y).abs() < 4.0).map(|(d, _)| d).collect() };
@@ -8189,7 +8190,12 @@ mod drc_oracle {
         // left only the two inner ones to the class.
         assert_eq!(at(70.0).iter().filter(|d| d.contains("netclass 'Default'")).count(), 4, "(b) Default 0.2 mm between vias on every layer: {:?}", at(70.0));
         assert!(has(30.0, "rule 'fab: jlcpcb track spacing, outer'"), "(c) the fab floor under a looser class: {:?}", at(30.0));
-        assert!(has(40.0, "rule 'intent: clearance I'"), "(d) the intent clearance: {:?}", at(40.0));
+        // Round 2a: the intent clearance lives in the `intent_I` class only;
+        // there is no `intent: clearance` rule to replace the other net's
+        // class clearance (e).
+        assert!(has(40.0, "netclass 'intent_I'"), "(d) the intent clearance: {:?}", at(40.0));
+        assert!(!dru.contains("intent: clearance"), "{dru}");
+        assert!(has(90.0, "netclass 'HV'"), "(e) HV 1.0 mm still applies next to an intent net: {:?}", at(90.0));
         assert!(at(50.0).is_empty(), "(d) the custom rule overrides class and floor: {:?}", at(50.0));
         assert!(at(80.0).is_empty(), "one net touching itself: {:?}", at(80.0));
     }
