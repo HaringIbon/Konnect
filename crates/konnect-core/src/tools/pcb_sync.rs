@@ -7336,6 +7336,37 @@ mod tests {
         assert_eq!(footprint_fields_and_zones(&footprint).0.get("MPN").map(String::as_str), Some("RC0603"));
     }
 
+    /// Review 2b part 1, F7: the sync's Add path carries the library's
+    /// footprint-level rules, net ties and private layers, like
+    /// place_component.
+    #[test]
+    fn added_footprint_carries_footprint_level_rules_net_ties_and_private_layers() {
+        use konnect_ipc::gen::kiapi::board::types as board;
+        use prost::Message;
+        let source = r#"(footprint "RULES" (version 20260206) (layer "F.Cu")
+	(clearance 0.2) (solder_mask_margin 0.07) (solder_paste_ratio -0.1) (zone_connect 1)
+	(net_tie_pad_groups "1,2")
+	(private_layers "User.6")
+	(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+	(pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+)"#;
+        let part = prepare_footprint_source(source).unwrap();
+        let item = konnect_ipc::KiCadIpcClient::build_footprint_item(
+            "L:RULES", "R1", "v", &part.pads, &part.graphics, &part.fields, 0.0, 0.0, 0.0, "F.Cu",
+        )
+        .unwrap();
+        let mut footprint = board::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        apply_library_data(&mut footprint, &part).unwrap();
+        let overrides = footprint.overrides.expect("overrides sent");
+        assert_eq!(overrides.copper_clearance.map(|d| d.value_nm), Some(200_000));
+        assert_eq!(overrides.solder_mask.and_then(|m| m.solder_mask_margin).map(|d| d.value_nm), Some(70_000));
+        assert_eq!(overrides.solder_paste.and_then(|p| p.solder_paste_margin_ratio).map(|r| r.value), Some(-0.1));
+        assert_eq!(overrides.zone_connection, board::ZoneConnectionStyle::ZcsThermal as i32);
+        let definition = footprint.definition.unwrap();
+        assert_eq!(definition.net_ties.iter().map(|t| t.pad_number.clone()).collect::<Vec<_>>(), [vec!["1".to_string(), "2".to_string()]]);
+        assert_eq!(definition.private_layers, [konnect_ipc::builders::layer_from_name("User.6") as i32]);
+    }
+
     /// Item 2 after review H1 (user decision): an existing footprint that
     /// lacks its library zones is reported and left alone, and the plan is a
     /// `noop`; only `restore_footprint_zones` puts them back, turned with the

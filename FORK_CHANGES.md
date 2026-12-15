@@ -3099,7 +3099,7 @@ Report: `reviews/pass36-report.md`, section "Fix round 2 (2026-12-04)".
 
 ## Review fixes round 2b, part 1: placement keeps the library's pad settings (Fable G-H1)
 
-Placing a footprint (`place_component`, `batch_place_components`, `duplicate_component`, the Add path of `update_pcb_from_schematic`) built each pad from number, type, shape, position, size, drill, layers and round-rect ratio only. Every other pad clause of the library was dropped without a word. On the eth board the six fiducials lost their 2 mm mask opening, their clearance and their fiducial property.
+Placing a footprint (`place_component`, `add_mounting_hole`, `duplicate_component`, `place_array`, the Add path of `update_pcb_from_schematic`) built each pad from number, type, shape, position, size, drill, layers and round-rect ratio only. Every other pad clause of the library was dropped without a word. On the eth board the six fiducials lost their 2 mm mask opening, their clearance and their fiducial property.
 
 | Where | Change |
 |---|---|
@@ -3116,10 +3116,29 @@ Fifteen stock footprints placed, saved, then KiCad's own DRC asked which differ 
 - After: 11 of 15 identical. Every pad of all 15 is identical to the library (`fpdiff.py`).
 
 ### Known limits
-- Four of the fifteen still differ for reasons that are not pad settings: a closed `fp_poly` that repeats its first point comes back from KiCad without the repeat (HDC2080, ESP32-S2-MINI-1), and three footprints with a keep-out zone (cause not found; the zone is on the board).
+- Four of the fifteen still differ for reasons that are not pad settings: a closed `fp_poly` that repeats its first point comes back from KiCad without the repeat (HDC2080, ESP32-S2-MINI-1), and three footprints with a keep-out zone (cause in "Accepted library differences" below).
 - `update_footprints_from_library` (typed refresh) still refuses these pad clauses; it does not use the new reader yet.
 - Teardrops (`Pad.teardrop`, 14) and zone layer overrides (15) are not declared; enabled library teardrops refuse the footprint.
 - A footprint already on a board is not repaired: place it again, or set the pad values in KiCad.
 
 ### Tests
 - `pcb_components::tests::pad_level_library_settings_are_carried_into_the_placed_item`, `wire::tests::*`.
+
+### Review fix round (independent Opus review, `reviews/review-fixes-2b-part1-review.md`)
+| Finding | Change |
+|---|---|
+| F1 | A footprint file older than KiCad 9's format (`version` <= 20240201, or none) writes 0 for "inherit". `library_footprint::zero_means_inherit` reads the version; a 0 pad or footprint `solder_mask_margin`, `solder_paste_margin`, `solder_paste_margin_ratio` or `clearance` in such a file is no override (as KiCad's `parsePAD` reads it). It used to become an explicit 0 override, silently (KiCad's parity check does not flag it). |
+| F2 | `LibraryExtras::add_zones` leaves out a library zone that cannot go on this board (only inner layers the board lacks, or an unreadable board file) instead of refusing the whole footprint; `place_component`'s `library_zones.not_added` names it with the reason, as the schematic sync does. Two stock footprints (`Connector_DIMM:SODIMM-200_*`) were refused on 2-layer boards. |
+| F3 | Accepted pad clauses KiCad 10 accepts: `(locked …)` (ignored, as KiCad does), `(property none)` / `(property)` (no property), `(zone_connect -1)` (inherit; also at footprint level). Everything that changes copper or mask and cannot be sent still refuses by name. |
+| F4 | `duplicate_component` goes through `PreparedFootprintPlacement` (same item as `place_component`: footprint rules, keep-outs) and lists `library_zones`; it used to drop the keep-outs without a word. `place_array` now applies the library's attributes, models, footprint rules, net ties, private layers and keep-outs to every instance and lists `library_zones`; it used to place bare pads and drawings. |
+| F7 | Tests for the footprint-level rules on both placement paths, the keep-out step, the pre-9.0 zero, the newly accepted clauses, chamfer corners and the unused-layer modes. |
+
+### Accepted library differences (KiCad's `lib_footprint_mismatch` after a correct placement)
+A board-side `lib_footprint_mismatch` for these reasons is expected and has no effect on fabrication; `build.py` may accept it with the reason.
+- **Keep-out / rule area settings.** A library zone carries `(connect_pads (clearance …))`, `(min_thickness …)` and `(fill (thermal_gap …) (thermal_bridge_width …) (island_removal_mode …))` even on a rule area. KiCad 10.0.8's API reads only the keep-out flags of a rule area (`ZONE::Deserialize`, docdb `kicad-10-0-8-zone`); the new zone takes the board's default zone settings. KiCad's library parity (`zoneNeedsUpdate`) compares clearance, thermal gap, spoke width, minimum thickness and island settings also for rule areas, so the footprint reads as different (e.g. 0.254 mm against the board default). A rule area has no fill; nothing is manufactured from these values. Not fixable through the API.
+- **Net-tie groups without spaces.** `FOOTPRINT::Deserialize` rebuilds each net-tie group as `"a, b"` from its pad numbers. A library group `"1,2"` comes back as `"1, 2"` and parity reports "Net tie pad groups differ". Same pads, same meaning (KiCad splits and trims the group). Stock footprints affected: 7 (2 of them have custom pads and refuse anyway).
+- **Closed `fp_poly` with a repeated first point** (see Known limits), and filled copper `fp_poly` in some net-tie footprints (e.g. `NetTie-2_SMD_Pad0.5mm`): a graphics round trip, older than this change.
+
+### Still open after the fix round
+- The file fallback of `place_component` inserts the library text into the board; a pre-9.0 footprint's 0 then becomes an override under the board's newer version (F1 on the file path).
+- `update_footprints_from_library` (typed refresh) still refuses these pad clauses.
