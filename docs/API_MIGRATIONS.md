@@ -3447,3 +3447,12 @@ Full list with sources: `FORK_CHANGES.md`, "Review fixes round 2b, part 2".
 **Pad geometry (F-PAD1).** Pads with a shape offset are placed at their copper, not their hole, in every check that reads pads (fanout, plane checks, routability, DSN export, pin swap, route lock). Custom pads use their primitives.
 
 **Route log (D3).** An unreadable log is moved to `<stem>.json.corrupt-<unix>`; `check_routability` `rip_up_state.log_note` names skipped events and set-aside logs.
+
+### Fix round (review of part 2)
+
+- `update_pcb_from_schematic`: plan rows gain `attributes_changed: [{attribute, from, to}]` (`dnp`, `exclude_from_bom`, `exclude_from_pos_files`); the diff gains `attributes_changed {count, footprints}`; a ready plan that clears an attribute gains `needs_action` `review_cleared_attributes`. The behaviour (the symbol decides, as in KiCad's updater) is unchanged.
+- `check_design_intent`: plane_connection `pour.nearest_band_mm` and local joins `pour_path_band_mm` (new). **Behaviour change:** a pour way over the limit by less than the band is `unverified`, not `fail`.
+- `place_component_array`, `align_components`, `delete_zones`, `set_footprint_text`, `delete_trace`, `bga_fanout` (apply): failures carry `commit_outcome` / `committed`; a failure after the commit is `failed_after_commit` (was a plain message or `handler_error`).
+- `export_manufacturing_package`: `checks.fills` is `stale` also when counts match but findings differ; a board file that changes during the export makes the package incomplete (new warning naming both hashes).
+- `editor_not_ready` (normalised) keeps `commit_outcome` when the original body stated `not_committed`.
+- Rust: `KiCadIpcClient::delete_trace_segment_verified` returns `Result<AfterCommit<Option<IpcTrack>>>`.
