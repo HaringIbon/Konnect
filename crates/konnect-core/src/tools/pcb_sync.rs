@@ -89,6 +89,34 @@ struct Exclusions {
     pos_files: bool,
 }
 
+/// A footprint fabrication attribute the sync changes (review M-2), so the
+/// plan shows it before the apply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct AttributeChange {
+    attribute: &'static str,
+    from: bool,
+    to: bool,
+}
+
+/// The attributes `component` sets differently from `footprint`. KiCad's
+/// "Update PCB from Schematic" with "update footprint fields" does the
+/// same: each of the three is set from the netlist property and cleared
+/// when the symbol does not state it (`BOARD_NETLIST_UPDATER::
+/// updateFootprintParameters`, KiCad 10.0.8 board_netlist_updater.cpp,
+/// docdb `kicad-10-0-8-board-netlist-updater` ~733-845: `attributes &=
+/// ~FP_EXCLUDE_FROM_BOM` etc.).
+fn attribute_changes(footprint: &BoardFootprint, component: &DesignComponent) -> Vec<AttributeChange> {
+    [
+        ("dnp", footprint.dnp, component.dnp),
+        ("exclude_from_bom", footprint.exclude.bom, component.exclude.bom),
+        ("exclude_from_pos_files", footprint.exclude.pos_files, component.exclude.pos_files),
+    ]
+    .into_iter()
+    .filter(|(_, from, to)| from != to)
+    .map(|(attribute, from, to)| AttributeChange { attribute, from, to })
+    .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DesignComponent {
     reference: String,
@@ -235,6 +263,9 @@ enum PlannedChange {
         fields: Vec<(String, String)>,
         /// The names whose text the footprint lacks or differs on.
         fields_changed: Vec<String>,
+        /// Review M-2: the fabrication attributes (DNP, exclude from BOM,
+        /// exclude from position files) the update sets or clears, old -> new.
+        attributes_changed: Vec<AttributeChange>,
         /// Library zones put back on a footprint that has none (Pass 30).
         restore_zones: usize,
         preserve: PreservedBoardState,
@@ -795,6 +826,7 @@ fn sync_diff(plan: &SyncPlan, readback: Option<&Readback>, full: bool) -> serde_
     let mut updated = Vec::new();
     let mut restored = Vec::new();
     let mut fields_copied = Vec::new();
+    let mut attributes = Vec::new();
     for change in &plan.changes {
         match change {
             PlannedChange::Add { reference, fields, .. } => {
@@ -807,11 +839,14 @@ fn sync_diff(plan: &SyncPlan, readback: Option<&Readback>, full: bool) -> serde_
                     fields_copied.push(serde_json::json!({"reference": reference, "fields": names}));
                 }
             }
-            PlannedChange::Update { reference, fields, fields_changed, restore_zones, .. } => {
+            PlannedChange::Update { reference, fields, fields_changed, attributes_changed, restore_zones, .. } => {
                 if !on_board(reference) {
                     continue;
                 }
                 updated.push(reference.clone());
+                if !attributes_changed.is_empty() {
+                    attributes.push(serde_json::json!({"reference": reference, "changes": attributes_changed}));
+                }
                 let names: Vec<&String> = fields
                     .iter()
                     .filter(|(n, t)| fields_changed.contains(n) && holds_field(reference, n, t))
@@ -881,6 +916,8 @@ fn sync_diff(plan: &SyncPlan, readback: Option<&Readback>, full: bool) -> serde_
             "not_restored": capped(&plan.not_restored, full),
         },
         "fields_copied": {"count": fields_copied.len(), "footprints": capped(&fields_copied, full)},
+        // Review M-2: every DNP / exclusion the sync sets or clears, old -> new.
+        "attributes_changed": {"count": attributes.len(), "footprints": capped(&attributes, full)},
         "removed_nets": capped(&plan.removed_nets, full),
         "refused": capped(&plan.diagnostics.iter().filter(|d| readback.is_none() || d.code != "board_readback_differs").map(|d| serde_json::json!({"code": d.code, "references": d.references, "reason": d.message})).collect::<Vec<_>>(), full),
         "mismatches": readback.map(|rb| capped(&rb.mismatches, full)),
@@ -917,6 +954,28 @@ fn sync_actions(plan: &SyncPlan, status: &str, readback: Option<&Readback>, path
             "tool": "update_pcb_from_schematic",
             "args": args,
             "why": "the dry run is ready; applying it changes exactly diff, in one KiCad undo step",
+        }));
+    }
+    let cleared: Vec<String> = plan
+        .changes
+        .iter()
+        .filter_map(|c| match c {
+            PlannedChange::Update { reference, attributes_changed, .. } => {
+                let gone: Vec<&str> = attributes_changed.iter().filter(|a| a.from && !a.to).map(|a| a.attribute).collect();
+                (!gone.is_empty()).then(|| format!("{reference} ({})", gone.join(", ")))
+            }
+            PlannedChange::Add { .. } => None,
+        })
+        .collect();
+    if status == "ready" && !cleared.is_empty() {
+        actions.push(serde_json::json!({
+            "action": "review_cleared_attributes",
+            "count": cleared.len(),
+            "tool": "set_symbol_flags",
+            "why": format!(
+                "the apply clears footprint fabrication attributes the symbols do not state: {}. KiCad's own update does the same (the symbol decides). If they should stay, set them on the symbols with set_symbol_flags and dry-run again; diff.attributes_changed lists every change",
+                cleared.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+            ),
         }));
     }
     if let Some(rb) = readback.filter(|rb| !rb.mismatches.is_empty()) {
@@ -1011,10 +1070,10 @@ fn sync_response(
                         "pads_with_nets": pad_nets.len(), "position": position, "fields": fields.len(),
                         "dnp": dnp, "exclude_from_bom": exclude.bom, "exclude_from_pos_files": exclude.pos_files,
                     }),
-                    PlannedChange::Update { reference, kiid, fields_changed, restore_zones, dnp, exclude, .. } => serde_json::json!({
+                    PlannedChange::Update { reference, kiid, fields_changed, attributes_changed, restore_zones, dnp, exclude, .. } => serde_json::json!({
                         "kind": "update", "reference": reference, "kiid": kiid,
                         "pads_changed": plan.pad_changes.iter().filter(|c| c.reference == *reference).count(),
-                        "fields_changed": fields_changed, "restore_zones": restore_zones,
+                        "fields_changed": fields_changed, "attributes_changed": attributes_changed, "restore_zones": restore_zones,
                         // The attributes the footprint gets (review G-M3).
                         "dnp": dnp, "exclude_from_bom": exclude.bom, "exclude_from_pos_files": exclude.pos_files,
                     }),
@@ -1484,11 +1543,11 @@ fn plan_sync_with(
             });
         }
 
+        let attributes_changed = attribute_changes(footprint, component);
         let needs_update = footprint.reference != component.reference
             || footprint.value != component.value
             || footprint.symbol_path.as_deref() != Some(component.symbol_path.as_str())
-            || footprint.dnp != component.dnp
-            || footprint.exclude != component.exclude
+            || !attributes_changed.is_empty()
             || changed_pads > 0
             || !fields_changed.is_empty()
             || restore_zones > 0;
@@ -1503,6 +1562,7 @@ fn plan_sync_with(
                 pad_nets: component.pad_nets.clone(),
                 fields: component.fields.clone(),
                 fields_changed,
+                attributes_changed,
                 restore_zones,
                 preserve: PreservedBoardState {
                     position: footprint.position,
@@ -4672,6 +4732,7 @@ mod tests {
             pad_nets: BTreeMap::from([("1".to_string(), "GND".to_string())]),
             fields: Vec::new(),
             fields_changed: Vec::new(),
+            attributes_changed: Vec::new(),
             restore_zones: 0,
             preserve: PreservedBoardState {
                 position: Point { x: 25.0, y: 30.0 },
@@ -4795,6 +4856,16 @@ mod tests {
             })
             .collect();
         assert_eq!(updated, vec![("TP1", Exclusions { bom: true, pos_files: true })], "{:?}", plan.changes);
+        // Review M-2: the row says what changes, old -> new.
+        let Some(PlannedChange::Update { attributes_changed, fields_changed, .. }) = plan.changes.iter().find(|c| matches!(c, PlannedChange::Update { .. })) else { unreachable!() };
+        assert!(fields_changed.is_empty());
+        assert_eq!(
+            attributes_changed,
+            &vec![
+                AttributeChange { attribute: "exclude_from_bom", from: false, to: true },
+                AttributeChange { attribute: "exclude_from_pos_files", from: false, to: true },
+            ]
+        );
 
         // Applied to both the instance and its definition, as KiCad's
         // FP_EXCLUDE_FROM_BOM / FP_EXCLUDE_FROM_POS_FILES.
@@ -5015,6 +5086,7 @@ mod tests {
             pad_nets: BTreeMap::from([("1".to_string(), "VCC".to_string())]),
             fields: Vec::new(),
             fields_changed: Vec::new(),
+            attributes_changed: Vec::new(),
             restore_zones: 0,
             preserve: PreservedBoardState {
                 position: Point { x: 25.0, y: 30.0 },
@@ -5108,6 +5180,7 @@ mod tests {
             pad_nets: BTreeMap::from([("EP".to_string(), "GND".to_string())]),
             fields: Vec::new(),
             fields_changed: Vec::new(),
+            attributes_changed: Vec::new(),
             restore_zones: 0,
             preserve: PreservedBoardState {
                 position: Point { x: 10.0, y: 10.0 },
@@ -8028,6 +8101,42 @@ mod tests {
             ToolContent::Text { text } => serde_json::from_str(text).unwrap(),
             _ => panic!("not JSON text"),
         }
+    }
+
+    /// Review M-2 (the eth board's TP1-TP6 and J3): the footprint carries
+    /// "exclude from BOM / position files" from its library and the symbol
+    /// states neither. The sync clears them as KiCad's update does, and the
+    /// dry run shows it: the row's `attributes_changed`, the diff's
+    /// `attributes_changed`, and an action pointing at set_symbol_flags.
+    #[test]
+    fn a_cleared_library_exclusion_is_shown_in_the_plan_before_the_apply() {
+        let mut tp = board_resistor("TP1", Some("/tp1"));
+        tp.exclude = Exclusions { bom: true, pos_files: true };
+        let design = ExportedDesign { components: vec![resistor("TP1", "/tp1")], skipped: Vec::new(), unassigned: Vec::new() };
+        let plan = plan_sync("netlist", &design, &board_with(vec![tp]));
+        assert_eq!(plan.status, PlanStatus::Ready, "{plan:?}");
+        let json = response_json(&plan, "ready", None);
+        let row = &json["changes"][0];
+        assert_eq!(row["fields_changed"], serde_json::json!([]));
+        assert_eq!(
+            row["attributes_changed"],
+            serde_json::json!([
+                {"attribute": "exclude_from_bom", "from": true, "to": false},
+                {"attribute": "exclude_from_pos_files", "from": true, "to": false},
+            ]),
+            "{json:#}"
+        );
+        assert_eq!(json["diff"]["attributes_changed"]["count"], 1, "{json:#}");
+        let action = json["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "review_cleared_attributes").unwrap_or_else(|| panic!("{json:#}"));
+        assert_eq!(action["tool"], "set_symbol_flags");
+        assert!(action["why"].as_str().unwrap().contains("TP1 (exclude_from_bom, exclude_from_pos_files)"), "{action}");
+        // The same footprint with the symbol stating them: nothing to do.
+        let mut stated = resistor("TP1", "/tp1");
+        stated.exclude = Exclusions { bom: true, pos_files: true };
+        let mut tp = board_resistor("TP1", Some("/tp1"));
+        tp.exclude = Exclusions { bom: true, pos_files: true };
+        let plan = plan_sync("netlist", &ExportedDesign { components: vec![stated], skipped: Vec::new(), unassigned: Vec::new() }, &board_with(vec![tp]));
+        assert!(plan.changes.is_empty(), "{:?}", plan.changes);
     }
 
     /// The diff is action-first, compact by default, and says whether it was
