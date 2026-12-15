@@ -5,11 +5,27 @@
 //! straight line between them. The fill polygons KiCad stores already hold
 //! the spokes and the clearance gaps (`filled_polygon`, fractured outlines),
 //! so the length is measured inside them: a grid over the region around the
-//! source, 8-neighbour steps, Dijkstra from the source's own copper. The
-//! octile step over-estimates a straight run by at most 8 % (the safe side
-//! for a length limit); the grid step is reported with the result.
+//! source, 16-neighbour steps (the 8 neighbours and the 8 knight moves, a
+//! knight move only across copper), Dijkstra from the source's own copper.
+//! A straight run in any direction comes out at most 2.7 % long (review
+//! M-1: the 8-neighbour grid was up to 8 % long); the ends add up to about
+//! 1.5 grid steps. That uncertainty is returned with every grid length as
+//! `band_mm`, so a verdict near a limit can say "unverified" instead of
+//! "fail". When the straight line is all copper the length is exact (band 0).
 
 type Pt = (f64, f64);
+
+/// How much longer than the true way a 16-neighbour grid path can be (the
+/// worst direction, atan(1/2) off the stencil's).
+const GRID_LONG: f64 = 0.027;
+
+/// A length through copper: `mm`, and how much shorter the true way may be
+/// (`band_mm`; 0 when the straight line is all copper and `mm` is exact).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Through {
+    pub(crate) mm: f64,
+    pub(crate) band_mm: f64,
+}
 
 /// The largest grid side, in cells.
 const MAX_CELLS: f64 = 400.0;
@@ -111,14 +127,25 @@ impl CopperField {
             }
         }
         let diag = step * std::f64::consts::SQRT_2;
+        let knight = step * 5f64.sqrt();
         while let Some(Entry(d, k)) = heap.pop() {
             if d > dist[k] {
                 continue;
             }
             let (i, j) = ((k % w) as isize, (k / w) as isize);
-            for (di, dj, c) in [(1, 0, step), (-1, 0, step), (0, 1, step), (0, -1, step), (1, 1, diag), (1, -1, diag), (-1, 1, diag), (-1, -1, diag)] {
+            let cell = |a: isize, b: isize| a >= 0 && b >= 0 && (a as usize) < w && (b as usize) < h && copper_cell[b as usize * w + a as usize];
+            for (di, dj, c) in [
+                (1, 0, step), (-1, 0, step), (0, 1, step), (0, -1, step),
+                (1, 1, diag), (1, -1, diag), (-1, 1, diag), (-1, -1, diag),
+                (1, 2, knight), (-1, 2, knight), (1, -2, knight), (-1, -2, knight),
+                (2, 1, knight), (-2, 1, knight), (2, -1, knight), (-2, -1, knight),
+            ] {
                 let (ni, nj) = (i + di, j + dj);
                 if ni < 0 || nj < 0 || ni as usize >= w || nj as usize >= h {
+                    continue;
+                }
+                // A knight move crosses two cells; both must be copper.
+                if (di.abs() == 2 && !(cell(i + di / 2, j) && cell(i + di / 2, j + dj))) || (dj.abs() == 2 && !(cell(i, j + dj / 2) && cell(i + di, j + dj / 2))) {
                     continue;
                 }
                 let n = nj as usize * w + ni as usize;
@@ -140,6 +167,11 @@ impl CopperField {
     /// `target` grown by `radius` (a via: its centre three times and its
     /// pad radius). `None` when no copper in the window joins them.
     pub(crate) fn distance_to(&self, target: &[Pt], radius: f64) -> Option<f64> {
+        self.measure_to(target, radius).map(|m| m.mm)
+    }
+
+    /// As [`Self::distance_to`], with the measure's uncertainty.
+    pub(crate) fn measure_to(&self, target: &[Pt], radius: f64) -> Option<Through> {
         if self.w == 0 {
             return None;
         }
@@ -151,7 +183,7 @@ impl CopperField {
         let straight = if crate::tools::fanout::polygon_distance(&self.source, target) <= radius { 0.0 } else { (gap - radius).max(0.0) };
         let b = if gap > 1e-12 { (b.0 + (a.0 - b.0) * radius / gap, b.1 + (a.1 - b.1) * radius / gap) } else { b };
         if straight == 0.0 || self.clear_line(a, b) {
-            return Some(straight);
+            return Some(Through { mm: straight, band_mm: 0.0 });
         }
         let near = |p: Pt| crate::tools::fanout::point_in_polygon(p, target) || crate::tools::fanout::polygon_distance(&[p, p, p], target) <= radius + self.step * 0.5;
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
@@ -183,7 +215,10 @@ impl CopperField {
             }
         }
         // Never shorter than the straight gap.
-        best.is_finite().then_some(best.max(straight))
+        best.is_finite().then(|| {
+            let mm = best.max(straight);
+            Through { mm, band_mm: (GRID_LONG * mm + 1.5 * self.step).min(mm - straight) }
+        })
     }
 
     /// Every point of the segment `a`-`b` lies in a copper cell.
@@ -295,6 +330,27 @@ mod tests {
         let d = field.distance_to(&via, 0.3).unwrap();
         // Straight: 2.0 - 0.3 = 1.7 mm. Through the spoke: out east, round.
         assert!(d > 5.0, "{d}");
+    }
+
+    /// Review M-1: a way that must bend (round a slot end) at an angle the
+    /// 8-neighbour grid measured up to 8 % long is now within 2.7 % + the
+    /// ends, and the band says how much shorter it may be.
+    #[test]
+    fn a_bent_way_is_close_to_true_and_carries_its_band() {
+        // Slot from (4, 0) to (4, 8); way from a pad at (1, 1) round (4, 8)
+        // to a pad at (7, 1): two legs of hypot(3, 7) each, true 15.23 mm
+        // between the pad edges (centres; pads 0.2 mm).
+        let u = vec![(0.0, 0.0), (3.9, 0.0), (3.9, 8.0), (4.1, 8.0), (4.1, 0.0), (8.0, 0.0), (8.0, 10.0), (0.0, 10.0)];
+        let a = rect(0.9, 0.9, 1.1, 1.1);
+        let b = rect(6.9, 0.9, 7.1, 1.1);
+        let m = CopperField::from_source(&[&u], &a, 12.0).measure_to(&b, 0.0).unwrap();
+        let truth = 2.0 * 2.8f64.hypot(6.9) + 0.2;
+        assert!(m.mm >= truth - 0.1 && m.mm <= truth * 1.035 + 0.1, "{m:?} vs {truth}");
+        assert!(m.band_mm > 0.0 && m.mm - m.band_mm <= truth + 1e-9, "{m:?} vs {truth}");
+        // The straight line, all copper: exact, no band.
+        let solid = rect(0.0, 0.0, 10.0, 4.0);
+        let m = CopperField::from_source(&[&solid], &rect(1.0, 1.5, 2.0, 2.5), 6.0).measure_to(&rect(6.0, 1.5, 7.0, 2.5), 0.0).unwrap();
+        assert_eq!(m, Through { mm: 4.0, band_mm: 0.0 });
     }
 
     #[test]
