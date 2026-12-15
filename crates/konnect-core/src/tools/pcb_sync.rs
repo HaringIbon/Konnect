@@ -77,6 +77,18 @@ struct SkippedComponent {
     symbol_path: String,
 }
 
+/// The symbol's "exclude from BOM" and "exclude from position files"
+/// settings, copied to the footprint attributes as KiCad's updater does
+/// (review G-M3; `BOARD_NETLIST_UPDATER::updateFootprintParameters`, docdb
+/// `kicad-10-0-8-board-netlist-updater` ~733-845; the netlist names them
+/// `exclude_from_bom` / `exclude_from_pos_files`, docdb
+/// `kicad-10-0-8-netlist-exporter-xml` 393-411).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+struct Exclusions {
+    bom: bool,
+    pos_files: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DesignComponent {
     reference: String,
@@ -84,6 +96,7 @@ struct DesignComponent {
     footprint_id: String,
     symbol_path: String,
     dnp: bool,
+    exclude: Exclusions,
     pad_nets: BTreeMap<String, String>,
     /// The symbol's fields as KiCad's updater copies them: every field but
     /// Reference, Value, Footprint and `Component Class`, in symbol order
@@ -121,6 +134,7 @@ struct BoardFootprint {
     layer: String,
     locked: bool,
     dnp: bool,
+    exclude: Exclusions,
     not_in_schematic: bool,
     /// The footprint's user fields and its Datasheet and Description, by
     /// name, as KiCad sent them.
@@ -204,6 +218,7 @@ enum PlannedChange {
         footprint_id: String,
         symbol_path: String,
         dnp: bool,
+        exclude: Exclusions,
         pad_nets: BTreeMap<String, String>,
         position: Point,
         fields: Vec<(String, String)>,
@@ -214,6 +229,7 @@ enum PlannedChange {
         value: String,
         symbol_path: String,
         dnp: bool,
+        exclude: Exclusions,
         pad_nets: BTreeMap<String, String>,
         /// Every field the symbol has, sent as KiCad's updater sets them.
         fields: Vec<(String, String)>,
@@ -990,14 +1006,17 @@ fn sync_response(
             plan.changes
                 .iter()
                 .map(|change| match change {
-                    PlannedChange::Add { reference, footprint_id, pad_nets, position, fields, .. } => serde_json::json!({
+                    PlannedChange::Add { reference, footprint_id, pad_nets, position, fields, dnp, exclude, .. } => serde_json::json!({
                         "kind": "add", "reference": reference, "footprint_id": footprint_id,
                         "pads_with_nets": pad_nets.len(), "position": position, "fields": fields.len(),
+                        "dnp": dnp, "exclude_from_bom": exclude.bom, "exclude_from_pos_files": exclude.pos_files,
                     }),
-                    PlannedChange::Update { reference, kiid, fields_changed, restore_zones, .. } => serde_json::json!({
+                    PlannedChange::Update { reference, kiid, fields_changed, restore_zones, dnp, exclude, .. } => serde_json::json!({
                         "kind": "update", "reference": reference, "kiid": kiid,
                         "pads_changed": plan.pad_changes.iter().filter(|c| c.reference == *reference).count(),
                         "fields_changed": fields_changed, "restore_zones": restore_zones,
+                        // The attributes the footprint gets (review G-M3).
+                        "dnp": dnp, "exclude_from_bom": exclude.bom, "exclude_from_pos_files": exclude.pos_files,
                     }),
                 })
                 .collect(),
@@ -1305,6 +1324,7 @@ fn plan_sync_with(
                 footprint_id: component.footprint_id.clone(),
                 symbol_path: component.symbol_path.clone(),
                 dnp: component.dnp,
+                exclude: component.exclude,
                 pad_nets: component.pad_nets.clone(),
                 position,
                 fields: component.fields.clone(),
@@ -1468,6 +1488,7 @@ fn plan_sync_with(
             || footprint.value != component.value
             || footprint.symbol_path.as_deref() != Some(component.symbol_path.as_str())
             || footprint.dnp != component.dnp
+            || footprint.exclude != component.exclude
             || changed_pads > 0
             || !fields_changed.is_empty()
             || restore_zones > 0;
@@ -1478,6 +1499,7 @@ fn plan_sync_with(
                 value: component.value.clone(),
                 symbol_path: component.symbol_path.clone(),
                 dnp: component.dnp,
+                exclude: component.exclude,
                 pad_nets: component.pad_nets.clone(),
                 fields: component.fields.clone(),
                 fields_changed,
@@ -1949,10 +1971,17 @@ fn parse_exported_netlist(source: &str) -> Result<ExportedDesign> {
             symbol_stamp.trim_matches('/')
         )
         .replace("//", "/");
-        let dnp = component_node.find_all("property").iter().any(|property| {
-            property.find_str("name") == Some("dnp")
-                || property.get(1).and_then(SexpNode::as_str) == Some("dnp")
-        });
+        let has_property = |name: &str| {
+            component_node.find_all("property").iter().any(|property| {
+                property.find_str("name") == Some(name)
+                    || property.get(1).and_then(SexpNode::as_str) == Some(name)
+            })
+        };
+        let dnp = has_property("dnp");
+        let exclude = Exclusions {
+            bom: has_property("exclude_from_bom"),
+            pos_files: has_property("exclude_from_pos_files"),
+        };
 
         let value = required_value(component_node, "value")?;
         // kicad-cli writes no `(footprint …)` node at all for a symbol whose
@@ -1990,6 +2019,7 @@ fn parse_exported_netlist(source: &str) -> Result<ExportedDesign> {
             footprint_id,
             symbol_path,
             dnp,
+            exclude,
             pad_nets: BTreeMap::new(),
             fields,
         });
@@ -2093,6 +2123,7 @@ fn update_footprint_item(
         value,
         symbol_path,
         dnp,
+        exclude,
         pad_nets,
         fields,
         restore_zones,
@@ -2113,6 +2144,7 @@ fn update_footprint_item(
         value,
         symbol_path,
         *dnp,
+        *exclude,
         pad_nets,
         net_codes,
     )?;
@@ -2150,6 +2182,7 @@ fn apply_footprint_fields(
     value: &str,
     symbol_path: &str,
     dnp: bool,
+    exclude: Exclusions,
     pad_nets: &BTreeMap<String, String>,
     net_codes: &BTreeMap<String, i32>,
 ) -> Result<()> {
@@ -2174,14 +2207,14 @@ fn apply_footprint_fields(
             .collect(),
         path_human_readable: String::new(),
     });
-    footprint
-        .attributes
-        .get_or_insert_with(Default::default)
-        .do_not_populate = dnp;
-    definition
-        .attributes
-        .get_or_insert_with(Default::default)
-        .do_not_populate = dnp;
+    for attributes in [
+        footprint.attributes.get_or_insert_with(Default::default),
+        definition.attributes.get_or_insert_with(Default::default),
+    ] {
+        attributes.do_not_populate = dnp;
+        attributes.exclude_from_bill_of_materials = exclude.bom;
+        attributes.exclude_from_position_files = exclude.pos_files;
+    }
 
     let mut seen_pads = std::collections::HashSet::new();
     for child in &mut definition.items {
@@ -2846,6 +2879,7 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
         symbol_path: String,
         in_bom: bool,
         on_board: bool,
+        in_pos_files: bool,
         dnp: bool,
     }
 
@@ -2860,6 +2894,7 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
             };
             let in_bom = symbol.find_str("in_bom") != Some("no");
             let on_board = symbol.find_str("on_board") != Some("no");
+            let in_pos_files = symbol.find_str("in_pos_files") != Some("no");
             let dnp = symbol.find_str("dnp") == Some("yes");
             let projects = symbol
                 .find("instances")
@@ -2881,6 +2916,7 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
                         symbol_path: format!("{base}/{uuid}").replace("//", "/"),
                         in_bom,
                         on_board,
+                        in_pos_files,
                         dnp,
                     });
                 }
@@ -2900,6 +2936,7 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
         if entries.iter().any(|entry| {
             entry.in_bom != entries[0].in_bom
                 || entry.on_board != entries[0].on_board
+                || entry.in_pos_files != entries[0].in_pos_files
                 || entry.dnp != entries[0].dnp
         }) {
             bail!("multi-unit reference {reference} has inconsistent board/BOM/DNP flags");
@@ -2918,9 +2955,8 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
         let Some(entry) = entry else {
             return true;
         };
-        if !entry.in_bom {
-            return false;
-        }
+        // Excluded from the BOM is not excluded from the board: KiCad's
+        // update keeps the footprint and sets its attribute (review G-M3).
         if !entry.on_board {
             design.skipped.push(SkippedComponent {
                 reference: entry.reference.clone(),
@@ -2929,6 +2965,9 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
             return false;
         }
         component.dnp = entry.dnp;
+        // The netlist also carries a sheet's own BOM exclusion: either sets it.
+        component.exclude.bom |= !entry.in_bom;
+        component.exclude.pos_files |= !entry.in_pos_files;
         true
     });
     // The same flags govern a component with no footprint: excluded from the
@@ -2946,9 +2985,6 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
         let Some(entry) = entry else {
             return true;
         };
-        if !entry.in_bom {
-            return false;
-        }
         if !entry.on_board {
             design.skipped.push(SkippedComponent {
                 reference: entry.reference.clone(),
@@ -2959,7 +2995,7 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
         true
     });
     let mut skipped_references = HashSet::new();
-    for entry in flags.iter().filter(|entry| entry.in_bom && !entry.on_board) {
+    for entry in flags.iter().filter(|entry| !entry.on_board) {
         if !skipped_references.insert(entry.reference.as_str()) {
             continue;
         }
@@ -3206,6 +3242,14 @@ fn board_footprint_from_instance(
             .as_ref()
             .map(|attributes| attributes.do_not_populate)
             .unwrap_or(false),
+        exclude: footprint
+            .attributes
+            .as_ref()
+            .map(|attributes| Exclusions {
+                bom: attributes.exclude_from_bill_of_materials,
+                pos_files: attributes.exclude_from_position_files,
+            })
+            .unwrap_or_default(),
         not_in_schematic: footprint
             .attributes
             .as_ref()
@@ -3631,6 +3675,7 @@ fn build_added_footprint(
         footprint_id,
         symbol_path,
         dnp,
+        exclude,
         pad_nets,
         position,
         fields,
@@ -3659,6 +3704,7 @@ fn build_added_footprint(
         value,
         symbol_path,
         *dnp,
+        *exclude,
         pad_nets,
         net_codes,
     )?;
@@ -4356,6 +4402,7 @@ mod tests {
             footprint_id: "Resistor_SMD:R_0603_1608Metric".to_string(),
             symbol_path: symbol_path.to_string(),
             dnp: false,
+            exclude: Exclusions::default(),
             pad_nets: BTreeMap::from([
                 ("1".to_string(), "VCC".to_string()),
                 ("2".to_string(), "GND".to_string()),
@@ -4381,6 +4428,7 @@ mod tests {
             layer: "F.Cu".to_string(),
             locked: false,
             dnp: false,
+            exclude: Exclusions::default(),
             not_in_schematic: false,
             fields: BTreeMap::new(),
             zone_count: 0,
@@ -4430,6 +4478,7 @@ mod tests {
                     layer: "B.Cu".to_string(),
                     locked: true,
                     dnp: false,
+                    exclude: Exclusions::default(),
                     not_in_schematic: false,
                     fields: BTreeMap::new(),
                     zone_count: 0,
@@ -4447,6 +4496,7 @@ mod tests {
                     layer: "F.Cu".to_string(),
                     locked: true,
                     dnp: false,
+                    exclude: Exclusions::default(),
                     not_in_schematic: true,
                     fields: BTreeMap::new(),
                     zone_count: 0,
@@ -4618,6 +4668,7 @@ mod tests {
             value: "NE555".to_string(),
             symbol_path: "/root/u1".to_string(),
             dnp: false,
+            exclude: Exclusions::default(),
             pad_nets: BTreeMap::from([("1".to_string(), "GND".to_string())]),
             fields: Vec::new(),
             fields_changed: Vec::new(),
@@ -4672,6 +4723,7 @@ mod tests {
             "NE555",
             "/root/u2",
             false,
+            Exclusions::default(),
             &BTreeMap::from([("1".to_string(), "VCC".to_string())]),
             &BTreeMap::from([("VCC".to_string(), 3)]),
         )
@@ -4680,6 +4732,144 @@ mod tests {
         let repacked =
             konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance");
         assert_eq!(child_types(&repacked), before);
+    }
+
+    /// Review G-M3: the symbol's "exclude from BOM" and "exclude from
+    /// position files" reach the footprint, as KiCad's update copies them.
+    /// The netlist is the shape KiCad 10.0.8's kicad-cli writes (an empty
+    /// `(property (name …))`); an `in_bom no` symbol stays on the board.
+    #[test]
+    fn exclude_from_bom_and_position_files_are_synced_like_kicad() {
+        use konnect_ipc::gen::kiapi;
+        use prost::Message;
+        let netlist = "(export (version \"E\")
+  (components
+    (comp (ref \"TP1\")
+      (value \"TestPoint\")
+      (footprint \"TestPoint:TestPoint_Pad_D1.5mm\")
+      (property (name \"Sheetname\") (value \"t\"))
+      (property (name \"exclude_from_bom\"))
+      (property (name \"exclude_from_pos_files\"))
+      (sheetpath (names \"/\") (tstamps \"/root/\"))
+      (tstamps \"tp1\"))
+    (comp (ref \"R1\")
+      (value \"10k\")
+      (footprint \"Resistor_SMD:R_0603_1608Metric\")
+      (sheetpath (names \"/\") (tstamps \"/root/\"))
+      (tstamps \"r1\")))
+  (nets))";
+        let mut design = parse_exported_netlist(netlist).unwrap();
+        let by_ref = |d: &ExportedDesign, r: &str| d.components.iter().find(|c| c.reference == r).cloned().unwrap();
+        assert_eq!(by_ref(&design, "TP1").exclude, Exclusions { bom: true, pos_files: true });
+        assert_eq!(by_ref(&design, "R1").exclude, Exclusions::default());
+
+        // The saved schematic: R1 `in_bom no` and `in_pos_files no`. It
+        // used to be dropped from the sync altogether.
+        let dir = tempfile::tempdir().unwrap();
+        let sch = dir.path().join("t.kicad_sch");
+        std::fs::write(&sch, "(kicad_sch (version 20250114) (uuid \"root\")
+  (symbol (lib_id \"Device:R\") (in_bom no) (on_board yes) (in_pos_files no) (dnp no) (uuid \"r1\")
+    (instances (project \"t\" (path \"/root\" (reference \"R1\") (unit 1)))))
+  (symbol (lib_id \"Connector:TestPoint\") (in_bom yes) (on_board yes) (dnp no) (uuid \"tp1\")
+    (instances (project \"t\" (path \"/root\" (reference \"TP1\") (unit 1))))))").unwrap();
+        apply_saved_symbol_flags(&[sch], &mut design).unwrap();
+        assert_eq!(by_ref(&design, "R1").exclude, Exclusions { bom: true, pos_files: true }, "{design:?}");
+        // A flag the netlist resolved (a sheet's own exclusion) is kept.
+        assert_eq!(by_ref(&design, "TP1").exclude, Exclusions { bom: true, pos_files: true });
+
+        // The plan updates a footprint whose attributes differ, and only that.
+        let mut tp1 = board_resistor("TP1", Some("/root/tp1"));
+        tp1.value = "TestPoint".into();
+        tp1.footprint_id = "TestPoint:TestPoint_Pad_D1.5mm".into();
+        tp1.pad_nets.clear();
+        let mut r1 = board_resistor("R1", Some("/root/r1"));
+        r1.pad_nets.clear();
+        r1.exclude = Exclusions { bom: true, pos_files: true };
+        let plan = plan_sync(netlist, &design, &board_with(vec![tp1, r1]));
+        let updated: Vec<_> = plan
+            .changes
+            .iter()
+            .filter_map(|c| match c {
+                PlannedChange::Update { reference, exclude, .. } => Some((reference.as_str(), *exclude)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(updated, vec![("TP1", Exclusions { bom: true, pos_files: true })], "{:?}", plan.changes);
+
+        // Applied to both the instance and its definition, as KiCad's
+        // FP_EXCLUDE_FROM_BOM / FP_EXCLUDE_FROM_POS_FILES.
+        let item = footprint_with_artwork("TP1");
+        let mut footprint = kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        apply_footprint_fields(&mut footprint, "TP1", "TestPoint", "/root/tp1", false, Exclusions { bom: true, pos_files: false }, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        for attributes in [footprint.attributes.as_ref().unwrap(), footprint.definition.as_ref().unwrap().attributes.as_ref().unwrap()] {
+            assert!(attributes.exclude_from_bill_of_materials);
+            assert!(!attributes.exclude_from_position_files);
+            assert!(!attributes.do_not_populate);
+        }
+        apply_footprint_fields(&mut footprint, "TP1", "TestPoint", "/root/tp1", false, Exclusions { bom: false, pos_files: true }, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let attributes = footprint.attributes.as_ref().unwrap();
+        assert!(!attributes.exclude_from_bill_of_materials && attributes.exclude_from_position_files);
+    }
+
+    /// Review G-M3, chained across tools with KiCad 10.0.8's kicad-cli:
+    /// set_symbol_flags writes the schematic, kicad-cli exports the netlist,
+    /// the sync reads both and plans the footprint attributes.
+    #[tokio::test]
+    #[ignore = "needs kicad-cli"]
+    async fn symbol_flags_set_by_the_tool_reach_the_sync_plan_through_kicad_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let sch = dir.path().join("ecc83.kicad_sch");
+        std::fs::write(&sch, include_str!("../../tests/fixtures/ecc83_multiunit.kicad_sch")).unwrap();
+        let ctx = crate::tools::ToolContext::new(
+            crate::tools::ServerConfig {
+                kicad_cli: std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".into()),
+                kicad_binary: String::new(),
+                ipc_address: String::new(),
+                project_dir: None,
+                jlcpcb_db_path: None,
+                auto_load_toolsets: false,
+                eager_toolsets: false,
+            },
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        );
+        let set = crate::tools::sch_batch::handle_set_symbol_flags(
+            &serde_json::json!({"schematic": sch, "edits": [
+                {"reference": "C1", "exclude_from_bom": true, "exclude_from_pos_files": true},
+                {"reference": "C2", "dnp": true}]}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!set.is_error, "{:?}", crate::tools::commit_outcome::body_of(&set));
+        let net = dir.path().join("x.net");
+        crate::tools::cli::export_netlist(&ctx.config.kicad_cli, &sch, &net, "kicadsexpr").await.unwrap();
+        let source = std::fs::read_to_string(&net).unwrap();
+        let mut design = parse_exported_netlist(&source).unwrap();
+        let c = |d: &ExportedDesign, r: &str| d.components.iter().find(|c| c.reference == r).cloned().unwrap();
+        // kicad-cli itself carries them, before the saved-flag pass.
+        assert_eq!(c(&design, "C1").exclude, Exclusions { bom: true, pos_files: true });
+        assert!(c(&design, "C2").dnp);
+        apply_saved_symbol_flags(&[sch.clone()], &mut design).unwrap();
+        assert_eq!(c(&design, "C1").exclude, Exclusions { bom: true, pos_files: true });
+        assert_eq!(c(&design, "C2").exclude, Exclusions::default());
+        assert!(c(&design, "C2").dnp);
+
+        let mut board_c1 = board_resistor("C1", Some(&c(&design, "C1").symbol_path));
+        board_c1.value = c(&design, "C1").value;
+        board_c1.footprint_id = c(&design, "C1").footprint_id;
+        board_c1.pad_nets = c(&design, "C1").pad_nets;
+        board_c1.pad_numbers = board_c1.pad_nets.keys().cloned().chain(["1".to_string(), "2".to_string()]).collect();
+        board_c1.fields = c(&design, "C1").fields.into_iter().collect();
+        let plan = plan_sync(&source, &design, &board_with(vec![board_c1]));
+        let update = plan
+            .changes
+            .iter()
+            .find_map(|change| match change {
+                PlannedChange::Update { reference, exclude, .. } if reference == "C1" => Some(*exclude),
+                _ => None,
+            })
+            .expect("C1 is updated for its attributes");
+        assert_eq!(update, Exclusions { bom: true, pos_files: true });
     }
 
     /// The invariant that would have caught #244 on its own.
@@ -4762,6 +4952,7 @@ mod tests {
             "NE555",
             "/root/u3",
             false,
+            Exclusions::default(),
             &BTreeMap::from([("1".to_string(), "VCC".to_string())]),
             &BTreeMap::new(),
         )
@@ -4820,6 +5011,7 @@ mod tests {
             value: "10k".to_string(),
             symbol_path: "/root/symbol".to_string(),
             dnp: true,
+            exclude: Exclusions::default(),
             pad_nets: BTreeMap::from([("1".to_string(), "VCC".to_string())]),
             fields: Vec::new(),
             fields_changed: Vec::new(),
@@ -4912,6 +5104,7 @@ mod tests {
             value: "MCU".to_string(),
             symbol_path: "/root/u1".to_string(),
             dnp: false,
+            exclude: Exclusions::default(),
             pad_nets: BTreeMap::from([("EP".to_string(), "GND".to_string())]),
             fields: Vec::new(),
             fields_changed: Vec::new(),
@@ -4956,6 +5149,7 @@ mod tests {
                 layer: "F.Cu".to_string(),
                 locked: false,
                 dnp: false,
+                exclude: Exclusions::default(),
                 not_in_schematic: false,
                 fields: BTreeMap::new(),
                 zone_count: 0,
@@ -6340,6 +6534,7 @@ mod tests {
             footprint_id: footprint_id.to_string(),
             symbol_path: format!("/{reference}-uuid"),
             dnp: false,
+            exclude: Exclusions::default(),
             pad_nets: pads
                 .iter()
                 .map(|pad| (pad.to_string(), format!("{reference}-{pad}")))
@@ -7453,6 +7648,7 @@ mod tests {
             footprint_id: STOCK_0603.into(),
             symbol_path: "/c1-uuid".into(),
             dnp,
+            exclude: Exclusions::default(),
             pad_nets: BTreeMap::new(),
             position: Point { x: 10.0, y: 10.0 },
             fields: Vec::new(),
@@ -8055,6 +8251,7 @@ mod tests {
                 layer: node.find_str("layer").unwrap().to_string(),
                 locked: false,
                 dnp: false,
+                exclude: Exclusions::default(),
                 not_in_schematic: false,
                 fields,
                 zone_count: node.find_all("zone").len(),

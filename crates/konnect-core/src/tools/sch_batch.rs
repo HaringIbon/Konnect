@@ -235,6 +235,35 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_batch_edit(args, ctx).await }
         ),
         tool!(
+            "set_symbol_flags",
+            "Set a placed symbol's DNP, 'exclude from BOM' and 'exclude from position files' \
+             settings (KiCad's `dnp`, `in_bom`, `in_pos_files`) on every unit, in one atomic \
+             file write. update_pcb_from_schematic then copies them to the footprint \
+             attributes, as KiCad's own update does. A flag left out is not changed.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "schematic": { "type": "string", "description": "Path to the .kicad_sch file that holds the symbols" },
+                    "edits": {
+                        "type": "array",
+                        "description": "List of {reference, dnp?, exclude_from_bom?, exclude_from_pos_files?}",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "reference": { "type": "string" },
+                                "dnp": { "type": "boolean" },
+                                "exclude_from_bom": { "type": "boolean" },
+                                "exclude_from_pos_files": { "type": "boolean" }
+                            },
+                            "required": ["reference"]
+                        }
+                    }
+                },
+                "required": ["schematic", "edits"]
+            }),
+            |args, ctx| async move { handle_set_symbol_flags(args, ctx).await }
+        ),
+        tool!(
             "batch_delete_schematic_components",
             "Delete multiple components by reference designator in a single atomic file write.",
             json!({
@@ -1143,6 +1172,118 @@ async fn handle_bulk_move(
     })))
 }
 
+/// The flag nodes of a placed symbol, in the order KiCad 10.0.8 writes
+/// them (`SCH_IO_KICAD_SEXPR::saveSymbol`, sch_io_kicad_sexpr.cpp 775-779,
+/// docdb `kicad-10-0-8-sch-io-kicad-sexpr`).
+const SYMBOL_FLAG_ORDER: [&str; 5] = ["exclude_from_sim", "in_bom", "on_board", "in_pos_files", "dnp"];
+
+/// Set `(key yes|no)` in a placed symbol's head (before its `(uuid`, so a
+/// variant's flags inside `instances` are never touched). Returns the new
+/// block and the previous value (`None`: the node was absent, KiCad's
+/// default applies: `yes` for in_bom / in_pos_files, `no` for dnp).
+pub(crate) fn set_symbol_flag(block: &str, key: &str, value: bool) -> (String, Option<bool>) {
+    let head_end = block.find("(uuid ").or_else(|| block.find("(property ")).unwrap_or(block.len());
+    let word = if value { "yes" } else { "no" };
+    let node_at = |k: &str| {
+        let needle = format!("({k} ");
+        block[..head_end].find(&needle).and_then(|start| block[start..head_end].find(')').map(|end| (start, start + end + 1)))
+    };
+    if let Some((start, end)) = node_at(key) {
+        let previous = block[start + key.len() + 2..end - 1].trim() == "yes";
+        return (format!("{}({key} {word}){}", &block[..start], &block[end..]), Some(previous));
+    }
+    // Insert after the last flag KiCad writes before it, else after `(unit`
+    // or `(at`, with that node's indentation.
+    let position = SYMBOL_FLAG_ORDER.iter().position(|k| *k == key).unwrap_or(SYMBOL_FLAG_ORDER.len());
+    let after = SYMBOL_FLAG_ORDER[..position]
+        .iter()
+        .rev()
+        .chain(["unit", "at"].iter())
+        .find_map(|k| node_at(k));
+    let Some((start, end)) = after else {
+        return (block.to_string(), None);
+    };
+    let before = &block[..start];
+    let indent = &before[before.trim_end_matches([' ', '\t']).len()..];
+    let separator = if before[..before.len() - indent.len()].ends_with('\n') { format!("\n{indent}") } else { " ".to_string() };
+    (format!("{}{separator}({key} {word}){}", &block[..end], &block[end..]), None)
+}
+
+pub(crate) async fn handle_set_symbol_flags(
+    args: &serde_json::Value,
+    _ctx: &crate::tools::ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let sch_path = get_path(args, "schematic")?;
+    let Some(edits) = args["edits"].as_array().filter(|e| !e.is_empty()) else {
+        return Ok(invalid_arg("edits", "must be a non-empty array"));
+    };
+    // (argument, file key, file value for `true`)
+    const FLAGS: [(&str, &str, bool); 3] = [("dnp", "dnp", true), ("exclude_from_bom", "in_bom", false), ("exclude_from_pos_files", "in_pos_files", false)];
+    let mut parsed = Vec::new();
+    for (i, edit) in edits.iter().enumerate() {
+        let Some(reference) = edit["reference"].as_str().filter(|r| !r.is_empty()) else {
+            return Ok(invalid_arg(&format!("edits[{i}].reference"), "must be a non-empty string"));
+        };
+        let mut flags = Vec::new();
+        for (name, key, file_true) in FLAGS {
+            match edit.get(name) {
+                None | Some(Value::Null) => {}
+                Some(Value::Bool(b)) => flags.push((name, key, *b == file_true, *b)),
+                Some(_) => return Ok(invalid_arg(&format!("edits[{i}].{name}"), "must be a boolean")),
+            }
+        }
+        if flags.is_empty() {
+            return Ok(invalid_arg(&format!("edits[{i}]"), "names no flag: give dnp, exclude_from_bom or exclude_from_pos_files"));
+        }
+        parsed.push((reference.to_string(), flags));
+    }
+    let expected = read_consistent(&sch_path)?;
+    let mut content = expected.clone();
+    let mut updated = Vec::new();
+    let mut errors = Vec::new();
+    for (reference, flags) in &parsed {
+        let blocks = find_all_symbol_instance_blocks(&content, reference);
+        if blocks.is_empty() {
+            errors.push(format!("no placed symbol with reference {reference} in {}", sch_path.display()));
+            continue;
+        }
+        let mut changes = serde_json::Map::new();
+        // Last block first, so earlier offsets stay valid.
+        for &(start, end) in blocks.iter().rev() {
+            let mut block = content[start..end].to_string();
+            for &(name, key, file_value, wanted) in flags {
+                let (next, previous) = set_symbol_flag(&block, key, file_value);
+                if next == block && previous.is_none() {
+                    errors.push(format!("{reference}: no place for ({key} …) in the symbol"));
+                    continue;
+                }
+                block = next;
+                let default = key != "dnp";
+                let was = previous.unwrap_or(default) == (key == "dnp");
+                changes.insert(name.to_string(), json!({"from": was, "to": wanted}));
+            }
+            content.replace_range(start..end, &block);
+        }
+        updated.push(json!({"reference": reference, "units": blocks.len(), "flags": changes}));
+    }
+    if !errors.is_empty() {
+        return Ok(CallToolResult::error_kind(
+            crate::mcp::error::ToolErrorKind::InvalidArgument { field: "edits".into(), reason: errors.join("; ") },
+            format!("set_symbol_flags refused: {}. Nothing was written.", errors.join("; ")),
+        ));
+    }
+    let changed = content != expected;
+    if changed {
+        write_atomic_if_unchanged(&sch_path, &expected, &content)?;
+    }
+    Ok(CallToolResult::json(&json!({
+        "schematic": sch_path,
+        "written": changed,
+        "updated": updated,
+        "next_step": "update_pcb_from_schematic copies these flags to the footprints (DNP, exclude from BOM, exclude from position files).",
+    })))
+}
+
 pub(crate) async fn handle_batch_edit(
     args: &serde_json::Value,
     _ctx: &crate::tools::ToolContext,
@@ -1924,6 +2065,78 @@ async fn handle_validate_component_connections(
         "unconnected_count": unconnected.len(),
         "unconnected_pins": unconnected
     })))
+}
+
+#[cfg(test)]
+mod symbol_flag_tests {
+    use super::*;
+
+    /// A placed symbol as KiCad 10.0.8 writes it, two units, and a variant
+    /// flag inside `instances` that must not be touched.
+    const SCH: &str = "(kicad_sch\n\t(version 20250114)\n\t(uuid \"root\")\n\t(lib_symbols\n\t\t(symbol \"Device:R\"\n\t\t\t(in_bom yes)\n\t\t\t(property \"Reference\" \"R\"\n\t\t\t)\n\t\t)\n\t)\n\t(symbol\n\t\t(lib_id \"Device:R\")\n\t\t(at 10 10 0)\n\t\t(unit 1)\n\t\t(in_bom yes)\n\t\t(on_board yes)\n\t\t(dnp no)\n\t\t(uuid \"a\")\n\t\t(property \"Reference\" \"R1\"\n\t\t\t(at 0 0 0)\n\t\t)\n\t\t(instances\n\t\t\t(project \"t\"\n\t\t\t\t(path \"/root\"\n\t\t\t\t\t(reference \"R1\")\n\t\t\t\t\t(unit 1)\n\t\t\t\t\t(variant (name \"V\") (in_bom yes))\n\t\t\t\t)\n\t\t\t)\n\t\t)\n\t)\n\t(symbol\n\t\t(lib_id \"Device:R\")\n\t\t(at 20 10 0)\n\t\t(unit 2)\n\t\t(in_bom yes)\n\t\t(on_board yes)\n\t\t(dnp no)\n\t\t(uuid \"b\")\n\t\t(property \"Reference\" \"R1\"\n\t\t\t(at 0 0 0)\n\t\t)\n\t)\n)\n";
+
+    fn ctx() -> crate::tools::ToolContext {
+        crate::tools::ToolContext::new(
+            crate::tools::ServerConfig {
+                kicad_cli: "kicad-cli".into(),
+                kicad_binary: String::new(),
+                ipc_address: String::new(),
+                project_dir: None,
+                jlcpcb_db_path: None,
+                auto_load_toolsets: false,
+                eager_toolsets: false,
+            },
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        )
+    }
+
+    fn body(result: &CallToolResult) -> Value {
+        crate::tools::commit_outcome::body_of(result)
+    }
+
+    /// Review G-M3: the setter writes KiCad's own nodes on every unit, in
+    /// KiCad's order, and leaves the variant alone.
+    #[tokio::test]
+    async fn set_symbol_flags_writes_every_unit_in_kicads_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let sch = dir.path().join("t.kicad_sch");
+        std::fs::write(&sch, SCH).unwrap();
+        let result = handle_set_symbol_flags(&json!({"schematic": sch, "edits": [{"reference": "R1", "exclude_from_bom": true, "exclude_from_pos_files": true, "dnp": true}]}), &ctx()).await.unwrap();
+        assert!(!result.is_error, "{:?}", body(&result));
+        let reply = body(&result);
+        assert_eq!(reply["updated"][0]["units"], 2);
+        assert_eq!(reply["updated"][0]["flags"]["exclude_from_bom"], json!({"from": false, "to": true}));
+        assert_eq!(reply["updated"][0]["flags"]["exclude_from_pos_files"], json!({"from": false, "to": true}));
+        assert_eq!(reply["updated"][0]["flags"]["dnp"], json!({"from": false, "to": true}));
+        let text = std::fs::read_to_string(&sch).unwrap();
+        assert_eq!(text.matches("\t\t(in_bom no)\n\t\t(on_board yes)\n\t\t(in_pos_files no)\n\t\t(dnp yes)\n\t\t(uuid").count(), 2, "{text}");
+        assert!(text.contains("(variant (name \"V\") (in_bom yes))"));
+        assert!(text.contains("\t\t\t(in_bom yes)\n\t\t\t(property \"Reference\" \"R\""), "lib symbol untouched");
+        // The parser the sync uses reads them back.
+        let tree = konnect_sexp::parse_sexp(&text).unwrap();
+        let placed: Vec<_> = tree.find_all("symbol").into_iter().filter(|s| s.find("lib_id").is_some()).collect();
+        assert!(placed.iter().all(|s| s.find_str("in_bom") == Some("no") && s.find_str("in_pos_files") == Some("no") && s.find_str("dnp") == Some("yes")));
+
+        // Back again; an unchanged call writes nothing.
+        let edits = json!({"schematic": sch, "edits": [{"reference": "R1", "exclude_from_bom": false, "dnp": false}]});
+        handle_set_symbol_flags(&edits, &ctx()).await.unwrap();
+        let again = handle_set_symbol_flags(&edits, &ctx()).await.unwrap();
+        assert_eq!(body(&again)["written"], false);
+        let text = std::fs::read_to_string(&sch).unwrap();
+        assert_eq!(text.matches("(in_bom yes)\n\t\t(on_board yes)\n\t\t(in_pos_files no)\n\t\t(dnp no)").count(), 2, "{text}");
+    }
+
+    #[tokio::test]
+    async fn set_symbol_flags_refuses_an_unknown_reference_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let sch = dir.path().join("t.kicad_sch");
+        std::fs::write(&sch, SCH).unwrap();
+        let result = handle_set_symbol_flags(&json!({"schematic": sch, "edits": [{"reference": "R1", "dnp": true}, {"reference": "R9", "dnp": true}]}), &ctx()).await.unwrap();
+        assert!(result.is_error);
+        assert_eq!(std::fs::read_to_string(&sch).unwrap(), SCH);
+        let none = handle_set_symbol_flags(&json!({"schematic": sch, "edits": [{"reference": "R1"}]}), &ctx()).await.unwrap();
+        assert!(none.is_error);
+    }
 }
 
 #[cfg(test)]
