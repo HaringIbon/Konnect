@@ -153,8 +153,21 @@ pub(crate) struct FootprintRules {
     private_layers: Vec<String>,
 }
 
+/// Whether the footprint file predates KiCad 9's format (`version` <=
+/// 20240201, or no version at all), where a margin or clearance of 0 means
+/// "inherit": KiCad's parser then reads 0 as no override, for pads and for
+/// the footprint (docdb `kicad-10-0-8-pcb-io-kicad-sexpr-parser`; review 2b
+/// part 1, F1).
+pub(crate) fn zero_means_inherit(root: &SexpNode) -> bool {
+    root.find("version")
+        .and_then(|version| version.get_f64(1))
+        .is_none_or(|version| version <= 20_240_201.0)
+}
+
 pub(crate) fn footprint_rules(root: &SexpNode) -> Result<FootprintRules> {
     let mut rules = FootprintRules::default();
+    let zero_inherits = zero_means_inherit(root);
+    let override_of = |value: f64| (!(zero_inherits && value == 0.0)).then_some(value);
     for child in root.children().unwrap_or_default() {
         let Some(tag) = child.head() else {
             continue;
@@ -165,18 +178,22 @@ pub(crate) fn footprint_rules(root: &SexpNode) -> Result<FootprintRules> {
                 .with_context(|| format!("footprint has an invalid {tag}"))
         };
         match tag {
-            "clearance" => rules.clearance = Some(number()?),
-            "solder_mask_margin" => rules.solder_mask_margin = Some(number()?),
-            "solder_paste_margin" => rules.solder_paste_margin = Some(number()?),
+            "clearance" => rules.clearance = override_of(number()?),
+            "solder_mask_margin" => rules.solder_mask_margin = override_of(number()?),
+            "solder_paste_margin" => rules.solder_paste_margin = override_of(number()?),
             "solder_paste_margin_ratio" | "solder_paste_ratio" => {
-                rules.solder_paste_margin_ratio = Some(number()?)
+                rules.solder_paste_margin_ratio = override_of(number()?)
             }
             "zone_connect" => {
                 let value = number()?;
-                if ![0.0, 1.0, 2.0, 3.0].contains(&value) {
-                    bail!("footprint has zone_connect {value}; KiCad 10 knows 0 to 3");
+                // -1 is KiCad's INHERITED.
+                if value == -1.0 {
+                    rules.zone_connect = None;
+                } else if [0.0, 1.0, 2.0, 3.0].contains(&value) {
+                    rules.zone_connect = Some(value as u8);
+                } else {
+                    bail!("footprint has zone_connect {value}; KiCad 10 knows -1 to 3");
                 }
-                rules.zone_connect = Some(value as u8);
             }
             "net_tie_pad_groups" => {
                 for group in child.children().unwrap_or_default().iter().skip(1) {
@@ -281,7 +298,11 @@ pub(crate) struct LibraryExtras {
 
 impl LibraryExtras {
     /// Put the library's zones on a placed footprint item. `inner_layers`
-    /// are the board's inner copper layer names.
+    /// are the board's inner copper layer names. A zone that cannot go on
+    /// this board at `pose` (its only layers are inner layers the board does
+    /// not have, or a bottom-side inner layer without a counterpart) is left
+    /// out, as the schematic sync does; [`Self::zones_report`] lists it with
+    /// the reason (review 2b part 1, F2).
     pub(crate) fn add_zones(
         &self,
         item: prost_types::Any,
@@ -299,10 +320,11 @@ impl LibraryExtras {
             .as_mut()
             .context("built footprint has no definition")?;
         for zone in &self.zones {
-            let zone = zone.to_zone(pose, inner_layers)?;
-            definition
-                .items
-                .push(konnect_ipc::builders::pack_any(&zone, "kiapi.board.types.Zone"));
+            if let Ok(zone) = zone.to_zone(pose, inner_layers) {
+                definition
+                    .items
+                    .push(konnect_ipc::builders::pack_any(&zone, "kiapi.board.types.Zone"));
+            }
         }
         Ok(konnect_ipc::builders::pack_any(
             &footprint,
@@ -310,15 +332,26 @@ impl LibraryExtras {
         ))
     }
 
-    /// What became of the library's zones, for the tool's reply; `None`
-    /// when the footprint has none.
-    pub(crate) fn zones_report(&self) -> Option<serde_json::Value> {
-        (!self.zones.is_empty() || !self.zones_skipped.is_empty()).then(|| {
-            serde_json::json!({
-                "added": self.zones.iter().map(|zone| zone.name.clone()).collect::<Vec<_>>(),
-                "not_added": self.zones_skipped,
-            })
-        })
+    /// What became of the library's zones at `pose` on a board with these
+    /// inner layers, for the tool's reply; `None` when the footprint has
+    /// none. Same rule as [`Self::add_zones`].
+    pub(crate) fn zones_report(
+        &self,
+        pose: FootprintPose,
+        inner_layers: &[String],
+    ) -> Option<serde_json::Value> {
+        if self.zones.is_empty() && self.zones_skipped.is_empty() {
+            return None;
+        }
+        let mut added = Vec::new();
+        let mut not_added = self.zones_skipped.clone();
+        for zone in &self.zones {
+            match zone.to_zone(pose, inner_layers) {
+                Ok(_) => added.push(zone.name.clone()),
+                Err(error) => not_added.push(format!("{}: {error:#}", zone.label())),
+            }
+        }
+        Some(serde_json::json!({ "added": added, "not_added": not_added }))
     }
 
     /// Read from a footprint's S-expression (a library `.kicad_mod`, or the

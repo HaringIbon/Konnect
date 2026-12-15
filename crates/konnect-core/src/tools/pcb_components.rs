@@ -221,9 +221,17 @@ fn prepare_footprint_source(
 /// carried, known to be re-derived (net, pin name, ids), or refused by name:
 /// a setting the placement path cannot carry must not vanish without a word,
 /// because it changes the mask, paste or copper that is manufactured.
-fn pad_extras(pad: &konnect_sexp::SexpNode) -> anyhow::Result<konnect_ipc::IpcPadExtras> {
+///
+/// `zero_inherits`: the footprint file is older than KiCad 9 (`version` <=
+/// 20240201 or none), where a margin or clearance of 0 means "inherit" and
+/// KiCad reads it as no override (`parsePAD`; review 2b part 1, F1).
+fn pad_extras(
+    pad: &konnect_sexp::SexpNode,
+    zero_inherits: bool,
+) -> anyhow::Result<konnect_ipc::IpcPadExtras> {
     let number = pad.get(1).and_then(konnect_sexp::SexpNode::as_str).unwrap_or("");
     let mut extras = konnect_ipc::IpcPadExtras::default();
+    let override_of = |value: f64| (!(zero_inherits && value == 0.0)).then_some(value);
     let yes = |node: &konnect_sexp::SexpNode| {
         // `(remove_unused_layers)` alone means yes in older files.
         !matches!(node.get(1).and_then(konnect_sexp::SexpNode::as_str), Some("no"))
@@ -251,18 +259,22 @@ fn pad_extras(pad: &konnect_sexp::SexpNode) -> anyhow::Result<konnect_ipc::IpcPa
                     }
                 }
             }
-            "solder_mask_margin" => extras.solder_mask_margin = Some(number_of(tag)?),
-            "solder_paste_margin" => extras.solder_paste_margin = Some(number_of(tag)?),
+            "solder_mask_margin" => extras.solder_mask_margin = override_of(number_of(tag)?),
+            "solder_paste_margin" => extras.solder_paste_margin = override_of(number_of(tag)?),
             "solder_paste_margin_ratio" => {
-                extras.solder_paste_margin_ratio = Some(number_of(tag)?)
+                extras.solder_paste_margin_ratio = override_of(number_of(tag)?)
             }
-            "clearance" => extras.clearance = Some(number_of(tag)?),
+            "clearance" => extras.clearance = override_of(number_of(tag)?),
             "zone_connect" => {
                 let value = number_of(tag)?;
-                if ![0.0, 1.0, 2.0, 3.0].contains(&value) {
-                    anyhow::bail!("footprint pad '{number}' has zone_connect {value}; KiCad 10 knows 0 to 3");
+                // -1 is KiCad's INHERITED.
+                if value == -1.0 {
+                    extras.zone_connect = None;
+                } else if [0.0, 1.0, 2.0, 3.0].contains(&value) {
+                    extras.zone_connect = Some(value as u8);
+                } else {
+                    anyhow::bail!("footprint pad '{number}' has zone_connect {value}; KiCad 10 knows -1 to 3");
                 }
-                extras.zone_connect = Some(value as u8);
             }
             "thermal_bridge_width" | "thermal_width" => {
                 extras.thermal_bridge_width = Some(number_of(tag)?)
@@ -292,6 +304,12 @@ fn pad_extras(pad: &konnect_sexp::SexpNode) -> anyhow::Result<konnect_ipc::IpcPa
             "die_length" => extras.die_length = Some(number_of(tag)?),
             "property" => {
                 let value = child.get(1).and_then(konnect_sexp::SexpNode::as_str).unwrap_or("");
+                // `(property none)` (or an empty clause) is KiCad's
+                // PAD_PROP::NONE: no property, sent as PFP_NONE.
+                if matches!(value, "" | "none") {
+                    extras.property = None;
+                    continue;
+                }
                 if !matches!(
                     value,
                     "pad_prop_bga"
@@ -309,6 +327,9 @@ fn pad_extras(pad: &konnect_sexp::SexpNode) -> anyhow::Result<konnect_ipc::IpcPa
                 }
                 extras.property = Some(value.to_string());
             }
+            // 5.99-format pad lock; KiCad 10 reads and ignores it ("pad
+            // locking is now a session preference").
+            "locked" => {}
             "remove_unused_layers" => extras.remove_unused_layers = yes(child),
             "keep_end_layers" => extras.keep_end_layers = yes(child),
             // KiCad switches teardrops off on a pad that is sent without
@@ -335,6 +356,7 @@ pub(crate) fn extract_pad_definitions(
     source: &str,
 ) -> anyhow::Result<Vec<konnect_ipc::IpcPadDefinition>> {
     let footprint = konnect_sexp::parse_sexp(source)?;
+    let zero_inherits = super::library_footprint::zero_means_inherit(&footprint);
     footprint
         .find_all("pad")
         .into_iter()
@@ -384,7 +406,7 @@ pub(crate) fn extract_pad_definitions(
                 None => (None, None, false),
             };
             Ok(konnect_ipc::IpcPadDefinition {
-                extras: pad_extras(pad)?,
+                extras: pad_extras(pad, zero_inherits)?,
                 number: required(1, "number")?.to_string(),
                 pad_type: required(2, "type")?.to_string(),
                 shape,
@@ -995,6 +1017,23 @@ fn insert_into_board(board_path: &Path, blocks: &[String]) -> anyhow::Result<()>
     Ok(())
 }
 
+/// The inner copper layer names of the saved board, for placing a library
+/// footprint's zones. A board that cannot be read has none, so an
+/// inner-layer zone is then left out and reported, not guessed.
+pub(crate) fn board_inner_layers(board: &Path) -> Vec<String> {
+    std::fs::read_to_string(board)
+        .ok()
+        .and_then(|text| konnect_sexp::parse_sexp(&text).ok())
+        .map(|tree| {
+            konnect_sexp::layers::copper(&konnect_sexp::layers::layers(&tree))
+                .into_iter()
+                .map(|layer| layer.name.clone())
+                .filter(|name| name.starts_with("In"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// One prepared footprint placement shared by the IPC and guarded file paths.
 ///
 /// Callers choose whether the definition came from a KiCad library or from
@@ -1084,6 +1123,25 @@ impl PreparedFootprintPlacement {
         rotation: f64,
         layer: &str,
     ) -> anyhow::Result<konnect_ipc::AfterCommit<konnect_ipc::IpcFootprint>> {
+        let item = self.build_live_item(board, lib_id, reference, x, y, rotation, layer)?;
+        client.place_footprint_item(board, reference, item)
+    }
+
+    /// The IPC item `place_live` sends: pads, drawings, fields, the library's
+    /// attributes, models and footprint rules, and its keep-outs and rule
+    /// areas (those that can go on this board; see
+    /// [`Self::library_zones`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_live_item(
+        &self,
+        board: &Path,
+        lib_id: &str,
+        reference: &str,
+        x: f64,
+        y: f64,
+        rotation: f64,
+        layer: &str,
+    ) -> anyhow::Result<prost_types::Any> {
         let item = KiCadIpcClient::build_footprint_item(
             lib_id,
             reference,
@@ -1097,30 +1155,23 @@ impl PreparedFootprintPlacement {
             layer,
         )?;
         let item = self.extras.apply(item)?;
-        // The library's keep-outs and rule areas go with the footprint.
-        // Inner layer names come from the saved board; a board that cannot
-        // be read has none, and a zone on an inner layer then fails here
-        // rather than being dropped.
-        let inner_layers: Vec<String> = std::fs::read_to_string(board)
-            .ok()
-            .and_then(|text| konnect_sexp::parse_sexp(&text).ok())
-            .map(|tree| {
-                konnect_sexp::layers::copper(&konnect_sexp::layers::layers(&tree))
-                    .into_iter()
-                    .map(|layer| layer.name.clone())
-                    .filter(|name| name.starts_with("In"))
-                    .collect()
-            })
-            .unwrap_or_default();
         let pose = super::library_footprint::FootprintPose { x, y, rotation, bottom: false };
-        let item = self.extras.add_zones(item, pose, &inner_layers)?;
-        client.place_footprint_item(board, reference, item)
+        self.extras.add_zones(item, pose, &board_inner_layers(board))
     }
 
     /// What became of the library footprint's zones (keep-outs, rule
-    /// areas), for the reply.
-    pub(crate) fn library_zones(&self) -> Option<serde_json::Value> {
-        self.extras.zones_report()
+    /// areas) at this pose on this board, for the reply: a zone none of
+    /// whose layers the board has is listed under `not_added` with the
+    /// reason, as the schematic sync reports it (review 2b part 1, F2).
+    pub(crate) fn library_zones(
+        &self,
+        board: &Path,
+        x: f64,
+        y: f64,
+        rotation: f64,
+    ) -> Option<serde_json::Value> {
+        let pose = super::library_footprint::FootprintPose { x, y, rotation, bottom: false };
+        self.extras.zones_report(pose, &board_inner_layers(board))
     }
 
     /// Insert exactly this footprint through the same atomic, duplicate-safe
@@ -2442,7 +2493,7 @@ async fn handle_place_component(
                 "rotation": fp.rotation, "layer": fp.layer,
                 "source": "ipc"
             });
-            if let Some(zones) = prepared.library_zones() {
+            if let Some(zones) = prepared.library_zones(&board, x, y, rotation) {
                 reply["library_zones"] = zones;
             }
             Ok(CallToolResult::json(&reply))
@@ -3813,6 +3864,30 @@ async fn handle_get_component_list(
     ))
 }
 
+/// One place_component_array instance: pads, drawings and fields, then the
+/// library's attributes, models, footprint rules, net ties, private layers
+/// and the keep-outs this board can take (review 2b part 1, F4).
+#[allow(clippy::too_many_arguments)]
+fn array_item(
+    footprint_id: &str,
+    reference: &str,
+    value: &str,
+    pads: &[konnect_ipc::IpcPadDefinition],
+    graphics: &[konnect_ipc::IpcGraphicDefinition],
+    fields: &konnect_ipc::IpcFieldPlacement,
+    x: f64,
+    y: f64,
+    extras: &super::library_footprint::LibraryExtras,
+    inner_layers: &[String],
+) -> anyhow::Result<prost_types::Any> {
+    let item = KiCadIpcClient::build_footprint_item(
+        footprint_id, reference, value, pads, graphics, fields, x, y, 0.0, "F.Cu",
+    )
+    .and_then(|item| extras.apply(item))?;
+    let pose = super::library_footprint::FootprintPose { x, y, rotation: 0.0, bottom: false };
+    extras.add_zones(item, pose, inner_layers)
+}
+
 async fn handle_place_array(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -3871,6 +3946,18 @@ async fn handle_place_array(
         Err(error) => return Ok(CallToolResult::error(error.to_string())),
     };
     let fields = extract_field_placement(&source);
+    // The library's attributes, models, footprint rules, net ties, private
+    // layers and keep-outs, as place_component sends them (review 2b part 1,
+    // F4: the array used to place bare pads and drawings).
+    let extras = match super::library_footprint::LibraryExtras::from_source(&source) {
+        Ok(extras) => extras,
+        Err(error) => return Ok(CallToolResult::error(format!("{error:#}"))),
+    };
+    let inner_layers = board_inner_layers(&board);
+    let library_zones = extras.zones_report(
+        super::library_footprint::FootprintPose { x: start_x, y: start_y, rotation: 0.0, bottom: false },
+        &inner_layers,
+    );
 
     let value = footprint
         .split_once(':')
@@ -3919,17 +4006,8 @@ async fn handle_place_array(
         let items = planned
             .iter()
             .map(|(reference, pads, x, y)| {
-                KiCadIpcClient::build_footprint_item(
-                    &footprint_id,
-                    reference,
-                    &value,
-                    pads,
-                    &graphics,
-                    &fields,
-                    *x,
-                    *y,
-                    0.0,
-                    "F.Cu",
+                array_item(
+                    &footprint_id, reference, &value, pads, &graphics, &fields, *x, *y, &extras, &inner_layers,
                 )
                 .with_context(|| format!("failed to prepare {reference}"))
             })
@@ -3960,9 +4038,12 @@ async fn handle_place_array(
         Ok(placed) => placed,
         Err(error) => return Ok(CallToolResult::error(format!("IPC array error: {error}"))),
     };
-    Ok(CallToolResult::json(
-        &json!({ "placed_count": placed.len(), "components": placed }),
-    ))
+    let mut reply = json!({ "placed_count": placed.len(), "components": placed });
+    if let Some(zones) = library_zones {
+        // The same for every instance: all are on the front at 0 degrees.
+        reply["library_zones"] = zones;
+    }
+    Ok(CallToolResult::json(&reply))
 }
 
 async fn handle_align_components(
@@ -4059,7 +4140,11 @@ async fn handle_duplicate_component(
         Ok(source) => source,
         Err(error) => return Ok(CallToolResult::error(error.to_string())),
     };
-    let prepared = match prepare_footprint_source(
+    // The same preparation and live item as place_component, so the
+    // duplicate carries the library's pad settings, footprint rules, net
+    // ties, private layers and keep-outs (review 2b part 1, F4: it used to
+    // drop the keep-outs without a word).
+    let prepared = match PreparedFootprintPlacement::from_library(
         &source,
         &src.footprint,
         &new_reference,
@@ -4068,43 +4153,19 @@ async fn handle_duplicate_component(
         y,
         src.rotation,
         &src.layer,
+        board.parent(),
     ) {
         Ok(prepared) => prepared,
-        Err(error) => return Ok(CallToolResult::error(error.to_string())),
+        Err(error) => return Ok(CallToolResult::error(format!("{error:#}"))),
     };
     let ipc_reference = new_reference.clone();
     let fp_id = src.footprint.clone();
-    let fp_value = src.value.clone();
     let fp_layer = src.layer.clone();
     let fp_rotation = src.rotation;
-    let pads = match extract_pad_definitions(&prepared) {
-        Ok(pads) => pads,
-        Err(error) => return Ok(CallToolResult::error(error.to_string())),
-    };
-    let graphics = match extract_graphic_definitions(&prepared) {
-        Ok(graphics) => graphics,
-        Err(error) => return Ok(CallToolResult::error(error.to_string())),
-    };
-    let fields = extract_field_placement(&prepared);
-    let extras = match super::library_footprint::LibraryExtras::from_source(&source) {
-        Ok(extras) => extras,
-        Err(error) => return Ok(CallToolResult::error(format!("{error:#}"))),
-    };
     let dup_board = board.clone();
+    let prepared_ipc = prepared.clone();
     let placed = ipc!(ctx, args, |c| {
-        let item = KiCadIpcClient::build_footprint_item(
-            &fp_id,
-            &ipc_reference,
-            &fp_value,
-            &pads,
-            &graphics,
-            &fields,
-            x,
-            y,
-            fp_rotation,
-            &fp_layer,
-        )?;
-        c.place_footprint_item(&dup_board, &ipc_reference, extras.apply(item)?)
+        prepared_ipc.place_live(c, &dup_board, &fp_id, &ipc_reference, x, y, fp_rotation, &fp_layer)
     });
     // Review F-COMMIT1: the copy is on the board once KiCad created it; a
     // failed read-back after that is not "KiCad must be running".
@@ -4119,11 +4180,15 @@ async fn handle_duplicate_component(
             ))
         }
     };
-    Ok(CallToolResult::json(&json!({
+    let mut reply = json!({
         "duplicated_from": reference,
         "new_reference": fp.reference,
         "x": fp.position.x, "y": fp.position.y
-    })))
+    });
+    if let Some(zones) = prepared.library_zones(&board, x, y, src.rotation) {
+        reply["library_zones"] = zones;
+    }
+    Ok(CallToolResult::json(&reply))
 }
 
 async fn handle_get_board_2d_view(
@@ -4492,6 +4557,230 @@ mod tests {
             let error = extract_pad_definitions(&bad).unwrap_err().to_string();
             assert!(error.contains(word) && error.contains("'9'"), "{error}");
         }
+    }
+
+    /// Review 2b part 1, F1: in a file older than KiCad 9's format a margin
+    /// or clearance of 0 means "inherit", and KiCad reads no override; in a
+    /// current file 0 is a real override.
+    #[test]
+    fn a_zero_margin_in_a_pre_9_file_is_inherit_not_an_override() {
+        let source = |version: &str| {
+            format!(
+                "(footprint \"OLDZERO\" {version} (layer \"F.Cu\")
+                (pad \"1\" smd rect (at -1 0) (size 1 1) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\")
+                    (solder_mask_margin 0) (clearance 0) (solder_paste_margin 0) (solder_paste_margin_ratio 0))
+                (pad \"2\" smd rect (at 1 0) (size 1 1) (layers \"F.Cu\" \"F.Paste\" \"F.Mask\")
+                    (solder_mask_margin 0.05) (clearance 0.1)))"
+            )
+        };
+        for version in ["(version 20221018)", "(version 20240201)", ""] {
+            let pads = extract_pad_definitions(&source(version)).unwrap();
+            assert_eq!(pads[0].extras, konnect_ipc::IpcPadExtras::default(), "{version}: 0 is inherit");
+            assert_eq!(pads[1].extras.solder_mask_margin, Some(0.05), "{version}: a non-zero value is kept");
+            assert_eq!(pads[1].extras.clearance, Some(0.1));
+        }
+        let pads = extract_pad_definitions(&source("(version 20240202)")).unwrap();
+        assert_eq!(pads[0].extras.solder_mask_margin, Some(0.0), "KiCad 9+: 0 is an override");
+        assert_eq!(pads[0].extras.clearance, Some(0.0));
+        assert_eq!(pads[0].extras.solder_paste_margin, Some(0.0));
+        assert_eq!(pads[0].extras.solder_paste_margin_ratio, Some(0.0));
+    }
+
+    /// Review 2b part 1, F3 and F7: pad clauses KiCad 10 accepts are
+    /// accepted; chamfer corners and the unused-layer modes map one to one.
+    #[test]
+    fn valid_pad_clauses_are_accepted_and_corners_and_layer_modes_map_exactly() {
+        use konnect_ipc::gen::kiapi::board::types as board;
+        let source = r#"(footprint "T" (version 20260206) (layer "F.Cu")
+	(pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask")
+		(locked yes) (property none) (zone_connect -1))
+	(pad "2" smd roundrect (at 2 0) (size 1 1) (layers "F.Cu") (roundrect_rratio 0)
+		(chamfer_ratio 0.25) (chamfer top_right bottom_left))
+	(pad "3" thru_hole circle (at 4 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask")
+		(remove_unused_layers yes) (keep_end_layers no))
+	(pad "4" thru_hole circle (at 6 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask")
+		(remove_unused_layers no))
+	(pad "5" smd rect (at 8 0) (size 1 1) (layers "F.Cu") (property) (locked))
+)"#;
+        let pads = extract_pad_definitions(source).unwrap();
+        assert_eq!(pads[0].extras, konnect_ipc::IpcPadExtras::default(), "locked ignored, none and -1 are no setting");
+        assert_eq!(pads[4].extras, konnect_ipc::IpcPadExtras::default());
+        assert_eq!(pads[1].extras.chamfer, [false, true, true, false]);
+        let item = KiCadIpcClient::build_footprint_item(
+            "L:T", "X1", "v", &pads, &[], &Default::default(), 0.0, 0.0, 0.0, "F.Cu",
+        )
+        .unwrap();
+        let footprint = board::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        let sent: Vec<board::Pad> = footprint
+            .definition
+            .unwrap()
+            .items
+            .iter()
+            .filter(|any| any.type_url.ends_with(".Pad"))
+            .map(|any| board::Pad::decode(any.value.as_slice()).unwrap())
+            .collect();
+        let stack = |i: usize| sent[i].pad_stack.clone().unwrap();
+        assert_eq!(sent[0].fab_property, board::PadFabricationProperty::PfpNone as i32);
+        assert_eq!(stack(0).zone_settings.unwrap().zone_connection, board::ZoneConnectionStyle::ZcsInherited as i32);
+        let corners = stack(1).copper_layers[0].chamfered_corners.unwrap();
+        assert_eq!(
+            (corners.top_left, corners.top_right, corners.bottom_left, corners.bottom_right),
+            (false, true, true, false)
+        );
+        assert_eq!(stack(2).unconnected_layer_removal, board::UnconnectedLayerRemoval::UlrRemove as i32);
+        assert_eq!(stack(3).unconnected_layer_removal, board::UnconnectedLayerRemoval::UlrKeep as i32);
+        // Still refused: what changes copper or mask and cannot be sent.
+        for clause in ["(tenting (front yes) (back yes))", "(zone_connect 4)", "(property pad_prop_new)", "(padstack (mode front_inner_back))"] {
+            let bad = format!("(footprint \"T\" (layer \"F.Cu\") (pad \"9\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\") {clause}))");
+            assert!(extract_pad_definitions(&bad).is_err(), "{clause} must refuse");
+        }
+    }
+
+    const RULES_FOOTPRINT: &str = r#"(footprint "RULES" (version 20260206) (layer "F.Cu")
+	(clearance 0.2) (solder_mask_margin 0.07) (solder_paste_margin -0.03) (solder_paste_ratio -0.1)
+	(zone_connect 1)
+	(net_tie_pad_groups "1,2" "3, 4")
+	(private_layers "User.6")
+	(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+	(pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+	(pad "3" smd rect (at 4 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+	(pad "4" smd rect (at 6 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+)"#;
+
+    /// The footprint-level rules of `RULES_FOOTPRINT`, as they must arrive
+    /// on the built footprint.
+    fn assert_rules_footprint_carried(footprint: &konnect_ipc::gen::kiapi::board::types::FootprintInstance) {
+        use konnect_ipc::gen::kiapi::board::types as board;
+        let overrides = footprint.overrides.expect("footprint overrides sent");
+        assert_eq!(overrides.copper_clearance.map(|d| d.value_nm), Some(200_000));
+        assert_eq!(overrides.solder_mask.and_then(|m| m.solder_mask_margin).map(|d| d.value_nm), Some(70_000));
+        let paste = overrides.solder_paste.unwrap();
+        assert_eq!(paste.solder_paste_margin.map(|d| d.value_nm), Some(-30_000));
+        assert_eq!(paste.solder_paste_margin_ratio.map(|r| r.value), Some(-0.1), "legacy solder_paste_ratio");
+        assert_eq!(overrides.zone_connection, board::ZoneConnectionStyle::ZcsThermal as i32, "zone_connect 1 is thermal");
+        let definition = footprint.definition.clone().unwrap();
+        let ties: Vec<Vec<String>> = definition.net_ties.iter().map(|tie| tie.pad_number.clone()).collect();
+        assert_eq!(ties, [vec!["1".to_string(), "2".to_string()], vec!["3".to_string(), "4".to_string()]]);
+        assert_eq!(definition.private_layers, [konnect_ipc::builders::layer_from_name("User.6") as i32]);
+    }
+
+    /// Review 2b part 1, F7: the footprint-level rules reach the item
+    /// place_component sends.
+    #[test]
+    fn footprint_level_rules_reach_the_placed_item() {
+        use konnect_ipc::gen::kiapi::board::types as board;
+        let pads = extract_pad_definitions(RULES_FOOTPRINT).unwrap();
+        let prepared = PreparedFootprintPlacement::from_inline(
+            "v".into(), pads, vec![], Default::default(), RULES_FOOTPRINT.to_string(),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let item = prepared
+            .build_live_item(&tmp.path().join("missing.kicad_pcb"), "L:RULES", "X1", 0.0, 0.0, 0.0, "F.Cu")
+            .unwrap();
+        assert_rules_footprint_carried(&board::FootprintInstance::decode(item.value.as_slice()).unwrap());
+
+        // A pre-9.0 file: footprint-level 0 is inherit too.
+        let old = "(footprint \"OLD\" (version 20221018) (layer \"F.Cu\") (clearance 0) (solder_mask_margin 0) (solder_paste_margin 0)
+            (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\")))";
+        let extras = super::super::library_footprint::LibraryExtras::from_source(old).unwrap();
+        let item = KiCadIpcClient::build_footprint_item(
+            "L:OLD", "X2", "v", &extract_pad_definitions(old).unwrap(), &[], &Default::default(), 0.0, 0.0, 0.0, "F.Cu",
+        )
+        .unwrap();
+        let footprint = board::FootprintInstance::decode(extras.apply(item).unwrap().value.as_slice()).unwrap();
+        assert!(
+            footprint.overrides.as_ref().is_none_or(|o| o.copper_clearance.is_none() && o.solder_mask.is_none() && o.solder_paste.is_none()),
+            "{:?}",
+            footprint.overrides
+        );
+    }
+
+    /// Review 2b part 1, F4: each place_component_array instance carries the
+    /// library's footprint rules, net ties, private layers and keep-outs.
+    #[test]
+    fn array_instances_carry_the_library_rules_and_keepouts() {
+        use konnect_ipc::gen::kiapi::board::types as board;
+        let keepout = "(zone (net 0) (net_name \"\") (layers \"F.Cu\") (name \"KO\") (hatch edge 0.5)
+            (connect_pads (clearance 0)) (min_thickness 0.254)
+            (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))
+            (fill (thermal_gap 0.508) (thermal_bridge_width 0.508))
+            (polygon (pts (xy -1 -1) (xy 1 -1) (xy 1 1) (xy -1 1))))";
+        let end = RULES_FOOTPRINT.rfind(')').unwrap();
+        let source = format!("{} {keepout})", &RULES_FOOTPRINT[..end]);
+        let extras = super::super::library_footprint::LibraryExtras::from_source(&source).unwrap();
+        let pads = extract_pad_definitions(&source).unwrap();
+        let item = array_item("L:RULES", "A2", "v", &pads, &[], &Default::default(), 5.0, 0.0, &extras, &[]).unwrap();
+        let footprint = board::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        assert_rules_footprint_carried(&footprint);
+        let zones: Vec<String> = footprint
+            .definition
+            .unwrap()
+            .items
+            .iter()
+            .filter(|any| any.type_url.ends_with(".Zone"))
+            .map(|any| board::Zone::decode(any.value.as_slice()).unwrap().name)
+            .collect();
+        assert_eq!(zones, ["KO"]);
+    }
+
+    /// Review 2b part 1, F2 and F7: place_component's item carries the
+    /// library's keep-outs; one whose layers the board lacks is left out and
+    /// named in the reply, not a refusal of the whole footprint.
+    #[test]
+    fn placed_item_carries_library_keepouts_and_reports_the_ones_the_board_cannot_take() {
+        use konnect_ipc::gen::kiapi::board::types as board;
+        let keepout = |name: &str, layers: &str| {
+            format!(
+                "(zone (net 0) (net_name \"\") (layers {layers}) (name \"{name}\") (hatch edge 0.5)
+                    (connect_pads (clearance 0)) (min_thickness 0.254)
+                    (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))
+                    (fill (thermal_gap 0.508) (thermal_bridge_width 0.508))
+                    (polygon (pts (xy -1 -1) (xy 1 -1) (xy 1 1) (xy -1 1))))"
+            )
+        };
+        let source = format!(
+            "(footprint \"Z\" (version 20260206) (layer \"F.Cu\") {} {}
+                (pad \"1\" smd rect (at 0 0) (size 1 1) (layers \"F.Cu\")))",
+            keepout("KO_FRONT", "\"F.Cu\""),
+            keepout("KO_INNER", "\"In1.Cu\" \"In2.Cu\""),
+        );
+        let prepared = PreparedFootprintPlacement::from_inline(
+            "v".into(), extract_pad_definitions(&source).unwrap(), vec![], Default::default(), source.clone(),
+        );
+        let board_file = |dir: &Path, name: &str, inner: &str| {
+            let path = dir.join(name);
+            std::fs::write(
+                &path,
+                format!("(kicad_pcb (version 20260206) (generator \"t\") (layers (0 \"F.Cu\" signal) {inner} (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user)))"),
+            )
+            .unwrap();
+            path
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let two = board_file(tmp.path(), "two.kicad_pcb", "");
+        let four = board_file(tmp.path(), "four.kicad_pcb", "(4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal)");
+        let zones = |path: &Path| -> Vec<board::Zone> {
+            let item = prepared.build_live_item(path, "L:Z", "Z1", 10.0, 20.0, 0.0, "F.Cu").unwrap();
+            board::FootprintInstance::decode(item.value.as_slice())
+                .unwrap()
+                .definition
+                .unwrap()
+                .items
+                .iter()
+                .filter(|any| any.type_url.ends_with(".Zone"))
+                .map(|any| board::Zone::decode(any.value.as_slice()).unwrap())
+                .collect()
+        };
+        let on_two = zones(&two);
+        assert_eq!(on_two.iter().map(|z| z.name.as_str()).collect::<Vec<_>>(), ["KO_FRONT"]);
+        assert_eq!(zones(&four).len(), 2);
+        let report = prepared.library_zones(&two, 10.0, 20.0, 0.0).unwrap();
+        assert_eq!(report["added"], serde_json::json!(["KO_FRONT"]));
+        let not_added = report["not_added"].as_array().unwrap();
+        assert_eq!(not_added.len(), 1);
+        assert!(not_added[0].as_str().unwrap().contains("KO_INNER"), "{report}");
+        let report = prepared.library_zones(&four, 10.0, 20.0, 0.0).unwrap();
+        assert_eq!(report["added"], serde_json::json!(["KO_FRONT", "KO_INNER"]));
     }
 
     #[test]
