@@ -3858,6 +3858,30 @@ async fn handle_get_component_list(
     ))
 }
 
+/// One place_component_array instance: pads, drawings and fields, then the
+/// library's attributes, models, footprint rules, net ties, private layers
+/// and the keep-outs this board can take (review 2b part 1, F4).
+#[allow(clippy::too_many_arguments)]
+fn array_item(
+    footprint_id: &str,
+    reference: &str,
+    value: &str,
+    pads: &[konnect_ipc::IpcPadDefinition],
+    graphics: &[konnect_ipc::IpcGraphicDefinition],
+    fields: &konnect_ipc::IpcFieldPlacement,
+    x: f64,
+    y: f64,
+    extras: &super::library_footprint::LibraryExtras,
+    inner_layers: &[String],
+) -> anyhow::Result<prost_types::Any> {
+    let item = KiCadIpcClient::build_footprint_item(
+        footprint_id, reference, value, pads, graphics, fields, x, y, 0.0, "F.Cu",
+    )
+    .and_then(|item| extras.apply(item))?;
+    let pose = super::library_footprint::FootprintPose { x, y, rotation: 0.0, bottom: false };
+    extras.add_zones(item, pose, inner_layers)
+}
+
 async fn handle_place_array(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -3976,24 +4000,10 @@ async fn handle_place_array(
         let items = planned
             .iter()
             .map(|(reference, pads, x, y)| {
-                let item = KiCadIpcClient::build_footprint_item(
-                    &footprint_id,
-                    reference,
-                    &value,
-                    pads,
-                    &graphics,
-                    &fields,
-                    *x,
-                    *y,
-                    0.0,
-                    "F.Cu",
+                array_item(
+                    &footprint_id, reference, &value, pads, &graphics, &fields, *x, *y, &extras, &inner_layers,
                 )
-                .and_then(|item| extras.apply(item))
-                .and_then(|item| {
-                    let pose = super::library_footprint::FootprintPose { x: *x, y: *y, rotation: 0.0, bottom: false };
-                    extras.add_zones(item, pose, &inner_layers)
-                });
-                item.with_context(|| format!("failed to prepare {reference}"))
+                .with_context(|| format!("failed to prepare {reference}"))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
         c.run_commit("Place footprint array", |c| c.create_items(items))?;
@@ -4664,6 +4674,34 @@ mod tests {
             "{:?}",
             footprint.overrides
         );
+    }
+
+    /// Review 2b part 1, F4: each place_component_array instance carries the
+    /// library's footprint rules, net ties, private layers and keep-outs.
+    #[test]
+    fn array_instances_carry_the_library_rules_and_keepouts() {
+        use konnect_ipc::gen::kiapi::board::types as board;
+        let keepout = "(zone (net 0) (net_name \"\") (layers \"F.Cu\") (name \"KO\") (hatch edge 0.5)
+            (connect_pads (clearance 0)) (min_thickness 0.254)
+            (keepout (tracks not_allowed) (vias not_allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))
+            (fill (thermal_gap 0.508) (thermal_bridge_width 0.508))
+            (polygon (pts (xy -1 -1) (xy 1 -1) (xy 1 1) (xy -1 1))))";
+        let end = RULES_FOOTPRINT.rfind(')').unwrap();
+        let source = format!("{} {keepout})", &RULES_FOOTPRINT[..end]);
+        let extras = super::super::library_footprint::LibraryExtras::from_source(&source).unwrap();
+        let pads = extract_pad_definitions(&source).unwrap();
+        let item = array_item("L:RULES", "A2", "v", &pads, &[], &Default::default(), 5.0, 0.0, &extras, &[]).unwrap();
+        let footprint = board::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        assert_rules_footprint_carried(&footprint);
+        let zones: Vec<String> = footprint
+            .definition
+            .unwrap()
+            .items
+            .iter()
+            .filter(|any| any.type_url.ends_with(".Zone"))
+            .map(|any| board::Zone::decode(any.value.as_slice()).unwrap().name)
+            .collect();
+        assert_eq!(zones, ["KO"]);
     }
 
     /// Review 2b part 1, F2 and F7: place_component's item carries the
