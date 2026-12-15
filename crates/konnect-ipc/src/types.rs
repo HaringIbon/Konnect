@@ -340,8 +340,42 @@ pub struct IpcFootprintPlacement {
     pub rotation: f64,
 }
 
+/// Pad settings a library footprint may carry beyond shape, size and drill
+/// (Fable review G-H1: placement used to drop every one of them). `None`
+/// means the library does not set it, and KiCad then inherits the value
+/// from the footprint, the net class or the board. Lengths are mm.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IpcPadExtras {
+    pub solder_mask_margin: Option<f64>,
+    pub solder_paste_margin: Option<f64>,
+    pub solder_paste_margin_ratio: Option<f64>,
+    pub clearance: Option<f64>,
+    /// The file's `zone_connect`: 0 none, 1 thermal, 2 solid, 3 thermal for
+    /// through-hole pads only.
+    pub zone_connect: Option<u8>,
+    pub thermal_bridge_width: Option<f64>,
+    pub thermal_bridge_angle: Option<f64>,
+    pub thermal_gap: Option<f64>,
+    pub chamfer_ratio: Option<f64>,
+    /// Chamfered corners: top left, top right, bottom left, bottom right.
+    pub chamfer: [bool; 4],
+    /// `rect_delta` of a trapezoid pad.
+    pub rect_delta: Option<(f64, f64)>,
+    /// Offset of the pad shape from the pad position (the hole centre), in
+    /// the pad's own frame: the `(offset x y)` inside `(drill ...)`.
+    pub shape_offset: Option<(f64, f64)>,
+    pub die_length: Option<f64>,
+    /// `pad_prop_bga`, `pad_prop_fiducial_glob`, `pad_prop_fiducial_loc`,
+    /// `pad_prop_testpoint`, `pad_prop_heatsink`, `pad_prop_castellated`,
+    /// `pad_prop_mechanical` or `pad_prop_pressfit`.
+    pub property: Option<String>,
+    pub remove_unused_layers: bool,
+    pub keep_end_layers: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct IpcPadDefinition {
+    pub extras: IpcPadExtras,
     pub number: String,
     pub pad_type: String,
     pub shape: String,

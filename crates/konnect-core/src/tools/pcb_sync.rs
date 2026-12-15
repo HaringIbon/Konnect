@@ -77,6 +77,46 @@ struct SkippedComponent {
     symbol_path: String,
 }
 
+/// The symbol's "exclude from BOM" and "exclude from position files"
+/// settings, copied to the footprint attributes as KiCad's updater does
+/// (review G-M3; `BOARD_NETLIST_UPDATER::updateFootprintParameters`, docdb
+/// `kicad-10-0-8-board-netlist-updater` ~733-845; the netlist names them
+/// `exclude_from_bom` / `exclude_from_pos_files`, docdb
+/// `kicad-10-0-8-netlist-exporter-xml` 393-411).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+struct Exclusions {
+    bom: bool,
+    pos_files: bool,
+}
+
+/// A footprint fabrication attribute the sync changes (review M-2), so the
+/// plan shows it before the apply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct AttributeChange {
+    attribute: &'static str,
+    from: bool,
+    to: bool,
+}
+
+/// The attributes `component` sets differently from `footprint`. KiCad's
+/// "Update PCB from Schematic" with "update footprint fields" does the
+/// same: each of the three is set from the netlist property and cleared
+/// when the symbol does not state it (`BOARD_NETLIST_UPDATER::
+/// updateFootprintParameters`, KiCad 10.0.8 board_netlist_updater.cpp,
+/// docdb `kicad-10-0-8-board-netlist-updater` ~733-845: `attributes &=
+/// ~FP_EXCLUDE_FROM_BOM` etc.).
+fn attribute_changes(footprint: &BoardFootprint, component: &DesignComponent) -> Vec<AttributeChange> {
+    [
+        ("dnp", footprint.dnp, component.dnp),
+        ("exclude_from_bom", footprint.exclude.bom, component.exclude.bom),
+        ("exclude_from_pos_files", footprint.exclude.pos_files, component.exclude.pos_files),
+    ]
+    .into_iter()
+    .filter(|(_, from, to)| from != to)
+    .map(|(attribute, from, to)| AttributeChange { attribute, from, to })
+    .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DesignComponent {
     reference: String,
@@ -84,6 +124,7 @@ struct DesignComponent {
     footprint_id: String,
     symbol_path: String,
     dnp: bool,
+    exclude: Exclusions,
     pad_nets: BTreeMap<String, String>,
     /// The symbol's fields as KiCad's updater copies them: every field but
     /// Reference, Value, Footprint and `Component Class`, in symbol order
@@ -121,6 +162,7 @@ struct BoardFootprint {
     layer: String,
     locked: bool,
     dnp: bool,
+    exclude: Exclusions,
     not_in_schematic: bool,
     /// The footprint's user fields and its Datasheet and Description, by
     /// name, as KiCad sent them.
@@ -204,6 +246,7 @@ enum PlannedChange {
         footprint_id: String,
         symbol_path: String,
         dnp: bool,
+        exclude: Exclusions,
         pad_nets: BTreeMap<String, String>,
         position: Point,
         fields: Vec<(String, String)>,
@@ -214,11 +257,15 @@ enum PlannedChange {
         value: String,
         symbol_path: String,
         dnp: bool,
+        exclude: Exclusions,
         pad_nets: BTreeMap<String, String>,
         /// Every field the symbol has, sent as KiCad's updater sets them.
         fields: Vec<(String, String)>,
         /// The names whose text the footprint lacks or differs on.
         fields_changed: Vec<String>,
+        /// Review M-2: the fabrication attributes (DNP, exclude from BOM,
+        /// exclude from position files) the update sets or clears, old -> new.
+        attributes_changed: Vec<AttributeChange>,
         /// Library zones put back on a footprint that has none (Pass 30).
         restore_zones: usize,
         preserve: PreservedBoardState,
@@ -450,6 +497,9 @@ struct PreparedFootprint {
     /// footprint definition.
     description_and_keywords: konnect_ipc::gen::kiapi::board::types::FootprintAttributes,
     models: Vec<konnect_ipc::gen::kiapi::board::types::Footprint3DModel>,
+    /// The library's footprint-level rule overrides, net ties and private
+    /// layers (Fable review G-H1).
+    rules: super::library_footprint::FootprintRules,
     /// The library's zones, rule areas and keep-outs (Pass 30).
     zones: Vec<super::library_footprint::LibraryZone>,
     /// Why each library zone that cannot be placed is left out.
@@ -557,7 +607,8 @@ pub(crate) async fn handle_update_pcb_from_schematic(
     };
     let ipc_board = board.clone();
     let library_board = board.clone();
-    let paths = ResponsePaths { schematic: schematic.clone(), board: board.clone(), full, restore: restore.clone(), intent_nets: intent_nets(&board) };
+    let intent_nets = intent_nets(&board);
+    let paths = ResponsePaths { schematic: schematic.clone(), board: board.clone(), full, restore: restore.clone(), intent_nets: intent_nets.0, intent_note: intent_nets.1 };
     let style = FieldStyle::of_project(&board);
     let result = attempt_ipc_write(
         ctx,
@@ -650,7 +701,27 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             })?;
             // The verified diff (Pass 30): the board read back after the
             // commit, held to what was sent.
-            let readback = verify_board_matches_what_was_sent(client, &snapshot.document, &expected, &plan)?;
+            // Review A-1 / F-COMMIT1: the sync is on the board now. A failed
+            // read-back says so, with the step; it is never a preflight
+            // conflict with nothing applied.
+            let readback = match verify_board_matches_what_was_sent(client, &snapshot.document, &expected, &plan) {
+                Ok(readback) => readback,
+                Err(error) => {
+                    return Ok(super::commit_outcome::after_commit_reply(
+                        "update_pcb_from_schematic",
+                        "one KiCad undo step ('Update PCB from saved schematic')",
+                        &konnect_ipc::AfterCommitFailure::from_error("read_back", &error),
+                        serde_json::json!({
+                            "status": "applied_unverified",
+                            "planned": {
+                                "added": plan.counts.added.planned,
+                                "updated": plan.counts.updated.planned,
+                                "pads_reassigned": plan.counts.pads_reassigned.planned,
+                            },
+                        }),
+                    ))
+                }
+            };
             for detail in readback.mismatches.clone() {
                 plan.diagnostics.push(conflict(
                     "board_readback_differs",
@@ -686,7 +757,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             // the sync was a preflight conflict with no applied changes.
             if matches!(
                 crate::mcp::error::extract_error_kind(&result).as_deref(),
-                Some("ipc_outcome_unknown" | "ipc_batch_recovered")
+                Some("ipc_outcome_unknown" | "ipc_batch_recovered" | "failed_after_commit")
             ) {
                 return Ok(result);
             }
@@ -712,11 +783,24 @@ struct ResponsePaths {
     restore: RestoreZones,
     /// Net names the board's design intent declares (review L6).
     intent_nets: BTreeSet<String>,
+    /// Review F-INT1: why the intent could not be read, when it could not.
+    intent_note: Option<String>,
 }
 
-/// The nets a board's design intent names; empty when it has none.
-fn intent_nets(board: &Path) -> BTreeSet<String> {
-    crate::tools::design_intent::intent_for_board(board).map(|(intent, _)| intent.nets.keys().cloned().collect()).unwrap_or_default()
+/// The nets a board's design intent names; empty when it has none. The
+/// sync does not depend on the intent (it only names removed nets the
+/// intent mentions), so an intent file that cannot be used does not stop
+/// it; the reply says so (`fix_design_intent` action, review F-INT1).
+fn intent_nets(board: &Path) -> (BTreeSet<String>, Option<String>) {
+    match crate::tools::design_intent::intent_for_board(board) {
+        Ok((intent, _)) => (intent.nets.keys().cloned().collect(), None),
+        Err(error) => (
+            BTreeSet::new(),
+            Some(format!(
+                "the design intent beside the board cannot be used ({error:#}); this sync ran without it, so it could not say which removed nets the intent names. Fix the file (get_design_intent shows the error), then check_design_intent"
+            )),
+        ),
+    }
 }
 
 /// Shown per list unless `verbosity: "full"`.
@@ -742,6 +826,7 @@ fn sync_diff(plan: &SyncPlan, readback: Option<&Readback>, full: bool) -> serde_
     let mut updated = Vec::new();
     let mut restored = Vec::new();
     let mut fields_copied = Vec::new();
+    let mut attributes = Vec::new();
     for change in &plan.changes {
         match change {
             PlannedChange::Add { reference, fields, .. } => {
@@ -754,11 +839,14 @@ fn sync_diff(plan: &SyncPlan, readback: Option<&Readback>, full: bool) -> serde_
                     fields_copied.push(serde_json::json!({"reference": reference, "fields": names}));
                 }
             }
-            PlannedChange::Update { reference, fields, fields_changed, restore_zones, .. } => {
+            PlannedChange::Update { reference, fields, fields_changed, attributes_changed, restore_zones, .. } => {
                 if !on_board(reference) {
                     continue;
                 }
                 updated.push(reference.clone());
+                if !attributes_changed.is_empty() {
+                    attributes.push(serde_json::json!({"reference": reference, "changes": attributes_changed}));
+                }
                 let names: Vec<&String> = fields
                     .iter()
                     .filter(|(n, t)| fields_changed.contains(n) && holds_field(reference, n, t))
@@ -828,6 +916,8 @@ fn sync_diff(plan: &SyncPlan, readback: Option<&Readback>, full: bool) -> serde_
             "not_restored": capped(&plan.not_restored, full),
         },
         "fields_copied": {"count": fields_copied.len(), "footprints": capped(&fields_copied, full)},
+        // Review M-2: every DNP / exclusion the sync sets or clears, old -> new.
+        "attributes_changed": {"count": attributes.len(), "footprints": capped(&attributes, full)},
         "removed_nets": capped(&plan.removed_nets, full),
         "refused": capped(&plan.diagnostics.iter().filter(|d| readback.is_none() || d.code != "board_readback_differs").map(|d| serde_json::json!({"code": d.code, "references": d.references, "reason": d.message})).collect::<Vec<_>>(), full),
         "mismatches": readback.map(|rb| capped(&rb.mismatches, full)),
@@ -864,6 +954,28 @@ fn sync_actions(plan: &SyncPlan, status: &str, readback: Option<&Readback>, path
             "tool": "update_pcb_from_schematic",
             "args": args,
             "why": "the dry run is ready; applying it changes exactly diff, in one KiCad undo step",
+        }));
+    }
+    let cleared: Vec<String> = plan
+        .changes
+        .iter()
+        .filter_map(|c| match c {
+            PlannedChange::Update { reference, attributes_changed, .. } => {
+                let gone: Vec<&str> = attributes_changed.iter().filter(|a| a.from && !a.to).map(|a| a.attribute).collect();
+                (!gone.is_empty()).then(|| format!("{reference} ({})", gone.join(", ")))
+            }
+            PlannedChange::Add { .. } => None,
+        })
+        .collect();
+    if status == "ready" && !cleared.is_empty() {
+        actions.push(serde_json::json!({
+            "action": "review_cleared_attributes",
+            "count": cleared.len(),
+            "tool": "set_symbol_flags",
+            "why": format!(
+                "the apply clears footprint fabrication attributes the symbols do not state: {}. KiCad's own update does the same (the symbol decides). If they should stay, set them on the symbols with set_symbol_flags and dry-run again; diff.attributes_changed lists every change",
+                cleared.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+            ),
         }));
     }
     if let Some(rb) = readback.filter(|rb| !rb.mismatches.is_empty()) {
@@ -910,6 +1022,13 @@ fn sync_actions(plan: &SyncPlan, status: &str, readback: Option<&Readback>, path
             "why": "these added footprints are placed without the library zones listed, which Konnect cannot place exactly; re-create them with add_keepout_area if the board needs them",
         }));
     }
+    if let Some(note) = &paths.intent_note {
+        actions.push(serde_json::json!({
+            "action": "fix_design_intent",
+            "tool": "set_design_intent",
+            "why": note,
+        }));
+    }
     let named: Vec<&String> = plan.removed_nets.iter().filter(|net| paths.intent_nets.contains(*net)).collect();
     if !named.is_empty() {
         actions.push(serde_json::json!({
@@ -946,14 +1065,17 @@ fn sync_response(
             plan.changes
                 .iter()
                 .map(|change| match change {
-                    PlannedChange::Add { reference, footprint_id, pad_nets, position, fields, .. } => serde_json::json!({
+                    PlannedChange::Add { reference, footprint_id, pad_nets, position, fields, dnp, exclude, .. } => serde_json::json!({
                         "kind": "add", "reference": reference, "footprint_id": footprint_id,
                         "pads_with_nets": pad_nets.len(), "position": position, "fields": fields.len(),
+                        "dnp": dnp, "exclude_from_bom": exclude.bom, "exclude_from_pos_files": exclude.pos_files,
                     }),
-                    PlannedChange::Update { reference, kiid, fields_changed, restore_zones, .. } => serde_json::json!({
+                    PlannedChange::Update { reference, kiid, fields_changed, attributes_changed, restore_zones, dnp, exclude, .. } => serde_json::json!({
                         "kind": "update", "reference": reference, "kiid": kiid,
                         "pads_changed": plan.pad_changes.iter().filter(|c| c.reference == *reference).count(),
-                        "fields_changed": fields_changed, "restore_zones": restore_zones,
+                        "fields_changed": fields_changed, "attributes_changed": attributes_changed, "restore_zones": restore_zones,
+                        // The attributes the footprint gets (review G-M3).
+                        "dnp": dnp, "exclude_from_bom": exclude.bom, "exclude_from_pos_files": exclude.pos_files,
                     }),
                 })
                 .collect(),
@@ -1261,6 +1383,7 @@ fn plan_sync_with(
                 footprint_id: component.footprint_id.clone(),
                 symbol_path: component.symbol_path.clone(),
                 dnp: component.dnp,
+                exclude: component.exclude,
                 pad_nets: component.pad_nets.clone(),
                 position,
                 fields: component.fields.clone(),
@@ -1420,10 +1543,11 @@ fn plan_sync_with(
             });
         }
 
+        let attributes_changed = attribute_changes(footprint, component);
         let needs_update = footprint.reference != component.reference
             || footprint.value != component.value
             || footprint.symbol_path.as_deref() != Some(component.symbol_path.as_str())
-            || footprint.dnp != component.dnp
+            || !attributes_changed.is_empty()
             || changed_pads > 0
             || !fields_changed.is_empty()
             || restore_zones > 0;
@@ -1434,9 +1558,11 @@ fn plan_sync_with(
                 value: component.value.clone(),
                 symbol_path: component.symbol_path.clone(),
                 dnp: component.dnp,
+                exclude: component.exclude,
                 pad_nets: component.pad_nets.clone(),
                 fields: component.fields.clone(),
                 fields_changed,
+                attributes_changed,
                 restore_zones,
                 preserve: PreservedBoardState {
                     position: footprint.position,
@@ -1905,10 +2031,17 @@ fn parse_exported_netlist(source: &str) -> Result<ExportedDesign> {
             symbol_stamp.trim_matches('/')
         )
         .replace("//", "/");
-        let dnp = component_node.find_all("property").iter().any(|property| {
-            property.find_str("name") == Some("dnp")
-                || property.get(1).and_then(SexpNode::as_str) == Some("dnp")
-        });
+        let has_property = |name: &str| {
+            component_node.find_all("property").iter().any(|property| {
+                property.find_str("name") == Some(name)
+                    || property.get(1).and_then(SexpNode::as_str) == Some(name)
+            })
+        };
+        let dnp = has_property("dnp");
+        let exclude = Exclusions {
+            bom: has_property("exclude_from_bom"),
+            pos_files: has_property("exclude_from_pos_files"),
+        };
 
         let value = required_value(component_node, "value")?;
         // kicad-cli writes no `(footprint …)` node at all for a symbol whose
@@ -1946,6 +2079,7 @@ fn parse_exported_netlist(source: &str) -> Result<ExportedDesign> {
             footprint_id,
             symbol_path,
             dnp,
+            exclude,
             pad_nets: BTreeMap::new(),
             fields,
         });
@@ -2049,6 +2183,7 @@ fn update_footprint_item(
         value,
         symbol_path,
         dnp,
+        exclude,
         pad_nets,
         fields,
         restore_zones,
@@ -2069,6 +2204,7 @@ fn update_footprint_item(
         value,
         symbol_path,
         *dnp,
+        *exclude,
         pad_nets,
         net_codes,
     )?;
@@ -2093,7 +2229,7 @@ fn update_footprint_item(
     packed.value = konnect_ipc::wire::carry_unknown_fields(
         &item.value,
         packed.value,
-        konnect_ipc::wire::FOOTPRINT_INSTANCE_MAX_KNOWN_FIELD,
+        konnect_ipc::wire::FOOTPRINT_INSTANCE_KNOWN_FIELDS,
     )
     .context("KiCad sent a footprint Konnect cannot re-encode")?;
     Ok(packed)
@@ -2106,6 +2242,7 @@ fn apply_footprint_fields(
     value: &str,
     symbol_path: &str,
     dnp: bool,
+    exclude: Exclusions,
     pad_nets: &BTreeMap<String, String>,
     net_codes: &BTreeMap<String, i32>,
 ) -> Result<()> {
@@ -2130,14 +2267,14 @@ fn apply_footprint_fields(
             .collect(),
         path_human_readable: String::new(),
     });
-    footprint
-        .attributes
-        .get_or_insert_with(Default::default)
-        .do_not_populate = dnp;
-    definition
-        .attributes
-        .get_or_insert_with(Default::default)
-        .do_not_populate = dnp;
+    for attributes in [
+        footprint.attributes.get_or_insert_with(Default::default),
+        definition.attributes.get_or_insert_with(Default::default),
+    ] {
+        attributes.do_not_populate = dnp;
+        attributes.exclude_from_bill_of_materials = exclude.bom;
+        attributes.exclude_from_position_files = exclude.pos_files;
+    }
 
     let mut seen_pads = std::collections::HashSet::new();
     for child in &mut definition.items {
@@ -2173,7 +2310,7 @@ fn apply_footprint_fields(
         // A pad KiCad 10.0.7+ sent keeps its teardrop, zone-layer and fab
         // property fields, which the vendored proto lacks (Pass 30).
         let mut packed = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
-        packed.value = konnect_ipc::wire::carry_unknown_fields(&child.value, packed.value, konnect_ipc::wire::PAD_MAX_KNOWN_FIELD)
+        packed.value = konnect_ipc::wire::carry_unknown_fields(&child.value, packed.value, konnect_ipc::wire::PAD_KNOWN_FIELDS)
             .with_context(|| format!("footprint {reference} has a pad Konnect cannot re-encode"))?;
         *child = packed;
     }
@@ -2802,6 +2939,7 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
         symbol_path: String,
         in_bom: bool,
         on_board: bool,
+        in_pos_files: bool,
         dnp: bool,
     }
 
@@ -2816,6 +2954,7 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
             };
             let in_bom = symbol.find_str("in_bom") != Some("no");
             let on_board = symbol.find_str("on_board") != Some("no");
+            let in_pos_files = symbol.find_str("in_pos_files") != Some("no");
             let dnp = symbol.find_str("dnp") == Some("yes");
             let projects = symbol
                 .find("instances")
@@ -2837,6 +2976,7 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
                         symbol_path: format!("{base}/{uuid}").replace("//", "/"),
                         in_bom,
                         on_board,
+                        in_pos_files,
                         dnp,
                     });
                 }
@@ -2856,6 +2996,7 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
         if entries.iter().any(|entry| {
             entry.in_bom != entries[0].in_bom
                 || entry.on_board != entries[0].on_board
+                || entry.in_pos_files != entries[0].in_pos_files
                 || entry.dnp != entries[0].dnp
         }) {
             bail!("multi-unit reference {reference} has inconsistent board/BOM/DNP flags");
@@ -2874,9 +3015,8 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
         let Some(entry) = entry else {
             return true;
         };
-        if !entry.in_bom {
-            return false;
-        }
+        // Excluded from the BOM is not excluded from the board: KiCad's
+        // update keeps the footprint and sets its attribute (review G-M3).
         if !entry.on_board {
             design.skipped.push(SkippedComponent {
                 reference: entry.reference.clone(),
@@ -2885,6 +3025,9 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
             return false;
         }
         component.dnp = entry.dnp;
+        // The netlist also carries a sheet's own BOM exclusion: either sets it.
+        component.exclude.bom |= !entry.in_bom;
+        component.exclude.pos_files |= !entry.in_pos_files;
         true
     });
     // The same flags govern a component with no footprint: excluded from the
@@ -2902,9 +3045,6 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
         let Some(entry) = entry else {
             return true;
         };
-        if !entry.in_bom {
-            return false;
-        }
         if !entry.on_board {
             design.skipped.push(SkippedComponent {
                 reference: entry.reference.clone(),
@@ -2915,7 +3055,7 @@ fn apply_saved_symbol_flags(files: &[PathBuf], design: &mut ExportedDesign) -> R
         true
     });
     let mut skipped_references = HashSet::new();
-    for entry in flags.iter().filter(|entry| entry.in_bom && !entry.on_board) {
+    for entry in flags.iter().filter(|entry| !entry.on_board) {
         if !skipped_references.insert(entry.reference.as_str()) {
             continue;
         }
@@ -3162,6 +3302,14 @@ fn board_footprint_from_instance(
             .as_ref()
             .map(|attributes| attributes.do_not_populate)
             .unwrap_or(false),
+        exclude: footprint
+            .attributes
+            .as_ref()
+            .map(|attributes| Exclusions {
+                bom: attributes.exclude_from_bill_of_materials,
+                pos_files: attributes.exclude_from_position_files,
+            })
+            .unwrap_or_default(),
         not_in_schematic: footprint
             .attributes
             .as_ref()
@@ -3326,6 +3474,7 @@ fn prepare_footprint_source(
     let attributes = super::library_footprint::attributes(&root).map_err(unsupported)?;
     let description_and_keywords = super::library_footprint::description_and_keywords(&root);
     let models = super::library_footprint::models(&root).map_err(unsupported)?;
+    let rules = super::library_footprint::footprint_rules(&root).map_err(unsupported)?;
     // Keep-outs and rule areas too (Pass 30); one this reader cannot place
     // exactly refuses the footprint rather than being dropped.
     let (zones, zones_skipped) = super::library_footprint::zones(&root);
@@ -3337,6 +3486,7 @@ fn prepare_footprint_source(
         attributes,
         description_and_keywords,
         models,
+        rules,
         zones,
         zones_skipped,
         width,
@@ -3357,6 +3507,7 @@ fn apply_library_data(
     part: &PreparedFootprint,
 ) -> Result<()> {
     footprint.attributes = Some(part.attributes.clone());
+    part.rules.apply(footprint)?;
     let definition = footprint
         .definition
         .as_mut()
@@ -3584,6 +3735,7 @@ fn build_added_footprint(
         footprint_id,
         symbol_path,
         dnp,
+        exclude,
         pad_nets,
         position,
         fields,
@@ -3612,6 +3764,7 @@ fn build_added_footprint(
         value,
         symbol_path,
         *dnp,
+        *exclude,
         pad_nets,
         net_codes,
     )?;
@@ -4180,12 +4333,35 @@ mod tests {
 
     /// Nothing asserted the *response* keys — every other test here reads the
     /// `SyncPlan` struct — so a renamed or dropped JSON field was invisible to
+    /// Review F-INT1: the sync runs without an intent it cannot read, and
+    /// says so as a follow-up action; with a readable intent nothing is said.
+    #[test]
+    fn a_sync_with_an_unusable_intent_says_it_ran_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("p.kicad_pcb");
+        std::fs::write(dir.path().join("p.kicad_pro"), "{}\n").unwrap();
+        assert_eq!(intent_nets(&board).1, None, "no intent file: nothing to say");
+        std::fs::write(dir.path().join("p.intent.json"), "{").unwrap();
+        let (nets, note) = intent_nets(&board);
+        assert!(nets.is_empty());
+        let design = unassigned_design();
+        let plan = plan_sync(UNASSIGNED, &design, &board_with(vec![]));
+        let result = sync_response(&plan, "ready", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: board.clone(), full: false, restore: RestoreZones::None, intent_nets: nets, intent_note: note });
+        let text = match result.content.first() {
+            Some(crate::mcp::protocol::ToolContent::Text { text }) => text.clone(),
+            other => panic!("expected text content, got {other:?}"),
+        };
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let actions = value.to_string();
+        assert!(actions.contains("\"fix_design_intent\"") && actions.contains("this sync ran without it"), "{value:#}");
+    }
+
     /// the suite. This pins the two names a caller reads.
     #[test]
     fn the_response_names_the_collection_in_the_plural_and_the_count_in_the_singular() {
         let design = unassigned_design();
         let plan = plan_sync(UNASSIGNED, &design, &board_with(vec![]));
-        let result = sync_response(&plan, "ready", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new() });
+        let result = sync_response(&plan, "ready", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new(), intent_note: None });
         let text = match result.content.first() {
             Some(crate::mcp::protocol::ToolContent::Text { text }) => text.clone(),
             other => panic!("expected text content, got {other:?}"),
@@ -4286,6 +4462,7 @@ mod tests {
             footprint_id: "Resistor_SMD:R_0603_1608Metric".to_string(),
             symbol_path: symbol_path.to_string(),
             dnp: false,
+            exclude: Exclusions::default(),
             pad_nets: BTreeMap::from([
                 ("1".to_string(), "VCC".to_string()),
                 ("2".to_string(), "GND".to_string()),
@@ -4311,6 +4488,7 @@ mod tests {
             layer: "F.Cu".to_string(),
             locked: false,
             dnp: false,
+            exclude: Exclusions::default(),
             not_in_schematic: false,
             fields: BTreeMap::new(),
             zone_count: 0,
@@ -4360,6 +4538,7 @@ mod tests {
                     layer: "B.Cu".to_string(),
                     locked: true,
                     dnp: false,
+                    exclude: Exclusions::default(),
                     not_in_schematic: false,
                     fields: BTreeMap::new(),
                     zone_count: 0,
@@ -4377,6 +4556,7 @@ mod tests {
                     layer: "F.Cu".to_string(),
                     locked: true,
                     dnp: false,
+                    exclude: Exclusions::default(),
                     not_in_schematic: true,
                     fields: BTreeMap::new(),
                     zone_count: 0,
@@ -4431,6 +4611,7 @@ mod tests {
             reference,
             "NE555",
             &[konnect_ipc::IpcPadDefinition {
+                extras: Default::default(),
                 number: "1".to_string(),
                 pad_type: "smd".to_string(),
                 shape: "rect".to_string(),
@@ -4547,9 +4728,11 @@ mod tests {
             value: "NE555".to_string(),
             symbol_path: "/root/u1".to_string(),
             dnp: false,
+            exclude: Exclusions::default(),
             pad_nets: BTreeMap::from([("1".to_string(), "GND".to_string())]),
             fields: Vec::new(),
             fields_changed: Vec::new(),
+            attributes_changed: Vec::new(),
             restore_zones: 0,
             preserve: PreservedBoardState {
                 position: Point { x: 25.0, y: 30.0 },
@@ -4601,6 +4784,7 @@ mod tests {
             "NE555",
             "/root/u2",
             false,
+            Exclusions::default(),
             &BTreeMap::from([("1".to_string(), "VCC".to_string())]),
             &BTreeMap::from([("VCC".to_string(), 3)]),
         )
@@ -4609,6 +4793,154 @@ mod tests {
         let repacked =
             konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance");
         assert_eq!(child_types(&repacked), before);
+    }
+
+    /// Review G-M3: the symbol's "exclude from BOM" and "exclude from
+    /// position files" reach the footprint, as KiCad's update copies them.
+    /// The netlist is the shape KiCad 10.0.8's kicad-cli writes (an empty
+    /// `(property (name …))`); an `in_bom no` symbol stays on the board.
+    #[test]
+    fn exclude_from_bom_and_position_files_are_synced_like_kicad() {
+        use konnect_ipc::gen::kiapi;
+        use prost::Message;
+        let netlist = "(export (version \"E\")
+  (components
+    (comp (ref \"TP1\")
+      (value \"TestPoint\")
+      (footprint \"TestPoint:TestPoint_Pad_D1.5mm\")
+      (property (name \"Sheetname\") (value \"t\"))
+      (property (name \"exclude_from_bom\"))
+      (property (name \"exclude_from_pos_files\"))
+      (sheetpath (names \"/\") (tstamps \"/root/\"))
+      (tstamps \"tp1\"))
+    (comp (ref \"R1\")
+      (value \"10k\")
+      (footprint \"Resistor_SMD:R_0603_1608Metric\")
+      (sheetpath (names \"/\") (tstamps \"/root/\"))
+      (tstamps \"r1\")))
+  (nets))";
+        let mut design = parse_exported_netlist(netlist).unwrap();
+        let by_ref = |d: &ExportedDesign, r: &str| d.components.iter().find(|c| c.reference == r).cloned().unwrap();
+        assert_eq!(by_ref(&design, "TP1").exclude, Exclusions { bom: true, pos_files: true });
+        assert_eq!(by_ref(&design, "R1").exclude, Exclusions::default());
+
+        // The saved schematic: R1 `in_bom no` and `in_pos_files no`. It
+        // used to be dropped from the sync altogether.
+        let dir = tempfile::tempdir().unwrap();
+        let sch = dir.path().join("t.kicad_sch");
+        std::fs::write(&sch, "(kicad_sch (version 20250114) (uuid \"root\")
+  (symbol (lib_id \"Device:R\") (in_bom no) (on_board yes) (in_pos_files no) (dnp no) (uuid \"r1\")
+    (instances (project \"t\" (path \"/root\" (reference \"R1\") (unit 1)))))
+  (symbol (lib_id \"Connector:TestPoint\") (in_bom yes) (on_board yes) (dnp no) (uuid \"tp1\")
+    (instances (project \"t\" (path \"/root\" (reference \"TP1\") (unit 1))))))").unwrap();
+        apply_saved_symbol_flags(&[sch], &mut design).unwrap();
+        assert_eq!(by_ref(&design, "R1").exclude, Exclusions { bom: true, pos_files: true }, "{design:?}");
+        // A flag the netlist resolved (a sheet's own exclusion) is kept.
+        assert_eq!(by_ref(&design, "TP1").exclude, Exclusions { bom: true, pos_files: true });
+
+        // The plan updates a footprint whose attributes differ, and only that.
+        let mut tp1 = board_resistor("TP1", Some("/root/tp1"));
+        tp1.value = "TestPoint".into();
+        tp1.footprint_id = "TestPoint:TestPoint_Pad_D1.5mm".into();
+        tp1.pad_nets.clear();
+        let mut r1 = board_resistor("R1", Some("/root/r1"));
+        r1.pad_nets.clear();
+        r1.exclude = Exclusions { bom: true, pos_files: true };
+        let plan = plan_sync(netlist, &design, &board_with(vec![tp1, r1]));
+        let updated: Vec<_> = plan
+            .changes
+            .iter()
+            .filter_map(|c| match c {
+                PlannedChange::Update { reference, exclude, .. } => Some((reference.as_str(), *exclude)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(updated, vec![("TP1", Exclusions { bom: true, pos_files: true })], "{:?}", plan.changes);
+        // Review M-2: the row says what changes, old -> new.
+        let Some(PlannedChange::Update { attributes_changed, fields_changed, .. }) = plan.changes.iter().find(|c| matches!(c, PlannedChange::Update { .. })) else { unreachable!() };
+        assert!(fields_changed.is_empty());
+        assert_eq!(
+            attributes_changed,
+            &vec![
+                AttributeChange { attribute: "exclude_from_bom", from: false, to: true },
+                AttributeChange { attribute: "exclude_from_pos_files", from: false, to: true },
+            ]
+        );
+
+        // Applied to both the instance and its definition, as KiCad's
+        // FP_EXCLUDE_FROM_BOM / FP_EXCLUDE_FROM_POS_FILES.
+        let item = footprint_with_artwork("TP1");
+        let mut footprint = kiapi::board::types::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        apply_footprint_fields(&mut footprint, "TP1", "TestPoint", "/root/tp1", false, Exclusions { bom: true, pos_files: false }, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        for attributes in [footprint.attributes.as_ref().unwrap(), footprint.definition.as_ref().unwrap().attributes.as_ref().unwrap()] {
+            assert!(attributes.exclude_from_bill_of_materials);
+            assert!(!attributes.exclude_from_position_files);
+            assert!(!attributes.do_not_populate);
+        }
+        apply_footprint_fields(&mut footprint, "TP1", "TestPoint", "/root/tp1", false, Exclusions { bom: false, pos_files: true }, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+        let attributes = footprint.attributes.as_ref().unwrap();
+        assert!(!attributes.exclude_from_bill_of_materials && attributes.exclude_from_position_files);
+    }
+
+    /// Review G-M3, chained across tools with KiCad 10.0.8's kicad-cli:
+    /// set_symbol_flags writes the schematic, kicad-cli exports the netlist,
+    /// the sync reads both and plans the footprint attributes.
+    #[tokio::test]
+    #[ignore = "needs kicad-cli"]
+    async fn symbol_flags_set_by_the_tool_reach_the_sync_plan_through_kicad_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let sch = dir.path().join("ecc83.kicad_sch");
+        std::fs::write(&sch, include_str!("../../tests/fixtures/ecc83_multiunit.kicad_sch")).unwrap();
+        let ctx = crate::tools::ToolContext::new(
+            crate::tools::ServerConfig {
+                kicad_cli: std::env::var("KICAD_CLI").unwrap_or_else(|_| "kicad-cli".into()),
+                kicad_binary: String::new(),
+                ipc_address: String::new(),
+                project_dir: None,
+                jlcpcb_db_path: None,
+                auto_load_toolsets: false,
+                eager_toolsets: false,
+            },
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        );
+        let set = crate::tools::sch_batch::handle_set_symbol_flags(
+            &serde_json::json!({"schematic": sch, "edits": [
+                {"reference": "C1", "exclude_from_bom": true, "exclude_from_pos_files": true},
+                {"reference": "C2", "dnp": true}]}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!set.is_error, "{:?}", crate::tools::commit_outcome::body_of(&set));
+        let net = dir.path().join("x.net");
+        crate::tools::cli::export_netlist(&ctx.config.kicad_cli, &sch, &net, "kicadsexpr").await.unwrap();
+        let source = std::fs::read_to_string(&net).unwrap();
+        let mut design = parse_exported_netlist(&source).unwrap();
+        let c = |d: &ExportedDesign, r: &str| d.components.iter().find(|c| c.reference == r).cloned().unwrap();
+        // kicad-cli itself carries them, before the saved-flag pass.
+        assert_eq!(c(&design, "C1").exclude, Exclusions { bom: true, pos_files: true });
+        assert!(c(&design, "C2").dnp);
+        apply_saved_symbol_flags(&[sch.clone()], &mut design).unwrap();
+        assert_eq!(c(&design, "C1").exclude, Exclusions { bom: true, pos_files: true });
+        assert_eq!(c(&design, "C2").exclude, Exclusions::default());
+        assert!(c(&design, "C2").dnp);
+
+        let mut board_c1 = board_resistor("C1", Some(&c(&design, "C1").symbol_path));
+        board_c1.value = c(&design, "C1").value;
+        board_c1.footprint_id = c(&design, "C1").footprint_id;
+        board_c1.pad_nets = c(&design, "C1").pad_nets;
+        board_c1.pad_numbers = board_c1.pad_nets.keys().cloned().chain(["1".to_string(), "2".to_string()]).collect();
+        board_c1.fields = c(&design, "C1").fields.into_iter().collect();
+        let plan = plan_sync(&source, &design, &board_with(vec![board_c1]));
+        let update = plan
+            .changes
+            .iter()
+            .find_map(|change| match change {
+                PlannedChange::Update { reference, exclude, .. } if reference == "C1" => Some(*exclude),
+                _ => None,
+            })
+            .expect("C1 is updated for its attributes");
+        assert_eq!(update, Exclusions { bom: true, pos_files: true });
     }
 
     /// The invariant that would have caught #244 on its own.
@@ -4691,6 +5023,7 @@ mod tests {
             "NE555",
             "/root/u3",
             false,
+            Exclusions::default(),
             &BTreeMap::from([("1".to_string(), "VCC".to_string())]),
             &BTreeMap::new(),
         )
@@ -4712,6 +5045,7 @@ mod tests {
             "R1",
             "1k",
             &[konnect_ipc::IpcPadDefinition {
+                extras: Default::default(),
                 number: "1".to_string(),
                 pad_type: "smd".to_string(),
                 shape: "rect".to_string(),
@@ -4748,9 +5082,11 @@ mod tests {
             value: "10k".to_string(),
             symbol_path: "/root/symbol".to_string(),
             dnp: true,
+            exclude: Exclusions::default(),
             pad_nets: BTreeMap::from([("1".to_string(), "VCC".to_string())]),
             fields: Vec::new(),
             fields_changed: Vec::new(),
+            attributes_changed: Vec::new(),
             restore_zones: 0,
             preserve: PreservedBoardState {
                 position: Point { x: 25.0, y: 30.0 },
@@ -4799,6 +5135,7 @@ mod tests {
                 "U1",
                 "MCU",
                 &[konnect_ipc::IpcPadDefinition {
+                    extras: Default::default(),
                     number: "EP".to_string(),
                     pad_type: "smd".to_string(),
                     shape: "rect".to_string(),
@@ -4839,9 +5176,11 @@ mod tests {
             value: "MCU".to_string(),
             symbol_path: "/root/u1".to_string(),
             dnp: false,
+            exclude: Exclusions::default(),
             pad_nets: BTreeMap::from([("EP".to_string(), "GND".to_string())]),
             fields: Vec::new(),
             fields_changed: Vec::new(),
+            attributes_changed: Vec::new(),
             restore_zones: 0,
             preserve: PreservedBoardState {
                 position: Point { x: 10.0, y: 10.0 },
@@ -4883,6 +5222,7 @@ mod tests {
                 layer: "F.Cu".to_string(),
                 locked: false,
                 dnp: false,
+                exclude: Exclusions::default(),
                 not_in_schematic: false,
                 fields: BTreeMap::new(),
                 zone_count: 0,
@@ -5586,6 +5926,302 @@ mod tests {
     /// live board between requests, so the assertions below are an independent
     /// readback of what the apply actually left behind.
     #[tokio::test]
+    async fn a_committed_sync_whose_read_back_fails_says_committed_not_preflight_conflict() {
+        use crate::router::ToolRouter;
+        use crate::tools::cli::test_support::write_script;
+        use crate::tools::{ServerConfig, ToolContext};
+        use konnect_ipc::gen::kiapi;
+        use prost::Message;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct MockBoard {
+            footprints: Arc<Mutex<Vec<prost_types::Any>>>,
+            zones: Arc<Mutex<Vec<prost_types::Any>>>,
+        }
+
+        fn ok_item_status() -> kiapi::common::commands::ItemStatus {
+            kiapi::common::commands::ItemStatus {
+                code: kiapi::common::commands::ItemStatusCode::IscOk as i32,
+                error_message: String::new(),
+            }
+        }
+
+        fn schematic_backed_resistor() -> prost_types::Any {
+            const CAPTURE: &[u8] = include_bytes!("../../tests/fixtures/issue_474_r1.ipc.bin");
+            let mut footprint = kiapi::board::types::FootprintInstance::decode(CAPTURE)
+                .expect("the checked-in KiCad IPC capture must decode");
+            footprint.symbol_path = Some(kiapi::common::types::SheetPath {
+                path: vec![
+                    kiapi::common::types::Kiid {
+                        value: "sheet-uuid".to_string(),
+                    },
+                    kiapi::common::types::Kiid {
+                        value: "symbol-uuid".to_string(),
+                    },
+                ],
+                path_human_readable: "/Power/".to_string(),
+            });
+            set_field_text(&mut footprint.value_field, "Value", "1k");
+            konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance")
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let schematic = directory.path().join("preserve.kicad_sch");
+        let board = directory.path().join("preserve.kicad_pcb");
+        let exported = directory.path().join("preserve.net");
+        std::fs::write(
+            &schematic,
+            include_bytes!("../../tests/fixtures/structural_scans_kicad10.kicad_sch"),
+        )
+        .unwrap();
+        std::fs::write(
+            &board,
+            include_bytes!("../../tests/fixtures/specctra_two_resistors.kicad_pcb"),
+        )
+        .unwrap();
+        std::fs::write(
+            &exported,
+            ONE_RESISTOR
+                .replace("Resistor_SMD:R_0603_1608Metric", "Resistor_SMD:R_0402")
+                .replace("/Power/VCC", "VCC"),
+        )
+        .unwrap();
+
+        let unix_source = exported.to_string_lossy().replace('\'', "'\\''");
+        let windows_source = exported.to_string_lossy();
+        let cli = write_script(
+            directory.path(),
+            "fake-kicad-cli-sync",
+            &format!(
+                "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then\n    shift\n    cp '{unix_source}' \"$1\"\n    exit $?\n  fi\n  shift\ndone\nexit 2\n"
+            ),
+            &format!(
+                "@echo off\r\n:loop\r\nif \"%~1\"==\"\" exit /b 2\r\nif \"%~1\"==\"--output\" goto found\r\nshift\r\ngoto loop\r\n:found\r\nshift\r\ncopy /Y \"{windows_source}\" \"%~1\" >nul\r\nexit /b %ERRORLEVEL%\r\n"
+            ),
+        );
+
+        let schematic_backed = schematic_backed_resistor();
+        let logo = konnect_ipc::builders::pack_any(
+            &board_only_instance("logo-live", "REF**"),
+            "kiapi.board.types.FootprintInstance",
+        );
+        let fiducial = konnect_ipc::builders::pack_any(
+            &board_only_instance("fiducial-live", "REF**"),
+            "kiapi.board.types.FootprintInstance",
+        );
+        let copper_zone = prost_types::Any {
+            type_url: "type.googleapis.com/kiapi.board.types.Zone".to_string(),
+            value: include_bytes!("../../tests/fixtures/issue_474_copper_zone_0.ipc.bin").to_vec(),
+        };
+        let keepout = prost_types::Any {
+            type_url: "type.googleapis.com/kiapi.board.types.Zone".to_string(),
+            value: include_bytes!("../../tests/fixtures/issue_474_zone_0.ipc.bin").to_vec(),
+        };
+        let copper_kind = kiapi::board::types::Zone::decode(copper_zone.value.as_slice())
+            .expect("captured copper zone");
+        let keepout_kind = kiapi::board::types::Zone::decode(keepout.value.as_slice())
+            .expect("captured rule area");
+        assert_eq!(
+            copper_kind.r#type,
+            kiapi::board::types::ZoneType::ZtCopper as i32
+        );
+        assert_eq!(
+            keepout_kind.r#type,
+            kiapi::board::types::ZoneType::ZtRuleArea as i32
+        );
+        let state = MockBoard {
+            footprints: Arc::new(Mutex::new(vec![schematic_backed, logo, fiducial])),
+            zones: Arc::new(Mutex::new(vec![copper_zone, keepout])),
+        };
+        let footprints_before = state.footprints.lock().unwrap().clone();
+        let zones_before = state.zones.lock().unwrap().clone();
+        let responder_state = state.clone();
+
+        let server = crate::tools::pcb_board::board_mock::spawn_kicad_holding_board(
+            &board,
+            move |command| {
+                if command.type_url.ends_with("SaveDocumentToString") {
+                    let request = kiapi::common::commands::SaveDocumentToString::decode(
+                        command.value.as_slice(),
+                    )
+                    .expect("snapshot request");
+                    return Some(konnect_ipc::builders::pack_any(
+                        &kiapi::common::commands::SavedDocumentResponse {
+                            document: request.document,
+                            contents: include_str!(
+                                "../../tests/fixtures/specctra_two_resistors.kicad_pcb"
+                            )
+                            .into(),
+                        },
+                        "kiapi.common.commands.SavedDocumentResponse",
+                    ));
+                }
+                if command.type_url.ends_with("GetItems") {
+                    let request =
+                        kiapi::common::commands::GetItems::decode(command.value.as_slice())
+                            .expect("GetItems request");
+                    let requested = request.types.first().copied().unwrap_or_default();
+                    let items = match kiapi::common::types::KiCadObjectType::try_from(requested) {
+                        Ok(kiapi::common::types::KiCadObjectType::KotPcbFootprint) => {
+                            responder_state.footprints.lock().unwrap().clone()
+                        }
+                        Ok(kiapi::common::types::KiCadObjectType::KotPcbZone) => {
+                            responder_state.zones.lock().unwrap().clone()
+                        }
+                        _ => Vec::new(),
+                    };
+                    return Some(konnect_ipc::builders::pack_any(
+                        &kiapi::common::commands::GetItemsResponse {
+                            header: None,
+                            status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                            items,
+                        },
+                        "kiapi.common.commands.GetItemsResponse",
+                    ));
+                }
+                if command.type_url.ends_with("GetNets") {
+                    return Some(konnect_ipc::builders::pack_any(
+                        &kiapi::board::commands::NetsResponse {
+                            nets: vec![
+                                kiapi::board::types::Net {
+                                    code: Some(kiapi::board::types::NetCode { value: 1 }),
+                                    name: "/Power/VCC".to_string(),
+                                },
+                                kiapi::board::types::Net {
+                                    code: Some(kiapi::board::types::NetCode { value: 2 }),
+                                    name: "GND".to_string(),
+                                },
+                            ],
+                        },
+                        "kiapi.board.commands.NetsResponse",
+                    ));
+                }
+                if command.type_url.ends_with("GetBoundingBox") {
+                    return Some(crate::tools::pcb_board::board_mock::kicad_bounding_boxes(
+                        command,
+                        |_| (0.0, 0.0, 50.0, 40.0),
+                    ));
+                }
+                if command.type_url.ends_with("BeginCommit") {
+                    return Some(konnect_ipc::builders::pack_any(
+                        &kiapi::common::commands::BeginCommitResponse {
+                            id: Some(kiapi::common::types::Kiid {
+                                value: "commit-474".to_string(),
+                            }),
+                        },
+                        "kiapi.common.commands.BeginCommitResponse",
+                    ));
+                }
+                if command.type_url.ends_with("UpdateItems") {
+                    let request =
+                        kiapi::common::commands::UpdateItems::decode(command.value.as_slice())
+                            .expect("UpdateItems request");
+                    let mut board_footprints = responder_state.footprints.lock().unwrap();
+                    let mut updated_items = Vec::new();
+                    for updated in request.items {
+                        let updated_fp = kiapi::board::types::FootprintInstance::decode(
+                            updated.value.as_slice(),
+                        )
+                        .expect("updated footprint");
+                        let updated_id =
+                            updated_fp.id.as_ref().expect("updated KIID").value.clone();
+                        let position = board_footprints
+                            .iter()
+                            .position(|item| {
+                                kiapi::board::types::FootprintInstance::decode(
+                                    item.value.as_slice(),
+                                )
+                                .ok()
+                                .and_then(|fp| fp.id)
+                                .is_some_and(|id| id.value == updated_id)
+                            })
+                            .expect("existing update target");
+                        board_footprints[position] = updated.clone();
+                        updated_items.push(kiapi::common::commands::ItemUpdateResult {
+                            status: Some(ok_item_status()),
+                            item: Some(updated),
+                        });
+                    }
+                    return Some(konnect_ipc::builders::pack_any(
+                        &kiapi::common::commands::UpdateItemsResponse {
+                            header: None,
+                            status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                            updated_items,
+                        },
+                        "kiapi.common.commands.UpdateItemsResponse",
+                    ));
+                }
+                if command.type_url.ends_with("EndCommit") {
+                    return Some(konnect_ipc::builders::pack_any(
+                        &kiapi::common::commands::EndCommitResponse {},
+                        "kiapi.common.commands.EndCommitResponse",
+                    ));
+                }
+                None
+            },
+        );
+
+        // Review A-1: every GetItems after the sync's commit fails.
+        let server = crate::test_support::FaultAfterCommit::wrap(server, &["GetItems"], kiapi::common::ApiStatusCode::AsNotReady);
+        let router = Arc::new(ToolRouter::new());
+        router.load("sch_export").await.expect("registered toolset");
+        let tool = router
+            .get_tool("update_pcb_from_schematic")
+            .await
+            .expect("registered sync tool");
+        let context = Arc::new(ToolContext::new(
+            ServerConfig {
+                kicad_cli: cli.to_string_lossy().to_string(),
+                kicad_binary: String::new(),
+                ipc_address: server.address().to_string(),
+                project_dir: None,
+                jlcpcb_db_path: None,
+                auto_load_toolsets: false,
+                eager_toolsets: false,
+            },
+            router,
+        ));
+        let paths = serde_json::json!({
+            "schematic": schematic.to_string_lossy(),
+            "board": board.to_string_lossy(),
+        });
+        let dry_run = (tool.handler)(&paths, context.clone()).await.unwrap();
+        let dry_run: serde_json::Value = serde_json::from_str(&match &dry_run.content[0] {
+            ToolContent::Text { text } => text.clone(),
+            _ => panic!("sync response was not JSON text"),
+        })
+        .unwrap();
+        assert_eq!(dry_run["status"], "ready", "{dry_run:#}");
+        let apply = serde_json::json!({
+            "schematic": schematic.to_string_lossy(),
+            "board": board.to_string_lossy(),
+            "dry_run": false,
+            "expected_plan_revision": dry_run["plan_revision"],
+        });
+        let applied = (tool.handler)(&apply, context).await.unwrap();
+        let normalised = crate::mcp::error::normalize_editor_not_ready(applied);
+        assert!(normalised.is_error);
+        let applied: serde_json::Value = serde_json::from_str(&match &normalised.content[0] {
+            ToolContent::Text { text } => text.clone(),
+            _ => panic!("sync response was not JSON text"),
+        })
+        .unwrap();
+        assert!(server.committed(), "{applied:#}");
+        assert_eq!(applied["error"]["kind"], "failed_after_commit", "{applied:#}");
+        assert_eq!(applied["committed"], true, "{applied:#}");
+        assert_eq!(applied["commit_outcome"], "committed", "{applied:#}");
+        assert_eq!(applied["failed_step"], "read_back", "{applied:#}");
+        assert_eq!(applied["status"], "applied_unverified", "{applied:#}");
+        assert_eq!(applied["planned"]["updated"], 1, "{applied:#}");
+        let message = applied["message"].as_str().unwrap();
+        assert!(!message.contains("not modified") && !message.contains("Nothing was done"), "{message}");
+        let r1 = kiapi::board::types::FootprintInstance::decode(state.footprints.lock().unwrap()[0].value.as_slice()).unwrap();
+        assert_eq!(board_footprint_from_instance(&r1).unwrap().value, "10k", "the sync is on the board");
+        let _ = (footprints_before, zones_before);
+    }
+
+    #[tokio::test]
     async fn issue_474_apply_preserves_every_board_only_object() {
         use crate::router::ToolRouter;
         use crate::tools::cli::test_support::write_script;
@@ -5971,6 +6607,7 @@ mod tests {
             footprint_id: footprint_id.to_string(),
             symbol_path: format!("/{reference}-uuid"),
             dnp: false,
+            exclude: Exclusions::default(),
             pad_nets: pads
                 .iter()
                 .map(|pad| (pad.to_string(), format!("{reference}-{pad}")))
@@ -6794,7 +7431,7 @@ mod tests {
     #[test]
     fn a_plan_that_never_reached_the_board_reports_no_staging() {
         let plan = plan_adding(Vec::new());
-        let body = match &sync_response(&plan, "conflict", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new() }).content[0] {
+        let body = match &sync_response(&plan, "conflict", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new(), intent_note: None }).content[0] {
             ToolContent::Text { text } => serde_json::from_str::<serde_json::Value>(text).unwrap(),
             _ => panic!("sync response was not JSON text"),
         };
@@ -7084,6 +7721,7 @@ mod tests {
             footprint_id: STOCK_0603.into(),
             symbol_path: "/c1-uuid".into(),
             dnp,
+            exclude: Exclusions::default(),
             pad_nets: BTreeMap::new(),
             position: Point { x: 10.0, y: 10.0 },
             fields: Vec::new(),
@@ -7327,6 +7965,37 @@ mod tests {
         assert_eq!(footprint_fields_and_zones(&footprint).0.get("MPN").map(String::as_str), Some("RC0603"));
     }
 
+    /// Review 2b part 1, F7: the sync's Add path carries the library's
+    /// footprint-level rules, net ties and private layers, like
+    /// place_component.
+    #[test]
+    fn added_footprint_carries_footprint_level_rules_net_ties_and_private_layers() {
+        use konnect_ipc::gen::kiapi::board::types as board;
+        use prost::Message;
+        let source = r#"(footprint "RULES" (version 20260206) (layer "F.Cu")
+	(clearance 0.2) (solder_mask_margin 0.07) (solder_paste_ratio -0.1) (zone_connect 1)
+	(net_tie_pad_groups "1,2")
+	(private_layers "User.6")
+	(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+	(pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+)"#;
+        let part = prepare_footprint_source(source).unwrap();
+        let item = konnect_ipc::KiCadIpcClient::build_footprint_item(
+            "L:RULES", "R1", "v", &part.pads, &part.graphics, &part.fields, 0.0, 0.0, 0.0, "F.Cu",
+        )
+        .unwrap();
+        let mut footprint = board::FootprintInstance::decode(item.value.as_slice()).unwrap();
+        apply_library_data(&mut footprint, &part).unwrap();
+        let overrides = footprint.overrides.expect("overrides sent");
+        assert_eq!(overrides.copper_clearance.map(|d| d.value_nm), Some(200_000));
+        assert_eq!(overrides.solder_mask.and_then(|m| m.solder_mask_margin).map(|d| d.value_nm), Some(70_000));
+        assert_eq!(overrides.solder_paste.and_then(|p| p.solder_paste_margin_ratio).map(|r| r.value), Some(-0.1));
+        assert_eq!(overrides.zone_connection, board::ZoneConnectionStyle::ZcsThermal as i32);
+        let definition = footprint.definition.unwrap();
+        assert_eq!(definition.net_ties.iter().map(|t| t.pad_number.clone()).collect::<Vec<_>>(), [vec!["1".to_string(), "2".to_string()]]);
+        assert_eq!(definition.private_layers, [konnect_ipc::builders::layer_from_name("User.6") as i32]);
+    }
+
     /// Item 2 after review H1 (user decision): an existing footprint that
     /// lacks its library zones is reported and left alone, and the plan is a
     /// `noop`; only `restore_footprint_zones` puts them back, turned with the
@@ -7370,6 +8039,7 @@ mod tests {
         let plan = plan_sync_with("n", &design, &board, &library, &RestoreZones::All);
         // Built: the zone sits on the footprint, turned 90°.
         let pad = |number: &str, x: f64| konnect_ipc::IpcPadDefinition {
+            extras: Default::default(),
             number: number.to_string(),
             pad_type: "smd".to_string(),
             shape: "rect".to_string(),
@@ -7426,11 +8096,47 @@ mod tests {
 		(polygon (pts (xy 1.27 -0.635) (xy -1.27 -0.635) (xy -1.27 0.635) (xy 1.27 0.635)))))"#;
 
     fn response_json(plan: &SyncPlan, status: &str, readback: Option<&super::Readback>) -> serde_json::Value {
-        let paths = ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new() };
+        let paths = ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new(), intent_note: None };
         match &sync_response(plan, status, 1, readback, &paths).content[0] {
             ToolContent::Text { text } => serde_json::from_str(text).unwrap(),
             _ => panic!("not JSON text"),
         }
+    }
+
+    /// Review M-2 (the eth board's TP1-TP6 and J3): the footprint carries
+    /// "exclude from BOM / position files" from its library and the symbol
+    /// states neither. The sync clears them as KiCad's update does, and the
+    /// dry run shows it: the row's `attributes_changed`, the diff's
+    /// `attributes_changed`, and an action pointing at set_symbol_flags.
+    #[test]
+    fn a_cleared_library_exclusion_is_shown_in_the_plan_before_the_apply() {
+        let mut tp = board_resistor("TP1", Some("/tp1"));
+        tp.exclude = Exclusions { bom: true, pos_files: true };
+        let design = ExportedDesign { components: vec![resistor("TP1", "/tp1")], skipped: Vec::new(), unassigned: Vec::new() };
+        let plan = plan_sync("netlist", &design, &board_with(vec![tp]));
+        assert_eq!(plan.status, PlanStatus::Ready, "{plan:?}");
+        let json = response_json(&plan, "ready", None);
+        let row = &json["changes"][0];
+        assert_eq!(row["fields_changed"], serde_json::json!([]));
+        assert_eq!(
+            row["attributes_changed"],
+            serde_json::json!([
+                {"attribute": "exclude_from_bom", "from": true, "to": false},
+                {"attribute": "exclude_from_pos_files", "from": true, "to": false},
+            ]),
+            "{json:#}"
+        );
+        assert_eq!(json["diff"]["attributes_changed"]["count"], 1, "{json:#}");
+        let action = json["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "review_cleared_attributes").unwrap_or_else(|| panic!("{json:#}"));
+        assert_eq!(action["tool"], "set_symbol_flags");
+        assert!(action["why"].as_str().unwrap().contains("TP1 (exclude_from_bom, exclude_from_pos_files)"), "{action}");
+        // The same footprint with the symbol stating them: nothing to do.
+        let mut stated = resistor("TP1", "/tp1");
+        stated.exclude = Exclusions { bom: true, pos_files: true };
+        let mut tp = board_resistor("TP1", Some("/tp1"));
+        tp.exclude = Exclusions { bom: true, pos_files: true };
+        let plan = plan_sync("netlist", &ExportedDesign { components: vec![stated], skipped: Vec::new(), unassigned: Vec::new() }, &board_with(vec![tp]));
+        assert!(plan.changes.is_empty(), "{:?}", plan.changes);
     }
 
     /// The diff is action-first, compact by default, and says whether it was
@@ -7685,6 +8391,7 @@ mod tests {
                 layer: node.find_str("layer").unwrap().to_string(),
                 locked: false,
                 dnp: false,
+                exclude: Exclusions::default(),
                 not_in_schematic: false,
                 fields,
                 zone_count: node.find_all("zone").len(),
@@ -7781,6 +8488,7 @@ mod tests {
             .iter()
             .filter(|n| !n.is_empty())
             .map(|number| konnect_ipc::IpcPadDefinition {
+                extras: Default::default(),
                 number: number.clone(),
                 pad_type: "smd".to_string(),
                 shape: "rect".to_string(),

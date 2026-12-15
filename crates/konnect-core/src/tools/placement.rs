@@ -1186,12 +1186,9 @@ async fn handle_bga_fanout(
     .await?
     {
         Ok(created) => created,
-        Err(failure) => {
-            return Ok(CallToolResult::error(format!(
-                "fanout not applied: {failure}. The plan is unchanged; apply requires \
-                 the board open in a running KiCad."
-            )))
-        }
+        // Review 2b2 L-1: the typed commit outcome (an unknown push is
+        // `unknown`, never "not applied").
+        Err(failure) => return Ok(super::commit_outcome::live_failure_reply("bga_fanout", "failed", &failure)),
     };
     let mut response = plan;
     response["applied"] = json!(true);

@@ -3096,3 +3096,107 @@ Report: `reviews/pass36-report.md`, section "Fix round 2 (2026-12-04)".
 - The JLCPCB assembly export still needs a live KiCad for CPL midpoints; offline the BOM checks run only through the harness.
 - `routability::NetRules::with_dru` and `route_verdict::dru_groups` still read `.kicad_dru` themselves (comment lines with unbalanced parens break `with_dru`); `integration.rs` does not show `diagnostics_note`; D3 (route_log.rs) not done.
 - The three boards now have unchecked parts (connectors, switches, crystals, a QSOP, red LEDs by colour name) and two package-name mismatches (eth U7, U9): they need a person's `confirm` before the export reads complete.
+
+## Review fixes round 2b, part 1: placement keeps the library's pad settings (Fable G-H1)
+
+Placing a footprint (`place_component`, `add_mounting_hole`, `duplicate_component`, `place_array`, the Add path of `update_pcb_from_schematic`) built each pad from number, type, shape, position, size, drill, layers and round-rect ratio only. Every other pad clause of the library was dropped without a word. On the eth board the six fiducials lost their 2 mm mask opening, their clearance and their fiducial property.
+
+| Where | Change |
+|---|---|
+| `konnect_ipc::IpcPadExtras` (new), `IpcPadDefinition.extras` | Carries `solder_mask_margin`, `solder_paste_margin`, `solder_paste_margin_ratio`, `clearance`, `zone_connect`, `thermal_bridge_width`, `thermal_bridge_angle`, `thermal_gap`, `chamfer_ratio` + `chamfer`, `rect_delta`, the shape offset in `(drill … (offset x y))`, `die_length`, `(property pad_prop_…)`, `remove_unused_layers`, `keep_end_layers`. |
+| `pcb_components::extract_pad_definitions` | Reads those clauses. A pad clause it does not know, a property it does not know, or enabled teardrops refuses the footprint by name (custom-shape pads were already refused). `net`, `pinfunction`, `pintype`, ids are skipped: the board sets them. |
+| `KiCadIpcClient::build_footprint_item` | Sends them: mask/paste on both outer layers, clearance override, zone connection, spokes, chamfered shape (`roundrect` + `chamfer` is KiCad's chamfered rectangle), trapezoid delta, shape offset (in the pad's frame; it used to be zeroed), die length, fabrication property, unused-layer mode. The spoke angle is always written out (the file's default: 45° for a circle, else 90°), because KiCad's own fallback differs for a trapezoid. |
+| `board_types.proto` | `Pad.fab_property` (16) and `PadFabricationProperty` declared (KiCad 10.0.7+). `wire::KnownFields` replaces the "highest known field" constants, so 14 and 15 are still carried as bytes and 16 is not carried twice. A pad decoded, edited and sent back now keeps its property without the carry. |
+| `library_footprint::FootprintRules` (new) | Footprint-level `clearance`, `solder_mask_margin`, `solder_paste_margin`, `solder_paste_margin_ratio`, `zone_connect`, `net_tie_pad_groups`, `private_layers` reach the board on both placement paths (a library net tie used to be no net tie on the board). |
+| `place_component` | The library's keep-outs and rule areas are placed with the footprint (the schematic sync has done so since Pass 30). The reply lists them in `library_zones: {added, not_added}`. |
+
+### Live check (KiCad 10.0.8, `reviews/review-fixes-2b-artefacts/gh1_live.py`)
+Fifteen stock footprints placed, saved, then KiCad's own DRC asked which differ from the library (`lib_footprint_mismatch`).
+- Before (00c690b): 13 of 15 differ (all but the two ordinary controls).
+- After: 11 of 15 identical. Every pad of all 15 is identical to the library (`fpdiff.py`).
+
+### Known limits
+- Four of the fifteen still differ for reasons that are not pad settings: a closed `fp_poly` that repeats its first point comes back from KiCad without the repeat (HDC2080, ESP32-S2-MINI-1), and three footprints with a keep-out zone (cause in "Accepted library differences" below).
+- `update_footprints_from_library` (typed refresh) still refuses these pad clauses; it does not use the new reader yet.
+- Teardrops (`Pad.teardrop`, 14) and zone layer overrides (15) are not declared; enabled library teardrops refuse the footprint.
+- A footprint already on a board is not repaired: place it again, or set the pad values in KiCad.
+
+### Tests
+- `pcb_components::tests::pad_level_library_settings_are_carried_into_the_placed_item`, `wire::tests::*`.
+
+### Review fix round (independent Opus review, `reviews/review-fixes-2b-part1-review.md`)
+| Finding | Change |
+|---|---|
+| F1 | A footprint file older than KiCad 9's format (`version` <= 20240201, or none) writes 0 for "inherit". `library_footprint::zero_means_inherit` reads the version; a 0 pad or footprint `solder_mask_margin`, `solder_paste_margin`, `solder_paste_margin_ratio` or `clearance` in such a file is no override (as KiCad's `parsePAD` reads it). It used to become an explicit 0 override, silently (KiCad's parity check does not flag it). |
+| F2 | `LibraryExtras::add_zones` leaves out a library zone that cannot go on this board (only inner layers the board lacks, or an unreadable board file) instead of refusing the whole footprint; `place_component`'s `library_zones.not_added` names it with the reason, as the schematic sync does. Two stock footprints (`Connector_DIMM:SODIMM-200_*`) were refused on 2-layer boards. |
+| F3 | Accepted pad clauses KiCad 10 accepts: `(locked …)` (ignored, as KiCad does), `(property none)` / `(property)` (no property), `(zone_connect -1)` (inherit; also at footprint level). Everything that changes copper or mask and cannot be sent still refuses by name. |
+| F4 | `duplicate_component` goes through `PreparedFootprintPlacement` (same item as `place_component`: footprint rules, keep-outs) and lists `library_zones`; it used to drop the keep-outs without a word. `place_array` now applies the library's attributes, models, footprint rules, net ties, private layers and keep-outs to every instance and lists `library_zones`; it used to place bare pads and drawings. |
+| F7 | Tests for the footprint-level rules on both placement paths, the keep-out step, the pre-9.0 zero, the newly accepted clauses, chamfer corners and the unused-layer modes. |
+
+### Accepted library differences (KiCad's `lib_footprint_mismatch` after a correct placement)
+A board-side `lib_footprint_mismatch` for these reasons is expected and has no effect on fabrication; `build.py` may accept it with the reason.
+- **Keep-out / rule area settings.** A library zone carries `(connect_pads (clearance …))`, `(min_thickness …)` and `(fill (thermal_gap …) (thermal_bridge_width …) (island_removal_mode …))` even on a rule area. KiCad 10.0.8's API reads only the keep-out flags of a rule area (`ZONE::Deserialize`, docdb `kicad-10-0-8-zone`); the new zone takes the board's default zone settings. KiCad's library parity (`zoneNeedsUpdate`) compares clearance, thermal gap, spoke width, minimum thickness and island settings also for rule areas, so the footprint reads as different (e.g. 0.254 mm against the board default). A rule area has no fill; nothing is manufactured from these values. Not fixable through the API.
+- **Net-tie groups without spaces.** `FOOTPRINT::Deserialize` rebuilds each net-tie group as `"a, b"` from its pad numbers. A library group `"1,2"` comes back as `"1, 2"` and parity reports "Net tie pad groups differ". Same pads, same meaning (KiCad splits and trims the group). Stock footprints affected: 7 (2 of them have custom pads and refuse anyway).
+- **Closed `fp_poly` with a repeated first point** (see Known limits), and filled copper `fp_poly` in some net-tie footprints (e.g. `NetTie-2_SMD_Pad0.5mm`): a graphics round trip, older than this change.
+
+### Still open after the fix round
+- The file fallback of `place_component` inserts the library text into the board; a pre-9.0 footprint's 0 then becomes an override under the board's newer version (F1 on the file path).
+- `update_footprints_from_library` (typed refresh) still refuses these pad clauses.
+
+## Review fixes round 2b, part 2 (2026-12-15)
+
+Six items from the whole-fork review (`reviews/rust-full-review/`) and its re-check. Report: `reviews/review-fixes-2b2-report.md` in the project repo. Every reply field that changed is listed here, because `boards/*/build.py` reads them.
+
+### 1. One typed commit outcome (F-COMMIT1, A-1, C-M1, F-SES2, Pass 37 L-R1, round 2a L1)
+A live writer used to say "refused" or "nothing was changed" when a step *after* its commit failed (a read-back, a DRC, a log write), and some fell back to a saved-file write that doubled the change.
+
+| Where | Change |
+|---|---|
+| `konnect_ipc::outcome` (new) | `CommitOutcome` (`committed` / `not_committed` / `unknown`), `AfterCommitFailure {step, error, outcome, rollback}`, `after_commit!`. An IPC closure returns `Err` before or at the commit; a step after it returns `Ok(Err(AfterCommitFailure))`. `place_footprint` returns `AfterCommit<T>` (API type change). |
+| `tools::commit_outcome` (new) | `after_commit_reply`, `live_failure_reply`, `with_outcome`. |
+| Error kind `failed_after_commit` (new) | Fields `operation`, `failed_step`, `commit_outcome`, `retry_safe: false`, `reason`. |
+| Reply fields on an after-commit failure (new) | `committed` (true, or null when unknown), `commit_outcome`, `failed_step`, `undo` (what KiCad's undo removes), `rollback` (what was done about it, or null), `next_step`, `message`. Never "refused", never a file fallback. |
+| Reply fields on a failure before the commit | `committed: false`, `commit_outcome: not_committed` added. An uncertain push (`ipc_outcome_unknown`) and a recovered batch (`ipc_batch_recovered`) carry `commit_outcome: unknown`. |
+| Tools | lock_routing, fanout_to_plane, add_keepout_area, delete_vias, rip_up_nets (the rip-up is logged; new `nets_ripped`, `route_log_note` on an after-commit failure), route_path (never the saved-file fallback after a commit), apply_specctra_ses, tidy_routes (restores its checkpoint; gate failures carry `commit_outcome`), update_pcb_from_schematic (a committed sync whose read-back fails says `status: applied_unverified` with `planned`, not a preflight conflict), place_component, add_mounting_hole, duplicate_component, fit_3d_model, replay_route_lock, apply_pin_swaps. |
+| `replay_route_lock` (L-R1) | An uncertain push says `commit_outcome: unknown` with `needs_action` (restore_checkpoint), not "nothing was committed". A failure after the write is kind `failed_after_commit` (was `handler_error`); `committed` is false when the checkpoint was restored. |
+| `mcp::error::normalize_editor_not_ready` (2a-L1) | Reads `commit_outcome` / `committed` instead of guessing from "applied"/"written". |
+| Gate rollbacks | `pcb_routing::compensate`, shared; a rollback that cannot be proven is `unknown`; a proven rollback is rebuilt as text so it never reads as an unreachable KiCad. |
+
+### 2. One pad geometry (F-PAD1, C-M2)
+`konnect_sexp::bounds::{PadFrame, pad_frame, PadGeometry, pad_geometry}`. The copper is at the pad position plus the rotated shape offset (`PAD::ShapePos`); the hole stays at the pad position (`PAD::BuildEffectiveShapes`), KiCad 10.0.8 `pcbnew/pad.cpp` 1586-1598, 1161, 1182 (docdb `kicad-10-0-8-pad`). The outline of a trapezoid is its four corners; a custom pad is the convex hull of its anchor and primitives (was the anchor rectangle). `fanout::collect_pads` uses it, so every `CopperPad` consumer does (design_intent, plane_status, routability, route_quality, DSN, pin_swap, rip-up, route_lock, placement). **`CopperPad.center` is now the copper centre** (was the pad position); the drill comes from the geometry's hole.
+
+### 3. Route log (D3)
+`route_log::read` parses event by event. A bad event costs that event; it stays in the file as written. A log that is not a JSON list is moved aside to `<stem>.json.corrupt-<unix seconds>` (never overwritten) and a new log starts. **`check_routability` `rip_up_state.log_note`** now also names skipped events and set-aside logs (`route_log::health`).
+
+### 4. Unusable design intent (F-INT1)
+A design intent file next to the board that cannot be read used to be treated as "no intent". Now `export_specctra_dsn`, `apply_specctra_ses`, `rip_up_nets`, `tidy_routes` and `route_path`'s independent batch (`drc_gate` with more than one route) refuse: kind `invalid_argument`, field `board`, message "<tool> refused: the design intent beside the board cannot be used (...). ... Nothing was changed", `commit_outcome: not_committed` where the tool is live. `check_routability` runs on and says so (`intent_note`, as before). **`update_pcb_from_schematic`** runs on and adds an action `{"action": "fix_design_intent", "tool": "set_design_intent", "why": ...}`.
+
+### 5. One DRU reader (2c-L3)
+`kicad_dru::{parse, length_mm, constraint_rules, condition_names}` serve `NetRules`, the fanout's constraint rules, `route_verdict::dru_groups` (sides A and B), `route_lock`'s clearance and routability's DRU widths. All drop comment lines and read KiCad's units (mm, mil, in, um). No reply shape changes; values read from `mil`/`um` rules that used to be misread are now right.
+
+### 6. G-M2 to G-M5 (Fable second opinion)
+| Item | Change |
+|---|---|
+| G-M2 `export_manufacturing_package` | Runs KiCad's DRC (with the project's rules) twice on the exported board text: with `--refill-zones` and as saved. Errors, unconnected items, or a difference between the two (fills stale) make the package incomplete ("Refill the zones (refill_zones, then save) and export again"). New argument **`require_checks`** (default true); false takes the package anyway and the summary says "UNCHECKED". New reply fields **`board_sha256`, `checked`, `require_checks`, `checks`** (`ran`, `error`, `drc_refilled`, `drc_as_saved`, `fills`: `stale` / `no_difference_found`, `rules`), **`check_file`**; the summary starts "Complete package, checked", "Complete package, UNCHECKED (require_checks false)" or "INCOMPLETE package". New file **`package-check.json`** in the output folder (board, sha256, source, checks, files). |
+| G-M3 `update_pcb_from_schematic` | Copies the symbol's "exclude from BOM" and "exclude from position files" to the footprint attributes (instance and definition), as KiCad's updater does (`board_netlist_updater.cpp` ~733-845, docdb `kicad-10-0-8-board-netlist-updater`; netlist property names from `netlist_exporter_xml.cpp` 393-411, docdb `kicad-10-0-8-netlist-exporter-xml`). A difference alone now plans an update. **Behaviour change:** a symbol with `in_bom no` used to be dropped from the sync (its footprint was then treated as not in the schematic); it is now kept and marked. Plan rows (compact) gain **`dnp`, `exclude_from_bom`, `exclude_from_pos_files`**; full rows gain **`exclude: {bom, pos_files}`**. |
+| G-M3 `set_symbol_flags` (new tool, `sch_batch`) | `{schematic, edits: [{reference, dnp?, exclude_from_bom?, exclude_from_pos_files?}]}` sets KiCad's `(dnp)`, `(in_bom)`, `(in_pos_files)` on every placed unit, in KiCad's node order (`sch_io_kicad_sexpr.cpp` 775-779, docdb `kicad-10-0-8-sch-io-kicad-sexpr`), one atomic write; a variant's flags are not touched. Reply `{schematic, written, updated: [{reference, units, flags: {name: {from, to}}}], next_step}`. An unknown reference or an edit with no flag refuses (`invalid_argument`, nothing written). |
+| G-M4 `check_design_intent` (plane_connection, tie_path / hot loop / crystal local ground) | A pour joins a pad to a via, a through-hole pad or another pad only through its own copper: `tools::copper_path::CopperField` measures the shortest way inside the fill polygons KiCad stored (thermal spokes, slots, necks), on a grid (≤ 400 cells a side, step ≥ 0.05 mm, octile steps, 15 mm reach); when the straight gap is all copper it is used exactly. The straight gap is still reported. Fields: plane_connection `pour` gains **`nearest_straight_mm`, `measure`** (`nearest_plane_via_mm` is now the way through the copper); local joins gain **`pour_path_mm`, `pour_path_grid_mm`, `pour_measure`** (`pour_distance_mm` stays the straight gap). The pass/fail uses the way through the copper; the detail text names both. A via further than 15 mm through the copper is not a candidate. The narrowest width along the way is not measured. |
+| G-M5 tie planner | A moving part's pads are tested against pads on its own side (`design_intent` tie clash: `mine.is_none() || !o.smd || o.layer == mine`). |
+
+### Review fix round (independent review, `reviews/review-fixes-2b2-review.md`)
+
+| Item | Change |
+|---|---|
+| Merge | `review-fixes-2b` (part 1 fix round, 545ed35) merged: `place_live` returns `AfterCommit<IpcFootprint>` and keeps part 1's library extras and keep-outs. |
+| H-1 trapezoids | `PadGeometry::outline` and `pad_bbox` had the `+y`/`-y` corner rows swapped. Now KiCad's (`PAD::BuildEffectiveShapes`); all four corners and the box of five trapezoids tested against KiCad 10.0.8 (`konnect-sexp/tests/fixtures/trapezoid/`, the reviewer's oracle). |
+| M-1 pour path | 16-neighbour grid (knight moves across copper only): at most 2.7 % long plus about 1.5 grid steps, returned as a band. Exact (band 0) when the straight line is all copper. **Behaviour change:** over the limit by less than the band is `unverified` (plane stub) or `None` (local joins), not `fail`. New fields `pour.nearest_band_mm`, `pour_path_band_mm`; `POUR_MEASURE` text updated. |
+| M-2 sync exclusions | Verified against KiCad 10.0.8 `BOARD_NETLIST_UPDATER::updateFootprintParameters` (board_netlist_updater.cpp ~733-845, docdb `kicad-10-0-8-board-netlist-updater`): KiCad sets each of exclude-from-BOM, DNP, exclude-from-position-files from the netlist property and **clears** it when the symbol does not state it. The sync does the same and now shows it before the apply: plan rows `attributes_changed: [{attribute, from, to}]`, diff `attributes_changed {count, footprints}`, and a ready plan that clears an attribute adds `needs_action` `review_cleared_attributes` (tool `set_symbol_flags`). |
+| L-1 typed outcome | `place_component_array` (read-back after the commit is `failed_after_commit`), `align_components`, `delete_zones`, `set_footprint_text`, `delete_trace`, BGA fanout apply: `live_failure_reply` / `after_commit_reply`. **Rust API:** `KiCadIpcClient::delete_trace_segment_verified` returns `Result<AfterCommit<Option<IpcTrack>>>`. |
+| L-2 rollback text | A compensating deletion that cannot reach KiCad says the items were on KiCad's board when it stopped answering, the saved file has them only if KiCad saved, and where they are now is unknown. **Behaviour change:** `commit_outcome: unknown` (`committed: null`) for that case (was `committed`; `CommitOutcome::of_failed_rollback` treats an unreachable KiCad like an unknown outcome), so the next step no longer says the change is on KiCad's board. |
+| L-3 stale fills | Both DRC runs are compared by their findings (category, severity, rule, description, item uuids), not only counts. |
+| L-4 export hash | After the plots the board file is hashed again; a changed hash makes the package incomplete and unchecked, naming both hashes. |
+| L-5 tests | Kill the reviewer's surviving mutants R-M2, R-M3, R-M4, R-M5, R-M7 (new slot oracle, `fixtures/slots/`), R-M8, R-M12, R-M13. `replay_route_lock`'s push-failure reply is `route_lock::push_failure_reply`; `FaultAfterCommit::wrap_first` fails a command only the first n times. |
+| Not-ready normaliser | A rewritten `not_committed` body keeps `commit_outcome` and `committed`. |
+| N-1 | `after_commit_reply`'s next step follows the outcome (`not_committed`: the board is back as before). |
+| N-2 | A second set-aside of a route log in one second gets `.corrupt-<s>-2`. |
+| N-3 | `managed_rule_names` skips rules in comment lines. |

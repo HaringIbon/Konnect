@@ -134,7 +134,7 @@ pub(crate) fn apply_live(client: &konnect_ipc::KiCadIpcClient, document: konnect
                 pad.net = Some(kiapi::board::types::Net { code: codes.get(net).map(|&value| kiapi::board::types::NetCode { value }), name: net.clone() });
                 // Keep the pad fields the vendored proto lacks (Pass 30).
                 let mut packed = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
-                packed.value = konnect_ipc::wire::carry_unknown_fields(&child.value, packed.value, konnect_ipc::wire::PAD_MAX_KNOWN_FIELD)?;
+                packed.value = konnect_ipc::wire::carry_unknown_fields(&child.value, packed.value, konnect_ipc::wire::PAD_KNOWN_FIELDS)?;
                 *child = packed;
                 seen.insert(key);
                 changed = true;
@@ -142,7 +142,7 @@ pub(crate) fn apply_live(client: &konnect_ipc::KiCadIpcClient, document: konnect
         }
         if changed {
             let mut packed = konnect_ipc::builders::pack_any(&fp, "kiapi.board.types.FootprintInstance");
-            packed.value = konnect_ipc::wire::carry_unknown_fields(&item.value, packed.value, konnect_ipc::wire::FOOTPRINT_INSTANCE_MAX_KNOWN_FIELD)?;
+            packed.value = konnect_ipc::wire::carry_unknown_fields(&item.value, packed.value, konnect_ipc::wire::FOOTPRINT_INSTANCE_KNOWN_FIELDS)?;
             updates.push(packed);
         }
     }

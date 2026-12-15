@@ -1922,7 +1922,17 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
     let dry_run = args["dry_run"].as_bool().unwrap_or(true);
     let only: BTreeSet<String> = args["nets"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
     let file = board.canonicalize().unwrap_or_else(|_| board.clone());
-    let intent = crate::tools::design_intent::intent_for_board(&board).ok().map(|(i, _)| i);
+    // Review F-INT1: the intent's checks are part of tidy's gate; an intent
+    // file that cannot be used refuses, never a silent "no intent".
+    let intent = match crate::tools::design_intent::intent_or_refusal(&board, "tidy_routes") {
+        Ok((intent, _)) => Some(intent),
+        Err(refusal) => {
+            return Ok(crate::tools::commit_outcome::with_outcome(
+                CallToolResult::error_kind(ToolErrorKind::InvalidArgument { field: "board".into(), reason: refusal.clone() }, refusal),
+                konnect_ipc::CommitOutcome::NotCommitted,
+            ))
+        }
+    };
     // The board: KiCad's when it holds it, else the saved file.
     let live = crate::tools::with_bound_board_ipc_classified(ctx, &board, |client, document| client.save_document_to_string_in(document)).await?;
     let (before, basis) = match live {
@@ -2108,7 +2118,7 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
     let edits_live = accepted.clone();
     let file_live = file.clone();
     let before_live = before.clone();
-    let committed = crate::tools::with_board_ipc_classified(ctx, &board, move |client, document| -> anyhow::Result<Value> {
+    let committed = crate::tools::with_board_ipc_classified(ctx, &board, move |client, document| -> anyhow::Result<konnect_ipc::AfterCommit<Value>> {
         use konnect_ipc::gen::kiapi::common::types::LockedState;
         let now = client.save_document_to_string_in(document.clone())?;
         if now != before_live {
@@ -2133,18 +2143,40 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
             }
             Ok(())
         })?;
-        let after = client.save_document_to_string_in(document.clone())?;
+        // Review F-COMMIT1 / C-M1: the tidy is on KiCad's board from here.
+        let after = konnect_ipc::after_commit!("read_back", client.save_document_to_string_in(document.clone()));
         let refill = before_live.contains("(zone");
-        let (baseline, _) = runtime.block_on(crate::tools::pcb_routing::drc_with_project_rules(&cli, &file_live, &before_live, refill))?;
-        let (report, _) = runtime.block_on(crate::tools::pcb_routing::drc_with_project_rules(&cli, &file_live, &after, refill))?;
+        let (baseline, _) = konnect_ipc::after_commit!("drc_gate", runtime.block_on(crate::tools::pcb_routing::drc_with_project_rules(&cli, &file_live, &before_live, refill)));
+        let (report, _) = konnect_ipc::after_commit!("drc_gate", runtime.block_on(crate::tools::pcb_routing::drc_with_project_rules(&cli, &file_live, &after, refill)));
         let added = crate::tools::pcb_routing::new_drc_errors(&baseline, &report).len();
         let count = |r: &crate::tools::cli::DrcReport| r.unconnected_items.as_ref().map(Vec::len);
         let rose: Vec<String> = crate::tools::pcb_routing::nets_with_more_unconnected(&baseline, &report).into_iter().collect();
-        Ok(json!({"new_drc_errors": added, "unconnected_before": count(&baseline), "unconnected_after": count(&report), "nets_with_more_unconnected": rose, "board_after_sha256": crate::tools::route_log::sha256_hex(&after)}))
+        Ok(Ok(json!({"new_drc_errors": added, "unconnected_before": count(&baseline), "unconnected_after": count(&report), "nets_with_more_unconnected": rose, "board_after_sha256": crate::tools::route_log::sha256_hex(&after)})))
     })
     .await?;
     match committed {
-        Ok(mut gate) => {
+        Ok(Err(after)) => {
+            // The gate could not run on KiCad's board: no copper that was not
+            // checked stays there; the checkpoint taken before the commit
+            // goes back (as for a failed gate, review M1).
+            let recovery = crate::tools::board_history::restore_for_recovery(ctx, &board, &checkpoint).await;
+            let after = if recovery.restored {
+                after.with_outcome(konnect_ipc::CommitOutcome::NotCommitted).with_rollback(format!("checkpoint '{checkpoint}' was restored: {}", recovery.summary))
+            } else {
+                after.with_rollback(format!("restoring checkpoint '{checkpoint}' failed ({}): the unchecked tidy is still on KiCad's board; call restore_checkpoint '{checkpoint}' (or Ctrl-Z once in KiCad, 'Tidy routes') before anything else", recovery.summary))
+            };
+            Ok(crate::tools::commit_outcome::after_commit_reply(
+                "tidy_routes",
+                "one KiCad undo step ('Tidy routes')",
+                &after,
+                json!({
+                    "checkpoint_before": checkpoint,
+                    "rolled_back": recovery.restored,
+                    "needs_action": if recovery.restored { Value::Null } else { json!([{"action": "restore_checkpoint", "tool": "restore_checkpoint", "args": {"checkpoint": checkpoint}, "why": "the tidy commit could not be checked and its automatic rollback failed"}]) },
+                }),
+            ))
+        }
+        Ok(Ok(mut gate)) => {
             let worse = gate_failed(&gate);
             if !worse {
                 if let Some(after_live) = gate.get("board_after_sha256").and_then(Value::as_str) {
@@ -2166,7 +2198,7 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
             }
             Ok(CallToolResult::json(&body))
         }
-        Err(failure) => Ok(CallToolResult::error_kind(ToolErrorKind::HandlerError { reason: failure.message().to_string() }, format!("tidy_routes refused: {}", failure.message()))),
+        Err(failure) => Ok(crate::tools::commit_outcome::live_failure_reply("tidy_routes", "refused", &failure)),
     }
 }
 
@@ -2189,6 +2221,10 @@ pub(crate) fn gate_failure_body(mut body: Value, checkpoint: &str, recovery: &cr
     };
     body["rolled_back"] = json!(recovery.restored);
     body["restore"] = json!(recovery.summary);
+    // Review F-COMMIT1: the typed outcome of the call's commit.
+    let outcome = if recovery.restored { konnect_ipc::CommitOutcome::NotCommitted } else { konnect_ipc::CommitOutcome::Committed };
+    body["commit_outcome"] = json!(outcome);
+    body["committed"] = json!(outcome.committed_flag());
     if !recovery.restored {
         body["needs_action"] = json!([{"action": "restore_checkpoint", "tool": "restore_checkpoint", "args": {"checkpoint": checkpoint}, "why": "the tidy commit failed the live DRC gate and its automatic rollback failed"}]);
     }

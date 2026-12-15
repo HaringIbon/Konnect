@@ -82,6 +82,74 @@ impl MockIpcServer {
     }
 }
 
+/// A mock KiCad in front of another (review F-COMMIT1): every request is
+/// forwarded to `inner`, except that once a commit went through (an
+/// `EndCommit` answered OK, or a `CreateItems` / `DeleteItems` outside a
+/// commit, which KiCad commits by itself) each command whose type name ends with one of `fail`
+/// is answered with `status` and an error message instead. This is "the step
+/// after the commit fails" for any tool, with the tool's own mock behind it.
+pub(crate) struct FaultAfterCommit {
+    front: MockIpcServer,
+    _inner: MockIpcServer,
+    committed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FaultAfterCommit {
+    pub(crate) fn wrap(inner: MockIpcServer, fail: &'static [&'static str], status: kiapi::common::ApiStatusCode) -> Self {
+        Self::wrap_first(inner, fail, status, usize::MAX)
+    }
+
+    /// As [`Self::wrap`], failing only the first `times` matching commands
+    /// after the commit (a read that fails once, then KiCad answers again).
+    pub(crate) fn wrap_first(inner: MockIpcServer, fail: &'static [&'static str], status: kiapi::common::ApiStatusCode, times: usize) -> Self {
+        let left = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(times));
+        let inner_address = inner.address().to_string();
+        let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = committed.clone();
+        let front = MockIpcServer::spawn("fault-after-commit", move |request| {
+            let name = request.message.as_ref().map(|m| m.type_url.rsplit('.').next().unwrap_or("").to_string()).unwrap_or_default();
+            if seen.load(Ordering::SeqCst) && fail.iter().any(|f| name.ends_with(f)) && left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+                return kiapi::common::ApiResponse {
+                    status: Some(kiapi::common::ApiResponseStatus {
+                        status: status as i32,
+                        error_message: format!("injected: {name} after the commit"),
+                    }),
+                    header: None,
+                    message: None,
+                };
+            }
+            let socket = nng::Socket::new(nng::Protocol::Req0).expect("proxy socket");
+            socket.set_opt::<nng::options::RecvTimeout>(Some(Duration::from_secs(20))).expect("proxy timeout");
+            socket.dial(&inner_address).expect("inner mock");
+            socket.send(nng::Message::from(request.encode_to_vec().as_slice())).expect("forward");
+            let reply = socket.recv().expect("inner reply");
+            let response = kiapi::common::ApiResponse::decode(reply.as_slice()).expect("inner response");
+            let ok = response.status.as_ref().is_some_and(|s| s.status == kiapi::common::ApiStatusCode::AsOk as i32);
+            match name.as_str() {
+                "BeginCommit" if ok => open.store(true, Ordering::SeqCst),
+                "EndCommit" if ok => {
+                    open.store(false, Ordering::SeqCst);
+                    seen.store(true, Ordering::SeqCst);
+                }
+                "CreateItems" | "DeleteItems" if ok && !open.load(Ordering::SeqCst) => seen.store(true, Ordering::SeqCst),
+                _ => {}
+            }
+            response
+        });
+        Self { front, _inner: inner, committed }
+    }
+
+    pub(crate) fn address(&self) -> &str {
+        self.front.address()
+    }
+
+    /// Whether a commit went through.
+    pub(crate) fn committed(&self) -> bool {
+        self.committed.load(Ordering::SeqCst)
+    }
+}
+
 /// How often an idle mock looks again (it never ends on its own).
 const MOCK_IDLE_POLL: Duration = Duration::from_secs(1);
 

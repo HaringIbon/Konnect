@@ -159,6 +159,18 @@ pub enum ToolErrorKind {
         retry_safe: bool,
         reason: String,
     },
+    /// Review F-COMMIT1: the call's change was committed in KiCad (or, with
+    /// `commit_outcome: unknown`, may have been), then a later step failed
+    /// (`failed_step`: a read-back, count check, refill, DRC gate, rollback).
+    /// Never a refusal: repeating the call would make the change twice.
+    FailedAfterCommit {
+        operation: String,
+        failed_step: String,
+        /// `committed` or `unknown` ([`konnect_ipc::CommitOutcome`]).
+        commit_outcome: konnect_ipc::CommitOutcome,
+        retry_safe: bool,
+        reason: String,
+    },
 }
 
 impl ToolErrorKind {
@@ -191,6 +203,7 @@ impl ToolErrorKind {
             Self::HandlerPanicked { .. } => "handler_panicked",
             Self::IpcOutcomeUnknown { .. } => "ipc_outcome_unknown",
             Self::IpcBatchRecovered { .. } => "ipc_batch_recovered",
+            Self::FailedAfterCommit { .. } => "failed_after_commit",
         }
     }
 }
@@ -222,10 +235,16 @@ impl CallToolResult {
 /// hint; the original kind and message are kept.
 ///
 /// Only plain refusals are rewritten: untyped text, `handler_error`,
-/// `stale_target` and `editor_unavailable`, and only when the body does not
-/// say a write was committed. Uncertain, unknown, recovered, conflict or
-/// panic outcomes keep their kind, because "Nothing was done; retry" would
-/// be false for them (review A-6).
+/// `stale_target` and `editor_unavailable`. Uncertain, unknown, recovered,
+/// conflict, panic and after-commit outcomes keep their kind, because
+/// "Nothing was done; retry" would be false for them (review A-6). Whether a
+/// refusal-kind body wrote anything is read from its typed commit outcome
+/// (`commit_outcome`, or the `committed` flag of the same vocabulary, at the
+/// top level or in `error`), never guessed from its text (round 2a L1): only
+/// a body with no commit outcome or `not_committed` is rewritten. Every live
+/// writer states its outcome on an error after its commit (review
+/// F-COMMIT1), so a body without one comes from a call that committed
+/// nothing.
 pub fn normalize_editor_not_ready(result: CallToolResult) -> CallToolResult {
     if !result.is_error {
         return result;
@@ -245,28 +264,47 @@ pub fn normalize_editor_not_ready(result: CallToolResult) -> CallToolResult {
         return result;
     }
     let body = serde_json::from_str::<serde_json::Value>(&text).ok();
-    if body.as_ref().is_some_and(says_committed) {
+    let outcome = body.as_ref().and_then(commit_outcome_of);
+    if outcome.is_some_and(|o| o != konnect_ipc::CommitOutcome::NotCommitted) {
         return result;
     }
     let message = body
         .and_then(|v| v["message"].as_str().map(str::to_string))
         .unwrap_or(text);
-    CallToolResult::error_kind(
+    let normalised = CallToolResult::error_kind(
         ToolErrorKind::EditorNotReady { retry_after_s: 15, original_kind, reason: message.clone() },
         format!(
             "KiCad is running but not ready yet (AS_NOT_READY: starting, loading a board or a \
              modal dialog). Nothing was done; retry this call in about 15 s. ({message})"
         ),
-    )
+    );
+    // A stated outcome (not_committed) stays in the reply.
+    match outcome {
+        Some(o) => crate::tools::commit_outcome::with_outcome(normalised, o),
+        None => normalised,
+    }
 }
 
-/// Whether a tool's JSON body says it committed or applied a write, at its
-/// top level or in its `error` object.
-fn says_committed(body: &serde_json::Value) -> bool {
-    let flag = |v: &serde_json::Value| {
-        ["committed", "applied", "written"].iter().any(|key| v[key].as_bool() == Some(true))
+/// The typed commit outcome a tool's JSON body states, at its top level or
+/// in its `error` object: `commit_outcome` (`committed`, `not_committed`,
+/// `unknown`), else the `committed` flag (`true`, `false`, `null` = unknown,
+/// present). `None` when the body states none.
+pub fn commit_outcome_of(body: &serde_json::Value) -> Option<konnect_ipc::CommitOutcome> {
+    use konnect_ipc::CommitOutcome;
+    let of = |v: &serde_json::Value| -> Option<CommitOutcome> {
+        if let Some(o) = v.get("commit_outcome").and_then(|o| serde_json::from_value(o.clone()).ok()) {
+            return Some(o);
+        }
+        match v.get("committed")? {
+            serde_json::Value::Bool(true) => Some(CommitOutcome::Committed),
+            serde_json::Value::Bool(false) => Some(CommitOutcome::NotCommitted),
+            serde_json::Value::Null => Some(CommitOutcome::Unknown),
+            // pin_swap writes "unknown" as a string.
+            serde_json::Value::String(s) if s == "unknown" => Some(CommitOutcome::Unknown),
+            _ => None,
+        }
     };
-    flag(body) || flag(&body["error"])
+    of(body).or_else(|| of(&body["error"]))
 }
 
 /// Extract the `kind` discriminant from a structured error result, if any.
@@ -298,6 +336,29 @@ pub fn extract_error_kind(result: &CallToolResult) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 2b2 L-5 (kills R-M2): `committed: null` is an unknown
+    /// outcome, never "no outcome": a not-ready body that says so is left
+    /// alone, not rewritten to "Nothing was done; retry".
+    #[test]
+    fn a_null_committed_flag_is_an_unknown_outcome() {
+        use konnect_ipc::CommitOutcome;
+        assert_eq!(commit_outcome_of(&serde_json::json!({"committed": null})), Some(CommitOutcome::Unknown));
+        assert_eq!(commit_outcome_of(&serde_json::json!({"error": {"committed": null}})), Some(CommitOutcome::Unknown));
+        assert_eq!(commit_outcome_of(&serde_json::json!({"message": "x"})), None);
+        let body = serde_json::json!({"message": "KiCad is not ready to reply (AS_NOT_READY)", "error": {"kind": "handler_error", "reason": "AS_NOT_READY"}, "committed": null});
+        let raw = CallToolResult { content: vec![ToolContent::Text { text: body.to_string() }], is_error: true };
+        let kept = normalize_editor_not_ready(raw);
+        assert_eq!(extract_error_kind(&kept).as_deref(), Some("handler_error"), "an unknown outcome must not read as nothing done");
+        // A stated not_committed is rewritten and keeps its outcome.
+        let body = serde_json::json!({"message": "KiCad is not ready to reply (AS_NOT_READY)", "error": {"kind": "handler_error", "reason": "AS_NOT_READY"}, "commit_outcome": "not_committed", "committed": false});
+        let raw = CallToolResult { content: vec![ToolContent::Text { text: body.to_string() }], is_error: true };
+        let n = normalize_editor_not_ready(raw);
+        assert_eq!(extract_error_kind(&n).as_deref(), Some("editor_not_ready"));
+        let ToolContent::Text { text } = &n.content[0] else { panic!() };
+        let b: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!((b["commit_outcome"].as_str(), b["committed"].as_bool()), (Some("not_committed"), Some(false)), "{b}");
+    }
 
     #[test]
     fn not_ready_errors_are_normalised_whatever_shape_they_arrive_in() {
@@ -442,6 +503,13 @@ mod tests {
             ToolErrorKind::AmbiguousOpenBoard { path: "p".into() },
             ToolErrorKind::HandlerError { reason: "r".into() },
             ToolErrorKind::HandlerPanicked { tool: "t".into(), reason: "r".into() },
+            ToolErrorKind::FailedAfterCommit {
+                operation: "route_path".into(),
+                failed_step: "read_back".into(),
+                commit_outcome: konnect_ipc::CommitOutcome::Committed,
+                retry_safe: false,
+                reason: "r".into(),
+            },
         ];
         for kind in kinds {
             let code = kind.short_code();

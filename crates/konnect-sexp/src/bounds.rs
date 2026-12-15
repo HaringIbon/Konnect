@@ -361,24 +361,263 @@ fn footprint_bbox(fp: &SexpNode, out: &mut BoardItemBounds) -> Option<Bbox> {
     Some(bbox)
 }
 
+/// Where a pad is, the one computation every reader of pad copper shares
+/// (review F-PAD1 / C-M2).
+///
+/// KiCad keeps a pad's hole at the pad position and draws its copper at the
+/// pad position plus the shape offset `(drill … (offset x y))`, rotated by
+/// the pad's orientation: `PAD::ShapePos` returns `m_pos + RotatePoint(offset,
+/// GetOrientation())`, every copper shape is built at `ShapePos`, and the
+/// hole segment is built around `m_pos` (KiCad 10.0.8 `pcbnew/pad.cpp`
+/// lines 1586-1598, 1182 and 1161; `docs/raw/kicad-10-0-8-pad.cpp`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PadFrame {
+    /// The pad position on the board (KiCad's `m_pos`): the hole's centre.
+    pub anchor: (f64, f64),
+    /// The copper's centre on the board (KiCad's `ShapePos`).
+    pub copper_center: (f64, f64),
+    /// The pad's board-space angle in degrees (the file stores it with the
+    /// footprint's rotation included).
+    pub angle: f64,
+    /// The pad size in its own frame.
+    pub size: (f64, f64),
+    /// The shape offset in the pad's own frame.
+    pub offset: (f64, f64),
+}
+
+impl PadFrame {
+    /// A point given in the copper's own frame (origin at the copper
+    /// centre, the pad's axes) on the board.
+    pub fn place(&self, x: f64, y: f64) -> (f64, f64) {
+        crate::geometry::transform_pad(x + self.offset.0, y + self.offset.1, self.anchor.0, self.anchor.1, self.angle)
+    }
+
+    /// A point given in the hole's own frame (origin at the pad position)
+    /// on the board.
+    pub fn place_at_anchor(&self, x: f64, y: f64) -> (f64, f64) {
+        crate::geometry::transform_pad(x, y, self.anchor.0, self.anchor.1, self.angle)
+    }
+}
+
+/// The [`PadFrame`] of a pad in a footprint at `(fx, fy)` rotated
+/// `footprint_rot` degrees. `None` for a pad without a finite position or
+/// size.
+pub fn pad_frame(pad: &SexpNode, fx: f64, fy: f64, footprint_rot: f64) -> Option<PadFrame> {
+    let at = pad.find("at")?;
+    let (px, py) = (finite(at.get_f64(1)?)?, finite(at.get_f64(2)?)?);
+    let angle = optional_finite_child(at, 3, 0.0)?;
+    let anchor = crate::geometry::transform_pad(px, py, fx, fy, footprint_rot);
+    let size = pad.find("size")?;
+    let size = (finite(size.get_f64(1)?)?, finite(size.get_f64(2)?)?);
+    let offset = match pad.find("drill").and_then(|drill| drill.find("offset")) {
+        Some(offset) => pair(offset)?,
+        None => (0.0, 0.0),
+    };
+    let copper_center = crate::geometry::transform_pad(offset.0, offset.1, anchor.0, anchor.1, angle);
+    Some(PadFrame { anchor, copper_center, angle, size, offset })
+}
+
+/// A pad's copper outline and hole in board coordinates, built on its
+/// [`PadFrame`] (review F-PAD1: the one pad-geometry helper; fan-out,
+/// design-intent, plane, routability, route-quality, DSN and pin-swap
+/// checks all read pads through it).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PadGeometry {
+    pub frame: PadFrame,
+    /// KiCad's pad shape (`rect`, `circle`, `oval`, `roundrect`,
+    /// `trapezoid`, `chamfered_rect`, `custom`).
+    pub shape: String,
+    /// `roundrect_rratio` (KiCad's default 0.25 when absent).
+    pub roundrect_ratio: f64,
+    /// `rect_delta` of a trapezoid.
+    pub rect_delta: (f64, f64),
+    /// The anchor shape of a custom pad (`circle` unless `rect`).
+    pub custom_anchor: Option<String>,
+    /// A custom pad's primitives as points in the copper's own frame
+    /// (circles and stroke widths sampled; Bézier curves by their control
+    /// points, which contain them).
+    pub primitive_points: Vec<(f64, f64)>,
+    /// The hole as a slot: its two centre-line ends (the same point for a
+    /// round hole) and its radius. At the pad position, whatever the shape
+    /// offset (KiCad `PAD::BuildEffectiveShapes`, pad.cpp 1145-1163).
+    pub hole: Option<((f64, f64), (f64, f64), f64)>,
+}
+
+impl PadGeometry {
+    /// The copper outline, convex: circle, oval and roundrect sampled with
+    /// quarter arcs (6 chords each), trapezoid by its four corners, a
+    /// custom pad by the convex hull of its anchor shape and primitives,
+    /// everything else (rect, chamfered_rect) as its rectangle.
+    pub fn outline(&self) -> Vec<(f64, f64)> {
+        let (w, h) = (self.frame.size.0 / 2.0, self.frame.size.1 / 2.0);
+        let arc = |cx: f64, cy: f64, r: f64, from: f64, steps: usize| -> Vec<(f64, f64)> {
+            (0..=steps)
+                .map(|i| {
+                    let a = from + std::f64::consts::FRAC_PI_2 * i as f64 / steps as f64;
+                    (cx + r * a.cos(), cy + r * a.sin())
+                })
+                .collect()
+        };
+        let rounded = |r: f64| -> Vec<(f64, f64)> {
+            let r = r.min(w).min(h).max(0.0);
+            let half_pi = std::f64::consts::FRAC_PI_2;
+            let mut pts = Vec::new();
+            pts.extend(arc(w - r, h - r, r, 0.0, 6));
+            pts.extend(arc(-w + r, h - r, r, half_pi, 6));
+            pts.extend(arc(-w + r, -h + r, r, 2.0 * half_pi, 6));
+            pts.extend(arc(w - r, -h + r, r, 3.0 * half_pi, 6));
+            pts
+        };
+        let rect = vec![(-w, -h), (w, -h), (w, h), (-w, h)];
+        let local: Vec<(f64, f64)> = match self.shape.as_str() {
+            "circle" | "oval" => rounded(w.min(h)),
+            "roundrect" => rounded(self.roundrect_ratio * 2.0 * w.min(h)),
+            "trapezoid" => {
+                // KiCad 10.0.8 `PAD::BuildEffectiveShapes` (pad.cpp,
+                // TRAPEZOID, trap_delta = rect_delta / 2, y down): the
+                // `+y` edge is widened by `dx`, the `-x` edge by `dy`.
+                let (dx, dy) = self.rect_delta;
+                vec![
+                    (-w - dy / 2.0, h + dx / 2.0),
+                    (w + dy / 2.0, h - dx / 2.0),
+                    (w - dy / 2.0, -h + dx / 2.0),
+                    (-w + dy / 2.0, -h - dx / 2.0),
+                ]
+            }
+            "custom" => {
+                // KiCad's custom pad is the anchor shape merged with its
+                // primitives (`PAD::addPadPrimitivesToPolygon`); taken here
+                // as their convex hull, which contains it.
+                let mut pts = if self.custom_anchor.as_deref() == Some("rect") { rect } else { rounded(w.min(h)) };
+                pts.extend(self.primitive_points.iter().copied());
+                convex_hull(pts)
+            }
+            _ => rect,
+        };
+        local.into_iter().map(|(x, y)| self.frame.place(x, y)).collect()
+    }
+
+    /// The pad's rectangle (its size, at the copper centre) on the board.
+    pub fn corners(&self) -> [(f64, f64); 4] {
+        let (w, h) = (self.frame.size.0 / 2.0, self.frame.size.1 / 2.0);
+        [(-w, -h), (w, -h), (w, h), (-w, h)].map(|(x, y)| self.frame.place(x, y))
+    }
+}
+
+/// The [`PadGeometry`] of a pad in a footprint at `(fx, fy)` rotated
+/// `footprint_rot` degrees.
+pub fn pad_geometry(pad: &SexpNode, fx: f64, fy: f64, footprint_rot: f64) -> Option<PadGeometry> {
+    let frame = pad_frame(pad, fx, fy, footprint_rot)?;
+    let shape = pad.get(3).and_then(SexpNode::as_str).unwrap_or("rect").to_string();
+    let roundrect_ratio = pad.find("roundrect_rratio").and_then(|n| n.get_f64(1)).filter(|v| v.is_finite()).unwrap_or(0.25);
+    let rect_delta = pad.find("rect_delta").and_then(pair).unwrap_or((0.0, 0.0));
+    let custom_anchor = pad.find("options").and_then(|o| o.find_str("anchor")).map(str::to_string);
+    let primitive_points = match pad.find("primitives").and_then(SexpNode::children) {
+        Some(children) if shape == "custom" => children.iter().skip(1).flat_map(primitive_points).collect(),
+        _ => Vec::new(),
+    };
+    Some(PadGeometry { hole: pad_hole(pad, &frame), frame, shape, roundrect_ratio, rect_delta, custom_anchor, primitive_points })
+}
+
+/// Points that contain a custom-pad primitive (`gr_line`, `gr_rect`,
+/// `gr_circle`, `gr_arc`, `gr_poly`, `gr_curve`), stroke width included, in
+/// the pad's own frame. An unreadable primitive gives none.
+fn primitive_points(node: &SexpNode) -> Vec<(f64, f64)> {
+    let ring = |(cx, cy): (f64, f64), r: f64| -> Vec<(f64, f64)> {
+        (0..16).map(|i| {
+            let a = std::f64::consts::TAU * i as f64 / 16.0;
+            // Outside the circle: the polygon's edges must not cut it.
+            let r = r / (std::f64::consts::PI / 16.0).cos();
+            (cx + r * a.cos(), cy + r * a.sin())
+        }).collect()
+    };
+    let Some(head) = node.head() else { return Vec::new() };
+    let width = stroke_width(node).unwrap_or(0.0).max(0.0);
+    let core: Vec<(f64, f64)> = match head.split_once('_').map_or(head, |(_, kind)| kind) {
+        "line" => [point(node, "start"), point(node, "end")].into_iter().flatten().collect(),
+        "rect" => match (point(node, "start"), point(node, "end")) {
+            (Some((x1, y1)), Some((x2, y2))) => vec![(x1, y1), (x2, y1), (x2, y2), (x1, y2)],
+            _ => Vec::new(),
+        },
+        "circle" => match (point(node, "center"), point(node, "end")) {
+            (Some(c), Some(e)) => return ring(c, (e.0 - c.0).hypot(e.1 - c.1) + width / 2.0),
+            _ => Vec::new(),
+        },
+        "arc" => match (point(node, "start"), point(node, "mid"), point(node, "end")) {
+            (Some(a), Some(m), Some(b)) => {
+                let (x0, y0, x1, y1) = crate::geometry::arc_bbox(a, m, b);
+                vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+            }
+            _ => Vec::new(),
+        },
+        "poly" | "curve" => node
+            .find("pts")
+            .and_then(SexpNode::children)
+            .map(|pts| pts.iter().filter(|p| p.head() == Some("xy")).filter_map(|p| Some((p.get_f64(1)?, p.get_f64(2)?))).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    if width > 0.0 {
+        core.into_iter().flat_map(|p| ring(p, width / 2.0)).collect()
+    } else {
+        core
+    }
+}
+
+/// The convex hull of `points` (Andrew's monotone chain), counter-clockwise
+/// in the file's y-down frame.
+fn convex_hull(mut points: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    points.retain(|p| p.0.is_finite() && p.1.is_finite());
+    points.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    points.dedup();
+    if points.len() < 3 {
+        return points;
+    }
+    let cross = |o: (f64, f64), a: (f64, f64), b: (f64, f64)| (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0);
+    let mut hull: Vec<(f64, f64)> = Vec::with_capacity(points.len() * 2);
+    for pass in [points.clone(), points.into_iter().rev().collect()] {
+        let start = hull.len();
+        for p in pass {
+            while hull.len() >= start + 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+    }
+    hull
+}
+
+/// A pad's drill as a slot on the board: `(drill D)` is round, `(drill
+/// oval W H)` a slot along its longer side, centred on the pad position
+/// (the shape offset moves the copper, never the hole). `None` for an
+/// undrilled pad.
+fn pad_hole(pad: &SexpNode, frame: &PadFrame) -> Option<((f64, f64), (f64, f64), f64)> {
+    let drill = pad.find("drill")?;
+    let nums: Vec<f64> = drill.children()?.iter().skip(1).filter_map(|c| c.as_str()?.parse::<f64>().ok()).collect();
+    let (w, h) = match nums.as_slice() {
+        [d, ..] if drill.get(1).and_then(SexpNode::as_str) != Some("oval") => (*d, *d),
+        [w, h, ..] => (*w, *h),
+        [d] => (*d, *d),
+        _ => return None,
+    };
+    if w <= 0.0 && h <= 0.0 {
+        return None;
+    }
+    let half = (w.max(h) - w.min(h)) / 2.0;
+    let (a, b) = if w >= h { ((-half, 0.0), (half, 0.0)) } else { ((0.0, -half), (0.0, half)) };
+    Some((frame.place_at_anchor(a.0, a.1), frame.place_at_anchor(b.0, b.1), w.min(h) / 2.0))
+}
+
 /// A pad's box in board coordinates.
 ///
 /// The pad's `(at x y angle)` places its centre in the footprint frame, and its
 /// angle is already the board-space angle: the file stores pad rotation with
 /// the footprint's included.
 pub fn pad_bbox(pad: &SexpNode, fx: f64, fy: f64, footprint_rot: f64) -> Option<Bbox> {
-    let at = pad.find("at")?;
-    let (px, py) = (finite(at.get_f64(1)?)?, finite(at.get_f64(2)?)?);
-    let angle = optional_finite_child(at, 3, 0.0)?;
-    let (cx, cy) = crate::geometry::transform_pad(px, py, fx, fy, footprint_rot);
-    let size = pad.find("size")?;
-    let (w, h) = (finite(size.get_f64(1)?)?, finite(size.get_f64(2)?)?);
-    let (ox, oy) = match pad.find("drill").and_then(|drill| drill.find("offset")) {
-        Some(offset) => pair(offset)?,
-        None => (0.0, 0.0),
-    };
-    // A point in the pad's own frame, shape offset included, on the board.
-    let place = move |x: f64, y: f64| crate::geometry::transform_pad(x + ox, y + oy, cx, cy, angle);
+    let frame = pad_frame(pad, fx, fy, footprint_rot)?;
+    let (w, h) = frame.size;
+    let place = move |x: f64, y: f64| frame.place(x, y);
     let rect = [
         (-w / 2.0, -h / 2.0),
         (w / 2.0, -h / 2.0),
@@ -420,11 +659,12 @@ pub fn pad_bbox(pad: &SexpNode, fx: f64, fy: f64, footprint_rot: f64) -> Option<
                 Some(delta) => pair(delta)?,
                 None => (0.0, 0.0),
             };
+            // As `PadGeometry::outline` (KiCad's corner order).
             let corners = [
-                (-w / 2.0 - dy / 2.0, -h / 2.0 + dx / 2.0),
-                (w / 2.0 + dy / 2.0, -h / 2.0 - dx / 2.0),
-                (w / 2.0 - dy / 2.0, h / 2.0 + dx / 2.0),
-                (-w / 2.0 + dy / 2.0, h / 2.0 - dx / 2.0),
+                (-w / 2.0 - dy / 2.0, h / 2.0 + dx / 2.0),
+                (w / 2.0 + dy / 2.0, h / 2.0 - dx / 2.0),
+                (w / 2.0 - dy / 2.0, -h / 2.0 + dx / 2.0),
+                (-w / 2.0 + dy / 2.0, -h / 2.0 - dx / 2.0),
             ];
             Some(hull(corners.map(|(x, y)| place(x, y))))
         }

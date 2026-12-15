@@ -837,6 +837,7 @@ fn verified_trace_delete_round_trips_through_live_kicad() {
     let deleted = client
         .delete_trace_segment_verified(Path::new(&board), &created.uuid)
         .expect("verified trace deletion failed")
+        .expect("read back after the delete")
         .expect("the created UUID was not observed as a trace");
     assert_eq!(deleted.uuid, created.uuid);
     assert!(

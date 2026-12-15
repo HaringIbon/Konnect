@@ -877,7 +877,7 @@ async fn an_alternative_that_does_not_improve_its_net_is_dropped_after_the_drc_t
 /// off its centre; a wider in-pad link joins the two ends inside P. Both
 /// tidied chains move their end to P's centre and take the in-pad link with
 /// them: two edits share one KIID.
-fn shared_tail_board() -> String {
+pub(crate) fn shared_tail_board() -> String {
     let pad = |r: &str, x: f64, size: f64, u: u32| format!("(footprint \"T:P\" (layer \"F.Cu\") (uuid \"6666{u:04}-0000-4000-8000-000000000000\") (at {x} 10) (property \"Reference\" \"{r}\" (at 0 -1.5 0) (layer \"F.Fab\") (uuid \"6666{u:04}-0000-4000-8000-000000000001\") (effects (font (size 0.5 0.5) (thickness 0.1)))) (pad \"1\" smd rect (at 0 0) (size {size} {size}) (layers \"F.Cu\" \"F.Mask\") (net \"N\") (uuid \"6666{u:04}-0000-4000-8000-000000000002\")))\n");
     let seg = |a: (f64, f64), b: (f64, f64), w: f64, u: u32| format!("(segment (start {} {}) (end {} {}) (width {w}) (layer \"F.Cu\") (net \"N\") (uuid \"6666{u:04}-0000-4000-8000-0000000000aa\"))\n", a.0, a.1, b.0, b.1);
     let copper = [

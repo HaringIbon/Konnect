@@ -451,8 +451,87 @@ fn canonical_tokens(text: &str) -> Vec<&str> {
     out
 }
 
+/// The route log's events. Each event is parsed on its own (review D3):
+/// one event a newer or older Konnect wrote differently, or a hand edit,
+/// costs that event, not the history. [`health`] says what was skipped.
 pub(crate) fn read(board: &Path) -> Vec<Event> {
-    std::fs::read_to_string(log_path(board)).ok().and_then(|t| serde_json::from_str::<Vec<Event>>(&t).ok()).unwrap_or_default()
+    match read_raw(&log_path(board)) {
+        RawLog::Entries(entries) => entries.into_iter().filter_map(|e| e.ok()).collect(),
+        RawLog::Missing | RawLog::Unreadable(_) => Vec::new(),
+    }
+}
+
+/// The log as stored: each entry parsed, or kept as the JSON it was.
+enum RawLog {
+    Missing,
+    Entries(Vec<Result<Event, (serde_json::Value, String)>>),
+    /// Not a JSON array of objects, or not readable at all.
+    Unreadable(String),
+}
+
+fn read_raw(path: &Path) -> RawLog {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RawLog::Missing,
+        Err(e) => return RawLog::Unreadable(format!("read {}: {e}", path.display())),
+    };
+    match serde_json::from_str::<Vec<serde_json::Value>>(&text) {
+        Ok(values) => RawLog::Entries(
+            values
+                .into_iter()
+                .map(|v| serde_json::from_value::<Event>(v.clone()).map_err(|e| (v, e.to_string())))
+                .collect(),
+        ),
+        Err(e) => RawLog::Unreadable(format!("{} is not a JSON list of events: {e}", path.display())),
+    }
+}
+
+/// Review D3: what is wrong with the route log, for the reply's
+/// `rip_up_state.log_note`. `None` when the log is missing or every event
+/// reads. Names events that were skipped (kept in the file as written) and
+/// logs set aside because they could not be read at all.
+pub(crate) fn health(board: &Path) -> Option<String> {
+    let path = log_path(board);
+    let mut notes = Vec::new();
+    match read_raw(&path) {
+        RawLog::Entries(entries) => {
+            let bad: Vec<String> = entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| e.as_ref().err().map(|(_, why)| format!("event {} ({why})", i + 1)))
+                .collect();
+            if !bad.is_empty() {
+                notes.push(format!(
+                    "{} of {} route-log events could not be read and are not used (they stay in {} as written): {}",
+                    bad.len(),
+                    entries.len(),
+                    path.display(),
+                    bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+                ));
+            }
+        }
+        RawLog::Unreadable(why) => notes.push(format!("the route log cannot be read ({why}); its history is not used until it is fixed or set aside")),
+        RawLog::Missing => {}
+    }
+    let aside = set_aside_logs(&path);
+    if !aside.is_empty() {
+        notes.push(format!(
+            "an unreadable route log was set aside as {} (its history, tried rungs and samples are not used; read it, then delete it)",
+            aside.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    (!notes.is_empty()).then(|| notes.join(". "))
+}
+
+/// Logs [`append`] moved aside: `<stem>.json.corrupt-<unix seconds>`.
+fn set_aside_logs(path: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().map(|n| n.to_string_lossy().to_string())) else { return Vec::new() };
+    let prefix = format!("{name}.corrupt-");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|entries| entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&prefix))).collect())
+        .unwrap_or_default();
+    found.sort();
+    found
 }
 
 pub(crate) fn exists(board: &Path) -> bool {
@@ -514,12 +593,31 @@ pub(crate) fn append(board: &Path, mut event: Event) -> anyhow::Result<()> {
     std::fs::create_dir_all(&dir).map_err(|e| anyhow::anyhow!("create {}: {e}", dir.display()))?;
     ensure_ignored(&dir, "Konnect's route logs (check_routability's rip-up memory)")?;
     let _guard = lock(&path)?;
-    let mut events = read(board);
-    events.push(event);
+    // Review D3: an unreadable log is never read as empty and overwritten.
+    // A log that is not a list at all is set aside (renamed, never
+    // deleted) and a new one started; check_routability names it in
+    // `rip_up_state.log_note`. Events that do not parse stay as written.
+    let mut events: Vec<Result<Event, (serde_json::Value, String)>> = match read_raw(&path) {
+        RawLog::Missing => Vec::new(),
+        RawLog::Entries(entries) => entries,
+        RawLog::Unreadable(why) => {
+            // Review 2b2 N-2: a free name, never an earlier set-aside.
+            let mut aside = path.with_extension(format!("json.corrupt-{}", event.at_unix));
+            let mut n = 1;
+            while aside.exists() {
+                n += 1;
+                aside = path.with_extension(format!("json.corrupt-{}-{n}", event.at_unix));
+            }
+            std::fs::rename(&path, &aside).map_err(|e| anyhow::anyhow!("the route log cannot be read ({why}) and could not be set aside as {}: {e}; nothing was written", aside.display()))?;
+            Vec::new()
+        }
+    };
+    events.push(Ok(event));
     let start = events.len().saturating_sub(MAX_EVENTS);
     // Pass 32 (#8): applied swaps outside the window stay as history (no
     // board hashes, so no state logic reads them as a place in the log).
-    let mut kept: Vec<Event> = events[..start]
+    let old: Vec<&Event> = events[..start].iter().filter_map(|e| e.as_ref().ok()).collect();
+    let mut kept: Vec<Event> = old
         .iter()
         .filter(|e| matches!(e.kind.as_str(), "pin_swap" | "pin_swap_history") && !e.left.is_empty())
         .map(|e| Event { kind: "pin_swap_history".into(), at_unix: e.at_unix, swaps: e.swaps.clone(), nets: e.nets.clone(), left: e.left.clone(), ..Event::default() })
@@ -528,12 +626,18 @@ pub(crate) fn append(board: &Path, mut event: Event) -> anyhow::Result<()> {
     kept.drain(..drop);
     // Pass 35: whole-board samples outside the window stay as history (no
     // board hashes), so a resample never repeats a seed from one start.
-    let mut samples: Vec<Event> = events[..start].iter().filter_map(sample_history).collect();
+    let mut samples: Vec<Event> = old.iter().copied().filter_map(sample_history).collect();
     let drop = samples.len().saturating_sub(MAX_SAMPLE_HISTORY);
     samples.drain(..drop);
     kept.extend(samples);
-    kept.extend(events[start..].iter().cloned());
-    let text = serde_json::to_string_pretty(&kept)?;
+    let mut out: Vec<serde_json::Value> = kept.iter().map(serde_json::to_value).collect::<Result<_, _>>()?;
+    for entry in &events[start..] {
+        out.push(match entry {
+            Ok(event) => serde_json::to_value(event)?,
+            Err((raw, _)) => raw.clone(),
+        });
+    }
+    let text = serde_json::to_string_pretty(&out)?;
     konnect_sexp::writer::write_atomic(&path, &text).map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
     Ok(())
 }
@@ -1293,6 +1397,64 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(read(&board).len(), 20);
+    }
+
+    /// Review D3 (the reviewer's trigger): one field of one event changes
+    /// type. That event is skipped and named; the other four are read; the
+    /// next append keeps all five, the bad one as written.
+    #[test]
+    fn one_unreadable_event_costs_that_event_not_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("d.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        for i in 0..5 {
+            let mut e = ev("precheck", &[&format!("N{i}")]);
+            e.round = i + 1;
+            append(&board, e).unwrap();
+        }
+        let path = log_path(&board);
+        let mut raw: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw[2]["round"] = json!("3");
+        std::fs::write(&path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+        assert_eq!(read(&board).len(), 4, "the other events are read");
+        let note = health(&board).expect("the skipped event is said");
+        assert!(note.contains("1 of 5 route-log events could not be read") && note.contains("event 3"), "{note}");
+        append(&board, ev("rip_up", &["N9"])).unwrap();
+        let after: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after.len(), 6, "nothing is lost on the next append");
+        assert_eq!(after[2]["round"], json!("3"), "the unreadable event stays as written");
+        assert_eq!(read(&board).len(), 5);
+    }
+
+    /// Review D3: a log that is not a JSON list at all is set aside (never
+    /// overwritten), a new one is started, and the reply note names it.
+    #[test]
+    fn an_unreadable_log_is_set_aside_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("e.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        append(&board, ev("rip_up", &["A"])).unwrap();
+        let path = log_path(&board);
+        let damaged = std::fs::read_to_string(&path).unwrap().replace("]", "");
+        std::fs::write(&path, &damaged).unwrap();
+        assert!(read(&board).is_empty());
+        assert!(health(&board).unwrap().contains("cannot be read"));
+        let mut e = ev("rip_up", &["B"]);
+        e.at_unix = 1_700_000_000;
+        append(&board, e).unwrap();
+        let aside = path.with_extension("json.corrupt-1700000000");
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), damaged, "the damaged log is kept byte for byte");
+        assert_eq!(read(&board).len(), 1, "a new log starts");
+        let note = health(&board).unwrap();
+        assert!(note.contains("set aside as") && note.contains("corrupt-1700000000"), "{note}");
+        // Review 2b2 N-2: damaged again in the same second, the first
+        // set-aside is kept and the second gets a free name.
+        std::fs::write(&path, "not a list").unwrap();
+        let mut e = ev("rip_up", &["C"]);
+        e.at_unix = 1_700_000_000;
+        append(&board, e).unwrap();
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), damaged, "the first set-aside is not overwritten");
+        assert_eq!(std::fs::read_to_string(path.with_extension("json.corrupt-1700000000-2")).unwrap(), "not a list");
     }
 
     #[test]

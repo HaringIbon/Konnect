@@ -627,6 +627,31 @@ fn kicad_holding(board: &Path, live: std::sync::Arc<std::sync::Mutex<String>>, c
     })
 }
 
+/// Review 2b2 L-5 (kills R-M4): KiCad commits the swap, the read-back
+/// after it fails once, the checkpoint is restored: the reply says
+/// not committed (the board is as before), never committed or unknown.
+#[tokio::test]
+async fn live_a_failure_after_the_commit_restored_by_the_checkpoint_says_not_committed() {
+    use std::sync::{Arc, Mutex};
+    let (dir, board) = project(vec![connector_group()]);
+    let saved = std::fs::read_to_string(&board).unwrap();
+    std::fs::write(dir.path().join("~t.kicad_pcb.lck"), "{}").unwrap();
+    let live = Arc::new(Mutex::new(saved.clone()));
+    let commits = Arc::new(Mutex::new(0usize));
+    let server = crate::test_support::FaultAfterCommit::wrap_first(kicad_holding(&board, live.clone(), commits.clone()), &["SaveDocumentToString"], konnect_ipc::gen::kiapi::common::ApiStatusCode::AsBadRequest, 1);
+    let h = crate::mcp::handler::McpHandler::new(ServerConfig { kicad_cli: String::new(), kicad_binary: String::new(), ipc_address: server.address().into(), project_dir: None, jlcpcb_db_path: None, auto_load_toolsets: true, eager_toolsets: true }).await.unwrap();
+    let s = call(&h, 1, "suggest_pin_swaps", json!({"board": board})).await;
+    let result = raw(&h, 2, "apply_pin_swaps", s["best"]["apply_args"].clone()).await;
+    assert_eq!(result["isError"], true, "{result}");
+    let applied: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(server.committed(), "{applied}");
+    assert_eq!(*commits.lock().unwrap(), 1, "{applied}");
+    assert_eq!(applied["commit_outcome"], "not_committed", "{applied}");
+    assert_eq!(applied["committed"], json!(false), "{applied}");
+    assert!(applied["message"].as_str().unwrap_or_default().contains("restore_checkpoint"), "{applied}");
+    assert_eq!(board::pad_nets(&live.lock().unwrap()).unwrap(), board::pad_nets(&saved).unwrap(), "KiCad's board is as before");
+}
+
 /// The board text with its top-level segments listed in reverse order.
 fn reversed_segments(text: &str) -> String {
     let blocks: Vec<(usize, usize)> = konnect_sexp::writer::find_block_starts(text, "segment").into_iter().filter_map(|s| konnect_sexp::writer::find_balanced_block(text, s)).collect();

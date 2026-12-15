@@ -757,6 +757,7 @@ fn place_footprint_sends_graphics_children() {
     });
 
     let pads = vec![IpcPadDefinition {
+        extras: Default::default(),
         number: "1".to_string(),
         pad_type: "smd".to_string(),
         shape: "roundrect".to_string(),
@@ -810,7 +811,8 @@ fn place_footprint_sends_graphics_children() {
             0.0,
             "F.Cu",
         )
-        .expect("placement through the mock should succeed");
+        .expect("placement through the mock should succeed")
+        .expect("the read-back after the placement should succeed");
     assert_eq!(placed.reference, "R1");
 
     let create = captured.lock().unwrap().take().expect("CreateItems sent");
@@ -1607,6 +1609,7 @@ fn footprint_with_a_pad_and_a_line(pad_uuid: &str, line_uuid: &str) -> prost_typ
         "U1",
         "NE555",
         &[konnect_ipc::IpcPadDefinition {
+            extras: Default::default(),
             number: "1".to_string(),
             pad_type: "smd".to_string(),
             shape: "rect".to_string(),
@@ -2136,7 +2139,8 @@ fn verified_trace_delete_refuses_a_non_trace_before_delete_items() {
     let client = KiCadIpcClient::new(&mock.url);
     let deleted = client
         .delete_trace_segment_verified(&mock_board("test.kicad_pcb"), "via-or-zone")
-        .expect("a non-trace is an observed outcome, not an IPC failure");
+        .expect("a non-trace is an observed outcome, not an IPC failure")
+        .expect("nothing was committed");
 
     assert!(deleted.is_none());
     assert!(!*delete_was_sent.lock().unwrap());
@@ -2215,6 +2219,7 @@ fn verified_trace_delete_targets_one_board_and_returns_observed_preimage() {
     let observed = client
         .delete_trace_segment_verified(&mock_board("target.kicad_pcb"), "segment-1")
         .expect("verified deletion")
+        .expect("read back")
         .expect("the segment existed");
 
     assert_eq!(observed.uuid, "segment-1");
@@ -2269,12 +2274,15 @@ fn verified_trace_delete_refuses_success_when_readback_still_contains_the_segmen
     });
 
     let client = KiCadIpcClient::new(&mock.url);
-    let error = client
+    let failure = client
         .delete_trace_segment_verified(&mock_board("test.kicad_pcb"), "segment-1")
-        .unwrap_err()
-        .to_string();
+        .expect("the delete itself was accepted")
+        .unwrap_err();
 
-    assert!(error.contains("read-back still reports it"), "{error}");
+    // Review 2b2 L-1: after the accepted delete it is an after-commit
+    // failure on the read-back step, not a plain error.
+    assert_eq!(failure.step, "read_back");
+    assert!(failure.error.contains("read-back still reports it"), "{failure}");
 }
 
 #[test]

@@ -17,11 +17,29 @@
 
 use anyhow::{bail, Result};
 
-/// The highest field number of `kiapi.board.types.Pad` in the vendored proto.
-pub const PAD_MAX_KNOWN_FIELD: u32 = 13;
-/// The highest field number of `kiapi.board.types.FootprintInstance` in the
-/// vendored proto.
-pub const FOOTPRINT_INSTANCE_MAX_KNOWN_FIELD: u32 = 17;
+/// Which top-level field numbers of a message the vendored proto declares:
+/// every number up to `up_to`, and the listed ones above it.
+#[derive(Debug, Clone, Copy)]
+pub struct KnownFields {
+    pub up_to: u32,
+    pub also: &'static [u32],
+}
+
+impl KnownFields {
+    pub const fn up_to(up_to: u32) -> Self {
+        Self { up_to, also: &[] }
+    }
+    fn knows(&self, number: u32) -> bool {
+        number <= self.up_to || self.also.contains(&number)
+    }
+}
+
+/// The fields of `kiapi.board.types.Pad` in the vendored proto: 1 to 13 and
+/// `fab_property` (16, declared for Fable review G-H1). `teardrop` (14) and
+/// `zone_layer_overrides` (15) are still unknown and carried as bytes.
+pub const PAD_KNOWN_FIELDS: KnownFields = KnownFields { up_to: 13, also: &[16] };
+/// The fields of `kiapi.board.types.FootprintInstance` in the vendored proto.
+pub const FOOTPRINT_INSTANCE_KNOWN_FIELDS: KnownFields = KnownFields::up_to(17);
 
 fn varint(bytes: &[u8], at: &mut usize) -> Result<u64> {
     let mut value = 0u64;
@@ -71,9 +89,9 @@ pub fn fields(bytes: &[u8]) -> Result<Vec<(u32, std::ops::Range<usize>)>> {
 /// `reencoded` (the message after prost re-encoded it) followed by every field
 /// of `original` whose number is above `max_known`, byte for byte. Those are
 /// the fields prost could not see, so they cannot have changed.
-pub fn carry_unknown_fields(original: &[u8], mut reencoded: Vec<u8>, max_known: u32) -> Result<Vec<u8>> {
+pub fn carry_unknown_fields(original: &[u8], mut reencoded: Vec<u8>, known: KnownFields) -> Result<Vec<u8>> {
     for (number, range) in fields(original)? {
-        if number > max_known {
+        if !known.knows(number) {
             reencoded.extend_from_slice(&original[range]);
         }
     }
@@ -96,12 +114,15 @@ mod tests {
     use crate::gen::kiapi::board::types as board;
     use prost::Message;
 
-    /// Field 16 (KiCad 10.0.7+ `fab_property`) as KiCad sends it: varint 6
-    /// (`PFP_HEATSINK`).
+    /// Field 15 (KiCad 10.0.7+ `zone_layer_overrides`), which the vendored
+    /// proto does not declare: one length-delimited entry of two bytes.
+    const UNKNOWN_15: [u8; 4] = [0x7a, 0x02, 0x08, 0x03];
+    /// Field 16 (`fab_property`) as KiCad sends it: varint 6 (`PFP_HEATSINK`).
     const FAB_HEATSINK: [u8; 3] = [0x80, 0x01, 0x06];
 
     fn pad_with_fab_property() -> Vec<u8> {
         let mut bytes = board::Pad { number: "EP".into(), ..Default::default() }.encode_to_vec();
+        bytes.extend_from_slice(&UNKNOWN_15);
         bytes.extend_from_slice(&FAB_HEATSINK);
         bytes
     }
@@ -113,7 +134,7 @@ mod tests {
     fn a_huge_field_length_is_an_error_not_a_panic() {
         // field 20, wire type 2, length u64::MAX
         let bytes = [0xa2u8, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
-        let outcome = std::panic::catch_unwind(|| carry_unknown_fields(&bytes, Vec::new(), 17));
+        let outcome = std::panic::catch_unwind(|| carry_unknown_fields(&bytes, Vec::new(), KnownFields::up_to(17)));
         assert!(matches!(outcome, Ok(Err(_))), "a malformed length must be an error, not a panic");
         // usize::MAX - 1 after a two-byte tag and a ten-byte varint.
         let mut near = vec![0xa2u8, 0x01];
@@ -137,9 +158,12 @@ mod tests {
         let mut pad = board::Pad::decode(original.as_slice()).unwrap();
         pad.net = Some(board::Net { code: None, name: "GND".into() });
         let reencoded = pad.encode_to_vec();
-        assert!(!reencoded.windows(3).any(|w| w == FAB_HEATSINK), "prost loses field 16");
-        let carried = carry_unknown_fields(&original, reencoded, PAD_MAX_KNOWN_FIELD).unwrap();
-        assert!(carried.windows(3).any(|w| w == FAB_HEATSINK), "the carry keeps it");
+        assert!(!reencoded.windows(4).any(|w| w == UNKNOWN_15), "prost loses field 15");
+        assert_eq!(pad.fab_property, board::PadFabricationProperty::PfpHeatsink as i32, "field 16 is declared now");
+        let carried = carry_unknown_fields(&original, reencoded, PAD_KNOWN_FIELDS).unwrap();
+        assert!(carried.windows(4).any(|w| w == UNKNOWN_15), "the carry keeps it");
+        // A declared field is re-encoded by prost, never carried a second time.
+        assert_eq!(fields(&carried).unwrap().iter().filter(|(n, _)| *n == 16).count(), 1);
         let back = board::Pad::decode(carried.as_slice()).unwrap();
         assert_eq!(back.net.unwrap().name, "GND");
         assert_eq!(back.number, "EP");
@@ -162,8 +186,10 @@ mod tests {
                 .max()
                 .unwrap()
         };
-        assert_eq!(max("Pad"), PAD_MAX_KNOWN_FIELD);
-        assert_eq!(max("FootprintInstance"), FOOTPRINT_INSTANCE_MAX_KNOWN_FIELD);
+        // The Pad's highest declared field is one of the listed extras.
+        assert_eq!(max("Pad"), *PAD_KNOWN_FIELDS.also.iter().max().unwrap());
+        assert!(proto.contains("kiapi.common.types.KIID parent = 13;"));
+        assert_eq!(max("FootprintInstance"), FOOTPRINT_INSTANCE_KNOWN_FIELDS.up_to);
     }
 
     #[test]
@@ -211,6 +237,6 @@ mod tests {
 
     #[test]
     fn a_malformed_message_is_an_error_not_a_silent_drop() {
-        assert!(carry_unknown_fields(&[0x0a, 0x05, 0x01], Vec::new(), 1).is_err());
+        assert!(carry_unknown_fields(&[0x0a, 0x05, 0x01], Vec::new(), KnownFields::up_to(1)).is_err());
     }
 }

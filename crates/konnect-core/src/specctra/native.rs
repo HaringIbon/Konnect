@@ -236,7 +236,8 @@ pub(crate) fn lower_grouped(
     // H1). A plane net on a solid inner plane leaves the job whatever its
     // pads' state; pads without a way down are reported, never routed as
     // traces (a routed daisy chain breaks the own-via rule).
-    let intent = crate::tools::design_intent::intent_for_board(board_path).map(|(intent, _)| intent).unwrap_or_default();
+    // Review F-INT1: an intent file that cannot be used refuses the export.
+    let intent = crate::tools::design_intent::intent_or_refusal(board_path, "export_specctra_dsn").map_err(|refusal| anyhow::anyhow!(refusal))?.0;
     let status = crate::tools::plane_status::PlaneStatus::read(&board, &intent);
     // The solid plane layers are typed `power` in the DSN: Freerouting never
     // routes there (`freerouting-2-3-0-structure-java`). A `mixed` layer

@@ -1,5 +1,10 @@
 //! One reader for a project's `.kicad_dru` custom rules (review D4, D6).
 //!
+//! Every reader goes through it (review 2c-L3): the DSN edge clearance,
+//! `routability::NetRules::with_dru`, the fan-out's hole rules
+//! (`fanout::hole_rules_for_board`, design_intent's clearance checks),
+//! `route_verdict::dru_groups` and the route-lock fingerprint.
+//!
 //! Before this module three readers disagreed: the DSN export's edge
 //! clearance read `(min 12mil)` as 12 mm and counted rules inside `#`
 //! comment lines; `routability::NetRules::with_dru` converts mil but is
@@ -63,6 +68,30 @@ pub(crate) fn minimums<'a>(tree: &'a SexpNode, kind: &str) -> Vec<(f64, &'a str,
     out
 }
 
+/// `(name, condition, min mm)` of every rule with a `min` for `constraint`,
+/// in file order, from the rules text (comments dropped; a file that does
+/// not parse gives none, as KiCad loads none from it).
+pub(crate) fn constraint_rules(text: &str, constraint: &str) -> Vec<(String, Option<String>, f64)> {
+    let Some(tree) = parse(text) else { return Vec::new() };
+    minimums(&tree, constraint).into_iter().map(|(v, name, condition)| (name.to_string(), condition.map(str::to_string), v)).collect()
+}
+
+/// Every name in `<side>.<key> == '…'` terms of a rule condition.
+pub(crate) fn condition_names(condition: &str, key: &str, sides: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for side in sides {
+        let needle = format!("{side}.{key} == '");
+        let mut rest = condition;
+        while let Some(at) = rest.find(&needle) {
+            let tail = &rest[at + needle.len()..];
+            let Some(end) = tail.find('\'') else { break };
+            out.push(tail[..end].to_string());
+            rest = &tail[end..];
+        }
+    }
+    out
+}
+
 /// The largest `edge_clearance` minimum of any rule (conditions are not
 /// evaluated: a rule for some items only still widens the whole band, the
 /// safe direction for a router keep-out).
@@ -74,6 +103,37 @@ pub(crate) fn edge_clearance_mm(text: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 2c-L3: every reader goes through this module, so a rule in a
+    /// comment line counts nowhere and every unit is read the same way.
+    const RULES: &str = "(version 1)
+# (rule \"old\" (condition \"A.NetName == '/X'\") (constraint track_width (min 5mm)))
+# (rule \"oldpair\" (condition \"A.NetName == '/P' || A.NetName == '/Q'\") (constraint skew (max 1mm)))
+# (rule \"oldhole\" (constraint hole_to_hole (min 3mm)))
+(rule \"wide\"
+  (condition \"A.NetName == '/X'\")
+  (constraint track_width (min 20mil)))
+(rule \"pair\"
+  (condition \"A.NetName == '/D_P' || A.NetName == '/D_N'\")
+  (constraint diff_pair_gap (min 0.15mm) (opt 0.2mm)))
+(rule \"holes\"
+  (constraint hole_to_hole (min 300um)))
+(rule \"gap\"
+  (constraint clearance (min 8mil)))
+";
+
+    #[test]
+    fn every_dru_reader_drops_comment_lines_and_reads_units() {
+        let rules = crate::tools::routability::NetRules::from_project(None).with_dru(RULES);
+        assert_eq!(rules.dru_width_for_tests("/X"), Some(0.508), "20 mil, not the commented 5 mm");
+        assert_eq!(crate::tools::route_verdict::dru_groups(RULES), vec![["/D_N".to_string(), "/D_P".to_string()].into_iter().collect()], "the commented skew pair is not a group");
+        assert_eq!(crate::tools::fanout::hole_to_hole_rules(RULES), vec![("holes".to_string(), None, 0.3)], "300 um, the commented 3 mm rule ignored");
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        std::fs::write(board.with_extension("kicad_dru"), RULES).unwrap();
+        let (clearance, from) = crate::tools::route_lock::clearance_max(&board);
+        assert!((clearance - 0.2032).abs() < 1e-9, "8 mil: {clearance} {from:?}");
+    }
 
     #[test]
     fn lengths_keep_their_unit() {
