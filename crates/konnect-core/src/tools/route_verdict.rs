@@ -555,29 +555,22 @@ pub(crate) fn name_pairs(nets: &BTreeSet<String>) -> Vec<BTreeSet<String>> {
 /// `diff_pair_gap` or `diff_pair_uncoupled` constraint names in
 /// `NetName == '…'` conditions (the form `apply_design_intent` writes).
 pub(crate) fn dru_groups(dru: &str) -> Vec<BTreeSet<String>> {
+    // Review 2c-L3: through the one `.kicad_dru` reader, so a rule in a
+    // comment line or a file KiCad cannot load groups nothing.
+    let Some(tree) = crate::tools::kicad_dru::parse(dru) else { return Vec::new() };
     let mut out = Vec::new();
-    let mut rest = dru;
-    while let Some(at) = rest.find("(rule ") {
-        let body = &rest[at..];
-        let end = body[1..].find("(rule ").map_or(body.len(), |next| next + 1);
-        let rule = &body[..end];
-        if ["(constraint skew", "(constraint diff_pair_gap", "(constraint diff_pair_uncoupled"].iter().any(|c| rule.contains(c)) {
-            let mut nets = BTreeSet::new();
-            let mut scan = rule;
-            while let Some(i) = scan.find("NetName == '") {
-                let after = &scan[i + "NetName == '".len()..];
-                if let Some(close) = after.find('\'') {
-                    nets.insert(after[..close].to_string());
-                    scan = &after[close..];
-                } else {
-                    break;
-                }
-            }
+    for rule in tree.find_all("rule") {
+        let paired = rule
+            .find_all("constraint")
+            .iter()
+            .any(|c| matches!(c.get(1).and_then(konnect_sexp::SexpNode::as_str), Some("skew" | "diff_pair_gap" | "diff_pair_uncoupled")));
+        let Some(condition) = rule.find("condition").and_then(|c| c.get(1)).and_then(konnect_sexp::SexpNode::as_str) else { continue };
+        if paired {
+            let nets: BTreeSet<String> = crate::tools::kicad_dru::condition_names(condition, "NetName", &["A", "B"]).into_iter().collect();
             if nets.len() > 1 {
                 out.push(nets);
             }
         }
-        rest = &body[end..];
     }
     out
 }

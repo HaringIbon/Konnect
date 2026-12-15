@@ -4149,6 +4149,30 @@ pub(crate) fn intent_for_board(board: &Path) -> anyhow::Result<(DesignIntent, Op
     Ok((intent, text.map(|_| intent_path(&stem))))
 }
 
+/// Review F-INT1: the design intent for a tool that acts on the board. A
+/// missing intent file is the empty intent; one that exists but cannot be
+/// used (a JSON error, a failed check, another schema) is a refusal, as in
+/// fanout_to_plane and the pin-swap tools: the intent decides which nets
+/// are planes, their exceptions and limits, and `load_intent` must never
+/// turn a broken file into "no limit". Only check_routability (advice,
+/// with `intent_note`) and update_pcb_from_schematic (which uses the
+/// intent for one follow-up hint, with `intent_note`) run on without it.
+pub(crate) fn intent_or_refusal(board: &Path, tool: &str) -> Result<(DesignIntent, Option<PathBuf>), String> {
+    intent_checked(board).map_err(|error| format!("{tool} refused: {error:#}"))
+}
+
+/// [`intent_or_refusal`] as an error, for code that runs inside a tool.
+pub(crate) fn intent_checked(board: &Path) -> anyhow::Result<(DesignIntent, Option<PathBuf>)> {
+    intent_for_board(board).map_err(|error| {
+        anyhow::anyhow!(
+            "the design intent beside the board cannot be used ({error:#}). It decides the plane nets, \
+             their exceptions and the limits this tool applies, so the tool does not run without it. Fix the file \
+             (get_design_intent shows the error; set_design_intent writes a valid one) or move it aside, then call again. \
+             Nothing was changed"
+        )
+    })
+}
+
 /// The plane-connection limits the check will use: the default with its
 /// source, intent-wide and per-net overrides, and the exceptions.
 fn plane_requirements(intent: &DesignIntent, board: Option<&SexpNode>) -> Value {
@@ -5954,7 +5978,15 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
                     let placed: Vec<PadOutline> = local_pads.iter()
                         .map(|(n, c)| (n.clone(), c.iter().map(|p| to_board(*p, origin, rotation)).collect()))
                         .collect();
-                    let clash = placed.iter().any(|(n, c)| other_pads.iter().any(|o| o.layer == pin.layer && o.net != *n && polygon_distance(c, &o.corners) < clearance));
+                    // Review G-M5: the moving part's own pad layers (its
+                    // side, a plated hole on every layer), not the pin's.
+                    let clash = placed.iter().enumerate().any(|(pi, (n, c))| {
+                        let mine = pad_layers.get(pi).copied().flatten();
+                        other_pads.iter().any(|o| {
+                            let shared = mine.is_none() || !o.smd || Some(o.layer) == mine;
+                            shared && o.net != *n && polygon_distance(c, &o.corners) < clearance
+                        })
+                    });
                     if clash {
                         continue;
                     }
@@ -7309,6 +7341,55 @@ mod tests {
         let class = project["net_settings"]["classes"].as_array().unwrap().iter().find(|c| c["name"] == "intent_USB_D_P").unwrap();
         assert_eq!(class["wire_width"], 6, "cloned from Default");
         assert!(class["diff_pair_gap"].as_f64().unwrap() > 0.0);
+    }
+
+    /// Review G-M5: a back-side capacitor tied to a front-side pin is kept
+    /// clear of back-side pads (R9, no courtyard, sits on the best site) and
+    /// is not kept off front-side pads it cannot touch.
+    #[test]
+    fn a_back_side_tie_part_is_checked_against_back_side_pads() {
+        let board = |extra: &str| {
+            konnect_sexp::parse_sexp(&format!(
+                "(kicad_pcb
+                  (gr_rect (start 0 0) (end 60 40) (layer \"Edge.Cuts\"))
+                  (footprint \"QFP\" (layer \"F.Cu\") (at 20 20) (property \"Reference\" \"U1\")
+                    (fp_rect (start -4 -4) (end 4 4) (layer \"F.CrtYd\"))
+                    (pad \"1\" smd rect (at -3.5 0) (size 1.0 0.3) (layers \"F.Cu\") (net \"VDD\")))
+                  (footprint \"C\" (layer \"B.Cu\") (at 50 30) (property \"Reference\" \"C1\")
+                    (fp_rect (start -1.5 -0.75) (end 1.5 0.75) (layer \"B.CrtYd\"))
+                    (pad \"1\" smd rect (at -0.8 0) (size 0.9 0.95) (layers \"B.Cu\") (net \"VDD\"))
+                    (pad \"2\" smd rect (at 0.8 0) (size 0.9 0.95) (layers \"B.Cu\") (net \"GND\")))
+                  {extra})"
+            ))
+            .unwrap()
+        };
+        let mut intent = DesignIntent { schema: 1, ..Default::default() };
+        intent.ties.push(Tie { part: "C1".into(), to: "U1".into(), pin: Some("1".into()), max_mm: Some(2.0), ..Default::default() });
+        let r9 = |layer: &str| format!("(footprint \"R\" (layer \"{layer}\") (at 14.8 20) (property \"Reference\" \"R9\") (pad \"1\" smd rect (at 0 0) (size 1.6 1.6) (layers \"{layer}\") (net \"N9\")))");
+        let c1_pads = |p: &TiePlacement| -> Vec<Vec<(f64, f64)>> {
+            [-0.8, 0.8]
+                .iter()
+                .map(|x| {
+                    let c = konnect_sexp::geometry::transform_pad(*x, 0.0, p.x, p.y, p.rotation);
+                    let (w, h) = (0.45, 0.475);
+                    [(-w, -h), (w, -h), (w, h), (-w, h)].iter().map(|(a, b)| konnect_sexp::geometry::transform_pad(*a, *b, c.0, c.1, p.rotation)).collect()
+                })
+                .collect()
+        };
+        let r9_pad = vec![(14.0, 19.2), (15.6, 19.2), (15.6, 20.8), (14.0, 20.8)];
+        // A back-side pad on the site: never overlapped.
+        let (plans, notes) = plan_ties(&board(&r9("B.Cu")), &intent, 0.2);
+        for p in &plans {
+            for pad in c1_pads(p) {
+                assert!(polygon_distance(&pad, &r9_pad) >= 0.2 - 1e-6, "C1 planned onto R9's back-side pad: {p:?}");
+            }
+        }
+        // The same pad on the front: no clash for a back-side part, so the
+        // plan is the one without R9.
+        let (front, _) = plan_ties(&board(&r9("F.Cu")), &intent, 0.2);
+        let (none, _) = plan_ties(&board(""), &intent, 0.2);
+        assert_eq!(front.len(), 1, "{notes:?}");
+        assert_eq!((front[0].x, front[0].y, front[0].rotation), (none[0].x, none[0].y, none[0].rotation), "a front pad does not move a back part");
     }
 
     #[test]

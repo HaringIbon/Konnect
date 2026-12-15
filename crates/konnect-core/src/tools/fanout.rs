@@ -515,6 +515,8 @@ struct PadInfo {
     reference: String,
     number: String,
     net: Option<String>,
+    /// The copper's centre on the board (KiCad's `ShapePos`: the pad
+    /// position plus the rotated shape offset; review F-PAD1).
     center: Point,
     /// Board-space angle of the pad and its size in its own frame.
     angle: f64,
@@ -526,51 +528,40 @@ struct PadInfo {
     /// The footprint's rotation in degrees and the pad's KiCad UUID.
     footprint_rotation: f64,
     uuid: Option<String>,
-    /// KiCad pad shape (`rect`, `circle`, `oval`, `roundrect`, …) and the
-    /// roundrect corner ratio.
-    shape: String,
-    roundrect_ratio: f64,
     /// Pass 34 (N9): the drilled hole, plated or not, as a slot (its two
     /// centre-line ends, the same point for a round hole) and its radius.
     drill: Option<(Point, Point, f64)>,
+    /// The shared pad geometry (`konnect_sexp::bounds::pad_geometry`).
+    geometry: konnect_sexp::bounds::PadGeometry,
 }
 
 impl PadInfo {
     /// The pad's true outline in board coordinates (circle, oval and
-    /// roundrect sampled; other shapes as their rectangle). Convex.
+    /// roundrect sampled; trapezoids by their corners; other shapes as their
+    /// rectangle), around the copper centre. Convex.
     fn outline(&self) -> Vec<Point> {
-        let (w, h) = (self.size.0 / 2.0, self.size.1 / 2.0);
-        let arc = |cx: f64, cy: f64, r: f64, from: f64, steps: usize| -> Vec<Point> {
-            (0..=steps).map(|i| {
-                let a = from + std::f64::consts::FRAC_PI_2 * i as f64 / steps as f64;
-                (cx + r * a.cos(), cy + r * a.sin())
-            }).collect()
-        };
-        // Corner radius r: rounded rectangle with quarter arcs at the corners.
-        let rounded = |r: f64| -> Vec<Point> {
-            let r = r.min(w).min(h).max(0.0);
-            let half_pi = std::f64::consts::FRAC_PI_2;
-            let mut pts = Vec::new();
-            pts.extend(arc(w - r, h - r, r, 0.0, 6));
-            pts.extend(arc(-w + r, h - r, r, half_pi, 6));
-            pts.extend(arc(-w + r, -h + r, r, 2.0 * half_pi, 6));
-            pts.extend(arc(w - r, -h + r, r, 3.0 * half_pi, 6));
-            pts
-        };
-        let local: Vec<Point> = match self.shape.as_str() {
-            "circle" => rounded(w.min(h)),
-            "oval" => rounded(w.min(h)),
-            "roundrect" => rounded(self.roundrect_ratio * 2.0 * w.min(h)),
-            _ => vec![(-w, -h), (w, -h), (w, h), (-w, h)],
-        };
-        local.into_iter().map(|(x, y)| konnect_sexp::geometry::transform_pad(x, y, self.center.0, self.center.1, self.angle)).collect()
+        self.geometry.outline()
     }
 
     /// The pad's rectangle in board coordinates, rotation included.
     fn corners(&self) -> [Point; 4] {
-        let (w, h) = (self.size.0 / 2.0, self.size.1 / 2.0);
-        [(-w, -h), (w, -h), (w, h), (-w, h)]
-            .map(|(x, y)| konnect_sexp::geometry::transform_pad(x, y, self.center.0, self.center.1, self.angle))
+        self.geometry.corners()
+    }
+
+    /// Move the pad with its footprint: `map` takes a board point of the
+    /// footprint where it is to where it goes; `angle` is the pad's new
+    /// board angle. Copper, hole and frame move together (review F-PAD1).
+    fn relocate(&mut self, map: impl Fn(Point) -> Point, angle: f64) {
+        let frame = &mut self.geometry.frame;
+        frame.anchor = map(frame.anchor);
+        frame.copper_center = map(frame.copper_center);
+        frame.angle = angle;
+        let d = (frame.copper_center.0 - frame.anchor.0, frame.copper_center.1 - frame.anchor.1);
+        frame.offset = konnect_sexp::geometry::transform_pad(d.0, d.1, 0.0, 0.0, -angle);
+        self.geometry.hole = self.geometry.hole.map(|(a, b, r)| (map(a), map(b), r));
+        self.drill = self.geometry.hole;
+        self.center = frame.copper_center;
+        self.angle = angle;
     }
 }
 
@@ -613,10 +604,7 @@ fn collect_pads(tree: &SexpNode) -> Vec<PadInfo> {
                 _ => None,
             };
             let Some(bbox) = pad_bbox(pad, fx, fy, rot) else { continue };
-            let Some(pad_at) = pad.find("at") else { continue };
-            let (Some(px), Some(py)) = (pad_at.get_f64(1), pad_at.get_f64(2)) else { continue };
-            let center = konnect_sexp::geometry::transform_pad(px, py, fx, fy, rot);
-            let size = pad.find("size").and_then(|s| Some((s.get_f64(1)?, s.get_f64(2)?))).unwrap_or((0.0, 0.0));
+            let Some(geometry) = konnect_sexp::bounds::pad_geometry(pad, fx, fy, rot) else { continue };
             let kind = pad.get(2).and_then(SexpNode::as_str).unwrap_or("");
             let net = pad
                 .find("net")
@@ -627,9 +615,9 @@ fn collect_pads(tree: &SexpNode) -> Vec<PadInfo> {
                 reference: reference.clone(),
                 number: pad.get(1).and_then(SexpNode::as_str).unwrap_or("").to_string(),
                 net,
-                center,
-                angle: pad_at.get_f64(3).unwrap_or(0.0),
-                size,
+                center: geometry.frame.copper_center,
+                angle: geometry.frame.angle,
+                size: geometry.frame.size,
                 bbox,
                 // A `connect` pad (KiCad's edge-connector / contact pad,
                 // e.g. Tag-Connect TC2030) has copper on its own layer and no
@@ -639,35 +627,12 @@ fn collect_pads(tree: &SexpNode) -> Vec<PadInfo> {
                 footprint_center: (fx, fy),
                 footprint_rotation: rot,
                 uuid: pad.find_str("uuid").or_else(|| pad.find_str("tstamp")).map(str::to_string),
-                shape: pad.get(3).and_then(SexpNode::as_str).unwrap_or("rect").to_string(),
-                roundrect_ratio: pad.find_f64("roundrect_rratio").unwrap_or(0.25),
-                drill: pad_drill(pad, center, pad_at.get_f64(3).unwrap_or(0.0)),
+                drill: geometry.hole,
+                geometry,
             });
         }
     }
     pads
-}
-
-/// Pass 34 (N9): a pad's drill as a slot in board coordinates: `(drill D)`
-/// is round; `(drill oval W H)` a slot along its longer side; an `offset`
-/// moves it in the pad's frame. `None` for an undrilled pad.
-fn pad_drill(pad: &SexpNode, center: Point, angle: f64) -> Option<(Point, Point, f64)> {
-    let drill = pad.find("drill")?;
-    let nums: Vec<f64> = drill.children()?.iter().skip(1).filter_map(|c| c.as_str()?.parse::<f64>().ok()).collect();
-    let (w, h) = match nums.as_slice() {
-        [d, ..] if drill.get(1).and_then(SexpNode::as_str) != Some("oval") => (*d, *d),
-        [w, h, ..] => (*w, *h),
-        [d] => (*d, *d),
-        _ => return None,
-    };
-    if w <= 0.0 && h <= 0.0 {
-        return None;
-    }
-    let off = drill.find("offset").map(|o| (o.get_f64(1).unwrap_or(0.0), o.get_f64(2).unwrap_or(0.0))).unwrap_or((0.0, 0.0));
-    let half = (w.max(h) - w.min(h)) / 2.0;
-    let (ea, eb) = if w >= h { ((off.0 - half, off.1), (off.0 + half, off.1)) } else { ((off.0, off.1 - half), (off.0, off.1 + half)) };
-    let to_board = |p: Point| konnect_sexp::geometry::transform_pad(p.0, p.1, center.0, center.1, angle);
-    Some((to_board(ea), to_board(eb), w.min(h) / 2.0))
 }
 
 /// Pass 34 (board-run N9; review L5): the hole-to-hole minimum KiCad holds a
@@ -731,30 +696,8 @@ pub(crate) fn hole_to_hole_rules(dru: &str) -> Vec<(String, Option<String>, f64)
 /// `(name, condition, min mm)` of every `.kicad_dru` rule with a `min` for
 /// `constraint`, in file order.
 pub(crate) fn constraint_rules(dru: &str, constraint: &str) -> Vec<(String, Option<String>, f64)> {
-    let Ok(tree) = konnect_sexp::parse_sexp(&format!("(dru\n{dru}\n)")) else { return Vec::new() };
-    let mm = |atom: &str| -> Option<f64> {
-        let atom = atom.trim();
-        if let Some(v) = atom.strip_suffix("mm") {
-            v.parse().ok()
-        } else if let Some(v) = atom.strip_suffix("mil") {
-            v.parse::<f64>().ok().map(|v| v * 0.0254)
-        } else {
-            atom.parse().ok()
-        }
-    };
-    let mut out = Vec::new();
-    for rule in tree.find_all("rule") {
-        let name = rule.get(1).and_then(SexpNode::as_str).unwrap_or("").to_string();
-        let condition = rule.find("condition").and_then(|c| c.get(1)).and_then(SexpNode::as_str).map(str::to_string);
-        for c in rule.find_all("constraint") {
-            if c.get(1).and_then(SexpNode::as_str) == Some(constraint) {
-                if let Some(min) = c.find("min").and_then(|m| m.get(1)).and_then(SexpNode::as_str).and_then(mm) {
-                    out.push((name.clone(), condition.clone(), min));
-                }
-            }
-        }
-    }
-    out
+    // Review 2c-L3: the one `.kicad_dru` reader (comments, every unit).
+    crate::tools::kicad_dru::constraint_rules(dru, constraint)
 }
 
 /// Whether a DRC condition holds for an item of type `a` (as `A`) and one
@@ -2947,10 +2890,8 @@ fn place_part(pads: &[PadInfo], yard: Option<&Courtyard>, reference: &str, at: P
         .map(|p| {
             let local_angle = p.angle - r;
             let angle = if flip { rotation - local_angle } else { rotation + local_angle };
-            let center = map(p.center);
             let mut q = (*p).clone();
-            q.center = center;
-            q.angle = angle;
+            q.relocate(&map, angle);
             q.layer = layer;
             q.footprint_center = at;
             q.footprint_rotation = rotation;
@@ -4147,6 +4088,47 @@ mod tests {
         FanoutOptions::default()
     }
 
+    /// Review C-M2 / F-PAD1 (the review's counterexample): C1's GND pad 2
+    /// at (10.775, 10); J1 is a VCC through-hole pad whose position (the
+    /// drill) is (14, 10) and whose copper is offset by (-1.6, 0): KiCad puts
+    /// the copper at (12.4, 10), radius 0.8 (`PAD::ShapePos`).
+    fn offset_pad_board() -> SexpNode {
+        parse_sexp(
+            "(kicad_pcb (version 20260206)
+              (gr_rect (start 0 0) (end 20 20) (layer \"Edge.Cuts\"))
+              (footprint \"C\" (layer \"F.Cu\") (at 10 10)
+                (property \"Reference\" \"C1\")
+                (pad \"1\" smd roundrect (at -0.775 0) (size 0.9 0.95) (layers \"F.Cu\") (net \"VCC\"))
+                (pad \"2\" smd roundrect (at 0.775 0) (size 0.9 0.95) (layers \"F.Cu\") (net \"GND\")))
+              (footprint \"J\" (layer \"F.Cu\") (at 14 10)
+                (property \"Reference\" \"J1\")
+                (pad \"1\" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8 (offset -1.6 0)) (layers \"*.Cu\" \"*.Mask\") (net \"VCC\")))
+              (zone (net \"GND\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20)))))",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_offset_pads_copper_is_at_the_offset_and_its_hole_at_the_pad() {
+        let tree = offset_pad_board();
+        let j1 = copper_pads(&tree).into_iter().find(|p| p.reference == "J1").unwrap();
+        assert!((j1.center.0 - 12.4).abs() < 1e-9 && (j1.center.1 - 10.0).abs() < 1e-9, "{:?}", j1.center);
+        let xs = j1.outline.iter().map(|p| p.0).fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(x), b.max(x)));
+        assert!((xs.0 - 11.6).abs() < 0.01 && (xs.1 - 13.2).abs() < 0.01, "the outline is the real copper: {xs:?}");
+        let pad = collect_pads(&tree).into_iter().find(|p| p.reference == "J1").unwrap();
+        let (a, b, r) = pad.drill.unwrap();
+        assert_eq!((a, b, r), ((14.0, 10.0), (14.0, 10.0), 0.4), "the hole stays at the pad position");
+    }
+
+    #[test]
+    fn the_fanout_via_keeps_clear_of_an_offset_pads_real_copper() {
+        let tree = offset_pad_board();
+        let plan = plan(&tree, &["GND".to_string()], &defaults);
+        let f = plan.fanouts.iter().find(|f| f.reference == "C1").expect("C1.2 fanned out");
+        let gap = (f.via_x - 12.4).hypot(f.via_y - 10.0) - 0.8 - f.via_size_mm / 2.0;
+        assert!(gap >= 0.2 - 1e-6, "the GND via is {gap:.3} mm from J1's VCC copper (negative: a short)");
+    }
+
     /// A 20 × 20 mm board, a GND plane on In1.Cu, one 0603 capacitor whose
     /// pad 2 is GND and pad 1 is VCC.
     fn board(extra: &str) -> SexpNode {
@@ -4435,8 +4417,9 @@ pub(crate) struct CopperPad {
     pub smd: bool,
     /// The true pad outline (circle, oval, roundrect sampled), convex.
     pub outline: Vec<(f64, f64)>,
-    /// Centre in board coordinates, size in the pad's own frame, and the
-    /// pad's board-space angle (degrees, as KiCad writes it).
+    /// The copper's centre in board coordinates (KiCad's `ShapePos`: pad
+    /// position plus the rotated shape offset), size in the pad's own frame,
+    /// and the pad's board-space angle (degrees, as KiCad writes it).
     pub center: (f64, f64),
     pub size: (f64, f64),
     pub angle: f64,

@@ -443,8 +443,14 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
         rip_copper: serde_json::from_value(state["rip_copper"].clone()).unwrap_or_default(),
         ..Default::default()
     };
+    let mut log_notes: Vec<String> = Vec::new();
     if let Err(error) = crate::tools::route_log::append(&board_path, event) {
-        report["rip_up_state"]["log_note"] = json!(format!("the route log could not be written ({error:#}); pass previous_state next time"));
+        log_notes.push(format!("the route log could not be written ({error:#}); pass previous_state next time"));
+    }
+    // Review D3: skipped events and a set-aside log are said, never silent.
+    log_notes.extend(crate::tools::route_log::health(&board_path));
+    if !log_notes.is_empty() {
+        report["rip_up_state"]["log_note"] = json!(log_notes.join(". "));
     }
     if let Value::Object(m) = &mut report["rip_up_state"] {
         m.remove("rungs_offered");
@@ -705,34 +711,18 @@ impl NetRules {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn dru_width_for_tests(&self, net: &str) -> Option<f64> {
+        self.dru_width.get(net).map(|(w, _)| *w)
+    }
+
     /// Add the `.kicad_dru` track-width minimums that name nets.
     pub(crate) fn with_dru(mut self, dru: &str) -> Self {
-        let Ok(tree) = konnect_sexp::parse_sexp(&format!("(dru\n{dru}\n)")) else { return self };
-        let mm = |atom: &str| -> Option<f64> {
-            let atom = atom.trim();
-            if let Some(v) = atom.strip_suffix("mm") {
-                v.parse().ok()
-            } else if let Some(v) = atom.strip_suffix("mil") {
-                v.parse::<f64>().ok().map(|v| v * 0.0254)
-            } else {
-                atom.parse().ok()
-            }
-        };
-        // Every name in `X.<key> == '…'` terms of a condition.
-        fn names(condition: &str, key: &str, sides: &[&str]) -> Vec<String> {
-            let mut out = Vec::new();
-            for side in sides {
-                let needle = format!("{side}.{key} == '");
-                let mut rest = condition;
-                while let Some(at) = rest.find(&needle) {
-                    let tail = &rest[at + needle.len()..];
-                    let Some(end) = tail.find("'") else { break };
-                    out.push(tail[..end].to_string());
-                    rest = &tail[end..];
-                }
-            }
-            out
-        }
+        // Review 2c-L3: the one `.kicad_dru` reader (comment lines dropped,
+        // every unit KiCad takes).
+        let Some(tree) = crate::tools::kicad_dru::parse(dru) else { return self };
+        let mm = crate::tools::kicad_dru::length_mm;
+        let names = crate::tools::kicad_dru::condition_names;
         for rule in tree.find_all("rule") {
             let name = rule.get(1).and_then(SexpNode::as_str).unwrap_or("").to_string();
             let Some(condition) = rule.find("condition").and_then(|c| c.get(1)).and_then(SexpNode::as_str) else { continue };

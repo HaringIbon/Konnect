@@ -7,6 +7,8 @@ pub(crate) mod canonical;
 pub(crate) mod commit_outcome;
 #[cfg(test)]
 pub(crate) mod commit_outcome_tests;
+#[cfg(test)]
+mod intent_refusal_tests;
 pub(crate) mod held_board;
 #[cfg(test)]
 mod board_layer_refusal_tests;

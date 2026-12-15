@@ -560,7 +560,8 @@ pub(crate) async fn handle_update_pcb_from_schematic(
     };
     let ipc_board = board.clone();
     let library_board = board.clone();
-    let paths = ResponsePaths { schematic: schematic.clone(), board: board.clone(), full, restore: restore.clone(), intent_nets: intent_nets(&board) };
+    let intent_nets = intent_nets(&board);
+    let paths = ResponsePaths { schematic: schematic.clone(), board: board.clone(), full, restore: restore.clone(), intent_nets: intent_nets.0, intent_note: intent_nets.1 };
     let style = FieldStyle::of_project(&board);
     let result = attempt_ipc_write(
         ctx,
@@ -735,11 +736,24 @@ struct ResponsePaths {
     restore: RestoreZones,
     /// Net names the board's design intent declares (review L6).
     intent_nets: BTreeSet<String>,
+    /// Review F-INT1: why the intent could not be read, when it could not.
+    intent_note: Option<String>,
 }
 
-/// The nets a board's design intent names; empty when it has none.
-fn intent_nets(board: &Path) -> BTreeSet<String> {
-    crate::tools::design_intent::intent_for_board(board).map(|(intent, _)| intent.nets.keys().cloned().collect()).unwrap_or_default()
+/// The nets a board's design intent names; empty when it has none. The
+/// sync does not depend on the intent (it only names removed nets the
+/// intent mentions), so an intent file that cannot be used does not stop
+/// it; the reply says so (`fix_design_intent` action, review F-INT1).
+fn intent_nets(board: &Path) -> (BTreeSet<String>, Option<String>) {
+    match crate::tools::design_intent::intent_for_board(board) {
+        Ok((intent, _)) => (intent.nets.keys().cloned().collect(), None),
+        Err(error) => (
+            BTreeSet::new(),
+            Some(format!(
+                "the design intent beside the board cannot be used ({error:#}); this sync ran without it, so it could not say which removed nets the intent names. Fix the file (get_design_intent shows the error), then check_design_intent"
+            )),
+        ),
+    }
 }
 
 /// Shown per list unless `verbosity: "full"`.
@@ -931,6 +945,13 @@ fn sync_actions(plan: &SyncPlan, status: &str, readback: Option<&Readback>, path
             "zones": capped(&plan.embedded_not_added, false),
             "tool": "add_keepout_area",
             "why": "these added footprints are placed without the library zones listed, which Konnect cannot place exactly; re-create them with add_keepout_area if the board needs them",
+        }));
+    }
+    if let Some(note) = &paths.intent_note {
+        actions.push(serde_json::json!({
+            "action": "fix_design_intent",
+            "tool": "set_design_intent",
+            "why": note,
         }));
     }
     let named: Vec<&String> = plan.removed_nets.iter().filter(|net| paths.intent_nets.contains(*net)).collect();
@@ -4206,12 +4227,35 @@ mod tests {
 
     /// Nothing asserted the *response* keys — every other test here reads the
     /// `SyncPlan` struct — so a renamed or dropped JSON field was invisible to
+    /// Review F-INT1: the sync runs without an intent it cannot read, and
+    /// says so as a follow-up action; with a readable intent nothing is said.
+    #[test]
+    fn a_sync_with_an_unusable_intent_says_it_ran_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("p.kicad_pcb");
+        std::fs::write(dir.path().join("p.kicad_pro"), "{}\n").unwrap();
+        assert_eq!(intent_nets(&board).1, None, "no intent file: nothing to say");
+        std::fs::write(dir.path().join("p.intent.json"), "{").unwrap();
+        let (nets, note) = intent_nets(&board);
+        assert!(nets.is_empty());
+        let design = unassigned_design();
+        let plan = plan_sync(UNASSIGNED, &design, &board_with(vec![]));
+        let result = sync_response(&plan, "ready", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: board.clone(), full: false, restore: RestoreZones::None, intent_nets: nets, intent_note: note });
+        let text = match result.content.first() {
+            Some(crate::mcp::protocol::ToolContent::Text { text }) => text.clone(),
+            other => panic!("expected text content, got {other:?}"),
+        };
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let actions = value.to_string();
+        assert!(actions.contains("\"fix_design_intent\"") && actions.contains("this sync ran without it"), "{value:#}");
+    }
+
     /// the suite. This pins the two names a caller reads.
     #[test]
     fn the_response_names_the_collection_in_the_plural_and_the_count_in_the_singular() {
         let design = unassigned_design();
         let plan = plan_sync(UNASSIGNED, &design, &board_with(vec![]));
-        let result = sync_response(&plan, "ready", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new() });
+        let result = sync_response(&plan, "ready", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new(), intent_note: None });
         let text = match result.content.first() {
             Some(crate::mcp::protocol::ToolContent::Text { text }) => text.clone(),
             other => panic!("expected text content, got {other:?}"),
@@ -7119,7 +7163,7 @@ mod tests {
     #[test]
     fn a_plan_that_never_reached_the_board_reports_no_staging() {
         let plan = plan_adding(Vec::new());
-        let body = match &sync_response(&plan, "conflict", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new() }).content[0] {
+        let body = match &sync_response(&plan, "conflict", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new(), intent_note: None }).content[0] {
             ToolContent::Text { text } => serde_json::from_str::<serde_json::Value>(text).unwrap(),
             _ => panic!("sync response was not JSON text"),
         };
@@ -7752,7 +7796,7 @@ mod tests {
 		(polygon (pts (xy 1.27 -0.635) (xy -1.27 -0.635) (xy -1.27 0.635) (xy 1.27 0.635)))))"#;
 
     fn response_json(plan: &SyncPlan, status: &str, readback: Option<&super::Readback>) -> serde_json::Value {
-        let paths = ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new() };
+        let paths = ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new(), intent_note: None };
         match &sync_response(plan, status, 1, readback, &paths).content[0] {
             ToolContent::Text { text } => serde_json::from_str(text).unwrap(),
             _ => panic!("not JSON text"),

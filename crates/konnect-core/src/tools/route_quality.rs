@@ -1922,7 +1922,17 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
     let dry_run = args["dry_run"].as_bool().unwrap_or(true);
     let only: BTreeSet<String> = args["nets"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
     let file = board.canonicalize().unwrap_or_else(|_| board.clone());
-    let intent = crate::tools::design_intent::intent_for_board(&board).ok().map(|(i, _)| i);
+    // Review F-INT1: the intent's checks are part of tidy's gate; an intent
+    // file that cannot be used refuses, never a silent "no intent".
+    let intent = match crate::tools::design_intent::intent_or_refusal(&board, "tidy_routes") {
+        Ok((intent, _)) => Some(intent),
+        Err(refusal) => {
+            return Ok(crate::tools::commit_outcome::with_outcome(
+                CallToolResult::error_kind(ToolErrorKind::InvalidArgument { field: "board".into(), reason: refusal.clone() }, refusal),
+                konnect_ipc::CommitOutcome::NotCommitted,
+            ))
+        }
+    };
     // The board: KiCad's when it holds it, else the saved file.
     let live = crate::tools::with_bound_board_ipc_classified(ctx, &board, |client, document| client.save_document_to_string_in(document)).await?;
     let (before, basis) = match live {

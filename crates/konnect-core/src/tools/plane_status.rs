@@ -1064,6 +1064,22 @@ mod tests {
         assert!(!p.is_plane("SIG"), "an outer pour alone is not a plane net: {:?}", p.nets.get("SIG"));
     }
 
+    /// Review F-PAD1: a through-hole pad whose copper is offset onto the
+    /// fill is joined; the same pad measured around its hole is not.
+    #[test]
+    fn an_offset_through_hole_pads_copper_on_the_fill_is_joined() {
+        let pad = |offset: &str| {
+            format!(
+                "(footprint \"J\" (layer \"F.Cu\") (at 21.2 15) (property \"Reference\" \"J2\") \
+                 (pad \"SH\" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8{offset}) (layers \"*.Cu\") (net \"GND\")))"
+            )
+        };
+        let plane = zone("GND", "In1.Cu", (0.0, 0.0, 20.0, 20.0), true);
+        let solid = vec!["In1.Cu".to_string()];
+        assert!(fill_joins_every_drop(&board("power", &plane, &pad("")), "GND", &solid).is_err(), "0.4 mm off the fill");
+        assert_eq!(fill_joins_every_drop(&board("power", &plane, &pad(" (offset -1.6 0)")), "GND", &solid), Ok(()), "the copper is at x 18.8..20.4");
+    }
+
     /// eth_board's USB shield (J2.SH): a through-hole pad off the fill but
     /// tracked to a via on it is joined; untracked, it is not.
     #[test]

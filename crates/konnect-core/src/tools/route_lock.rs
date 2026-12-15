@@ -837,7 +837,7 @@ pub(crate) fn clearance_max(board: &Path) -> (f64, Vec<String>) {
         }
     }
     if let Ok(dru) = std::fs::read_to_string(board.with_extension("kicad_dru")) {
-        if let Ok(tree) = konnect_sexp::parse_sexp(&format!("(dru\n{}\n)", strip_comments(&dru))) {
+        if let Some(tree) = crate::tools::kicad_dru::parse(&dru) {
             for rule in tree.find_all("rule") {
                 let name = rule.get(1).and_then(SexpNode::as_str).unwrap_or("?");
                 for c in rule.find_all("constraint") {
@@ -847,7 +847,7 @@ pub(crate) fn clearance_max(board: &Path) -> (f64, Vec<String>) {
                     }
                     for bound in c.children().unwrap_or(&[]).iter().skip(2) {
                         if matches!(bound.head(), Some("min" | "opt")) {
-                            if let Some(v) = bound.get(1).and_then(SexpNode::as_str).and_then(dru_length_mm) {
+                            if let Some(v) = bound.get(1).and_then(SexpNode::as_str).and_then(crate::tools::kicad_dru::length_mm) {
                                 take(v, format!(".kicad_dru rule '{name}' {kind}"));
                             }
                         }
@@ -857,25 +857,6 @@ pub(crate) fn clearance_max(board: &Path) -> (f64, Vec<String>) {
         }
     }
     best
-}
-
-fn dru_length_mm(s: &str) -> Option<f64> {
-    let s = s.trim();
-    if let Some(v) = s.strip_suffix("mm") {
-        return v.parse().ok();
-    }
-    if let Some(v) = s.strip_suffix("mil") {
-        return v.parse::<f64>().ok().map(|m| m * 0.0254);
-    }
-    if let Some(v) = s.strip_suffix("in") {
-        return v.parse::<f64>().ok().map(|m| m * 25.4);
-    }
-    s.parse().ok()
-}
-
-/// `.kicad_dru` text without `#` comment lines.
-fn strip_comments(text: &str) -> String {
-    text.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n")
 }
 
 /// The fingerprint of a board: `tree` is its text parsed, `board` the path
@@ -1087,15 +1068,15 @@ pub(crate) fn fingerprint(tree: &SexpNode, board: &Path, scope: &str, inputs: &[
     parts.insert("stackup".into(), stackup);
     // Rules from the project and the custom rules.
     if let Ok(dru) = std::fs::read_to_string(board.with_extension("kicad_dru")) {
-        match konnect_sexp::parse_sexp(&format!("(dru\n{}\n)", strip_comments(&dru))) {
-            Ok(t) => {
+        match crate::tools::kicad_dru::parse(&dru) {
+            Some(t) => {
                 for r in t.find_all("rule") {
                     let name = r.get(1).and_then(SexpNode::as_str).unwrap_or("").to_string();
                     let text = canon(r, &[]);
                     rules.push(FpItem { key: format!("dru {name}"), sha: sha_hex(&text), nets: all(), summary: text.chars().take(100).collect(), shapes: Vec::new() });
                 }
             }
-            Err(_) => rules.push(FpItem { key: "dru (unparsed)".into(), sha: sha_hex(&dru), nets: all(), summary: "the .kicad_dru does not parse; hashed as text".into(), shapes: Vec::new() }),
+            None => rules.push(FpItem { key: "dru (unparsed)".into(), sha: sha_hex(&dru), nets: all(), summary: "the .kicad_dru does not parse; hashed as text".into(), shapes: Vec::new() }),
         }
     }
     let pro = std::fs::read_to_string(board.with_extension("kicad_pro")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());

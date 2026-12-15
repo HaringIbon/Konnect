@@ -2126,7 +2126,7 @@ pub(crate) fn walk_from_footprint(
 /// power nets (intent role `power`).
 type WalkContext = (Vec<WalkPad>, Vec<ZoneFill>, BTreeSet<String>, BTreeSet<String>);
 
-fn walk_context(tree: &konnect_sexp::SexpNode, board: &Path) -> WalkContext {
+fn walk_context(tree: &konnect_sexp::SexpNode, intent: &crate::tools::design_intent::DesignIntent) -> WalkContext {
     let pads = crate::tools::fanout::copper_pads(tree)
         .into_iter()
         .map(|pad| WalkPad {
@@ -2152,8 +2152,7 @@ fn walk_context(tree: &konnect_sexp::SexpNode, board: &Path) -> WalkContext {
             }
         }
     }
-    let intent = crate::tools::design_intent::intent_for_board(board).map(|(intent, _)| intent).unwrap_or_default();
-    let mut plane_nets: BTreeSet<String> = crate::tools::plane_status::PlaneNets::read(tree, &intent).nets.into_keys().collect();
+    let mut plane_nets: BTreeSet<String> = crate::tools::plane_status::PlaneNets::read(tree, intent).nets.into_keys().collect();
     // A `plane` net whose pour is not drawn yet still keeps its fan-out.
     plane_nets.extend(intent.nets.iter().filter(|(_, n)| n.role == "plane").map(|(net, _)| net.clone()));
     let power_nets = intent.nets.iter().filter(|(_, n)| n.role == "power").map(|(net, _)| net.clone()).collect();
@@ -2211,7 +2210,10 @@ pub(crate) fn complete_move_rip_args(advice: &mut serde_json::Value, tree: &konn
     let reference = advice["reference"].as_str().unwrap_or("").to_string();
     advice["rip_up_args"]["args"]["board"] = serde_json::json!(board);
     let Some(at) = advice["rip_up_args"]["then"]["args"]["at"].as_array().cloned() else { return };
-    let (pads, fills, plane_nets, power_nets) = walk_context(tree, board);
+    // Advice for check_routability, which reports an unusable intent in its
+    // own `intent_note` (review F-INT1); the rip-up itself refuses.
+    let intent = crate::tools::design_intent::intent_for_board(board).map(|(intent, _)| intent).unwrap_or_default();
+    let (pads, fills, plane_nets, power_nets) = walk_context(tree, &intent);
     let records = records_from_tree(tree);
     let (found, _) = walk_from_footprint(&reference, &records, &pads, &fills, &plane_nets, &power_nets);
     let left: Vec<serde_json::Value> = at
@@ -2297,10 +2299,16 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
     let dry_run = args["dry_run"].as_bool().unwrap_or(true);
     let types = [ObjectType::KotPcbTrace, ObjectType::KotPcbArc, ObjectType::KotPcbVia];
     let board_for_walk = board.clone();
+    // Review F-INT1: the walk stops at plane and power nets the intent names;
+    // an intent file that cannot be used refuses, as fanout_to_plane does.
+    let walk_intent = match crate::tools::design_intent::intent_or_refusal(&board, "rip_up_nets") {
+        Ok((intent, _)) => intent,
+        Err(refusal) => return Ok(crate::tools::commit_outcome::with_outcome(invalid_specctra_argument("board", &refusal), konnect_ipc::CommitOutcome::NotCommitted)),
+    };
     let result = with_board_ipc_classified(ctx, &board, move |client, document| {
         let source = client.save_document_to_string_in(document.clone())?;
         let tree = konnect_sexp::parse_sexp(&source).context("parse the live board")?;
-        let (pads, fills, plane_nets, power_nets) = walk_context(&tree, &board_for_walk);
+        let (pads, fills, plane_nets, power_nets) = walk_context(&tree, &walk_intent);
         let widths = copper_widths(&tree);
         let board_nets: BTreeSet<&str> = pads.iter().filter_map(|pad| pad.net.as_deref()).collect();
         let mut records = copper_records(&client.get_items_of_types_in(document.clone(), &types)?)?;
@@ -3406,7 +3414,8 @@ pub(crate) fn pair_groups(nets: &[String], intent: Option<&crate::tools::design_
 /// net in the batch. The rest are trialled again until the trial passes:
 /// no violation and no net with more unconnected items.
 pub(crate) async fn select_independent(cli_path: &str, board: &Path, before: &str, routes: Vec<RoutedNet>, lock: bool) -> anyhow::Result<(Vec<RoutedNet>, Vec<(String, RouteTrial)>, Option<RouteTrial>)> {
-    let intent = crate::tools::design_intent::intent_for_board(board).ok().map(|(i, _)| i);
+    // Review F-INT1: never a silent "no intent" (route_path refuses).
+    let intent = Some(crate::tools::design_intent::intent_checked(board)?.0);
     let mut kept = routes;
     let mut refused: Vec<(String, RouteTrial)> = Vec::new();
     let only = |trial: &RouteTrial, ids: &[String]| -> RouteTrial {
@@ -3616,6 +3625,14 @@ async fn handle_route_path(
         Err(refusal) => return Ok(refusal),
     };
     let drc_gate = args["drc_gate"].as_bool().unwrap_or(true) || dry_run;
+    // Review F-INT1: an independent batch is judged by the design intent's
+    // checks as well; an intent file that cannot be used refuses it before
+    // any trial (a single route's gate does not read the intent).
+    if drc_gate && independent && specs.len() > 1 {
+        if let Err(refusal) = crate::tools::design_intent::intent_or_refusal(&board, "route_path") {
+            return Ok(crate::tools::commit_outcome::with_outcome(invalid_specctra_argument("board", &refusal), konnect_ipc::CommitOutcome::NotCommitted));
+        }
+    }
     let cli_path = ctx.config.kicad_cli.clone();
     let board_for_gate = board.canonicalize().unwrap_or_else(|_| board.clone());
     if source != crate::tools::board_source::BoardSource::Saved {
@@ -4909,6 +4926,20 @@ mod gate_rollback_tests {
         assert!(text.contains("one Ctrl-Z re-creates the refused items"), "{text}");
         assert!(text.ends_with("the change adds DRC errors (27 items_not_allowed)"), "the cause is kept: {text}");
     }
+
+    /// Review C-M1: a proven rollback after a step that lost KiCad for one
+    /// request is not "KiCad is unreachable" (that would send route_path to
+    /// its saved-file fallback); the cause text is kept.
+    #[test]
+    fn a_proven_rollback_is_never_classified_as_an_unreachable_kicad() {
+        let lost = anyhow::Error::new(konnect_ipc::TransportUnreachable).context("the DRC trial could not read KiCad's board");
+        assert!(matches!(konnect_ipc::IpcFailure::from_error(anyhow::anyhow!("{lost:#}").context("x")), konnect_ipc::IpcFailure::Rejected(_)));
+        let lost = anyhow::Error::new(konnect_ipc::TransportUnreachable).context("the DRC trial could not read KiCad's board");
+        let error = gate_rollback_error(lost, "Route path");
+        assert!(!matches!(konnect_ipc::IpcFailure::from_error(error), konnect_ipc::IpcFailure::Unreachable(_)));
+        let lost = anyhow::Error::new(konnect_ipc::TransportUnreachable).context("the DRC trial could not read KiCad's board");
+        assert!(format!("{:#}", gate_rollback_error(lost, "Route path")).contains("could not read KiCad's board"));
+    }
 }
 
 /// Error-severity violations, counted by rule.
@@ -5195,6 +5226,11 @@ async fn handle_apply_specctra_ses(
 ) -> anyhow::Result<CallToolResult> {
     use crate::tools::route_verdict as verdict;
     let board = get_path(args, "board")?;
+    // Review F-INT1: an intent file that cannot be used refuses the import.
+    let intent = match crate::tools::design_intent::intent_or_refusal(&board, "apply_specctra_ses") {
+        Ok((intent, _)) => intent,
+        Err(refusal) => return Ok(crate::tools::commit_outcome::with_outcome(invalid_specctra_argument("board", &refusal), konnect_ipc::CommitOutcome::NotCommitted)),
+    };
     let candidate = get_path(args, "candidate_output_path")?;
     if !extension_is(&board, "kicad_pcb") {
         return Ok(invalid_specctra_argument(
@@ -5271,8 +5307,6 @@ async fn handle_apply_specctra_ses(
     let runtime = tokio::runtime::Handle::current();
     // Imported plane-net copper is judged by plane_connection too (Pass 26,
     // review H1): a routed daisy chain is not a plane connection.
-    let intent = crate::tools::design_intent::intent_for_board(&board).map(|(intent, _)| intent).unwrap_or_default();
-
     let result = with_board_ipc_classified(ctx, &board, move |client, document| {
         // Review F-COMMIT1 / F-SES2: the KIIDs of this call's routes now on
         // KiCad's board, and a rollback that failed. An error with routes
