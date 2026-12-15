@@ -446,7 +446,7 @@ pub struct PadGeometry {
 impl PadGeometry {
     /// The copper outline, convex: circle, oval and roundrect sampled with
     /// quarter arcs (6 chords each), trapezoid by its four corners, a
-    /// custom pad by its anchor shape (its primitives are not included),
+    /// custom pad by the convex hull of its anchor shape and primitives,
     /// everything else (rect, chamfered_rect) as its rectangle.
     pub fn outline(&self) -> Vec<(f64, f64)> {
         let (w, h) = (self.frame.size.0 / 2.0, self.frame.size.1 / 2.0);

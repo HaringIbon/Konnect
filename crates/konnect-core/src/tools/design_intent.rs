@@ -16,6 +16,7 @@ use crate::mcp::protocol::CallToolResult;
 use crate::tool;
 use crate::tools::board_source::{self, BoardRead, BoardSource};
 use crate::tools::eecalc::{self, LineGeometry};
+use crate::tools::copper_path::CopperField;
 use crate::tools::fanout::{copper_pads, point_in_polygon, polygon_distance, sample_arc, BoardOutline, CopperPad};
 use crate::tools::layer_stack::{width_bounds, LayerStack, LayerWidth};
 use crate::tools::{ToolContext, ToolDef};
@@ -3200,6 +3201,24 @@ pub(crate) struct ZoneLayers {
     fills: BTreeMap<String, Vec<Vec<Pt>>>,
 }
 
+/// How a pour joins two pieces of copper is measured (review G-M4): the
+/// shortest way through the fill polygons KiCad stored (thermal spokes,
+/// slots and necks included), on a grid; the straight gap is reported
+/// beside it. Stated in every reply that uses it.
+pub(crate) const POUR_MEASURE: &str = "through_fill: shortest way through the zone's filled copper (grid, octile steps, ≤ 8 % long); pour_distance_mm is the straight pad-edge gap";
+/// How far from the pad the way through a pour is searched (mm). A target
+/// further than this through copper counts as not joined within reach.
+const POUR_PATH_REACH_MM: f64 = 15.0;
+
+/// A pour's join of a pad to its targets.
+struct PourJoin {
+    /// Through the copper; `None`: not within [`POUR_PATH_REACH_MM`].
+    path_mm: Option<f64>,
+    straight_mm: f64,
+    grid_mm: f64,
+    filled: bool,
+}
+
 impl ZoneLayers {
     /// Every copper layer with an outline or a fill of the zone's net.
     pub(crate) fn layers(&self) -> impl Iterator<Item = &String> {
@@ -3841,13 +3860,19 @@ fn plane_connection_checks(
                 let polys = z.copper(pad.layer);
                 let in_pour = |p: Pt, r: f64| touching.iter().any(|&t| polygon_distance(&[p, p, p], &polys[t]) <= r + 1e-6);
                 let edge = |p: Pt, r: f64| (polygon_distance(&[p, p, p], &pad.outline) - r).max(0.0);
-                let mut nearest: Option<(f64, String, Pt)> = None;
+                // Review G-M4: the stub through the pour is the way through
+                // its copper (thermal spokes, slots, necks), not the straight
+                // gap; a way longer than the reach is no way.
+                let pieces: Vec<&[Pt]> = touching.iter().map(|&t| polys[t].as_slice()).collect();
+                let field = CopperField::from_source(&pieces, &pad.outline, POUR_PATH_REACH_MM);
+                let mut nearest: Option<(f64, String, Pt, f64)> = None;
                 let mut nearest_target: Option<PlaneTarget> = None;
                 for (k, v) in net_vias.iter().enumerate() {
                     if lands_off(&via_lands[k], pad.layer) && in_pour((v.x, v.y), v.size / 2.0) {
-                        let d = edge((v.x, v.y), v.size / 2.0);
+                        let p = (v.x, v.y);
+                        let Some(d) = field.distance_to(&[p, p, p], v.size / 2.0) else { continue };
                         if nearest.as_ref().is_none_or(|n| d < n.0) {
-                            nearest = Some((d, "via".to_string(), (v.x, v.y)));
+                            nearest = Some((d, "via".to_string(), p, edge(p, v.size / 2.0)));
                             nearest_target = Some(PlaneTarget::Via(k));
                         }
                     }
@@ -3855,9 +3880,9 @@ fn plane_connection_checks(
                 for (j, p) in net_pads.iter().enumerate() {
                     let c = pad_centre(p);
                     if lands_off(&pad_lands[j], pad.layer) && in_pour(c, 0.0) {
-                        let d = polygon_distance(&p.outline, &pad.outline);
+                        let Some(d) = field.distance_to(&p.outline, 0.0) else { continue };
                         if nearest.as_ref().is_none_or(|n| d < n.0) {
-                            nearest = Some((d, format!("{}.{}", p.reference, p.number), c));
+                            nearest = Some((d, format!("{}.{}", p.reference, p.number), c, polygon_distance(&p.outline, &pad.outline)));
                             nearest_target = Some(PlaneTarget::Pad(j));
                         }
                     }
@@ -3925,7 +3950,7 @@ fn plane_connection_checks(
             let pour_ok = pour.as_ref().is_some_and(|(n, _, _, main)| (only_layer && *main) || n.as_ref().is_some_and(|n| n.0 <= limit));
             let island = only_layer && pour.as_ref().is_some_and(|(_, _, _, main)| !main);
             let pour_json = pour.as_ref().map(|(n, filled, _, main)| {
-                let mut v = json!({"nearest_plane_via_mm": n.as_ref().map(|n| r3(n.0)), "nearest": n.as_ref().map(|n| json!({"what": n.1, "at": [r3(n.2 .0), r3(n.2 .1)]})), "zone_filled": filled, "pour_is_the_plane": only_layer});
+                let mut v = json!({"nearest_plane_via_mm": n.as_ref().map(|n| r3(n.0)), "nearest_straight_mm": n.as_ref().map(|n| r3(n.3)), "measure": POUR_MEASURE, "nearest": n.as_ref().map(|n| json!({"what": n.1, "at": [r3(n.2 .0), r3(n.2 .1)]})), "zone_filled": filled, "pour_is_the_plane": only_layer});
                 if only_layer {
                     v["on_main_piece_or_joined"] = json!(main);
                 }
@@ -3990,8 +4015,8 @@ fn plane_connection_checks(
                 let why = if only_layer {
                     format!("joined to the {net} pour on {}, which is the net's only plane layer: the pour is the plane", pad.layer)
                 } else {
-                    let (d, what, _) = n.unwrap_or_default();
-                    format!("joined to the {net} pour on {}; nearest via to a plane layer ({what}) is {} mm from the pad edge through the pour (≤ {limit} mm); the pour is far wider than a trace, so this is a legitimate plane connection", pad.layer, r3(d))
+                    let (d, what, _, straight) = n.unwrap_or_default();
+                    format!("joined to the {net} pour on {}; nearest via to a plane layer ({what}) is {} mm from the pad through the pour's copper (straight gap {} mm; ≤ {limit} mm); the pour is far wider than a trace, so this is a legitimate plane connection", pad.layer, r3(d), r3(straight))
                 };
                 if filled {
                     ("pass", "pour", why)
@@ -4011,8 +4036,8 @@ fn plane_connection_checks(
                 ("fail", "pour_island", format!("touches only an isolated piece of the {net} pour on {} (not its main piece, and no via or through-hole pad of the net reaches that piece): it does not join the plane; join the piece to the pour or add a via", pad.layer))
             } else if let Some(p) = &pp.best {
                 ("fail", "long_stub", format!("{} mm connecting trace to the nearest plane via > {limit} mm: add a via at the pad", p.stub_mm))
-            } else if let Some((Some((d, _, _)), _, _, _)) = &pour {
-                ("fail", "pour", format!("joined to the {net} pour on {} but the nearest via to a plane layer is {} mm away (> {limit} mm): add a via at the pad", pad.layer, r3(*d)))
+            } else if let Some((Some((d, _, _, straight)), _, _, _)) = &pour {
+                ("fail", "pour", format!("joined to the {net} pour on {} but the nearest via to a plane layer is {} mm away through the pour's copper (straight gap {} mm; > {limit} mm): add a via at the pad", pad.layer, r3(*d), r3(*straight)))
             } else {
                 ("fail", "no_via", format!("the track graph finds no path from the pad to a via landing on a {net} plane layer {my_planes:?} (tracks, arcs and vias as modelled; zones other than the pad's own-layer pour are not): add a via at the pad, or check the routing if it is meant to be there"))
             };
@@ -4323,13 +4348,22 @@ impl ExceptCtx<'_> {
             let polys = z.copper(from.layer);
             // Only targets with copper on the pour's layer: a surface pad on
             // the other side is not joined by this pour, whatever its outline.
-            let d = to
+            let targets: Vec<&&CopperPad> = to
                 .iter()
                 .filter(|t| t.layer == from.layer || !t.smd)
                 .filter(|t| touching.iter().any(|&i| polygon_distance(&t.outline, &polys[i]) <= 0.01))
-                .map(|t| polygon_distance(&from.outline, &t.outline))
-                .fold(f64::INFINITY, f64::min);
-            d.is_finite().then(|| (r3(d), z.has_fill(from.layer)))
+                .collect();
+            if targets.is_empty() {
+                return None;
+            }
+            // Review G-M4: the join is as long as the way through the pour's
+            // copper (round slots and necks, out through thermal spokes), not
+            // the straight gap; both are reported.
+            let straight = targets.iter().map(|t| polygon_distance(&from.outline, &t.outline)).fold(f64::INFINITY, f64::min);
+            let pieces: Vec<&[Pt]> = touching.iter().map(|&i| polys[i].as_slice()).collect();
+            let field = CopperField::from_source(&pieces, &from.outline, POUR_PATH_REACH_MM);
+            let through = targets.iter().filter_map(|t| field.distance_to(&t.outline, 0.0)).fold(f64::INFINITY, f64::min);
+            Some(PourJoin { path_mm: through.is_finite().then(|| r3(through)), straight_mm: r3(straight), grid_mm: r3(field.step()), filled: z.has_fill(from.layer) })
         });
         let mut measured = json!({"max_path_mm": limit});
         if let (Value::Object(m), Some(p)) = (&mut measured, &path) {
@@ -4339,9 +4373,12 @@ impl ExceptCtx<'_> {
             m.insert("layers".into(), json!(p.layers));
             m.insert("est_inductance_nh".into(), json!(p.est_inductance_nh));
         }
-        if let (Value::Object(m), Some((d, filled))) = (&mut measured, pour) {
-            m.insert("pour_distance_mm".into(), json!(d));
-            m.insert("pour_filled".into(), json!(filled));
+        if let (Value::Object(m), Some(p)) = (&mut measured, &pour) {
+            m.insert("pour_distance_mm".into(), json!(p.straight_mm));
+            m.insert("pour_path_mm".into(), json!(p.path_mm));
+            m.insert("pour_path_grid_mm".into(), json!(p.grid_mm));
+            m.insert("pour_filled".into(), json!(p.filled));
+            m.insert("pour_measure".into(), json!(POUR_MEASURE));
         }
         if let Some(p) = &path {
             let vias_ok = max_vias.is_none_or(|v| p.vias <= v);
@@ -4350,9 +4387,9 @@ impl ExceptCtx<'_> {
                 return (Some(true), measured, format!("routed {} mm to {} (≤ {limit} mm){warn}", p.path_mm, p.to_pad));
             }
         }
-        match pour {
-            Some((d, true)) if d <= limit => (Some(true), measured, format!("joined through the {net} pour on {}, {d} mm pad edge to pad edge (≤ {limit} mm)", from.layer)),
-            Some((d, false)) if d <= limit => (None, measured, format!("only a {net} zone on {} without a fill in the file joins them ({d} mm): refill zones and check again", from.layer)),
+        match pour.as_ref().and_then(|p| p.path_mm.map(|d| (d, p))) {
+            Some((d, p)) if p.filled && d <= limit => (Some(true), measured, format!("joined through the {net} pour on {}, {d} mm through its copper (straight gap {} mm; ≤ {limit} mm)", from.layer, p.straight_mm)),
+            Some((d, p)) if !p.filled && d <= limit => (None, measured, format!("only a {net} zone on {} without a fill in the file joins them ({d} mm): refill zones and check again", from.layer)),
             _ => match &path {
                 Some(p) => (Some(false), measured, format!(
                     "routed {} mm with {} vias to {} (limit {limit} mm{})",
@@ -9415,6 +9452,22 @@ mod plane_connection_tests {
         assert_eq!(c.status, "unverified", "{c:?}");
     }
 
+    /// Review G-M4: a slot in the fill between the pad and the stitching
+    /// via. The straight gap is still 0.5 mm; the way through the copper
+    /// runs round the slot's end, far beyond the limit. It used to pass.
+    #[test]
+    fn a_slot_in_the_pour_makes_the_way_to_the_via_long() {
+        let slotted = "(zone (net \"GND\") (layers \"F.Cu\") (polygon (pts (xy 9.5 5) (xy 30 5) (xy 30 15) (xy 9.5 15)))
+            (filled_polygon (layer \"F.Cu\") (pts (xy 9.5 5) (xy 10.5 5) (xy 10.5 13) (xy 10.7 13) (xy 10.7 5) (xy 30 5) (xy 30 15) (xy 9.5 15))))";
+        let c = c1(&format!("{slotted} {}", via(11.1, 10.0)));
+        assert_eq!((c.status, c.measured["connection"].as_str()), ("fail", Some("pour")), "{c:?}");
+        let through = c.measured["pour"]["nearest_plane_via_mm"].as_f64().unwrap();
+        assert!(through > 5.0, "round the slot: {c:?}");
+        assert_eq!(c.measured["pour"]["nearest_straight_mm"], json!(0.5));
+        assert!(c.measured["pour"]["measure"].as_str().unwrap().starts_with("through_fill"));
+        assert!(c.detail.contains("through the pour's copper") && c.detail.contains("straight gap 0.5 mm"), "{}", c.detail);
+    }
+
     fn fp(r: &str, x: f64, y: f64, pads: &[(&str, f64, f64, &str)]) -> String {
         let pads: String = pads
             .iter()
@@ -9994,6 +10047,27 @@ mod third_review_tests {
         let xtal = PlaneException::CrystalLocalGround { crystal: "Y1".into(), load_caps: vec!["C3".into()], vss_pin: "U1.47".into(), max_path_mm: None, source: "s".into(), reason: None };
         let c = plane_pad(&board(LAYERS4, &format!("{} {bottom} {u1} {c3} {y1}", gnd_planes())), &with(xtal), "C3.2");
         assert_eq!(c.status, "excepted_fail", "{c:?}");
+    }
+
+    /// Review G-M4: a hot loop joined through a top pour. Solid fill
+    /// between the PGND pin and the cap: the straight 0.4 mm gap, pass. A
+    /// slot in the fill between them: the way through the copper runs round
+    /// the slot's end (about 8 mm) and fails; the reply gives both lengths.
+    #[test]
+    fn a_hot_loop_through_a_slotted_pour_is_measured_round_the_slot() {
+        let u3 = part("U3", "F.Cu", (20.0, 10.0), &[("7", "GND", 0.0, 0.0)]);
+        let c20 = part("C20", "F.Cu", (21.0, 10.0), &[("2", "GND", 0.0, 0.0)]);
+        let hot = || PlaneException::SwitchingHotLoop { regulator: "U3".into(), input_caps: vec!["C20".into()], pgnd_pins: vec!["U3.7".into()], max_path_mm: Some(2.0), min_vias: None, source: "s".into(), reason: None };
+        let solid = zone("GND", &["F.Cu"], (15.0, 5.0, 25.0, 15.0), &[("F.Cu", 15.0, 5.0, 25.0, 15.0)]);
+        let vias = format!("{} {}", via("GND", (20.0, 11.0)), via("GND", (20.0, 9.0)));
+        let c = plane_pad(&board(LAYERS4, &format!("{} {solid} {u3} {c20} {vias}", gnd_planes())), &with(hot()), "C20.2");
+        assert_eq!(c.status, "excepted_pass", "{c:?}");
+        let slotted = "(zone (net \"GND\") (layers \"F.Cu\") (polygon (pts (xy 15 5) (xy 25 5) (xy 25 15) (xy 15 15)))
+            (filled_polygon (layer \"F.Cu\") (pts (xy 15 5) (xy 20.4 5) (xy 20.4 14) (xy 20.6 14) (xy 20.6 5) (xy 25 5) (xy 25 15) (xy 15 15))))";
+        let c = plane_pad(&board(LAYERS4, &format!("{} {slotted} {u3} {c20} {vias}", gnd_planes())), &with(hot()), "C20.2");
+        assert_eq!(c.status, "excepted_fail", "{c:?}");
+        let text = format!("{c:?}");
+        assert!(text.contains("pour_path_mm") && text.contains("through_fill"), "{text}");
     }
 
     // ── #2 ─────────────────────────────────────────────────────────────

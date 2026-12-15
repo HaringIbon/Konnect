@@ -5,6 +5,7 @@ mod board_extents_tests;
 pub(crate) mod board_history;
 pub(crate) mod canonical;
 pub(crate) mod commit_outcome;
+pub(crate) mod copper_path;
 #[cfg(test)]
 pub(crate) mod commit_outcome_tests;
 #[cfg(test)]
