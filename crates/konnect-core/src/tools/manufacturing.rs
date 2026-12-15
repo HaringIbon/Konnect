@@ -1966,7 +1966,7 @@ mod package_export_option_tests {
         assert_eq!(failed.json()["ran"], false);
     }
 
-    async fn export_with_real_cli(board_text: &str, require_checks: bool) -> (bool, serde_json::Value, std::path::PathBuf, tempfile::TempDir) {
+    async fn export_with_real_cli(board_text: &str, require_checks: Option<bool>) -> (bool, serde_json::Value, std::path::PathBuf, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let board = dir.path().join("p.kicad_pcb");
         std::fs::write(&board, board_text).unwrap();
@@ -1983,8 +1983,12 @@ mod package_export_option_tests {
             std::sync::Arc::new(crate::router::ToolRouter::new()),
         );
         let out = dir.path().join("package");
+        let mut args = json!({"board": board, "output_dir": out, "fab_house": "generic", "include_assembly": false});
+        if let Some(required) = require_checks {
+            args["require_checks"] = json!(required);
+        }
         let result = handle_export_manufacturing_package(
-            &json!({"board": board, "output_dir": out, "fab_house": "generic", "include_assembly": false, "require_checks": require_checks}),
+            &args,
             &ctx,
         )
         .await
@@ -2000,7 +2004,7 @@ mod package_export_option_tests {
     #[ignore = "needs kicad-cli"]
     async fn the_package_is_tied_to_drc_and_fill_checks_of_its_board_hash() {
         let current = include_str!("../../tests/fixtures/package_check/current.kicad_pcb");
-        let (err, body, out, _dir) = export_with_real_cli(current, true).await;
+        let (err, body, out, _dir) = export_with_real_cli(current, Some(true)).await;
         assert!(!err, "{body:#}");
         assert_eq!(body["checked"], true, "{body:#}");
         assert_eq!(body["checks"]["fills"], "no_difference_found");
@@ -2010,7 +2014,8 @@ mod package_export_option_tests {
         assert!(body["summary"].as_str().unwrap().starts_with("Complete package, checked"), "{body:#}");
 
         let stale = include_str!("../../tests/fixtures/package_check/stale.kicad_pcb");
-        let (err, body, _, _dir) = export_with_real_cli(stale, true).await;
+        // The default is to require the checks.
+        let (err, body, _, _dir) = export_with_real_cli(stale, None).await;
         assert!(err, "{body:#}");
         assert_eq!(body["complete"], false);
         assert_eq!(body["checks"]["fills"], "stale", "{body:#}");
@@ -2018,7 +2023,7 @@ mod package_export_option_tests {
         assert!(body["next_steps"].as_str().unwrap().starts_with("Do not upload"));
 
         // The AI may decide to take the package unchecked; the reply says so.
-        let (err, body, _, _dir) = export_with_real_cli(stale, false).await;
+        let (err, body, _, _dir) = export_with_real_cli(stale, Some(false)).await;
         assert!(!err, "{body:#}");
         assert_eq!(body["complete"], true);
         assert_eq!(body["checked"], false);

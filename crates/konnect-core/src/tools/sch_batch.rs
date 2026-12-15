@@ -2073,7 +2073,7 @@ mod symbol_flag_tests {
 
     /// A placed symbol as KiCad 10.0.8 writes it, two units, and a variant
     /// flag inside `instances` that must not be touched.
-    const SCH: &str = "(kicad_sch\n\t(version 20250114)\n\t(uuid \"root\")\n\t(lib_symbols\n\t\t(symbol \"Device:R\"\n\t\t\t(in_bom yes)\n\t\t\t(property \"Reference\" \"R\"\n\t\t\t)\n\t\t)\n\t)\n\t(symbol\n\t\t(lib_id \"Device:R\")\n\t\t(at 10 10 0)\n\t\t(unit 1)\n\t\t(in_bom yes)\n\t\t(on_board yes)\n\t\t(dnp no)\n\t\t(uuid \"a\")\n\t\t(property \"Reference\" \"R1\"\n\t\t\t(at 0 0 0)\n\t\t)\n\t\t(instances\n\t\t\t(project \"t\"\n\t\t\t\t(path \"/root\"\n\t\t\t\t\t(reference \"R1\")\n\t\t\t\t\t(unit 1)\n\t\t\t\t\t(variant (name \"V\") (in_bom yes))\n\t\t\t\t)\n\t\t\t)\n\t\t)\n\t)\n\t(symbol\n\t\t(lib_id \"Device:R\")\n\t\t(at 20 10 0)\n\t\t(unit 2)\n\t\t(in_bom yes)\n\t\t(on_board yes)\n\t\t(dnp no)\n\t\t(uuid \"b\")\n\t\t(property \"Reference\" \"R1\"\n\t\t\t(at 0 0 0)\n\t\t)\n\t)\n)\n";
+    const SCH: &str = "(kicad_sch\n\t(version 20250114)\n\t(uuid \"root\")\n\t(lib_symbols\n\t\t(symbol \"Device:R\"\n\t\t\t(in_bom yes)\n\t\t\t(property \"Reference\" \"R\"\n\t\t\t)\n\t\t)\n\t)\n\t(symbol\n\t\t(lib_id \"Device:R\")\n\t\t(at 10 10 0)\n\t\t(unit 1)\n\t\t(in_bom yes)\n\t\t(on_board yes)\n\t\t(dnp no)\n\t\t(uuid \"a\")\n\t\t(property \"Reference\" \"R1\"\n\t\t\t(at 0 0 0)\n\t\t)\n\t\t(instances\n\t\t\t(project \"t\"\n\t\t\t\t(path \"/root\"\n\t\t\t\t\t(reference \"R1\")\n\t\t\t\t\t(unit 1)\n\t\t\t\t\t(variant (name \"V\") (in_bom yes) (in_pos_files yes))\n\t\t\t\t)\n\t\t\t)\n\t\t)\n\t)\n\t(symbol\n\t\t(lib_id \"Device:R\")\n\t\t(at 20 10 0)\n\t\t(unit 2)\n\t\t(in_bom yes)\n\t\t(on_board yes)\n\t\t(dnp no)\n\t\t(uuid \"b\")\n\t\t(property \"Reference\" \"R1\"\n\t\t\t(at 0 0 0)\n\t\t)\n\t)\n)\n";
 
     fn ctx() -> crate::tools::ToolContext {
         crate::tools::ToolContext::new(
@@ -2110,7 +2110,7 @@ mod symbol_flag_tests {
         assert_eq!(reply["updated"][0]["flags"]["dnp"], json!({"from": false, "to": true}));
         let text = std::fs::read_to_string(&sch).unwrap();
         assert_eq!(text.matches("\t\t(in_bom no)\n\t\t(on_board yes)\n\t\t(in_pos_files no)\n\t\t(dnp yes)\n\t\t(uuid").count(), 2, "{text}");
-        assert!(text.contains("(variant (name \"V\") (in_bom yes))"));
+        assert!(text.contains("(variant (name \"V\") (in_bom yes) (in_pos_files yes))"));
         assert!(text.contains("\t\t\t(in_bom yes)\n\t\t\t(property \"Reference\" \"R\""), "lib symbol untouched");
         // The parser the sync uses reads them back.
         let tree = konnect_sexp::parse_sexp(&text).unwrap();
