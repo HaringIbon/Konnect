@@ -2971,31 +2971,26 @@ impl KiCadIpcClient {
         &self,
         requested: &Path,
         uuid: &str,
-    ) -> Result<Option<IpcTrack>> {
+    ) -> Result<crate::outcome::AfterCommit<Option<IpcTrack>>> {
         let document = self.find_open_board(requested)?;
         let before = self.get_tracks_in(document.clone(), None, None)?;
         let Some(track) = before.into_iter().find(|track| track.uuid == uuid) else {
-            return Ok(None);
+            return Ok(Ok(None));
         };
 
         self.delete_items_in(document.clone(), vec![uuid.to_string()])?;
-        let remains = self
-            .get_tracks_in(document, None, None)
-            .with_context(|| {
-                format!(
-                    "KiCad accepted deletion of trace segment '{}' but post-delete read-back failed; the deletion may have committed",
-                    uuid
-                )
-            })?
+        // Review 2b2 L-1: KiCad accepted the delete; a failed read-back is
+        // an after-commit failure, never a plain error.
+        let remains = crate::after_commit!("read_back", self.get_tracks_in(document, None, None))
             .into_iter()
             .any(|candidate| candidate.uuid == uuid);
         if remains {
-            anyhow::bail!(
-                "KiCad accepted deletion of trace segment '{}' but read-back still reports it",
-                uuid
-            );
+            return Ok(Err(crate::outcome::AfterCommitFailure::new(
+                "read_back",
+                format!("KiCad accepted deletion of trace segment '{uuid}' but read-back still reports it"),
+            )));
         }
-        Ok(Some(track))
+        Ok(Ok(Some(track)))
     }
 
     /// Delete a board item by UUID.

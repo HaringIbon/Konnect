@@ -84,8 +84,8 @@ impl MockIpcServer {
 
 /// A mock KiCad in front of another (review F-COMMIT1): every request is
 /// forwarded to `inner`, except that once a commit went through (an
-/// `EndCommit` answered OK, or a `CreateItems` outside a commit, which KiCad
-/// commits by itself) each command whose type name ends with one of `fail`
+/// `EndCommit` answered OK, or a `CreateItems` / `DeleteItems` outside a
+/// commit, which KiCad commits by itself) each command whose type name ends with one of `fail`
 /// is answered with `status` and an error message instead. This is "the step
 /// after the commit fails" for any tool, with the tool's own mock behind it.
 pub(crate) struct FaultAfterCommit {
@@ -125,7 +125,7 @@ impl FaultAfterCommit {
                     open.store(false, Ordering::SeqCst);
                     seen.store(true, Ordering::SeqCst);
                 }
-                "CreateItems" if ok && !open.load(Ordering::SeqCst) => seen.store(true, Ordering::SeqCst),
+                "CreateItems" | "DeleteItems" if ok && !open.load(Ordering::SeqCst) => seen.store(true, Ordering::SeqCst),
                 _ => {}
             }
             response

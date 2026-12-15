@@ -4014,29 +4014,40 @@ async fn handle_place_array(
             .collect::<anyhow::Result<Vec<_>>>()?;
         c.run_commit("Place footprint array", |c| c.create_items(items))?;
 
-        let mut created = c
-            .list_footprints()?
+        // Review 2b2 L-1: past the commit, a failed read-back is
+        // failed_after_commit, never a plain error.
+        let mut created = konnect_ipc::after_commit!("read_back", c.list_footprints())
             .into_iter()
             .map(|footprint| (footprint.reference.clone(), footprint))
             .collect::<HashMap<_, _>>();
-        planned
-            .into_iter()
-            .map(|(reference, _, _, _)| {
-                let footprint = created.remove(&reference).with_context(|| {
-                    format!("committed footprint '{reference}' was not found on the board")
-                })?;
-                Ok(json!({
-                    "reference": reference,
-                    "x": footprint.position.x,
-                    "y": footprint.position.y
-                }))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()
+        let mut placed = Vec::with_capacity(planned.len());
+        for (reference, _, _, _) in planned {
+            let Some(footprint) = created.remove(&reference) else {
+                return Ok(Err(konnect_ipc::AfterCommitFailure::new(
+                    "read_back",
+                    format!("committed footprint '{reference}' was not found on the board"),
+                )));
+            };
+            placed.push(json!({
+                "reference": reference,
+                "x": footprint.position.x,
+                "y": footprint.position.y
+            }));
+        }
+        Ok(Ok(placed))
     })
     .await?
     {
-        Ok(placed) => placed,
-        Err(error) => return Ok(CallToolResult::error(format!("IPC array error: {error}"))),
+        Ok(Ok(placed)) => placed,
+        Ok(Err(after)) => {
+            return Ok(super::commit_outcome::after_commit_reply(
+                "place_component_array",
+                "the array's footprints created, one KiCad undo step ('Place footprint array')",
+                &after,
+                json!({}),
+            ))
+        }
+        Err(failure) => return Ok(super::commit_outcome::live_failure_reply("place_component_array", "failed", &failure)),
     };
     let mut reply = json!({ "placed_count": placed.len(), "components": placed });
     if let Some(zones) = library_zones {
@@ -4098,7 +4109,8 @@ async fn handle_align_components(
     .await?
     {
         Ok(aligned) => aligned,
-        Err(error) => return Ok(CallToolResult::error(format!("IPC align error: {error}"))),
+        // Review 2b2 L-1: the commit outcome, typed.
+        Err(failure) => return Ok(super::commit_outcome::live_failure_reply("align_components", "failed", &failure)),
     };
     Ok(CallToolResult::json(
         &json!({ "aligned_count": aligned.len(), "components": aligned }),

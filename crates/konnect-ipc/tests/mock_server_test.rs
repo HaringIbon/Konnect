@@ -2139,7 +2139,8 @@ fn verified_trace_delete_refuses_a_non_trace_before_delete_items() {
     let client = KiCadIpcClient::new(&mock.url);
     let deleted = client
         .delete_trace_segment_verified(&mock_board("test.kicad_pcb"), "via-or-zone")
-        .expect("a non-trace is an observed outcome, not an IPC failure");
+        .expect("a non-trace is an observed outcome, not an IPC failure")
+        .expect("nothing was committed");
 
     assert!(deleted.is_none());
     assert!(!*delete_was_sent.lock().unwrap());
@@ -2218,6 +2219,7 @@ fn verified_trace_delete_targets_one_board_and_returns_observed_preimage() {
     let observed = client
         .delete_trace_segment_verified(&mock_board("target.kicad_pcb"), "segment-1")
         .expect("verified deletion")
+        .expect("read back")
         .expect("the segment existed");
 
     assert_eq!(observed.uuid, "segment-1");
@@ -2272,12 +2274,15 @@ fn verified_trace_delete_refuses_success_when_readback_still_contains_the_segmen
     });
 
     let client = KiCadIpcClient::new(&mock.url);
-    let error = client
+    let failure = client
         .delete_trace_segment_verified(&mock_board("test.kicad_pcb"), "segment-1")
-        .unwrap_err()
-        .to_string();
+        .expect("the delete itself was accepted")
+        .unwrap_err();
 
-    assert!(error.contains("read-back still reports it"), "{error}");
+    // Review 2b2 L-1: after the accepted delete it is an after-commit
+    // failure on the read-back step, not a plain error.
+    assert_eq!(failure.step, "read_back");
+    assert!(failure.error.contains("read-back still reports it"), "{failure}");
 }
 
 #[test]

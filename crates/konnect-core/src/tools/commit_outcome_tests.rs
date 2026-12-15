@@ -510,3 +510,75 @@ fn fit_3d_models_live_edit_is_committed_when_the_read_after_it_fails() {
     let reply = crate::tools::commit_outcome::after_commit_reply("fit_3d_model", "the 3D model of R1", &failed, json!({}));
     assert_committed_then_failed("fit_3d_model", true, &crate::tools::commit_outcome::body_of(&reply), "read_back");
 }
+
+/// Review 2b2 L-2: the rollback cannot reach KiCad at all (it died after
+/// the commit). The change was committed, but the rollback text says where
+/// the items are now is unknown, never "still on the board".
+#[test]
+fn a_rollback_that_cannot_reach_kicad_leaves_the_outcome_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = konnect_ipc::client::KiCadIpcClient::new(&format!("ipc://{}", dir.path().join("dead.sock").display()));
+    let document = kiapi::common::types::DocumentSpecifier::default();
+    let failure = crate::tools::pcb_routing::compensate(&client, &document, "Undo route", &["t-1".into()], "", "drc_gate", &anyhow::anyhow!("DRC failed"), "")
+        .unwrap_err();
+    assert_eq!(failure.outcome, konnect_ipc::CommitOutcome::Committed, "{failure:?}");
+    let note = failure.rollback.unwrap();
+    assert!(note.contains("could not be reached") && note.contains("where they are now is unknown") && note.contains("only if KiCad saved"), "{note}");
+    assert!(!note.contains("the created items are still on the board"), "{note}");
+}
+
+/// Review 2b2 L-1: delete_trace's read-back after KiCad accepted the
+/// delete fails: failed_after_commit (committed), not a plain error.
+#[tokio::test]
+async fn delete_trace_says_committed_when_the_read_back_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (board, text) = board_file(dir.path());
+    let fake = FakeBoard::new(&text, &["A"], vec![track("A", 1, "t-1", (9.2, 10.0), (19.2, 10.0))]);
+    let kicad = FaultAfterCommit::wrap(fake.serve(&board), &["GetItems"], NOT_READY);
+    let h = handler_with("", kicad.address()).await;
+    let (err, body) = call(&h, "delete_trace", json!({"board": board, "uuid": "t-1"})).await;
+    assert!(kicad.committed(), "{body}");
+    assert_committed_then_failed("delete_trace", err, &body, "read_back");
+    assert!(fake.items.lock().unwrap().is_empty(), "the trace is gone from KiCad's board");
+}
+
+/// Review 2b2 L-1: delete_zones, set_footprint_text and align_components
+/// whose commit KiCad refuses: typed `commit_outcome: not_committed`, not
+/// a bare message.
+#[tokio::test]
+async fn writers_whose_commit_kicad_refuses_say_not_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (board, text) = board_file(dir.path());
+    let zone = "\t(zone (net 1) (net_name \"A\") (layer \"F.Cu\") (uuid \"z-1\") (name \"Z\") (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.2) (fill (thermal_gap 0.5) (thermal_bridge_width 0.5)) (polygon (pts (xy 0 0) (xy 5 0) (xy 5 5) (xy 0 5))))\n";
+    let text = format!("{}{zone})\n", text.trim_end().trim_end_matches(')'));
+    std::fs::write(&board, &text).unwrap();
+    let zone_item = pack_any(&kiapi::board::types::Zone { id: Some(kiapi::common::types::Kiid { value: "z-1".into() }), ..Default::default() }, "kiapi.board.types.Zone");
+    let footprint = kiapi::board::types::FootprintInstance {
+        id: Some(kiapi::common::types::Kiid { value: "f-1".into() }),
+        position: Some(konnect_ipc::builders::vec2(10.0, 10.0)),
+        layer: kiapi::board::types::BoardLayer::BlFCu as i32,
+        reference_field: Some(kiapi::board::types::Field {
+            text: Some(kiapi::board::types::BoardText { text: Some(kiapi::common::types::Text { text: "R1".into(), ..Default::default() }), ..Default::default() }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let fp_item = pack_any(&footprint, "kiapi.board.types.FootprintInstance");
+    let fake = FakeBoard::new(&text, &["A", "B", "C"], vec![zone_item, fp_item]);
+    // A first commit goes through; every later BeginCommit is refused, so
+    // nothing more is committed.
+    let kicad = FaultAfterCommit::wrap(fake.serve(&board), &["BeginCommit"], kiapi::common::ApiStatusCode::AsBadRequest);
+    konnect_ipc::KiCadIpcClient::new(kicad.address()).run_commit("x", |_| Ok(())).unwrap();
+    let h = handler_with("", kicad.address()).await;
+    for (tool, args) in [
+        ("delete_zones", json!({"board": board, "names": ["Z"], "dry_run": false})),
+        ("set_footprint_text", json!({"board": board, "references": ["R1"], "visible": false})),
+        ("align_components", json!({"board": board, "references": ["R1"], "axis": "x", "value": 12.0})),
+    ] {
+        let (err, body) = call(&h, tool, args).await;
+        assert!(err, "{tool}: {body}");
+        assert_eq!(body["commit_outcome"], "not_committed", "{tool}: {body}");
+        assert_eq!(body["committed"], json!(false), "{tool}: {body}");
+        assert!(body["message"].as_str().unwrap().starts_with(tool), "{tool}: {body}");
+    }
+}

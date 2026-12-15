@@ -1567,10 +1567,8 @@ async fn handle_delete_zones(args: &serde_json::Value, ctx: &ToolContext) -> any
             "zones": zones,
             "undo": if deleted { "one KiCad undo step ('Delete zones')" } else { "nothing changed" },
         }))),
-        Err(failure) => Ok(CallToolResult::error_kind(
-            ToolErrorKind::HandlerError { reason: failure.message().to_string() },
-            format!("delete_zones refused: {}", failure.message()),
-        )),
+        // Review 2b2 L-1: the typed commit outcome.
+        Err(failure) => Ok(crate::tools::commit_outcome::live_failure_reply("delete_zones", "refused", &failure)),
     }
 }
 
@@ -2559,10 +2557,8 @@ pub(crate) async fn handle_set_footprint_text(args: &serde_json::Value, ctx: &To
             "thickness_mm": thickness, "size_mm": size, "visible": visible,
             "undo": if dry_run || changed.is_empty() { "nothing changed" } else { "one KiCad undo step ('Restyle footprint text')" },
         }))),
-        Err(failure) => Ok(CallToolResult::error_kind(
-            ToolErrorKind::HandlerError { reason: failure.message().to_string() },
-            format!("set_footprint_text refused: {}", failure.message()),
-        )),
+        // Review 2b2 L-1: the typed commit outcome.
+        Err(failure) => Ok(crate::tools::commit_outcome::live_failure_reply("set_footprint_text", "refused", &failure)),
     }
 }
 
@@ -4795,9 +4791,16 @@ pub(crate) fn compensate(
     let failed = || AfterCommitFailure::new(step, format!("{error:#}"));
     if let Err(deletion) = client.run_commit(undo_label, |client| client.delete_items_in(document.clone(), ids.to_vec())) {
         let outcome = CommitOutcome::of_failed_rollback(&deletion);
-        let state = match outcome {
-            CommitOutcome::Unknown => "whether it ran is unknown",
-            _ => "the created items are still on the board",
+        // Review 2b2 L-2: the change was committed (a fact), but a KiCad
+        // that cannot be reached holds no board anyone can see: where the
+        // items are now is unknown.
+        let state = if konnect_ipc::client::is_transport_unreachable(&deletion) {
+            "KiCad could not be reached: the created items were on KiCad's board when it stopped answering, and the saved file has them only if KiCad saved; where they are now is unknown, so reopen the board and check before anything else"
+        } else {
+            match outcome {
+                CommitOutcome::Unknown => "whether it ran is unknown",
+                _ => "the created items are still on the board",
+            }
         };
         return Err(failed().with_outcome(outcome).with_rollback(format!("the compensating deletion failed ({deletion:#}); {state}")));
     }
@@ -6007,13 +6010,17 @@ async fn handle_delete_trace(
     })
     .await?
     {
-        Ok(deleted) => deleted,
-        Err(error) => {
-            return Ok(CallToolResult::error(format!(
-                "KiCAD must be running with the board loaded (IPC error: {})",
-                error.message()
-            )))
+        Ok(Ok(deleted)) => deleted,
+        // Review 2b2 L-1: the typed commit outcome.
+        Ok(Err(after)) => {
+            return Ok(crate::tools::commit_outcome::after_commit_reply(
+                "delete_trace",
+                &format!("trace segment {uuid} deleted, one KiCad undo step"),
+                &after,
+                json!({"uuid": uuid}),
+            ))
         }
+        Err(failure) => return Ok(crate::tools::commit_outcome::live_failure_reply("delete_trace", "failed", &failure)),
     };
 
     let Some(trace) = deleted else {
