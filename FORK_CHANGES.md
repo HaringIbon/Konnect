@@ -3123,3 +3123,43 @@ Fifteen stock footprints placed, saved, then KiCad's own DRC asked which differ 
 
 ### Tests
 - `pcb_components::tests::pad_level_library_settings_are_carried_into_the_placed_item`, `wire::tests::*`.
+
+## Review fixes round 2b, part 2 (2026-12-15)
+
+Six items from the whole-fork review (`reviews/rust-full-review/`) and its re-check. Report: `reviews/review-fixes-2b2-report.md` in the project repo. Every reply field that changed is listed here, because `boards/*/build.py` reads them.
+
+### 1. One typed commit outcome (F-COMMIT1, A-1, C-M1, F-SES2, Pass 37 L-R1, round 2a L1)
+A live writer used to say "refused" or "nothing was changed" when a step *after* its commit failed (a read-back, a DRC, a log write), and some fell back to a saved-file write that doubled the change.
+
+| Where | Change |
+|---|---|
+| `konnect_ipc::outcome` (new) | `CommitOutcome` (`committed` / `not_committed` / `unknown`), `AfterCommitFailure {step, error, outcome, rollback}`, `after_commit!`. An IPC closure returns `Err` before or at the commit; a step after it returns `Ok(Err(AfterCommitFailure))`. `place_footprint` returns `AfterCommit<T>` (API type change). |
+| `tools::commit_outcome` (new) | `after_commit_reply`, `live_failure_reply`, `with_outcome`. |
+| Error kind `failed_after_commit` (new) | Fields `operation`, `failed_step`, `commit_outcome`, `retry_safe: false`, `reason`. |
+| Reply fields on an after-commit failure (new) | `committed` (true, or null when unknown), `commit_outcome`, `failed_step`, `undo` (what KiCad's undo removes), `rollback` (what was done about it, or null), `next_step`, `message`. Never "refused", never a file fallback. |
+| Reply fields on a failure before the commit | `committed: false`, `commit_outcome: not_committed` added. An uncertain push (`ipc_outcome_unknown`) and a recovered batch (`ipc_batch_recovered`) carry `commit_outcome: unknown`. |
+| Tools | lock_routing, fanout_to_plane, add_keepout_area, delete_vias, rip_up_nets (the rip-up is logged; new `nets_ripped`, `route_log_note` on an after-commit failure), route_path (never the saved-file fallback after a commit), apply_specctra_ses, tidy_routes (restores its checkpoint; gate failures carry `commit_outcome`), update_pcb_from_schematic (a committed sync whose read-back fails says `status: applied_unverified` with `planned`, not a preflight conflict), place_component, add_mounting_hole, duplicate_component, fit_3d_model, replay_route_lock, apply_pin_swaps. |
+| `replay_route_lock` (L-R1) | An uncertain push says `commit_outcome: unknown` with `needs_action` (restore_checkpoint), not "nothing was committed". A failure after the write is kind `failed_after_commit` (was `handler_error`); `committed` is false when the checkpoint was restored. |
+| `mcp::error::normalize_editor_not_ready` (2a-L1) | Reads `commit_outcome` / `committed` instead of guessing from "applied"/"written". |
+| Gate rollbacks | `pcb_routing::compensate`, shared; a rollback that cannot be proven is `unknown`; a proven rollback is rebuilt as text so it never reads as an unreachable KiCad. |
+
+### 2. One pad geometry (F-PAD1, C-M2)
+`konnect_sexp::bounds::{PadFrame, pad_frame, PadGeometry, pad_geometry}`. The copper is at the pad position plus the rotated shape offset (`PAD::ShapePos`); the hole stays at the pad position (`PAD::BuildEffectiveShapes`), KiCad 10.0.8 `pcbnew/pad.cpp` 1586-1598, 1161, 1182 (docdb `kicad-10-0-8-pad`). The outline of a trapezoid is its four corners; a custom pad is the convex hull of its anchor and primitives (was the anchor rectangle). `fanout::collect_pads` uses it, so every `CopperPad` consumer does (design_intent, plane_status, routability, route_quality, DSN, pin_swap, rip-up, route_lock, placement). **`CopperPad.center` is now the copper centre** (was the pad position); the drill comes from the geometry's hole.
+
+### 3. Route log (D3)
+`route_log::read` parses event by event. A bad event costs that event; it stays in the file as written. A log that is not a JSON list is moved aside to `<stem>.json.corrupt-<unix seconds>` (never overwritten) and a new log starts. **`check_routability` `rip_up_state.log_note`** now also names skipped events and set-aside logs (`route_log::health`).
+
+### 4. Unusable design intent (F-INT1)
+A design intent file next to the board that cannot be read used to be treated as "no intent". Now `export_specctra_dsn`, `apply_specctra_ses`, `rip_up_nets`, `tidy_routes` and `route_path`'s independent batch (`drc_gate` with more than one route) refuse: kind `invalid_argument`, field `board`, message "<tool> refused: the design intent beside the board cannot be used (...). ... Nothing was changed", `commit_outcome: not_committed` where the tool is live. `check_routability` runs on and says so (`intent_note`, as before). **`update_pcb_from_schematic`** runs on and adds an action `{"action": "fix_design_intent", "tool": "set_design_intent", "why": ...}`.
+
+### 5. One DRU reader (2c-L3)
+`kicad_dru::{parse, length_mm, constraint_rules, condition_names}` serve `NetRules`, the fanout's constraint rules, `route_verdict::dru_groups` (sides A and B), `route_lock`'s clearance and routability's DRU widths. All drop comment lines and read KiCad's units (mm, mil, in, um). No reply shape changes; values read from `mil`/`um` rules that used to be misread are now right.
+
+### 6. G-M2 to G-M5 (Fable second opinion)
+| Item | Change |
+|---|---|
+| G-M2 `export_manufacturing_package` | Runs KiCad's DRC (with the project's rules) twice on the exported board text: with `--refill-zones` and as saved. Errors, unconnected items, or a difference between the two (fills stale) make the package incomplete ("Refill the zones (refill_zones, then save) and export again"). New argument **`require_checks`** (default true); false takes the package anyway and the summary says "UNCHECKED". New reply fields **`board_sha256`, `checked`, `require_checks`, `checks`** (`ran`, `error`, `drc_refilled`, `drc_as_saved`, `fills`: `stale` / `no_difference_found`, `rules`), **`check_file`**; the summary starts "Complete package, checked", "Complete package, UNCHECKED (require_checks false)" or "INCOMPLETE package". New file **`package-check.json`** in the output folder (board, sha256, source, checks, files). |
+| G-M3 `update_pcb_from_schematic` | Copies the symbol's "exclude from BOM" and "exclude from position files" to the footprint attributes (instance and definition), as KiCad's updater does (`board_netlist_updater.cpp` ~733-845, docdb `kicad-10-0-8-board-netlist-updater`; netlist property names from `netlist_exporter_xml.cpp` 393-411, docdb `kicad-10-0-8-netlist-exporter-xml`). A difference alone now plans an update. **Behaviour change:** a symbol with `in_bom no` used to be dropped from the sync (its footprint was then treated as not in the schematic); it is now kept and marked. Plan rows (compact) gain **`dnp`, `exclude_from_bom`, `exclude_from_pos_files`**; full rows gain **`exclude: {bom, pos_files}`**. |
+| G-M3 `set_symbol_flags` (new tool, `sch_batch`) | `{schematic, edits: [{reference, dnp?, exclude_from_bom?, exclude_from_pos_files?}]}` sets KiCad's `(dnp)`, `(in_bom)`, `(in_pos_files)` on every placed unit, in KiCad's node order (`sch_io_kicad_sexpr.cpp` 775-779, docdb `kicad-10-0-8-sch-io-kicad-sexpr`), one atomic write; a variant's flags are not touched. Reply `{schematic, written, updated: [{reference, units, flags: {name: {from, to}}}], next_step}`. An unknown reference or an edit with no flag refuses (`invalid_argument`, nothing written). |
+| G-M4 `check_design_intent` (plane_connection, tie_path / hot loop / crystal local ground) | A pour joins a pad to a via, a through-hole pad or another pad only through its own copper: `tools::copper_path::CopperField` measures the shortest way inside the fill polygons KiCad stored (thermal spokes, slots, necks), on a grid (≤ 400 cells a side, step ≥ 0.05 mm, octile steps, 15 mm reach); when the straight gap is all copper it is used exactly. The straight gap is still reported. Fields: plane_connection `pour` gains **`nearest_straight_mm`, `measure`** (`nearest_plane_via_mm` is now the way through the copper); local joins gain **`pour_path_mm`, `pour_path_grid_mm`, `pour_measure`** (`pour_distance_mm` stays the straight gap). The pass/fail uses the way through the copper; the detail text names both. A via further than 15 mm through the copper is not a candidate. The narrowest width along the way is not measured. |
+| G-M5 tie planner | A moving part's pads are tested against pads on its own side (`design_intent` tie clash: `mine.is_none() || !o.smd || o.layer == mine`). |

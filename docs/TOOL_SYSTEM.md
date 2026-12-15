@@ -91,7 +91,9 @@ content while setting `is_error`.
 
 Common error kinds include `toolset_not_loaded`, `unknown_tool`,
 `invalid_argument`, `file_not_found`, `conflict`, `stale_target`,
-`mutation_outcome_uncertain`, `handler_error` and `handler_panicked` (the handler
+`mutation_outcome_uncertain`, `failed_after_commit` (a live change was committed
+and a later step failed; the body carries `commit_outcome` and `failed_step`),
+`handler_error` and `handler_panicked` (the handler
 panicked; the server caught it at the tool-call boundary and keeps serving, but
 whether the tool changed anything is unknown). The uncertain-mutation kind
 means a commit occurred but readback did not prove its result, so the caller

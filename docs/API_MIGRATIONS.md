@@ -3424,3 +3424,26 @@ One definition of "plane net" (`plane_status`) now drives `fanout_to_plane`, `ch
 - An earlier `gerbers-<stem>.zip` in `output_dir` is removed (with a warning) when this run builds no zip; a failed zip leaves no `.zip.tmp`.
 
 **`fetch_lcsc_model` (E-L7).** Replacing a model keeps its `(hide yes)` and `(opacity …)`.
+
+## Unreleased (fork): review fixes round 2b, part 2
+
+Full list with sources: `FORK_CHANGES.md`, "Review fixes round 2b, part 2".
+
+**One commit outcome for live writers (F-COMMIT1, A-1, C-M1, L-R1).**
+- New error kind `failed_after_commit` (`operation`, `failed_step`, `commit_outcome`, `retry_safe: false`, `reason`): the change was committed in KiCad and a later step (read-back, DRC, log) failed. The body has `committed` (true; null when unknown), `commit_outcome` (`committed` / `not_committed` / `unknown`), `failed_step`, `undo`, `rollback`, `next_step`. Do not repeat the call; read the board back.
+- **Behaviour change:** these cases used to say "refused" / "nothing was changed" (kind `handler_error`), and route_path could then write the same route again through the saved file. Failures before the commit now carry `committed: false, commit_outcome: not_committed`; `ipc_outcome_unknown` and `ipc_batch_recovered` carry `commit_outcome: unknown`.
+- `replay_route_lock`: a failure after the write is `failed_after_commit` (was `handler_error` with `committed: true`); `committed` is false when the checkpoint was restored. An uncertain push is `commit_outcome: unknown` with `needs_action` (was "nothing was committed").
+- `update_pcb_from_schematic`: a committed sync whose read-back fails is `status: applied_unverified` with `planned` (was a preflight conflict).
+- `editor_not_ready` normalisation reads `commit_outcome` / `committed`.
+
+**Unusable design intent (F-INT1).** `export_specctra_dsn`, `apply_specctra_ses`, `rip_up_nets`, `tidy_routes` and `route_path` with `drc_gate` and several routes refuse (`invalid_argument`, field `board`) when the intent file beside the board cannot be read. `update_pcb_from_schematic` runs on and adds the action `fix_design_intent`.
+
+**`export_manufacturing_package` (G-M2).** New argument `require_checks` (default true). **Behaviour change:** the package is incomplete when KiCad's DRC on the exported board text (zones refilled, project rules) finds errors or unconnected items, cannot run, or the saved fills give different results than a refill (`checks.fills: stale`). New reply fields `board_sha256`, `checked`, `require_checks`, `checks`, `check_file`; new file `package-check.json`. With `require_checks: false` the package can be complete and the summary says UNCHECKED.
+
+**`update_pcb_from_schematic` (G-M3).** Copies exclude-from-BOM and exclude-from-position-files to the footprint attributes. **Behaviour change:** a symbol with `in_bom no` is no longer dropped from the sync. Plan rows gain `dnp`, `exclude_from_bom`, `exclude_from_pos_files` (full rows: `exclude`). New tool `set_symbol_flags`.
+
+**`check_design_intent` (G-M4).** A pour join is measured through the fill's copper. `pour.nearest_plane_via_mm` is now that way; new `pour.nearest_straight_mm`, `pour.measure`; local joins gain `pour_path_mm`, `pour_path_grid_mm`, `pour_measure`. **Behaviour change:** a pad joined round a slot or through thermal spokes can now fail where the straight gap passed.
+
+**Pad geometry (F-PAD1).** Pads with a shape offset are placed at their copper, not their hole, in every check that reads pads (fanout, plane checks, routability, DSN export, pin swap, route lock). Custom pads use their primitives.
+
+**Route log (D3).** An unreadable log is moved to `<stem>.json.corrupt-<unix>`; `check_routability` `rip_up_state.log_note` names skipped events and set-aside logs.
