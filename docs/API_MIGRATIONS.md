@@ -3454,5 +3454,6 @@ Full list with sources: `FORK_CHANGES.md`, "Review fixes round 2b, part 2".
 - `check_design_intent`: plane_connection `pour.nearest_band_mm` and local joins `pour_path_band_mm` (new). **Behaviour change:** a pour way over the limit by less than the band is `unverified`, not `fail`.
 - `place_component_array`, `align_components`, `delete_zones`, `set_footprint_text`, `delete_trace`, `bga_fanout` (apply): failures carry `commit_outcome` / `committed`; a failure after the commit is `failed_after_commit` (was a plain message or `handler_error`).
 - `export_manufacturing_package`: `checks.fills` is `stale` also when counts match but findings differ; a board file that changes during the export makes the package incomplete (new warning naming both hashes).
+- `route_path` / `fanout_to_plane` with `drc_gate`: a gate rollback that cannot reach KiCad (KiCad gone) is `commit_outcome: unknown`, `committed: null` (was `committed`), and the rollback text says where the items are now is unknown.
 - `editor_not_ready` (normalised) keeps `commit_outcome` when the original body stated `not_committed`.
 - Rust: `KiCadIpcClient::delete_trace_segment_verified` returns `Result<AfterCommit<Option<IpcTrack>>>`.

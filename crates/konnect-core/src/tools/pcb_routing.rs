@@ -4791,9 +4791,9 @@ pub(crate) fn compensate(
     let failed = || AfterCommitFailure::new(step, format!("{error:#}"));
     if let Err(deletion) = client.run_commit(undo_label, |client| client.delete_items_in(document.clone(), ids.to_vec())) {
         let outcome = CommitOutcome::of_failed_rollback(&deletion);
-        // Review 2b2 L-2: the change was committed (a fact), but a KiCad
-        // that cannot be reached holds no board anyone can see: where the
-        // items are now is unknown.
+        // Review 2b2 L-2: a KiCad that cannot be reached holds no board
+        // anyone can see: where the items are now is unknown (outcome
+        // `unknown`, CommitOutcome::of_failed_rollback).
         let state = if konnect_ipc::client::is_transport_unreachable(&deletion) {
             "KiCad could not be reached: the created items were on KiCad's board when it stopped answering, and the saved file has them only if KiCad saved; where they are now is unknown, so reopen the board and check before anything else"
         } else {

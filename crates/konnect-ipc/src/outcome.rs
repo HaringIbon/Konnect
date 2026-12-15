@@ -61,10 +61,12 @@ impl CommitOutcome {
     }
 
     /// The outcome of a compensating commit (a rollback) that returned
-    /// `error`: unknown when its own outcome is unknown, else the change it
-    /// meant to undo is still committed.
+    /// `error`: unknown when its own outcome is unknown or KiCad could not
+    /// be reached (review 2b2 L-2: the change was on a KiCad board that no
+    /// longer answers; whether it survives depends on a save nobody saw),
+    /// else the change it meant to undo is still committed.
     pub fn of_failed_rollback(error: &anyhow::Error) -> Self {
-        if error.chain().any(|cause| cause.is::<crate::client::IpcOutcomeUnknown>()) {
+        if error.chain().any(|cause| cause.is::<crate::client::IpcOutcomeUnknown>()) || crate::client::is_transport_unreachable(error) {
             Self::Unknown
         } else {
             Self::Committed
@@ -182,5 +184,8 @@ mod tests {
             .context("compensating deletion");
         assert_eq!(CommitOutcome::of_failed_rollback(&unknown), CommitOutcome::Unknown);
         assert_eq!(CommitOutcome::of_failed_rollback(&anyhow::anyhow!("KiCad refused the delete")), CommitOutcome::Committed);
+        // Review 2b2 L-2: an unreachable KiCad leaves it unknown.
+        let dead = anyhow::Error::new(crate::client::TransportUnreachable).context("compensating deletion");
+        assert_eq!(CommitOutcome::of_failed_rollback(&dead), CommitOutcome::Unknown);
     }
 }

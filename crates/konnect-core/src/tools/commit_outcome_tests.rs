@@ -435,7 +435,7 @@ mod compensate {
     }
 
     #[test]
-    fn a_rollback_that_cannot_reach_kicad_leaves_the_change_committed() {
+    fn a_rollback_that_cannot_reach_kicad_leaves_the_outcome_unknown() {
         let dir = tempfile::tempdir().unwrap();
         let (board, text) = board_file(dir.path());
         let fake = FakeBoard::new(&text, &["A"], vec![]);
@@ -446,7 +446,8 @@ mod compensate {
         // The endpoint is gone: every dial fails as unreachable.
         let gone = konnect_ipc::KiCadIpcClient::new("inproc://konnect-nothing-here");
         let failed = crate::tools::pcb_routing::compensate(&gone, &document, "Undo Route path", &["t-1".to_string()], &text, "read_back", &anyhow::anyhow!("x"), "").unwrap_err();
-        assert_eq!(failed.outcome, CommitOutcome::Committed);
+        // Review 2b2 L-2 (was Committed): KiCad gone, the state is unknown.
+        assert_eq!(failed.outcome, CommitOutcome::Unknown);
     }
 }
 
@@ -542,16 +543,16 @@ fn fit_3d_models_live_edit_is_committed_when_the_read_after_it_fails() {
 }
 
 /// Review 2b2 L-2: the rollback cannot reach KiCad at all (it died after
-/// the commit). The change was committed, but the rollback text says where
-/// the items are now is unknown, never "still on the board".
+/// the commit). The outcome is unknown and the rollback text says where the
+/// items are now is unknown, never "still on the board".
 #[test]
-fn a_rollback_that_cannot_reach_kicad_leaves_the_outcome_unknown() {
+fn a_dead_kicad_rollback_says_where_the_items_are_is_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let client = konnect_ipc::client::KiCadIpcClient::new(&format!("ipc://{}", dir.path().join("dead.sock").display()));
     let document = kiapi::common::types::DocumentSpecifier::default();
     let failure = crate::tools::pcb_routing::compensate(&client, &document, "Undo route", &["t-1".into()], "", "drc_gate", &anyhow::anyhow!("DRC failed"), "")
         .unwrap_err();
-    assert_eq!(failure.outcome, konnect_ipc::CommitOutcome::Committed, "{failure:?}");
+    assert_eq!(failure.outcome, konnect_ipc::CommitOutcome::Unknown, "{failure:?}");
     let note = failure.rollback.unwrap();
     assert!(note.contains("could not be reached") && note.contains("where they are now is unknown") && note.contains("only if KiCad saved"), "{note}");
     assert!(!note.contains("the created items are still on the board"), "{note}");
