@@ -246,7 +246,7 @@ async fn handle_export_manufacturing_package(
     let export_text = tokio::fs::read_to_string(&export_board).await.with_context(|| format!("read {}", export_board.display()))?;
     let board_sha256 = crate::tools::route_log::sha256_hex(&export_text);
     let checks = package_checks(cli_path, &board, &export_text).await;
-    let check_failures = checks.failures();
+    let mut check_failures = checks.failures();
     if require_checks {
         warnings.extend(check_failures.iter().cloned());
     } else {
@@ -502,6 +502,19 @@ async fn handle_export_manufacturing_package(
         }
     }
 
+    // Review 2b2 L-4: kicad-cli plotted from the file, not from the text
+    // that was checked and hashed; the file must still be that text, or
+    // the package is not the checked board.
+    let after = tokio::fs::read_to_string(&export_board).await.map(|t| crate::tools::route_log::sha256_hex(&t));
+    if after.as_ref().ok() != Some(&board_sha256) {
+        let line = format!(
+            "the board file changed while the package was made (checked and hashed {board_sha256}, now {}): the files may not be the checked board. Export again with the board left alone",
+            after.as_ref().map_or_else(|e| format!("unreadable: {e}"), String::clone)
+        );
+        warnings.push(line.clone());
+        check_failures.push(line);
+    }
+
     // Derive the public file list only from artifacts the CLI boundary already
     // verified as regular and non-empty. A stale or empty directory entry can
     // no longer make an incomplete package look successful (#252).
@@ -635,15 +648,38 @@ pub(crate) struct PackageChecks {
     pub refilled: Option<(usize, Option<usize>, usize)>,
     /// As saved: error-severity violations and unconnected items.
     pub as_saved: Option<(usize, Option<usize>)>,
+    /// Review 2b2 L-3: the two DRC runs found different things (any
+    /// violation or unconnected item, by rule and the items it names), not
+    /// only different counts.
+    pub findings_differ: bool,
+}
+
+/// What a DRC report found, comparable between two runs on the same text:
+/// each violation and unconnected item as (category, severity, rule, the
+/// items it names by uuid, or by description and position when KiCad
+/// names no uuid), sorted.
+fn findings(report: &cli::DrcReport) -> Vec<String> {
+    let key = |category: &str, v: &cli::DrcViolation| {
+        let items: Vec<String> = v
+            .items
+            .iter()
+            .map(|i| i.uuid.clone().unwrap_or_else(|| format!("{}@{:?}", i.description, i.pos.as_ref().map(|p| (p.x, p.y)))))
+            .collect();
+        format!("{category}|{}|{}|{}|{}", v.severity, v.rule, v.description, items.join(","))
+    };
+    let mut out: Vec<String> = report.violations.iter().map(|v| key("violation", v)).chain(report.unconnected_items.iter().flatten().map(|v| key("unconnected", v))).collect();
+    out.sort();
+    out
 }
 
 impl PackageChecks {
     /// `stale` when the saved fills give a different DRC result than
-    /// KiCad's refill; `no_difference_found` otherwise (DRC cannot prove
-    /// the fills are current, only find where they matter).
+    /// KiCad's refill (other counts, or other violations or unconnected
+    /// items at equal counts); `no_difference_found` otherwise (DRC cannot
+    /// prove the fills are current, only find where they matter).
     pub(crate) fn fills(&self) -> Option<&'static str> {
         let ((e, u, _), (se, su)) = (self.refilled?, self.as_saved?);
-        Some(if (e, u) == (se, su) { "no_difference_found" } else { "stale" })
+        Some(if (e, u) == (se, su) && !self.findings_differ { "no_difference_found" } else { "stale" })
     }
 
     /// What keeps the package from being checked, one line each.
@@ -666,8 +702,11 @@ impl PackageChecks {
         if self.fills() == Some("stale") {
             let (se, su) = self.as_saved.unwrap_or_default();
             out.push(format!(
-                "checks: the board's zone fills are stale: as saved (the fills the Gerbers carry) DRC gives {se} error(s) and {} unconnected, refilled it gives other counts. Refill the zones (refill_zones, then save) and export again",
-                su.map_or("unknown".to_string(), |n| n.to_string())
+                "checks: the board's zone fills are stale: as saved (the fills the Gerbers carry) DRC gives {se} error(s) and {} unconnected, refilled {} error(s) and {} unconnected{}. Refill the zones (refill_zones, then save) and export again",
+                su.map_or("unknown".to_string(), |n| n.to_string()),
+                self.refilled.map_or(0, |r| r.0),
+                self.refilled.and_then(|r| r.1).map_or("unknown".to_string(), |n| n.to_string()),
+                if self.findings_differ && self.refilled.map(|r| (r.0, r.1)) == self.as_saved { ", the same counts but other violations or unconnected items" } else { "" },
             ));
         }
         out
@@ -688,7 +727,12 @@ impl PackageChecks {
         let errors = |r: &cli::DrcReport| r.violations.iter().filter(|v| v.severity == "error").count();
         let warnings = refilled.violations.iter().filter(|v| v.severity == "warning").count();
         let unconnected = |r: &cli::DrcReport| r.unconnected_items.as_ref().map(Vec::len);
-        PackageChecks { error: None, refilled: Some((errors(refilled), unconnected(refilled), warnings)), as_saved: Some((errors(as_saved), unconnected(as_saved))) }
+        PackageChecks {
+            error: None,
+            refilled: Some((errors(refilled), unconnected(refilled), warnings)),
+            as_saved: Some((errors(as_saved), unconnected(as_saved))),
+            findings_differ: findings(refilled) != findings(as_saved),
+        }
     }
 }
 
@@ -1961,9 +2005,57 @@ mod package_export_option_tests {
         assert!(open.failures().iter().any(|f| f.contains("3 unconnected")));
         let unknown = PackageChecks::from_reports(&report(0, None), &report(0, None));
         assert!(unknown.failures().iter().any(|f| f.starts_with("unchecked")));
+        // Review 2b2 L-3 (kills R-M10): only the unconnected count differs.
+        let unrouted = PackageChecks::from_reports(&report(0, Some(0)), &report(0, Some(2)));
+        assert_eq!(unrouted.fills(), Some("stale"));
+        // Equal counts, other findings: a violation on another item.
+        let mut saved = report(1, Some(1));
+        saved.violations[0].items.push(serde_json::from_value(json!({"description": "Zone", "pos": null, "uuid": "z-2"})).unwrap());
+        let moved = PackageChecks::from_reports(&report(1, Some(1)), &saved);
+        assert_eq!(moved.fills(), Some("stale"), "{moved:?}");
+        assert!(moved.failures().iter().any(|f| f.contains("the same counts but other violations")), "{:?}", moved.failures());
+        let mut saved = report(0, Some(1));
+        saved.unconnected_items.as_mut().unwrap()[0].rule = "unconnected_items".into();
+        assert_eq!(PackageChecks::from_reports(&report(0, Some(1)), &saved).fills(), Some("stale"));
         let failed = PackageChecks { error: Some("kicad-cli exited 1".into()), ..Default::default() };
         assert!(failed.failures()[0].starts_with("unchecked: KiCad's DRC could not run"));
         assert_eq!(failed.json()["ran"], false);
+    }
+
+    /// Review 2b2 L-4: the board file changes between the checks and the
+    /// plots (a fake kicad-cli edits it when asked to plot): the package is
+    /// incomplete and unchecked, with both hashes named.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_board_changed_during_the_export_makes_the_package_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("p.kicad_pcb");
+        let text = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user)))\n";
+        std::fs::write(&board, text).unwrap();
+        let cli = dir.path().join("fake-kicad-cli");
+        std::fs::write(
+            &cli,
+            format!(
+                "#!/usr/bin/env python3\nimport sys, json\nargs = sys.argv[1:]\nif 'drc' in args:\n    json.dump({{'violations': [], 'unconnected_items': [], 'schematic_parity': []}}, open(args[args.index('--output') + 1], 'w'))\n    sys.exit(0)\np = {:?}\nt = open(p).read().rstrip()\nopen(p, 'w').write(t[:-1] + ' (gr_text \"moved\" (at 1 1) (layer \"F.Cu\")))\\n')\nsys.exit(1)\n",
+                board.display().to_string()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ctx = ToolContext::new(
+            crate::tools::ServerConfig { kicad_cli: cli.display().to_string(), kicad_binary: String::new(), ipc_address: String::new(), project_dir: None, jlcpcb_db_path: None, auto_load_toolsets: false, eager_toolsets: false },
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        );
+        let out = dir.path().join("package");
+        let args = json!({"board": board, "output_dir": out, "fab_house": "generic", "include_assembly": false, "gerber_layers": ["F.Cu"]});
+        let result = handle_export_manufacturing_package(&args, &ctx).await.unwrap();
+        let body = result_json(&result);
+        assert!(result.is_error, "{body:#}");
+        assert_eq!(body["checked"], false, "{body:#}");
+        let line = body["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).find(|w| w.contains("changed while the package was made")).unwrap_or_else(|| panic!("{body:#}")).to_string();
+        assert!(line.contains(&crate::tools::route_log::sha256_hex(text)), "{line}");
+        assert!(line.contains(&crate::tools::route_log::sha256_hex(&std::fs::read_to_string(&board).unwrap())), "{line}");
     }
 
     async fn export_with_real_cli(board_text: &str, require_checks: Option<bool>) -> (bool, serde_json::Value, std::path::PathBuf, tempfile::TempDir) {
