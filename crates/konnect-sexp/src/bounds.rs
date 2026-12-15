@@ -473,12 +473,15 @@ impl PadGeometry {
             "circle" | "oval" => rounded(w.min(h)),
             "roundrect" => rounded(self.roundrect_ratio * 2.0 * w.min(h)),
             "trapezoid" => {
+                // KiCad 10.0.8 `PAD::BuildEffectiveShapes` (pad.cpp,
+                // TRAPEZOID, trap_delta = rect_delta / 2, y down): the
+                // `+y` edge is widened by `dx`, the `-x` edge by `dy`.
                 let (dx, dy) = self.rect_delta;
                 vec![
-                    (-w - dy / 2.0, -h + dx / 2.0),
-                    (w + dy / 2.0, -h - dx / 2.0),
-                    (w - dy / 2.0, h + dx / 2.0),
-                    (-w + dy / 2.0, h - dx / 2.0),
+                    (-w - dy / 2.0, h + dx / 2.0),
+                    (w + dy / 2.0, h - dx / 2.0),
+                    (w - dy / 2.0, -h + dx / 2.0),
+                    (-w + dy / 2.0, -h - dx / 2.0),
                 ]
             }
             "custom" => {
@@ -656,11 +659,12 @@ pub fn pad_bbox(pad: &SexpNode, fx: f64, fy: f64, footprint_rot: f64) -> Option<
                 Some(delta) => pair(delta)?,
                 None => (0.0, 0.0),
             };
+            // As `PadGeometry::outline` (KiCad's corner order).
             let corners = [
-                (-w / 2.0 - dy / 2.0, -h / 2.0 + dx / 2.0),
-                (w / 2.0 + dy / 2.0, -h / 2.0 - dx / 2.0),
-                (w / 2.0 - dy / 2.0, h / 2.0 + dx / 2.0),
-                (-w / 2.0 + dy / 2.0, h / 2.0 - dx / 2.0),
+                (-w / 2.0 - dy / 2.0, h / 2.0 + dx / 2.0),
+                (w / 2.0 + dy / 2.0, h / 2.0 - dx / 2.0),
+                (w / 2.0 - dy / 2.0, -h / 2.0 + dx / 2.0),
+                (-w / 2.0 + dy / 2.0, -h / 2.0 - dx / 2.0),
             ];
             Some(hull(corners.map(|(x, y)| place(x, y))))
         }

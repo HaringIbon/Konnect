@@ -115,3 +115,44 @@ fn a_trapezoid_pads_outline_is_its_four_corners() {
     let bbox = pad_bbox(&tree, 10.0, 10.0, 0.0).unwrap();
     assert!((bbox.0 - 8.8).abs() < 1e-9 && (bbox.2 - 11.2).abs() < 1e-9, "{bbox:?}");
 }
+
+/// Review H-1: every corner of a trapezoid where KiCad 10.0.8 puts it
+/// (`fixtures/trapezoid/`, the reviewer's `trap_oracle.py`): delta along x
+/// and along y, pad and footprint rotation, a shape offset. The old test
+/// checked only the x extents, which are the same mirrored.
+#[test]
+fn every_trapezoid_corner_is_where_kicad_puts_it() {
+    let board = include_str!("fixtures/trapezoid/trap_board.kicad_pcb");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!("fixtures/trapezoid/trap_kicad.json")).unwrap();
+    let tree = parse_sexp(board).unwrap();
+    let mut checked = 0;
+    for fp in konnect_sexp::board::footprints(&tree) {
+        let at = fp.find("at").unwrap();
+        let (fx, fy, rot) = (at.get_f64(1).unwrap(), at.get_f64(2).unwrap(), at.get_f64(3).unwrap_or(0.0));
+        let reference = fp
+            .find_all("property")
+            .into_iter()
+            .find(|p| p.get(1).and_then(|n| n.as_str()) == Some("Reference"))
+            .and_then(|p| p.get(2)?.as_str().map(str::to_string))
+            .unwrap();
+        if !reference.starts_with('T') {
+            continue;
+        }
+        let row = rows.iter().find(|r| r["ref"] == reference.as_str()).unwrap();
+        let kicad: Vec<(f64, f64)> = row["poly"].as_array().unwrap().iter().map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap())).collect();
+        let pad = fp.find("pad").unwrap();
+        let ours = pad_geometry(pad, fx, fy, rot).unwrap().outline();
+        assert_eq!(ours.len(), 4, "{reference}");
+        for o in &ours {
+            assert!(kicad.iter().any(|k| close(*o, *k, 1e-4)), "{reference}: corner {o:?} is not one of KiCad's {kicad:?} (ours {ours:?})");
+        }
+        for k in &kicad {
+            assert!(ours.iter().any(|o| close(*o, *k, 1e-4)), "{reference}: KiCad's corner {k:?} missing from {ours:?}");
+        }
+        let b = pad_bbox(pad, fx, fy, rot).unwrap();
+        let kb = row["bbox"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+        assert!((b.0 - kb[0]).abs() < 1e-4 && (b.1 - kb[1]).abs() < 1e-4 && (b.2 - kb[2]).abs() < 1e-4 && (b.3 - kb[3]).abs() < 1e-4, "{reference}: pad_bbox {b:?}, KiCad {kb:?}");
+        checked += 1;
+    }
+    assert_eq!(checked, 5);
+}
