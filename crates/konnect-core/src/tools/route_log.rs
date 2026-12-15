@@ -601,7 +601,13 @@ pub(crate) fn append(board: &Path, mut event: Event) -> anyhow::Result<()> {
         RawLog::Missing => Vec::new(),
         RawLog::Entries(entries) => entries,
         RawLog::Unreadable(why) => {
-            let aside = path.with_extension(format!("json.corrupt-{}", event.at_unix));
+            // Review 2b2 N-2: a free name, never an earlier set-aside.
+            let mut aside = path.with_extension(format!("json.corrupt-{}", event.at_unix));
+            let mut n = 1;
+            while aside.exists() {
+                n += 1;
+                aside = path.with_extension(format!("json.corrupt-{}-{n}", event.at_unix));
+            }
             std::fs::rename(&path, &aside).map_err(|e| anyhow::anyhow!("the route log cannot be read ({why}) and could not be set aside as {}: {e}; nothing was written", aside.display()))?;
             Vec::new()
         }
@@ -1441,6 +1447,14 @@ mod tests {
         assert_eq!(read(&board).len(), 1, "a new log starts");
         let note = health(&board).unwrap();
         assert!(note.contains("set aside as") && note.contains("corrupt-1700000000"), "{note}");
+        // Review 2b2 N-2: damaged again in the same second, the first
+        // set-aside is kept and the second gets a free name.
+        std::fs::write(&path, "not a list").unwrap();
+        let mut e = ev("rip_up", &["C"]);
+        e.at_unix = 1_700_000_000;
+        append(&board, e).unwrap();
+        assert_eq!(std::fs::read_to_string(&aside).unwrap(), damaged, "the first set-aside is not overwritten");
+        assert_eq!(std::fs::read_to_string(path.with_extension("json.corrupt-1700000000-2")).unwrap(), "not a list");
     }
 
     #[test]

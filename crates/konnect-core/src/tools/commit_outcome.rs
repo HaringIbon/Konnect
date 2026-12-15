@@ -27,14 +27,16 @@ pub(crate) fn after_commit_reply(operation: &str, change: &str, failure: &AfterC
     let state = match outcome {
         CommitOutcome::Committed => format!("{operation} committed its change in KiCad ({change})"),
         CommitOutcome::Unknown => format!("{operation} committed its change in KiCad ({change}), and whether it is still on the board is unknown"),
-        // Not produced by the callers (a proven rollback is a refusal), kept
-        // truthful anyway.
+        // A checkpoint restored after the failure (tidy_routes): the board
+        // is as before the call.
         CommitOutcome::NotCommitted => format!("{operation} committed its change in KiCad ({change}) and it was taken back"),
     };
     let rollback = failure.rollback.as_deref().map(|r| format!(" Rollback: {r}.")).unwrap_or_default();
     let next_step = match outcome {
         CommitOutcome::Committed => "Do not repeat this call: the change is on KiCad's board (unsaved; a KiCad that exits without saving loses it). Read the board back (or look in KiCad) and decide from what it holds; KiCad's undo removes the change.",
-        _ => "Do not repeat this call before reading the board back (or looking in KiCad): the change may or may not be on it.",
+        // Review 2b2 N-1: the text follows the outcome.
+        CommitOutcome::NotCommitted => "The board is back as it was before this call (see the rollback). Find why the step failed before calling again.",
+        CommitOutcome::Unknown => "Do not repeat this call before reading the board back (or looking in KiCad): the change may or may not be on it.",
     };
     let message = format!("{state}, then the step '{}' failed: {}.{rollback} {next_step}", failure.step, failure.error);
     let mut body = json!({

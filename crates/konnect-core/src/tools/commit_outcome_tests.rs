@@ -491,6 +491,9 @@ async fn tidy_routes_says_not_committed_when_the_checkpoint_is_restored() {
     assert_eq!(body["commit_outcome"], "not_committed", "{body}");
     assert_eq!(body["committed"], json!(false), "{body}");
     assert!(body["rollback"].as_str().unwrap_or_default().contains("was restored"), "{body}");
+    // Review 2b2 N-1: the text follows the outcome.
+    assert!(body["next_step"].as_str().unwrap_or_default().contains("back as it was"), "{body}");
+    assert!(!body["message"].as_str().unwrap_or_default().contains("may or may not be on it"), "{body}");
 }
 
 /// Pass 37 L-R1: a replay whose push has no confirmed outcome is unknown,

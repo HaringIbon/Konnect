@@ -1426,6 +1426,13 @@ fn managed_rule_names(content: &str, prefix: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut rest = content;
     while let Some(at) = rest.find(&needle) {
+        // Review 2b2 N-3: a rule in a comment line is no rule (KiCad's
+        // parser and kicad_dru::strip_comments drop those lines).
+        let line_start = rest[..at].rfind('\n').map_or(0, |i| i + 1);
+        if rest[line_start..at].trim_start().starts_with('#') {
+            rest = &rest[at + needle.len()..];
+            continue;
+        }
         let after = &rest[at + "(rule \"".len()..];
         let mut escaped = false;
         let end = after.char_indices().find(|&(_, c)| {
@@ -7391,6 +7398,13 @@ mod tests {
         let class = project["net_settings"]["classes"].as_array().unwrap().iter().find(|c| c["name"] == "intent_USB_D_P").unwrap();
         assert_eq!(class["wire_width"], 6, "cloned from Default");
         assert!(class["diff_pair_gap"].as_f64().unwrap() > 0.0);
+    }
+
+    /// Review 2b2 N-3: a managed rule in a comment line is not counted.
+    #[test]
+    fn a_commented_managed_rule_is_no_rule() {
+        let text = format!("(version 1)\n# (rule \"{RULE_PREFIX}old\" (constraint track_width (min 1mm)))\n(rule \"{RULE_PREFIX}live\"\n  (constraint track_width (min 0.2mm)))\n");
+        assert_eq!(managed_rule_names(&text, RULE_PREFIX), vec![format!("{RULE_PREFIX}live")]);
     }
 
     /// Review G-M5: a back-side capacitor tied to a front-side pin is kept
