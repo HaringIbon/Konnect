@@ -1613,6 +1613,21 @@ fn refuse(field: &str, message: String) -> CallToolResult {
     CallToolResult::error_kind(ToolErrorKind::InvalidArgument { field: field.into(), reason: message.clone() }, message)
 }
 
+/// The reply when the live replay's push failed at or before its commit.
+pub(crate) fn push_failure_reply(failure: &konnect_ipc::IpcFailure, board: &Path, checkpoint: &str) -> CallToolResult {
+    match failure {
+        // Pass 37 review L-R1: a push with no confirmed outcome is
+        // unknown, never "nothing was committed".
+        konnect_ipc::IpcFailure::Uncertain(_) => {
+            let mut r = crate::tools::commit_outcome::body_of(&crate::tools::commit_outcome::live_failure_reply("replay_route_lock", "refused", failure));
+            r["checkpoint_before"] = json!(checkpoint);
+            r["needs_action"] = json!([{"action": "inspect", "why": "KiCad may hold the replay: read the board (or look in KiCad) before replaying again; restore_checkpoint puts back the board before this call", "tool": "restore_checkpoint", "args": {"board": board, "checkpoint": checkpoint}}]);
+            error_body(r)
+        }
+        _ => crate::tools::commit_outcome::with_outcome(CallToolResult::error_kind(ToolErrorKind::HandlerError { reason: failure.message().to_string() }, format!("replay_route_lock refused: {}; nothing was committed", failure.message())), konnect_ipc::CommitOutcome::NotCommitted),
+    }
+}
+
 fn error_body(body: Value) -> CallToolResult {
     CallToolResult::error(body.to_string())
 }
@@ -2160,15 +2175,7 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
                 t
             }
             Ok((ids, Err(e))) => return Ok(after_commit_failure(ctx, &Committed { board: &board, file: &file, basis, checkpoint: &checkpoint, before: &before, candidate: &candidate, created: &ids, removed_any: !remove.is_empty(), scope: &lock.scope }, "read_back", &format!("read KiCad's board after the commit: {e}"), None, json!({})).await),
-            // Pass 37 review L-R1: a push with no confirmed outcome is
-            // unknown, never "nothing was committed".
-            Err(failure @ konnect_ipc::IpcFailure::Uncertain(_)) => {
-                let mut r = crate::tools::commit_outcome::body_of(&crate::tools::commit_outcome::live_failure_reply("replay_route_lock", "refused", &failure));
-                r["checkpoint_before"] = json!(checkpoint);
-                r["needs_action"] = json!([{"action": "inspect", "why": "KiCad may hold the replay: read the board (or look in KiCad) before replaying again; restore_checkpoint puts back the board before this call", "tool": "restore_checkpoint", "args": {"board": board, "checkpoint": checkpoint}}]);
-                return Ok(error_body(r));
-            }
-            Err(failure) => return Ok(crate::tools::commit_outcome::with_outcome(CallToolResult::error_kind(ToolErrorKind::HandlerError { reason: failure.message().to_string() }, format!("replay_route_lock refused: {}; nothing was committed", failure.message())), konnect_ipc::CommitOutcome::NotCommitted)),
+            Err(failure) => return Ok(push_failure_reply(&failure, &board, &checkpoint)),
         };
     }
     // Verify: the board's copper equals the lock, item for item, and (live)

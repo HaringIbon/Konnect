@@ -471,15 +471,42 @@ async fn tidy_routes_says_committed_when_the_gate_cannot_read_kicads_board() {
     assert_eq!(body["needs_action"][0]["tool"], "restore_checkpoint", "{body}");
 }
 
+/// Review 2b2 L-5 (kills R-M5): the gate's read fails once after the
+/// tidy commit, then KiCad answers again and the checkpoint is restored:
+/// the reply says not committed, rolled back, with the restore named.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tidy_routes_says_not_committed_when_the_checkpoint_is_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("t.kicad_pcb");
+    let text = crate::tools::pass33_tests::shared_tail_board();
+    std::fs::write(&board, &text).unwrap();
+    let fake = FakeBoard::new(&text, &["N"], vec![]);
+    let kicad = FaultAfterCommit::wrap_first(fake.serve(&board), &["SaveDocumentToString"], NOT_READY, 1);
+    let cli = clean_kicad_cli(dir.path());
+    let h = handler_with(cli.to_str().unwrap(), kicad.address()).await;
+    let (err, body) = call(&h, "tidy_routes", json!({"board": board, "dry_run": false})).await;
+    assert!(kicad.committed(), "{body}");
+    assert!(err, "{body}");
+    assert_eq!(body["commit_outcome"], "not_committed", "{body}");
+    assert_eq!(body["committed"], json!(false), "{body}");
+    assert!(body["rollback"].as_str().unwrap_or_default().contains("was restored"), "{body}");
+}
+
 /// Pass 37 L-R1: a replay whose push has no confirmed outcome is unknown,
 /// never "nothing was committed".
 #[test]
 fn an_uncertain_replay_push_is_unknown() {
-    let r = crate::tools::ipc_uncertain_result("replay_route_lock: KiCad IPC outcome unknown for EndCommit");
-    let b = crate::tools::commit_outcome::body_of(&r);
-    assert_eq!(b["commit_outcome"], "unknown");
+    // Review 2b2 L-5 (kills R-M3): through replay_route_lock's own reply.
+    let reply = |failure: konnect_ipc::IpcFailure| crate::tools::commit_outcome::body_of(&crate::tools::route_lock::push_failure_reply(&failure, Path::new("b.kicad_pcb"), "cp-1"));
+    let b = reply(konnect_ipc::IpcFailure::Uncertain("KiCad IPC outcome unknown for EndCommit".into()));
+    assert_eq!(b["commit_outcome"], "unknown", "{b}");
     assert_eq!(b["committed"], Value::Null);
-    assert!(!b["message"].as_str().unwrap().contains("nothing was committed"));
+    assert!(!b["message"].as_str().unwrap().contains("nothing was committed"), "{b}");
+    assert_eq!(b["needs_action"][0]["tool"], "restore_checkpoint", "{b}");
+    assert_eq!(b["checkpoint_before"], "cp-1");
+    let refused = reply(konnect_ipc::IpcFailure::Rejected("bad request".into()));
+    assert_eq!(refused["commit_outcome"], "not_committed", "{refused}");
 }
 
 /// fit_3d_model's live step: KiCad applied the model edit, then the board

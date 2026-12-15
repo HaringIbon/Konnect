@@ -4088,6 +4088,30 @@ mod tests {
         FanoutOptions::default()
     }
 
+    /// Review 2b2 L-5 (kills R-M8): a part with an offset pad moved to the
+    /// other side keeps a consistent pad frame: its copper is where KiCad's
+    /// file puts the flipped footprint's (local y mirrored, offset too).
+    #[test]
+    fn a_moved_offset_pad_keeps_its_copper_with_its_frame() {
+        let board = |layer: &str, at: &str, offset_y: f64| {
+            format!(
+                "(kicad_pcb (version 20260206) (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))
+                  (footprint \"T:P\" (layer \"{layer}\") (at {at}) (property \"Reference\" \"R1\")
+                    (pad \"1\" smd rect (at 1 0) (size 1 0.6) (drill (offset 0.3 {offset_y})) (layers \"{layer}\") (net \"A\"))))"
+            )
+        };
+        let top = collect_pads(&parse_sexp(&board("F.Cu", "10 10", 0.2)).unwrap());
+        let moved = place_part(&top, None, "R1", (20.0, 20.0), 0.0, true).unwrap();
+        let want = collect_pads(&parse_sexp(&board("B.Cu", "20 20", -0.2)).unwrap());
+        let (got, want) = (&moved.pads[0], &want[0]);
+        assert!((got.center.0 - want.center.0).abs() < 1e-9 && (got.center.1 - want.center.1).abs() < 1e-9, "{:?} vs {:?}", got.center, want.center);
+        for (a, b) in got.outline().iter().zip(want.outline().iter()) {
+            assert!((a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9, "outline {:?} vs {:?}", got.outline(), want.outline());
+        }
+        let place = got.geometry.frame.place(0.0, 0.0);
+        assert!((place.0 - got.center.0).abs() < 1e-9 && (place.1 - got.center.1).abs() < 1e-9, "frame {:?} vs copper {:?}", got.geometry.frame, got.center);
+    }
+
     /// Review C-M2 / F-PAD1 (the review's counterexample): C1's GND pad 2
     /// at (10.775, 10); J1 is a VCC through-hole pad whose position (the
     /// drill) is (14, 10) and whose copper is offset by (-1.6, 0): KiCad puts

@@ -353,6 +353,32 @@ mod tests {
         assert_eq!(m, Through { mm: 4.0, band_mm: 0.0 });
     }
 
+    /// Review 2b2 L-5 (kills R-M12): the target pad sits in its own thin
+    /// clearance gap (the fill does not cover it), so the straight line is
+    /// not all copper and the grid way ends with a hop from a cell centre
+    /// beside the gap: it can come out shorter than the straight gap. The
+    /// length is never shorter than the straight gap.
+    #[test]
+    fn the_way_through_copper_is_never_shorter_than_the_straight_gap() {
+        let a = rect(1.0, 1.5, 1.64, 2.5);
+        let mut capped = 0;
+        for k in 0..25 {
+            let dx = 0.002 * k as f64;
+            let b = rect(6.0 + dx, 1.5, 6.6 + dx, 2.5);
+            // The fill round a 0.03 mm clearance gap about b.
+            let (g0, g1) = (5.97 + dx, 6.63 + dx);
+            let pieces = [rect(0.0, 0.0, 10.0, 1.47), rect(0.0, 2.53, 10.0, 4.0), rect(0.0, 0.0, g0, 4.0), rect(g1, 0.0, 10.0, 4.0)];
+            let refs: Vec<&[Pt]> = pieces.iter().map(Vec::as_slice).collect();
+            let field = CopperField::from_source(&refs, &a, 8.0);
+            let straight = 4.36 + dx;
+            let m = field.measure_to(&b, 0.0).unwrap();
+            assert!(m.mm >= straight - 1e-9, "k {k}: {m:?} < straight {straight}");
+            assert!(m.mm < straight + 0.2, "k {k}: {m:?}, straight {straight}");
+            capped += usize::from((m.mm - straight).abs() < 1e-9);
+        }
+        assert!(capped > 0, "some grid way came out at or under the straight gap");
+    }
+
     #[test]
     fn copper_that_does_not_join_gives_none() {
         let left = rect(0.0, 0.0, 4.0, 4.0);

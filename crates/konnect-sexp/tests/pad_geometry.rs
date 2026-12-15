@@ -156,3 +156,32 @@ fn every_trapezoid_corner_is_where_kicad_puts_it() {
     }
     assert_eq!(checked, 5);
 }
+
+/// Review 2b2 L-5 (kills R-M7): an oval drill is a slot along its longer
+/// side, turned with the pad and the footprint, centred on the pad
+/// position (not the shape offset). KiCad 10.0.8's
+/// `GetEffectiveHoleShape` for six pads (`fixtures/slots/slot_oracle.py`).
+#[test]
+fn every_oval_drill_slot_is_where_kicad_puts_it() {
+    let board = include_str!("fixtures/slots/slot_board.kicad_pcb");
+    let rows: Vec<serde_json::Value> = serde_json::from_str(include_str!("fixtures/slots/slot_kicad.json")).unwrap();
+    let tree = parse_sexp(board).unwrap();
+    let mut checked = 0;
+    for fp in konnect_sexp::board::footprints(&tree) {
+        let at = fp.find("at").unwrap();
+        let (fx, fy, rot) = (at.get_f64(1).unwrap(), at.get_f64(2).unwrap(), at.get_f64(3).unwrap_or(0.0));
+        let reference = fp
+            .find_all("property")
+            .into_iter()
+            .find(|p| p.get(1).and_then(|n| n.as_str()) == Some("Reference"))
+            .and_then(|p| p.get(2)?.as_str().map(str::to_string))
+            .unwrap();
+        let row = rows.iter().find(|r| r["ref"] == reference.as_str()).unwrap();
+        let (ka, kb, kr) = (pair(&row["a"], 0), pair(&row["b"], 0), row["r"].as_f64().unwrap());
+        let (a, b, r) = pad_geometry(fp.find("pad").unwrap(), fx, fy, rot).unwrap().hole.unwrap();
+        assert!((close(a, ka, 1e-4) && close(b, kb, 1e-4)) || (close(a, kb, 1e-4) && close(b, ka, 1e-4)), "{reference}: slot {a:?}-{b:?}, KiCad {ka:?}-{kb:?}");
+        assert!((r - kr).abs() < 1e-6, "{reference}: radius {r}, KiCad {kr}");
+        checked += 1;
+    }
+    assert_eq!(checked, 6);
+}

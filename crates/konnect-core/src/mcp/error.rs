@@ -271,13 +271,18 @@ pub fn normalize_editor_not_ready(result: CallToolResult) -> CallToolResult {
     let message = body
         .and_then(|v| v["message"].as_str().map(str::to_string))
         .unwrap_or(text);
-    CallToolResult::error_kind(
+    let normalised = CallToolResult::error_kind(
         ToolErrorKind::EditorNotReady { retry_after_s: 15, original_kind, reason: message.clone() },
         format!(
             "KiCad is running but not ready yet (AS_NOT_READY: starting, loading a board or a \
              modal dialog). Nothing was done; retry this call in about 15 s. ({message})"
         ),
-    )
+    );
+    // A stated outcome (not_committed) stays in the reply.
+    match outcome {
+        Some(o) => crate::tools::commit_outcome::with_outcome(normalised, o),
+        None => normalised,
+    }
 }
 
 /// The typed commit outcome a tool's JSON body states, at its top level or
@@ -331,6 +336,29 @@ pub fn extract_error_kind(result: &CallToolResult) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 2b2 L-5 (kills R-M2): `committed: null` is an unknown
+    /// outcome, never "no outcome": a not-ready body that says so is left
+    /// alone, not rewritten to "Nothing was done; retry".
+    #[test]
+    fn a_null_committed_flag_is_an_unknown_outcome() {
+        use konnect_ipc::CommitOutcome;
+        assert_eq!(commit_outcome_of(&serde_json::json!({"committed": null})), Some(CommitOutcome::Unknown));
+        assert_eq!(commit_outcome_of(&serde_json::json!({"error": {"committed": null}})), Some(CommitOutcome::Unknown));
+        assert_eq!(commit_outcome_of(&serde_json::json!({"message": "x"})), None);
+        let body = serde_json::json!({"message": "KiCad is not ready to reply (AS_NOT_READY)", "error": {"kind": "handler_error", "reason": "AS_NOT_READY"}, "committed": null});
+        let raw = CallToolResult { content: vec![ToolContent::Text { text: body.to_string() }], is_error: true };
+        let kept = normalize_editor_not_ready(raw);
+        assert_eq!(extract_error_kind(&kept).as_deref(), Some("handler_error"), "an unknown outcome must not read as nothing done");
+        // A stated not_committed is rewritten and keeps its outcome.
+        let body = serde_json::json!({"message": "KiCad is not ready to reply (AS_NOT_READY)", "error": {"kind": "handler_error", "reason": "AS_NOT_READY"}, "commit_outcome": "not_committed", "committed": false});
+        let raw = CallToolResult { content: vec![ToolContent::Text { text: body.to_string() }], is_error: true };
+        let n = normalize_editor_not_ready(raw);
+        assert_eq!(extract_error_kind(&n).as_deref(), Some("editor_not_ready"));
+        let ToolContent::Text { text } = &n.content[0] else { panic!() };
+        let b: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!((b["commit_outcome"].as_str(), b["committed"].as_bool()), (Some("not_committed"), Some(false)), "{b}");
+    }
 
     #[test]
     fn not_ready_errors_are_normalised_whatever_shape_they_arrive_in() {

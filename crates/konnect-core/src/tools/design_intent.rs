@@ -7440,6 +7440,15 @@ mod tests {
         let (none, _) = plan_ties(&board(""), &intent, 0.2);
         assert_eq!(front.len(), 1, "{notes:?}");
         assert_eq!((front[0].x, front[0].y, front[0].rotation), (none[0].x, none[0].y, none[0].rotation), "a front pad does not move a back part");
+        // Review 2b2 L-5 (kills R-M13): a front-side part's plated hole is
+        // copper on the back too: the back part keeps clear of it.
+        let th = "(footprint \"R\" (layer \"F.Cu\") (at 14.8 20) (property \"Reference\" \"R9\") (pad \"1\" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8) (layers \"*.Cu\" \"*.Mask\") (net \"N9\")))";
+        let (plans, _) = plan_ties(&board(th), &intent, 0.2);
+        assert_eq!(plans.len(), 1);
+        assert_ne!((plans[0].x, plans[0].y, plans[0].rotation), (none[0].x, none[0].y, none[0].rotation), "the plated hole moves the back part");
+        for pad in c1_pads(&plans[0]) {
+            assert!(polygon_distance(&pad, &r9_pad) >= 0.2 - 1e-6, "C1 planned onto R9's plated hole: {:?}", plans[0]);
+        }
     }
 
     #[test]

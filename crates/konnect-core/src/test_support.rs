@@ -96,13 +96,20 @@ pub(crate) struct FaultAfterCommit {
 
 impl FaultAfterCommit {
     pub(crate) fn wrap(inner: MockIpcServer, fail: &'static [&'static str], status: kiapi::common::ApiStatusCode) -> Self {
+        Self::wrap_first(inner, fail, status, usize::MAX)
+    }
+
+    /// As [`Self::wrap`], failing only the first `times` matching commands
+    /// after the commit (a read that fails once, then KiCad answers again).
+    pub(crate) fn wrap_first(inner: MockIpcServer, fail: &'static [&'static str], status: kiapi::common::ApiStatusCode, times: usize) -> Self {
+        let left = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(times));
         let inner_address = inner.address().to_string();
         let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = committed.clone();
         let front = MockIpcServer::spawn("fault-after-commit", move |request| {
             let name = request.message.as_ref().map(|m| m.type_url.rsplit('.').next().unwrap_or("").to_string()).unwrap_or_default();
-            if seen.load(Ordering::SeqCst) && fail.iter().any(|f| name.ends_with(f)) {
+            if seen.load(Ordering::SeqCst) && fail.iter().any(|f| name.ends_with(f)) && left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
                 return kiapi::common::ApiResponse {
                     status: Some(kiapi::common::ApiResponseStatus {
                         status: status as i32,
