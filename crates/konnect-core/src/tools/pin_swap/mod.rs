@@ -1082,10 +1082,14 @@ async fn handle_apply(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToo
         }
         let sch_restored = restore_sch();
         let state = if outcome.committed == Some(true) { "the board held part of the swap" } else { "the board's state after the commit is unknown (KiCad could not be read)" };
+        // Review F-COMMIT1 / round 2a L1: the typed outcome, so the
+        // not-ready normaliser never calls this "nothing was done".
+        let mut commit = if outcome.committed == Some(true) { konnect_ipc::CommitOutcome::Committed } else { konnect_ipc::CommitOutcome::Unknown };
         let board_restored = match &outcome.checkpoint {
             Some(id) => {
                 let r = crate::tools::board_history::restore_for_recovery(ctx, &board, id).await;
                 if r.restored {
+                    commit = konnect_ipc::CommitOutcome::NotCommitted;
                     format!("{state}; restore_checkpoint '{id}' (board and schematic): {}", r.summary)
                 } else {
                     format!("{state}; restoring checkpoint '{id}' failed ({}): call restore_checkpoint '{id}' once KiCad answers, before anything else", r.summary)
@@ -1093,7 +1097,7 @@ async fn handle_apply(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToo
             }
             None => format!("{state} and no checkpoint was taken: check it with check_routability"),
         };
-        return Ok(failed(format!("the board side failed: {error}. Schematic restored: {sch_restored:?}; {board_restored}")));
+        return Ok(crate::tools::commit_outcome::with_outcome(failed(format!("the board side failed: {error}. Schematic restored: {sch_restored:?}; {board_restored}")), commit));
     }
     // 4. Route log, then the pre-check.
     let moved: BTreeSet<String> = changes.values().flatten().cloned().chain(before.values().flatten().cloned()).collect();

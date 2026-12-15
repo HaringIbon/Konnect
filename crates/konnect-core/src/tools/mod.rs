@@ -4,6 +4,9 @@
 mod board_extents_tests;
 pub(crate) mod board_history;
 pub(crate) mod canonical;
+pub(crate) mod commit_outcome;
+#[cfg(test)]
+pub(crate) mod commit_outcome_tests;
 pub(crate) mod held_board;
 #[cfg(test)]
 mod board_layer_refusal_tests;
@@ -606,23 +609,31 @@ where
 
 /// Unknown is not a rejection or evidence of no mutation. Never advise a blind retry.
 pub(crate) fn ipc_recovered_result(message: &str) -> CallToolResult {
-    CallToolResult::error_kind(
-        crate::mcp::error::ToolErrorKind::IpcBatchRecovered {
-            board_state: "unchanged".into(), drop_confirmed: true,
-            retry_safe: false, reason: message.into(),
-        },
-        format!("{message}. The apply was aborted, not published. Run a fresh dry run before deciding whether to apply again; no automatic retry or file fallback was attempted."),
+    commit_outcome::with_outcome(
+        CallToolResult::error_kind(
+            crate::mcp::error::ToolErrorKind::IpcBatchRecovered {
+                board_state: "unchanged".into(), drop_confirmed: true,
+                retry_safe: false, reason: message.into(),
+            },
+            format!("{message}. The apply was aborted, not published. Run a fresh dry run before deciding whether to apply again; no automatic retry or file fallback was attempted."),
+        ),
+        konnect_ipc::CommitOutcome::NotCommitted,
     )
 }
 
+/// Review F-COMMIT1 / L-R1: the body says `commit_outcome: unknown` and
+/// `committed: null`, never "nothing was committed".
 pub(crate) fn ipc_uncertain_result(message: &str) -> CallToolResult {
-    CallToolResult::error_kind(
-        crate::mcp::error::ToolErrorKind::IpcOutcomeUnknown {
-            board_state: "unknown".to_string(),
-            retry_safe: false,
-            reason: message.to_string(),
-        },
-        format!("{message}. Do not repeat the mutation or edit the saved file. Inspect the requested live board and reconcile any applied work before retrying. Automatic recovery has not been established."),
+    commit_outcome::with_outcome(
+        CallToolResult::error_kind(
+            crate::mcp::error::ToolErrorKind::IpcOutcomeUnknown {
+                board_state: "unknown".to_string(),
+                retry_safe: false,
+                reason: message.to_string(),
+            },
+            format!("{message}. Do not repeat the mutation or edit the saved file. Inspect the requested live board and reconcile any applied work before retrying. Automatic recovery has not been established."),
+        ),
+        konnect_ipc::CommitOutcome::Unknown,
     )
 }
 

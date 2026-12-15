@@ -1489,25 +1489,26 @@ pub(crate) async fn fetch_with(args: &Value, ctx: &ToolContext, http: &Http) -> 
     let (board_ipc, ref_ipc) = (board.clone(), reference.clone());
     let has_models = !fp.models.is_empty();
     let write = crate::tools::pcb_board::attempt_ipc_write(ctx, &board, "3D model update", move |client| {
-        let document = client.find_open_board(&board_ipc)?;
-        let snapshot = client.footprint_3d_model_snapshot_in(document.clone(), &ref_ipc)?;
-        let edit = if has_models && model_index < snapshot.models.len() {
-            konnect_ipc::IpcFootprint3DModelEdit::Replace { index: model_index, model: ipc_model }
-        } else {
-            konnect_ipc::IpcFootprint3DModelEdit::Append { model: ipc_model }
-        };
-        let outcome = client.edit_footprint_3d_models_in(document.clone(), &ref_ipc, snapshot, edit)?;
-        let applied = matches!(outcome, konnect_ipc::IpcFootprint3DModelEditOutcome::Applied { .. });
-        let text = client.save_document_to_string_in(document)?;
-        Ok((applied, format!("{outcome:?}"), text))
+        live_model_edit(client, &board_ipc, &ref_ipc, ipc_model, has_models, model_index)
     })
     .await?;
     let (method, after_text) = match write {
-        crate::tools::pcb_board::BoardWrite::Ipc((applied, outcome, text)) => {
-            if !applied {
-                return Ok(refusal("live_edit_not_applied", format!("KiCad did not apply the model edit: {outcome}"), out));
-            }
-            ("ipc: one KiCad undo step", text)
+        crate::tools::pcb_board::BoardWrite::Ipc(Ok(LiveFit::Applied(text))) => ("ipc: one KiCad undo step", text),
+        crate::tools::pcb_board::BoardWrite::Ipc(Ok(LiveFit::NotApplied(outcome))) => {
+            let mut r = refusal("live_edit_not_applied", format!("KiCad did not apply the model edit: {outcome}"), out);
+            r = crate::tools::commit_outcome::with_outcome(r, konnect_ipc::CommitOutcome::NotCommitted);
+            return Ok(r);
+        }
+        crate::tools::pcb_board::BoardWrite::Ipc(Ok(LiveFit::Unknown(reason))) => {
+            return Ok(crate::tools::ipc_uncertain_result(&format!("fit_3d_model: KiCad's 3D-model edit of {reference} has an unknown outcome ({reason})")));
+        }
+        crate::tools::pcb_board::BoardWrite::Ipc(Err(after)) => {
+            return Ok(crate::tools::commit_outcome::after_commit_reply(
+                "fit_3d_model",
+                &format!("the 3D model of {reference}, one KiCad undo step ('Edit placed footprint 3D models')"),
+                &after,
+                json!({"reference": reference, "lcsc": lcsc}),
+            ));
         }
         crate::tools::pcb_board::BoardWrite::File(_) => {
             let current_text = match konnect_sexp::writer::read_consistent(&board) {
@@ -1545,9 +1546,50 @@ pub(crate) async fn fetch_with(args: &Value, ctx: &ToolContext, http: &Http) -> 
     out["method"] = json!(method);
     out["after"] = after_row.as_ref().map(|r| json!({"verdict": r.verdict.name(), "truthful": r.truthful, "reasons": r.json["reasons"].clone(), "pins": r.json["pins"].clone()})).unwrap_or(Value::Null);
     if after_row.as_ref().map(|r| !r.truthful).unwrap_or(true) {
-        return Ok(refusal("readback_mismatch", format!("the model was written but the board's fit check of {reference} does not pass"), out));
+        return Ok(crate::tools::commit_outcome::with_outcome(refusal("readback_mismatch", format!("the model was written but the board's fit check of {reference} does not pass"), out), konnect_ipc::CommitOutcome::Committed));
     }
     Ok(CallToolResult::json(&out))
+}
+
+/// The live 3D-model edit of `reference`: replace model `model_index` (or
+/// append), then read the board back.
+pub(crate) fn live_model_edit(
+    client: &konnect_ipc::KiCadIpcClient,
+    board: &Path,
+    reference: &str,
+    model: konnect_ipc::IpcFootprint3DModel,
+    has_models: bool,
+    model_index: usize,
+) -> anyhow::Result<konnect_ipc::AfterCommit<LiveFit>> {
+    let document = client.find_open_board(board)?;
+    let snapshot = client.footprint_3d_model_snapshot_in(document.clone(), reference)?;
+    let edit = if has_models && model_index < snapshot.models.len() {
+        konnect_ipc::IpcFootprint3DModelEdit::Replace { index: model_index, model }
+    } else {
+        konnect_ipc::IpcFootprint3DModelEdit::Append { model }
+    };
+    let outcome = client.edit_footprint_3d_models_in(document.clone(), reference, snapshot, edit)?;
+    // Review F-COMMIT1: once KiCad applied the edit, a failed read of the
+    // board is a step after the commit, not a rejection.
+    Ok(Ok(match outcome {
+        konnect_ipc::IpcFootprint3DModelEditOutcome::Applied { changed: true, .. } => {
+            LiveFit::Applied(konnect_ipc::after_commit!("read_back", client.save_document_to_string_in(document)))
+        }
+        konnect_ipc::IpcFootprint3DModelEditOutcome::Applied { changed: false, .. } => LiveFit::Applied(client.save_document_to_string_in(document)?),
+        konnect_ipc::IpcFootprint3DModelEditOutcome::Uncertain { reason, .. } => LiveFit::Unknown(reason),
+        other @ konnect_ipc::IpcFootprint3DModelEditOutcome::Conflict { .. } => LiveFit::NotApplied(format!("{other:?}")),
+    }))
+}
+
+/// What KiCad did with a live 3D-model edit.
+#[derive(Debug)]
+pub(crate) enum LiveFit {
+    /// Applied; the board text read after it.
+    Applied(String),
+    /// Not applied (the footprint changed under the edit).
+    NotApplied(String),
+    /// KiCad's answer and the read-back prove neither state.
+    Unknown(String),
 }
 
 // ─── 3D render ──────────────────────────────────────────────────────────────

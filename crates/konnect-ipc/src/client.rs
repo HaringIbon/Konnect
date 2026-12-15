@@ -4342,7 +4342,7 @@ impl KiCadIpcClient {
         y: f64,
         rotation: f64,
         layer: &str,
-    ) -> Result<IpcFootprint> {
+    ) -> Result<crate::outcome::AfterCommit<IpcFootprint>> {
         let item = Self::build_footprint_item(
             lib_id, reference, value, pads, graphics, fields, x, y, rotation, layer,
         )?;
@@ -4357,7 +4357,7 @@ impl KiCadIpcClient {
         board: &Path,
         reference: &str,
         item: prost_types::Any,
-    ) -> Result<IpcFootprint> {
+    ) -> Result<crate::outcome::AfterCommit<IpcFootprint>> {
         // Target the document matching `board`, not whichever board is first
         // in KiCad's open list — with several boards open, first-document
         // targeting mutates the wrong one (caught in live verification).
@@ -4369,22 +4369,28 @@ impl KiCadIpcClient {
         {
             anyhow::bail!("footprint reference '{reference}' already exists on the board");
         }
+        // A create outside a commit is KiCad's own commit: from here the
+        // footprint is on the board, and a failed read-back is not a
+        // refusal (review F-COMMIT1, A-1).
         self.create_items_in(document.clone(), vec![item])?;
-        let footprints = self.list_footprints_in(document)?;
-        footprints
+        let footprints = crate::after_commit!("read_back", self.list_footprints_in(document));
+        Ok(footprints
             .iter()
             .find(|footprint| footprint.reference == reference)
             .cloned()
-            .with_context(|| {
+            .ok_or_else(|| {
                 let references = footprints
                     .iter()
                     .map(|footprint| footprint.reference.as_str())
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!(
-                    "KiCad created the footprint but reference '{reference}' was not found (board references: {references})"
+                crate::outcome::AfterCommitFailure::new(
+                    "read_back",
+                    format!(
+                        "KiCad created the footprint but reference '{reference}' was not found (board references: {references})"
+                    ),
                 )
-            })
+            }))
     }
 
     /// Measure every item of an exact open board (#688).

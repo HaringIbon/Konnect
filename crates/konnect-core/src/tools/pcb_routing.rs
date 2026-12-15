@@ -812,35 +812,42 @@ async fn handle_lock_routing(
         let items = client.get_items_of_types_in(document.clone(), &types)?;
         let (updates, counts) = set_lock_state(items, locked, nets.as_ref())?;
         let changed = updates.len();
-        if changed > 0 {
-            let label = if locked { "Lock routing" } else { "Unlock routing" };
-            client.run_commit(label, |client| client.update_items_in(document.clone(), updates))?;
+        if changed == 0 {
+            // Nothing to commit: a failed read-back is an ordinary failure.
+            let after = client.get_items_of_types_in(document, &types)?;
+            set_lock_state(after, locked, nets.as_ref())?;
+            return Ok(Ok((changed, counts)));
         }
-        // Read back: nothing in scope may still be in the old state.
-        let after = client.get_items_of_types_in(document, &types)?;
-        let (remaining, _) = set_lock_state(after, locked, nets.as_ref())?;
+        let label = if locked { "Lock routing" } else { "Unlock routing" };
+        client.run_commit(label, |client| client.update_items_in(document.clone(), updates))?;
+        // Read back: nothing in scope may still be in the old state. From
+        // here the commit is in KiCad (review F-COMMIT1).
+        let after = konnect_ipc::after_commit!("read_back", client.get_items_of_types_in(document, &types));
+        let (remaining, _) = konnect_ipc::after_commit!("read_back", set_lock_state(after, locked, nets.as_ref()));
         if !remaining.is_empty() {
-            anyhow::bail!(
-                "KiCad accepted the update but {} item(s) still read back in the old lock state",
-                remaining.len()
-            );
+            return Ok(Err(konnect_ipc::AfterCommitFailure::new(
+                "read_back",
+                format!("KiCad accepted the update but {} item(s) still read back in the old lock state", remaining.len()),
+            )));
         }
-        Ok((changed, counts))
+        Ok(Ok((changed, counts)))
     })
     .await?;
+    let label = if locked { "Lock routing" } else { "Unlock routing" };
     match result {
-        Ok((changed, counts)) => Ok(CallToolResult::json(&json!({
+        Ok(Ok((changed, counts))) => Ok(CallToolResult::json(&json!({
             "locked": locked,
             "changed": changed,
             "by_type": counts,
             "readback": "verified"
         }))),
-        Err(failure) => Ok(CallToolResult::error_kind(
-            ToolErrorKind::HandlerError {
-                reason: failure.message().to_string(),
-            },
-            format!("lock_routing failed: {}", failure.message()),
+        Ok(Err(after)) => Ok(crate::tools::commit_outcome::after_commit_reply(
+            "lock_routing",
+            &format!("one KiCad undo step ('{label}')"),
+            &after,
+            json!({"locked": locked}),
         )),
+        Err(failure) => Ok(crate::tools::commit_outcome::live_failure_reply("lock_routing", "failed", &failure)),
     }
 }
 
@@ -1036,7 +1043,7 @@ async fn handle_fanout_to_plane(
         let (fanout, before) = live_planner(&tree)?;
         if dry_run || fanout.fanouts.is_empty() {
             let after = (!fanout.fanouts.is_empty()).then(|| board_with_plan(&snapshot, &fanout));
-            return Ok((fanout, before, 0usize, None, after.or(Some(snapshot))));
+            return Ok(Ok((fanout, before, 0usize, None, after.or(Some(snapshot)))));
         }
         let codes = client
             .get_nets_in(document.clone())?
@@ -1060,43 +1067,51 @@ async fn handle_fanout_to_plane(
                 .iter()
                 .filter_map(|f| f.shares_via_of.as_ref().map(|owner| (unit_key(&format!("{}.{}", f.reference, f.pad), f.pad_x, f.pad_y), owner.clone())))
                 .collect();
-            let evidence = gated_fanout_commit(client, document.clone(), &snapshot, items, &units, &shares, &board_for_gate, &cli_path, &runtime)?;
+            let evidence = match gated_fanout_commit(client, document.clone(), &snapshot, items, &units, &shares, &board_for_gate, &cli_path, &runtime)? {
+                Ok(evidence) => evidence,
+                Err(after) => return Ok(Err(after)),
+            };
             // The fan-out is committed: a failed read-back loses only the
             // self-check, never the success (review L1).
             let after = client.save_document_to_string_in(document).ok();
-            return Ok((fanout, before, evidence.created, Some(evidence), after));
+            return Ok(Ok((fanout, before, evidence.created, Some(evidence), after)));
         }
         let expected = items.len();
         let created = client.run_commit("Fan out to plane", |client| {
             client.create_items_in_returning(document.clone(), items)
         })?;
+        // Review F-COMMIT1: the created items are on the board.
         if created.len() != expected {
-            anyhow::bail!("KiCad created {} of {} fan-out items", created.len(), expected);
+            return Ok(Err(konnect_ipc::AfterCommitFailure::new("count_check", format!("KiCad created {} of {} fan-out items", created.len(), expected))));
         }
         let after = client.save_document_to_string_in(document).ok();
-        Ok((fanout, before, created.len(), None, after))
+        Ok(Ok((fanout, before, created.len(), None, after)))
     })
     .await?;
     // KiCad is not serving the board: a dry run plans from the saved file.
     let (result, board_source) = match result {
-        Err(konnect_ipc::IpcFailure::Unreachable(_)) if dry_run => (plan_saved(&board, &*planner), "saved_file"),
-        Err(konnect_ipc::IpcFailure::Target { error, .. }) if dry_run && error.proves_not_open() => (plan_saved(&board, &*planner), "saved_file"),
+        Err(konnect_ipc::IpcFailure::Unreachable(_)) if dry_run => (plan_saved(&board, &*planner).map(Ok), "saved_file"),
+        Err(konnect_ipc::IpcFailure::Target { error, .. }) if dry_run && error.proves_not_open() => (plan_saved(&board, &*planner).map(Ok), "saved_file"),
         Err(konnect_ipc::IpcFailure::Unreachable(message)) => {
-            return Ok(CallToolResult::error(format!("fanout_to_plane: KiCad is not reachable ({message}); applying needs the board open in KiCad, dry_run plans from the saved file")))
+            return Ok(crate::tools::commit_outcome::with_outcome(
+                CallToolResult::error(format!("fanout_to_plane: KiCad is not reachable ({message}); applying needs the board open in KiCad, dry_run plans from the saved file")),
+                konnect_ipc::CommitOutcome::NotCommitted,
+            ))
         }
         other => (other, "ipc"),
     };
     match result {
-        Ok(outcome) => Ok(CallToolResult::json(&fanout_response(
+        Ok(Err(after)) => Ok(crate::tools::commit_outcome::after_commit_reply(
+            "fanout_to_plane",
+            "one KiCad commit ('Fan out to plane')",
+            &after,
+            json!({"dry_run": false, "drc_gate": drc_gate}),
+        )),
+        Ok(Ok(outcome)) => Ok(CallToolResult::json(&fanout_response(
             outcome,
             &FanoutRequestEcho { dry_run, drc_gate, lock, legacy, board_source, settings: &settings, intent: &intent, intent_file: intent_file.as_deref(), verbose },
         ))),
-        Err(failure) => Ok(CallToolResult::error_kind(
-            ToolErrorKind::HandlerError {
-                reason: failure.message().to_string(),
-            },
-            format!("fanout_to_plane failed: {}", failure.message()),
-        )),
+        Err(failure) => Ok(crate::tools::commit_outcome::live_failure_reply("fanout_to_plane", "failed", &failure)),
     }
 }
 
@@ -1601,22 +1616,27 @@ async fn handle_add_keepout_area(args: &serde_json::Value, ctx: &ToolContext) ->
         let zone = konnect_ipc::builders::build_keepout(&points_ipc, &refs, &name_ipc, rules);
         let any = konnect_ipc::builders::pack_any(&zone, "kiapi.board.types.Zone");
         client.run_commit("Add keep-out area", |client| client.create_items_in(document.clone(), vec![any]))?;
-        client.refill_zones()?;
-        Ok(layers)
+        // Review F-COMMIT1: the keep-out is on the board; a failed refill
+        // is a step after the commit, not a refusal.
+        konnect_ipc::after_commit!("refill", client.refill_zones());
+        Ok(Ok(layers))
     })
     .await?;
     match result {
-        Ok(layers) => Ok(CallToolResult::json(&json!({
+        Ok(Err(after)) => Ok(crate::tools::commit_outcome::after_commit_reply(
+            "add_keepout_area",
+            "one KiCad undo step ('Add keep-out area')",
+            &after,
+            json!({"name": name, "next_step_if_refill_failed": "call refill_zones once KiCad answers; the keep-out is already on the board"}),
+        )),
+        Ok(Ok(layers)) => Ok(CallToolResult::json(&json!({
             "name": name,
             "layers": layers,
             "point_count": points.len(),
             "forbids": { "tracks": rules.tracks, "vias": rules.vias, "copper_pour": rules.copper_pour, "pads": rules.pads, "footprints": rules.footprints },
             "undo": "one KiCad undo step ('Add keep-out area')",
         }))),
-        Err(failure) => Ok(CallToolResult::error_kind(
-            ToolErrorKind::HandlerError { reason: failure.message().to_string() },
-            format!("add_keepout_area refused: {}", failure.message()),
-        )),
+        Err(failure) => Ok(crate::tools::commit_outcome::live_failure_reply("add_keepout_area", "refused", &failure)),
     }
 }
 
@@ -1676,29 +1696,27 @@ pub(crate) async fn handle_delete_vias(args: &serde_json::Value, ctx: &ToolConte
         };
         let selected = select_vias(&read(client)?, &uuids, &at, tol);
         if dry_run || selected.is_empty() {
-            return Ok((selected, false));
+            return Ok(Ok((selected, false)));
         }
         let ids: Vec<String> = selected.iter().map(|v| v.uuid.clone()).collect();
         client.run_commit("Delete vias", |client| client.delete_items_in(document.clone(), ids.clone()))?;
-        let left: Vec<String> = read(client)?.into_iter().map(|v| v.uuid).filter(|u| ids.contains(u)).collect();
+        let left: Vec<String> = konnect_ipc::after_commit!("read_back", read(client)).into_iter().map(|v| v.uuid).filter(|u| ids.contains(u)).collect();
         if !left.is_empty() {
-            anyhow::bail!("{} via(s) still present after the delete: {}", left.len(), left.join(", "));
+            return Ok(Err(konnect_ipc::AfterCommitFailure::new("read_back", format!("{} via(s) still present after the delete: {}", left.len(), left.join(", ")))));
         }
-        Ok((selected, true))
+        Ok(Ok((selected, true)))
     })
     .await?;
     match result {
-        Ok((vias, deleted)) => Ok(CallToolResult::json(&json!({
+        Ok(Err(after)) => Ok(crate::tools::commit_outcome::after_commit_reply("delete_vias", "one KiCad undo step ('Delete vias')", &after, json!({"dry_run": false}))),
+        Ok(Ok((vias, deleted))) => Ok(CallToolResult::json(&json!({
             "dry_run": dry_run,
             "deleted": deleted,
             "count": vias.len(),
             "vias": vias,
             "undo": if deleted { "one KiCad undo step ('Delete vias')" } else { "nothing changed" },
         }))),
-        Err(failure) => Ok(CallToolResult::error_kind(
-            ToolErrorKind::HandlerError { reason: failure.message().to_string() },
-            format!("delete_vias refused: {}", failure.message()),
-        )),
+        Err(failure) => Ok(crate::tools::commit_outcome::live_failure_reply("delete_vias", "refused", &failure)),
     }
 }
 
@@ -2336,7 +2354,7 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
         let replayed = crate::tools::route_log::since_replay(crate::tools::route_log::read(&board_for_walk), &crate::tools::route_log::sha256_hex(&source)).1;
         let accepted: BTreeSet<String> = selected.iter().map(|item| item.net.clone()).filter(|n| replayed.contains(n)).collect();
         if dry_run || selected.is_empty() {
-            return Ok((selected_nets, selected, kept_locked, walks, false, None, None, accepted));
+            return Ok(Ok((selected_nets, selected, kept_locked, walks, false, None, None, accepted)));
         }
         let ids: Vec<String> = selected.iter().map(|item| item.uuid.clone()).collect();
         if ids.iter().any(String::is_empty) {
@@ -2346,19 +2364,53 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
         // put back into the open board (Pass 28, F2).
         let checkpoint = crate::tools::board_history::write_checkpoint(&board_for_walk, &source, "before-rip-up", "live").ok();
         client.run_commit("Rip up nets", |client| client.delete_items_in(document.clone(), ids.clone()))?;
-        let left: Vec<String> = copper_records(&client.get_items_of_types_in(document.clone(), &types)?)?
-            .into_iter()
-            .map(|item| item.uuid)
-            .filter(|uuid| ids.contains(uuid))
-            .collect();
+        // Review F-COMMIT1 / C-M1: the rip-up is on the board from here; a
+        // failed read-back is reported as such, and still logged.
+        let ripped: BTreeSet<String> = selected.iter().map(|item| item.net.clone()).collect();
+        let after_commit = |step: &str, error: String| Ok(Err((konnect_ipc::AfterCommitFailure::new(step, error), ripped.clone(), checkpoint.clone())));
+        let left: Vec<String> = match client.get_items_of_types_in(document.clone(), &types).and_then(|items| copper_records(&items)) {
+            Ok(records) => records.into_iter().map(|item| item.uuid).filter(|uuid| ids.contains(uuid)).collect(),
+            Err(error) => return after_commit("read_back", format!("{error:#}")),
+        };
         if !left.is_empty() {
-            anyhow::bail!("{} item(s) still present after the rip-up: {}", left.len(), left.join(", "));
+            return after_commit("read_back", format!("{} item(s) still present after the rip-up: {}", left.len(), left.join(", ")));
         }
         // The board's hash after the rip-up, for the route log (re-review R2).
         let after_sha = client.save_document_to_string_in(document.clone()).ok().map(|t| crate::tools::route_log::sha256_hex(&t));
-        Ok((selected_nets, selected, kept_locked, walks, true, after_sha, checkpoint, accepted))
+        Ok(Ok((selected_nets, selected, kept_locked, walks, true, after_sha, checkpoint, accepted)))
     })
     .await?;
+    let result = match result {
+        Ok(Ok(done)) => Ok(done),
+        Ok(Err((after, ripped, checkpoint))) => {
+            // The rip-up happened: the route log records it (check_routability
+            // reads it), with no board hash, as the board was not read.
+            let logged = crate::tools::route_log::append(&board, crate::tools::route_log::Event {
+                kind: "rip_up".into(),
+                nets: ripped.iter().cloned().collect(),
+                board_sha256: None,
+                undo_entries: Some(1),
+                undo_last_entry: Some("Rip up nets".into()),
+                checkpoint: checkpoint.clone(),
+                ..Default::default()
+            });
+            return Ok(crate::tools::commit_outcome::after_commit_reply(
+                "rip_up_nets",
+                "one KiCad undo step ('Rip up nets')",
+                &after,
+                json!({
+                    "deleted": true,
+                    "nets_ripped": ripped,
+                    "checkpoint_before": checkpoint,
+                    "route_log_note": match logged {
+                        Ok(()) => "the rip-up is in the route log (check_routability reads it)".to_string(),
+                        Err(error) => format!("the route log could not be written ({error:#})"),
+                    },
+                }),
+            ));
+        }
+        Err(failure) => Err(failure),
+    };
     match result {
         Ok((nets, selected, kept_locked, walks, deleted, after_sha, checkpoint, accepted)) => {
             // The route log records what was actually ripped (Pass 27 review
@@ -2408,10 +2460,7 @@ pub(crate) async fn handle_rip_up_nets(args: &serde_json::Value, ctx: &ToolConte
             }) },
         })))
         }
-        Err(failure) => Ok(CallToolResult::error_kind(
-            ToolErrorKind::HandlerError { reason: failure.message().to_string() },
-            format!("rip_up_nets refused: {}", failure.message()),
-        )),
+        Err(failure) => Ok(crate::tools::commit_outcome::live_failure_reply("rip_up_nets", "refused", &failure)),
     }
 }
 
@@ -3533,6 +3582,10 @@ enum RouteOutcome {
     Partial(Box<RouteOutcome>, Vec<(String, RouteTrial)>),
     DryRun(Vec<serde_json::Value>, RouteTrial),
     Committed(Vec<serde_json::Value>, Option<GateEvidence>, Option<serde_json::Value>),
+    /// Review F-COMMIT1 / C-M1: the routes were committed in KiCad, then a
+    /// later step (count check, gate read-back or DRC, rollback) failed.
+    /// Never a refusal, never the saved-file fallback.
+    FailedAfterCommit(konnect_ipc::AfterCommitFailure),
 }
 
 async fn handle_route_path(
@@ -3619,13 +3672,19 @@ async fn handle_route_path(
             }
             let trial_json = trial.as_ref().map(RouteTrial::json);
             if let Some(trial) = trial {
-                let evidence = gated_commit_with_baseline(client, document, &before, "Route path", items, &board_live, &cli_live, &runtime, Some(trial.baseline))?;
-                return Ok(wrap(RouteOutcome::Committed(summary, Some(evidence), trial_json)));
+                return Ok(match gated_commit_with_baseline(client, document, &before, "Route path", items, &board_live, &cli_live, &runtime, Some(trial.baseline))? {
+                    Ok(evidence) => wrap(RouteOutcome::Committed(summary, Some(evidence), trial_json)),
+                    Err(after) => RouteOutcome::FailedAfterCommit(after),
+                });
             }
             let expected = items.len();
             let created = client.run_commit("Route path", |client| client.create_items_in_returning(document.clone(), items))?;
+            // Review F-COMMIT1: the created items are on the board.
             if created.len() != expected {
-                anyhow::bail!("KiCad created {} of {} route items", created.len(), expected);
+                return Ok(RouteOutcome::FailedAfterCommit(konnect_ipc::AfterCommitFailure::new(
+                    "count_check",
+                    format!("KiCad created {} of {} route items", created.len(), expected),
+                )));
             }
             Ok(wrap(RouteOutcome::Committed(summary, None, None)))
         })
@@ -3637,12 +3696,7 @@ async fn handle_route_path(
             Ok(BoardBinding::Unserved { .. }) | Err(konnect_ipc::IpcFailure::Unreachable(_)) => {}
             Err(konnect_ipc::IpcFailure::Target { error, .. }) if error.proves_not_open() => {}
             Err(konnect_ipc::IpcFailure::Target { error, .. }) => return Ok(crate::tools::ipc_target_error_result(&error)),
-            Err(failure) => {
-                return Ok(CallToolResult::error_kind(
-                    ToolErrorKind::HandlerError { reason: failure.message().to_string() },
-                    format!("route_path refused: {}", failure.message()),
-                ))
-            }
+            Err(failure) => return Ok(crate::tools::commit_outcome::live_failure_reply("route_path", "refused", &failure)),
         }
         if source == crate::tools::board_source::BoardSource::Live {
             return Ok(CallToolResult::error_kind(
@@ -3802,6 +3856,9 @@ pub(crate) fn saved_file_held_refusal(tool: &str, file: &Path, hold: crate::tool
 fn route_outcome_result(outcome: RouteOutcome, lock: bool, basis: &str) -> CallToolResult {
     let (summary, mut body) = match outcome {
         RouteOutcome::Refused(trial) => return trial_refusal(&trial, basis),
+        RouteOutcome::FailedAfterCommit(after) => {
+            return crate::tools::commit_outcome::after_commit_reply("route_path", "one KiCad undo step ('Route path')", &after, json!({"basis": basis}))
+        }
         RouteOutcome::BatchRefused(refused) => {
             let message = format!(
                 "route_path refused every route of the independent batch ({}): each adds a DRC error or an unconnected item, located in refused_routes. Nothing was committed (no undo entry).",
@@ -4602,7 +4659,7 @@ fn gated_fanout_commit(
     board: &Path,
     cli_path: &str,
     runtime: &tokio::runtime::Handle,
-) -> anyhow::Result<GateEvidence> {
+) -> anyhow::Result<konnect_ipc::AfterCommit<GateEvidence>> {
     let label = "Fan out to plane";
     let expected = items.len();
     if units.len() != expected {
@@ -4620,8 +4677,10 @@ fn gated_fanout_commit(
     let errors = |r: &cli::DrcReport| r.violations.iter().filter(|v| v.severity == "error").count();
     let mut entries = 1;
     let deleted: std::cell::RefCell<HashSet<String>> = Default::default();
+    let step = std::cell::Cell::new("read_back");
     let checked = (|| -> anyhow::Result<GateEvidence> {
         let after = client.save_document_to_string_in(document.clone())?;
+        step.set("drc_gate");
         let (baseline, _) = runtime.block_on(drc_with_project_rules(cli_path, board, before, refill))?;
         let (report, _) = runtime.block_on(drc_with_project_rules(cli_path, board, &after, refill))?;
         let worse = |r: &cli::DrcReport| unconnected_regression(&baseline, r);
@@ -4641,9 +4700,11 @@ fn gated_fanout_commit(
                 anyhow::bail!("the change adds DRC errors on most of the fan-out's pads ({}); a project rule refuses it as a whole", describe_new_errors(&added));
             }
             let drop: Vec<String> = created_ids.iter().zip(units).filter(|(_, pad)| blamed.contains_key(*pad)).map(|(id, _)| id.clone()).collect();
+            step.set("partial_undo");
             client.run_commit(&format!("Undo the fan-out of {} pad(s) DRC refused", blamed.len()), |client| client.delete_items_in(document.clone(), drop.clone()))?;
             deleted.borrow_mut().extend(drop.iter().cloned());
             entries += 1;
+            step.set("drc_gate");
             let now = client.save_document_to_string_in(document.clone())?;
             let (recheck, _) = runtime.block_on(drc_with_project_rules(cli_path, board, &now, refill))?;
             let still = new_drc_errors(&baseline, &recheck);
@@ -4677,25 +4738,60 @@ fn gated_fanout_commit(
         })
     })();
     match checked {
-        Ok(evidence) => Ok(evidence),
+        Ok(evidence) => Ok(Ok(evidence)),
         Err(error) => {
             // Delete whatever of the fan-out is still on the board.
             let gone = deleted.borrow();
             let remaining: Vec<String> = created_ids.iter().filter(|id| !gone.contains(*id)).cloned().collect();
-            client
-                .run_commit(&format!("Undo {label}"), |client| client.delete_items_in(document.clone(), remaining.clone()))
-                .with_context(|| format!("{error:#}; the compensating deletion also failed"))?;
             let extra = if gone.is_empty() { String::new() } else { " (and a third, the partial undo of the refused pads)".to_string() };
-            let restored = client.save_document_to_string_in(document.clone())?;
-            if restored != before {
-                anyhow::bail!(
-                    "{error:#}; the created items were deleted but the board does not serialise exactly as before.{}{extra}",
-                    gate_rollback_undo_warning(label)
-                );
+            if let Err(after) = compensate(client, &document, &format!("Undo {label}"), &remaining, before, step.get(), &error, &format!("{}{extra}", gate_rollback_undo_warning(label))) {
+                return Ok(Err(after));
             }
             let error = if gone.is_empty() { error } else { error.context("the partial undo of the refused pads left a third undo entry") };
             Err(gate_rollback_error(error, label))
         }
+    }
+}
+
+/// The rollback of a gated commit whose check failed (`step`, `error`):
+/// delete exactly the created KIIDs in a compensating commit and prove the
+/// board serialises as `before`. `Ok` = the board is as before (the caller
+/// reports the refusal). `Err` = the rollback or its proof failed, typed
+/// (review F-COMMIT1, F-SES2): the change is still committed when KiCad
+/// refused the deletion or could not be reached, unknown when the
+/// deletion's own outcome is unknown or the board could not be proven as
+/// before. Never an `anyhow` error that could read as "nothing was done" or
+/// be classified as an unreachable KiCad (which route_path used to take as
+/// leave to write the saved file, C-M1).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compensate(
+    client: &konnect_ipc::client::KiCadIpcClient,
+    document: &konnect_ipc::gen::kiapi::common::types::DocumentSpecifier,
+    undo_label: &str,
+    ids: &[String],
+    before: &str,
+    step: &str,
+    error: &anyhow::Error,
+    undo_note: &str,
+) -> konnect_ipc::AfterCommit<()> {
+    use konnect_ipc::{AfterCommitFailure, CommitOutcome};
+    let failed = || AfterCommitFailure::new(step, format!("{error:#}"));
+    if let Err(deletion) = client.run_commit(undo_label, |client| client.delete_items_in(document.clone(), ids.to_vec())) {
+        let outcome = CommitOutcome::of_failed_rollback(&deletion);
+        let state = match outcome {
+            CommitOutcome::Unknown => "whether it ran is unknown",
+            _ => "the created items are still on the board",
+        };
+        return Err(failed().with_outcome(outcome).with_rollback(format!("the compensating deletion failed ({deletion:#}); {state}")));
+    }
+    match client.save_document_to_string_in(document.clone()) {
+        Err(read) => Err(failed().with_outcome(CommitOutcome::Unknown).with_rollback(format!(
+            "the created items were deleted ('{undo_label}'), but the board could not be read to prove it is as before ({read:#}).{undo_note}"
+        ))),
+        Ok(restored) if restored != before => Err(failed().with_outcome(CommitOutcome::Unknown).with_rollback(format!(
+            "the created items were deleted ('{undo_label}') but the board does not serialise exactly as before.{undo_note}"
+        ))),
+        Ok(_) => Ok(()),
     }
 }
 
@@ -4729,7 +4825,7 @@ pub(crate) fn gated_commit_with_baseline(
     cli_path: &str,
     runtime: &tokio::runtime::Handle,
     baseline: Option<cli::DrcReport>,
-) -> anyhow::Result<GateEvidence> {
+) -> anyhow::Result<konnect_ipc::AfterCommit<GateEvidence>> {
     let expected = items.len();
     let created_ids = client.run_commit(label, |client| {
         let created = client.create_items_in_returning(document.clone(), items)?;
@@ -4739,8 +4835,10 @@ pub(crate) fn gated_commit_with_baseline(
         created_route_item_ids(&created)
     })?;
     let refill = before.contains("(zone");
+    let step = std::cell::Cell::new("read_back");
     let checked = (|| -> anyhow::Result<GateEvidence> {
         let after = client.save_document_to_string_in(document.clone())?;
+        step.set("drc_gate");
         let baseline = match baseline {
             Some(baseline) => baseline,
             None => runtime.block_on(drc_with_project_rules(cli_path, board, before, refill))?.0,
@@ -4771,17 +4869,10 @@ pub(crate) fn gated_commit_with_baseline(
         })
     })();
     match checked {
-        Ok(evidence) => Ok(evidence),
+        Ok(evidence) => Ok(Ok(evidence)),
         Err(error) => {
-            client
-                .run_commit(&format!("Undo {label}"), |client| client.delete_items_in(document.clone(), created_ids.clone()))
-                .with_context(|| format!("{error:#}; the compensating deletion also failed"))?;
-            let restored = client.save_document_to_string_in(document.clone())?;
-            if restored != before {
-                anyhow::bail!(
-                    "{error:#}; the created items were deleted but the board does not serialise exactly as before.{}",
-                    gate_rollback_undo_warning(label)
-                );
+            if let Err(after) = compensate(client, &document, &format!("Undo {label}"), &created_ids, before, step.get(), &error, &gate_rollback_undo_warning(label)) {
+                return Ok(Err(after));
             }
             Err(gate_rollback_error(error, label))
         }
@@ -4791,8 +4882,11 @@ pub(crate) fn gated_commit_with_baseline(
 /// A gated commit that was rolled back: the board is as before, but its undo
 /// history holds the commit and the compensating deletion (Pass 25, found
 /// live: one Ctrl-Z in pcbnew re-created a fan-out the DRC gate had refused).
+/// The error is rebuilt from its text: its cause may have been a lost
+/// transport, and a proven rollback must not be classified as an
+/// unreachable KiCad (review C-M1).
 fn gate_rollback_error(error: anyhow::Error, label: &str) -> anyhow::Error {
-    error.context(format!("rolled back: the board is exactly as before.{}", gate_rollback_undo_warning(label)))
+    anyhow::anyhow!("{:#}", error.context(format!("rolled back: the board is exactly as before.{}", gate_rollback_undo_warning(label))))
 }
 
 fn gate_rollback_undo_warning(label: &str) -> String {
@@ -5180,6 +5274,14 @@ async fn handle_apply_specctra_ses(
     let intent = crate::tools::design_intent::intent_for_board(&board).map(|(intent, _)| intent).unwrap_or_default();
 
     let result = with_board_ipc_classified(ctx, &board, move |client, document| {
+        // Review F-COMMIT1 / F-SES2: the KIIDs of this call's routes now on
+        // KiCad's board, and a rollback that failed. An error with routes
+        // still on the board, or a failed rollback, is an after-commit
+        // failure, never "refused or rolled back".
+        let on_board: std::cell::RefCell<Vec<String>> = Default::default();
+        let rollback_failed: std::cell::RefCell<Option<konnect_ipc::AfterCommitFailure>> = Default::default();
+        let step: std::cell::Cell<&str> = std::cell::Cell::new("import_check");
+        let run = || -> anyhow::Result<ApplyEvidence> {
         let open_boards = client.get_open_board_paths()?;
         if open_boards.len() != 1 {
             anyhow::bail!(
@@ -5328,6 +5430,7 @@ async fn handle_apply_specctra_ses(
                 }
                 created_route_items(&created)
             })?;
+            on_board.borrow_mut().extend(created.iter().map(|(id, _)| id.clone()));
             Ok(created)
         };
         let read_back = |nets: &BTreeSet<String>| -> anyhow::Result<()> {
@@ -5348,16 +5451,17 @@ async fn handle_apply_specctra_ses(
         // Delete exactly the created KIIDs and prove the board serialises as
         // it did before the import.
         let rollback = |ids: &[String], why: &str| -> anyhow::Result<()> {
-            client
-                .run_commit("Rollback failed Freerouting SES import", |client| {
-                    client.delete_items_in(document.clone(), ids.to_vec())
-                })
-                .with_context(|| format!("{why}; the compensating deletion also failed"))?;
-            let restored = client.save_document_to_string_in(document.clone())?;
-            if restored != before {
-                anyhow::bail!("{why}; compensating deletion completed but the live board did not return to its exact pre-import serialization");
+            match compensate(client, &document, "Rollback failed Freerouting SES import", ids, &before, step.get(), &anyhow::anyhow!("{why}"), ROLLBACK_UNDO_WARNING) {
+                Ok(()) => {
+                    on_board.borrow_mut().retain(|id| !ids.contains(id));
+                    Ok(())
+                }
+                Err(after) => {
+                    let message = after.to_string();
+                    *rollback_failed.borrow_mut() = Some(after);
+                    Err(anyhow::anyhow!(message))
+                }
             }
-            Ok(())
         };
 
         // 1. The whole session in one commit; every trial runs on its text.
@@ -5460,7 +5564,9 @@ async fn handle_apply_specctra_ses(
                 kept_ids = ids;
             } else {
                 // 2. Drop the trial import, 3. re-import only the kept nets.
+                step.set("drop_rejected_nets");
                 rollback(&ids, "dropping the rejected nets")?;
+                step.set("reimport_check");
                 if !decision.accepted.is_empty() {
                     let label = verdict::undo_plan(decision.accepted.len(), with_routes.len()).last_entry;
                     let created = import(&decision.accepted, &label)?;
@@ -5510,6 +5616,7 @@ async fn handle_apply_specctra_ses(
                 }
             }
         }
+        step.set("final_check");
         let final_tree = konnect_sexp::parse_sexp(&final_text).context("parse the final board")?;
         let mut final_nets = before_nets.clone();
         final_nets.extend(verdict::item_nets(&final_tree));
@@ -5603,6 +5710,7 @@ async fn handle_apply_specctra_ses(
 
         // The files last, each created atomically; a failure removes what was
         // written and takes the import back off the board.
+        step.set("write_outputs");
         let written = write_import_outputs(&candidate_for_ipc, &final_text, &drc_output_for_ipc, &final_json);
         if let Err(error) = written {
             if !kept_ids.is_empty() {
@@ -5668,11 +5776,33 @@ async fn handle_apply_specctra_ses(
             // Review M2: the rest of each offered rung's job.
             rung_rest_bases: crate::tools::routability::ladder::import_rest_bases(&crate::tools::route_log::read(&board_for_ipc), &before),
         })
+        };
+        match run() {
+            Ok(evidence) => Ok(Ok(evidence)),
+            Err(error) => {
+                if let Some(after) = rollback_failed.borrow_mut().take() {
+                    return Ok(Err(after));
+                }
+                if !on_board.borrow().is_empty() {
+                    return Ok(Err(konnect_ipc::AfterCommitFailure::from_error(step.get(), &error)));
+                }
+                Err(error)
+            }
+        }
     })
     .await?;
 
     match result {
-        Ok(evidence) => {
+        Ok(Err(after)) => Ok(crate::tools::commit_outcome::after_commit_reply(
+            "apply_specctra_ses",
+            "the import's KiCad commits (1 to 4 undo entries)",
+            &after,
+            json!({}),
+        )),
+        Err(failure @ (konnect_ipc::IpcFailure::Uncertain(_) | konnect_ipc::IpcFailure::Recovered(_))) => {
+            Ok(crate::tools::commit_outcome::live_failure_reply("apply_specctra_ses", "refused", &failure))
+        }
+        Ok(Ok(evidence)) => {
             let count = |status: &str| evidence.nets.iter().filter(|o| o.status == status).count();
             let complete = evidence.nets.iter().filter(|o| o.status == "imported" && o.complete == Some(true)).count();
             // Pass 35 (eth board run 2026-12-03): every job net still open,
@@ -5791,15 +5921,20 @@ async fn handle_apply_specctra_ses(
         })))
         }
         Err(failure) => {
+            // Refused before any route reached the board, or rolled back
+            // with proof: the board does not hold the import.
             let mut reason = failure.message().to_string();
-            if reason.contains("rolled back") || reason.contains("compensating deletion") {
+            if reason.contains("rolled back") {
                 reason.push_str(ROLLBACK_UNDO_WARNING);
             }
-            Ok(CallToolResult::error_kind(
-                ToolErrorKind::HandlerError {
-                    reason: reason.clone(),
-                },
-                format!("Specctra SES import refused or rolled back: {reason}"),
+            Ok(crate::tools::commit_outcome::with_outcome(
+                CallToolResult::error_kind(
+                    ToolErrorKind::HandlerError {
+                        reason: reason.clone(),
+                    },
+                    format!("Specctra SES import refused or rolled back: {reason}"),
+                ),
+                konnect_ipc::CommitOutcome::NotCommitted,
             ))
         }
     }

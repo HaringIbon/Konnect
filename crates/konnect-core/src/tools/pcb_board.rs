@@ -311,11 +311,11 @@ where
             // a write should instead treat a proven-absent editor as
             // permission is #577's question, not this one's.
             LiveBoard::Rejected(message) | LiveBoard::Unserved { message, .. } => {
-                BoardWrite::Refused(CallToolResult::error(format!(
+                BoardWrite::Refused(crate::tools::commit_outcome::with_outcome(CallToolResult::error(format!(
                     "KiCAD rejected the {what} over IPC: {message}. \
                  The board file was not modified — KiCAD is reachable and may hold this \
                  board open, so editing the file directly could be silently overwritten."
-                )))
+                )), konnect_ipc::CommitOutcome::NotCommitted))
             }
             LiveBoard::NotOpen { message, .. } => BoardWrite::File(NoLiveBoard::NotOpen(message)),
             LiveBoard::Unresolved(error) => {
@@ -3176,7 +3176,13 @@ async fn handle_add_mounting_hole(
     .await?;
 
     match attempt {
-        BoardWrite::Ipc(fp) => Ok(CallToolResult::json(&json!({
+        BoardWrite::Ipc(Err(after)) => Ok(crate::tools::commit_outcome::after_commit_reply(
+            "add_mounting_hole",
+            &format!("footprint {} created, one KiCad undo step", spec.reference),
+            &after,
+            json!({"reference": spec.reference, "source": "ipc"}),
+        )),
+        BoardWrite::Ipc(Ok(fp)) => Ok(CallToolResult::json(&json!({
             "reference": fp.reference, "x": fp.position.x, "y": fp.position.y,
             "drill_diameter": spec.drill_diameter_mm, "footprint": fp.footprint,
             "geometry": geometry,

@@ -811,7 +811,8 @@ fn place_footprint_sends_graphics_children() {
             0.0,
             "F.Cu",
         )
-        .expect("placement through the mock should succeed");
+        .expect("placement through the mock should succeed")
+        .expect("the read-back after the placement should succeed");
     assert_eq!(placed.reference, "R1");
 
     let create = captured.lock().unwrap().take().expect("CreateItems sent");

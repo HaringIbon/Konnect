@@ -2179,7 +2179,15 @@ pub(crate) async fn handle_replay(args: &Value, ctx: &ToolContext) -> anyhow::Re
                 t
             }
             Ok((ids, Err(e))) => return Ok(after_commit_failure(ctx, &Committed { board: &board, file: &file, basis, checkpoint: &checkpoint, before: &before, candidate: &candidate, created: &ids, removed_any: !remove.is_empty(), scope: &lock.scope }, "read_back", &format!("read KiCad's board after the commit: {e}"), None, json!({})).await),
-            Err(failure) => return Ok(CallToolResult::error_kind(ToolErrorKind::HandlerError { reason: failure.message().to_string() }, format!("replay_route_lock refused: {}; nothing was committed", failure.message()))),
+            // Pass 37 review L-R1: a push with no confirmed outcome is
+            // unknown, never "nothing was committed".
+            Err(failure @ konnect_ipc::IpcFailure::Uncertain(_)) => {
+                let mut r = crate::tools::commit_outcome::body_of(&crate::tools::commit_outcome::live_failure_reply("replay_route_lock", "refused", &failure));
+                r["checkpoint_before"] = json!(checkpoint);
+                r["needs_action"] = json!([{"action": "inspect", "why": "KiCad may hold the replay: read the board (or look in KiCad) before replaying again; restore_checkpoint puts back the board before this call", "tool": "restore_checkpoint", "args": {"board": board, "checkpoint": checkpoint}}]);
+                return Ok(error_body(r));
+            }
+            Err(failure) => return Ok(crate::tools::commit_outcome::with_outcome(CallToolResult::error_kind(ToolErrorKind::HandlerError { reason: failure.message().to_string() }, format!("replay_route_lock refused: {}; nothing was committed", failure.message())), konnect_ipc::CommitOutcome::NotCommitted)),
         };
     }
     // Verify: the board's copper equals the lock, item for item, and (live)
@@ -2408,8 +2416,15 @@ async fn after_commit_failure(ctx: &ToolContext, c: &Committed<'_>, step: &str, 
             if recovery.restored { format!("Rolled back: {}.", recovery.summary) } else { format!("NOT rolled back: {}. The board may hold the replayed copper; call restore_checkpoint '{}' before anything else.", recovery.summary, c.checkpoint) },
             if logged.is_ok() { "Logged in the route log." } else { "The route log could not be written." },
         ),
-        "error": ToolErrorKind::HandlerError { reason: format!("{step} failed after the write: {error}") },
-        "committed": true,
+        "error": ToolErrorKind::FailedAfterCommit {
+            operation: "replay_route_lock".into(),
+            failed_step: step.to_string(),
+            commit_outcome: if recovery.restored { konnect_ipc::CommitOutcome::NotCommitted } else { konnect_ipc::CommitOutcome::Committed },
+            retry_safe: false,
+            reason: format!("{step} failed after the write: {error}"),
+        },
+        "commit_outcome": if recovery.restored { konnect_ipc::CommitOutcome::NotCommitted } else { konnect_ipc::CommitOutcome::Committed },
+        "committed": !recovery.restored,
         "failed_step": step,
         "rolled_back": recovery.restored,
         "recovery": recovery.summary,

@@ -1083,7 +1083,7 @@ impl PreparedFootprintPlacement {
         y: f64,
         rotation: f64,
         layer: &str,
-    ) -> anyhow::Result<konnect_ipc::IpcFootprint> {
+    ) -> anyhow::Result<konnect_ipc::AfterCommit<konnect_ipc::IpcFootprint>> {
         let item = KiCadIpcClient::build_footprint_item(
             lib_id,
             reference,
@@ -2428,7 +2428,13 @@ async fn handle_place_component(
     .await?;
 
     match attempt {
-        BoardWrite::Ipc(fp) => {
+        BoardWrite::Ipc(Err(after)) => Ok(super::commit_outcome::after_commit_reply(
+            "place_component",
+            &format!("footprint {reference} created, one KiCad undo step"),
+            &after,
+            json!({"placed": reference, "source": "ipc"}),
+        )),
+        BoardWrite::Ipc(Ok(fp)) => {
             let mut reply = json!({
                 "placed": fp.reference,
                 "footprint": fp.footprint,
@@ -4085,7 +4091,7 @@ async fn handle_duplicate_component(
         Err(error) => return Ok(CallToolResult::error(format!("{error:#}"))),
     };
     let dup_board = board.clone();
-    let fp = ipc!(ctx, args, |c| {
+    let placed = ipc!(ctx, args, |c| {
         let item = KiCadIpcClient::build_footprint_item(
             &fp_id,
             &ipc_reference,
@@ -4100,6 +4106,19 @@ async fn handle_duplicate_component(
         )?;
         c.place_footprint_item(&dup_board, &ipc_reference, extras.apply(item)?)
     });
+    // Review F-COMMIT1: the copy is on the board once KiCad created it; a
+    // failed read-back after that is not "KiCad must be running".
+    let fp = match placed {
+        Ok(fp) => fp,
+        Err(after) => {
+            return Ok(super::commit_outcome::after_commit_reply(
+                "duplicate_component",
+                &format!("footprint {new_reference} created, one KiCad undo step"),
+                &after,
+                json!({"duplicated_from": reference, "new_reference": new_reference}),
+            ))
+        }
+    };
     Ok(CallToolResult::json(&json!({
         "duplicated_from": reference,
         "new_reference": fp.reference,
@@ -4739,6 +4758,48 @@ mod tests {
         let board = dir.join("legacy.kicad_pcb");
         std::fs::write(&board, EMPTY_BOARD).unwrap();
         board
+    }
+
+    /// Review A-1 / F-COMMIT1: KiCad placed the footprint, then the
+    /// read-back failed. The reply says committed with the step, never
+    /// "KiCAD rejected … The board file was not modified".
+    #[tokio::test]
+    async fn place_component_says_committed_when_the_read_back_after_the_create_fails() {
+        use crate::tools::commit_outcome_tests::{assert_committed_then_failed, FakeBoard};
+        let tmp = tempfile::tempdir().unwrap();
+        let board = fallback_fixture(tmp.path());
+        let before = std::fs::read_to_string(&board).unwrap();
+        let fake = FakeBoard::new(&before, &[], vec![]);
+        let kicad = crate::test_support::FaultAfterCommit::wrap(fake.serve(&board), &["GetItems"], konnect_ipc::gen::kiapi::common::ApiStatusCode::AsNotReady);
+        let h = crate::tools::pass31_tests::handler_with("", kicad.address()).await;
+        let (err, body) = crate::tools::pass31_tests::call(&h, "place_component", json!({
+            "board": board, "footprint": "Resistor_SMD:R_0805_2012Metric", "reference": "R7", "x": 50.0, "y": 60.0,
+        })).await;
+        assert_committed_then_failed("place_component", err, &body, "read_back");
+        assert_eq!(fake.items.lock().unwrap().len(), 1, "one footprint on the board");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), before, "no file fallback");
+    }
+
+    /// duplicate_component: the copy is on the board when the read-back
+    /// fails; the reply never says "KiCAD must be running".
+    #[tokio::test]
+    async fn duplicate_component_says_committed_when_the_read_back_after_the_create_fails() {
+        use crate::tools::commit_outcome_tests::{assert_committed_then_failed, FakeBoard};
+        let tmp = tempfile::tempdir().unwrap();
+        let board = fallback_fixture(tmp.path());
+        let before = std::fs::read_to_string(&board).unwrap();
+        let source = KiCadIpcClient::build_footprint_item("Resistor_SMD:R_0805_2012Metric", "R1", "10k", &[], &[], &konnect_ipc::IpcFieldPlacement::default(), 10.0, 10.0, 0.0, "F.Cu").unwrap();
+        let mut fp = konnect_ipc::gen::kiapi::board::types::FootprintInstance::decode(source.value.as_slice()).unwrap();
+        fp.id = Some(konnect_ipc::gen::kiapi::common::types::Kiid { value: "r1-kiid".into() });
+        let source = konnect_ipc::builders::pack_any(&fp, "kiapi.board.types.FootprintInstance");
+        let fake = FakeBoard::new(&before, &[], vec![source]);
+        let kicad = crate::test_support::FaultAfterCommit::wrap(fake.serve(&board), &["GetItems"], konnect_ipc::gen::kiapi::common::ApiStatusCode::AsNotReady);
+        let h = crate::tools::pass31_tests::handler_with("", kicad.address()).await;
+        let (err, body) = crate::tools::pass31_tests::call(&h, "duplicate_component", json!({
+            "board": board, "reference": "R1", "new_reference": "R2", "x": 20.0, "y": 10.0,
+        })).await;
+        assert_committed_then_failed("duplicate_component", err, &body, "read_back");
+        assert_eq!(fake.items.lock().unwrap().len(), 2, "the copy is on the board");
     }
 
     /// Net paren depth, ignoring anything inside quoted strings.
