@@ -2604,6 +2604,85 @@ pub(crate) async fn handle_set_footprint_text(args: &serde_json::Value, ctx: &To
     }
 }
 
+/// Review G-M3 (rest): set a placed footprint's board-side attributes. Every
+/// field KiCad sent and this edit does not set goes back unchanged.
+pub(crate) async fn handle_set_footprint_attributes(args: &serde_json::Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
+    use konnect_ipc::gen::kiapi::board::types::FootprintInstance;
+    use konnect_ipc::gen::kiapi::common::types::KiCadObjectType;
+    let board = get_path(args, "board")?;
+    let wanted: Vec<String> = args["references"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    if wanted.is_empty() {
+        return Ok(CallToolResult::error("set_footprint_attributes needs references: the exact references to change"));
+    }
+    let board_only = args["board_only"].as_bool();
+    let no_bom = args["exclude_from_bom"].as_bool();
+    let no_pos = args["exclude_from_pos_files"].as_bool();
+    if board_only.is_none() && no_bom.is_none() && no_pos.is_none() {
+        return Ok(CallToolResult::error("set_footprint_attributes needs board_only, exclude_from_bom and/or exclude_from_pos_files"));
+    }
+    let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+    let result = with_board_ipc_classified(ctx, &board, move |client, document| {
+        let mut rows = Vec::new();
+        let mut items = Vec::new();
+        let mut seen = Vec::new();
+        for item in client.get_items_in(document.clone(), KiCadObjectType::KotPcbFootprint)? {
+            let Ok(mut fp) = FootprintInstance::decode(item.value.as_slice()) else { continue };
+            let reference = fp.reference_field.as_ref().and_then(|f| f.text.as_ref()).and_then(|t| t.text.as_ref()).map(|t| t.text.clone()).unwrap_or_default();
+            if !wanted.contains(&reference) {
+                continue;
+            }
+            seen.push(reference.clone());
+            let attributes = fp.attributes.get_or_insert_with(Default::default);
+            let before = json!({"board_only": attributes.not_in_schematic, "exclude_from_bom": attributes.exclude_from_bill_of_materials, "exclude_from_pos_files": attributes.exclude_from_position_files});
+            if let Some(v) = board_only {
+                attributes.not_in_schematic = v;
+            }
+            if let Some(v) = no_bom {
+                attributes.exclude_from_bill_of_materials = v;
+            }
+            if let Some(v) = no_pos {
+                attributes.exclude_from_position_files = v;
+            }
+            let after = json!({"board_only": attributes.not_in_schematic, "exclude_from_bom": attributes.exclude_from_bill_of_materials, "exclude_from_pos_files": attributes.exclude_from_position_files});
+            let has_symbol = !fp.symbol_path.as_ref().map(|p| p.path.is_empty()).unwrap_or(true);
+            let changed = before != after;
+            rows.push(json!({"reference": reference, "before": before, "after": after, "changed": changed, "has_symbol": has_symbol}));
+            if changed {
+                items.push(konnect_ipc::wire::pack_keeping_unknown(&item.value, &fp, "kiapi.board.types.FootprintInstance")?);
+            }
+        }
+        let missing: Vec<&String> = wanted.iter().filter(|r| !seen.contains(r)).collect();
+        if !missing.is_empty() {
+            anyhow::bail!("no footprint {missing:?} on this board");
+        }
+        if !dry_run && !items.is_empty() {
+            client.run_commit("Set footprint attributes", |client| client.update_items_in(document.clone(), items.clone()))?;
+        }
+        Ok(rows)
+    })
+    .await?;
+    match result {
+        Ok(rows) => {
+            let changed = rows.iter().filter(|r| r["changed"] == true).count();
+            let mut notes = Vec::new();
+            if board_only == Some(true) && rows.iter().any(|r| r["has_symbol"] == true) {
+                notes.push("a footprint marked board_only still has a schematic symbol link; KiCad's parity check then compares it with that symbol as before");
+            }
+            if (no_bom.is_some() || no_pos.is_some()) && rows.iter().any(|r| r["has_symbol"] == true) {
+                notes.push("update_pcb_from_schematic sets exclude_from_bom / exclude_from_pos_files of a footprint with a symbol from the symbol (set_symbol_flags) again");
+            }
+            Ok(CallToolResult::json(&json!({
+                "dry_run": dry_run,
+                "count": changed,
+                "footprints": rows,
+                "notes": notes,
+                "undo": if dry_run || changed == 0 { "nothing changed" } else { "one KiCad undo step ('Set footprint attributes')" },
+            })))
+        }
+        Err(failure) => Ok(crate::tools::commit_outcome::live_failure_reply("set_footprint_attributes", "refused", &failure)),
+    }
+}
+
 #[cfg(test)]
 mod via_and_text_tool_tests {
     use super::*;

@@ -2030,6 +2030,30 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { super::pcb_routing::handle_set_footprint_text(args, ctx).await }
         )
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
+        tool!(
+            "set_footprint_attributes",
+            "Set the board-side attributes of placed footprints on the live board in one undo \
+             step: not in schematic (board_only: fiducials, mounting holes, logos that have no \
+             symbol, so KiCad's schematic parity does not list them as extra footprints), \
+             exclude from BOM and exclude from position files. Selects footprints by exact \
+             reference. The caller chooses which footprints are board-only; nothing is inferred. \
+             For a footprint with a schematic symbol, update_pcb_from_schematic sets the two \
+             exclude flags from the symbol again.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string" },
+                    "references": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Exact references" },
+                    "board_only": { "type": "boolean", "description": "KiCad's 'Not in schematic' attribute" },
+                    "exclude_from_bom": { "type": "boolean" },
+                    "exclude_from_pos_files": { "type": "boolean" },
+                    "dry_run": { "type": "boolean", "default": false }
+                },
+                "required": ["board", "references"]
+            }),
+            |args, ctx| async move { super::pcb_routing::handle_set_footprint_attributes(args, ctx).await }
+        )
+        .with_board_access(crate::tools::BoardAccess::LiveOnly),
         super::board_stackup::tool(),
     ];
     tools.extend(super::board_history::tools());

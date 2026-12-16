@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **22 toolsets** organized into 10 categories
-- **258 registered tools** + **7 always-visible meta-tools** = **265 total**
+- **259 registered tools** + **7 always-visible meta-tools** = **266 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -233,7 +233,7 @@ and Windows servers do not.
 
 ## PCB
 
-### `pcb_board` · 19 tools
+### `pcb_board` · 20 tools
 **Purpose:** Board outline, layers, physical stackup, zones, mounting holes, board text, SVG logo import.
 **Source:** [`crates/konnect-core/src/tools/pcb_board.rs`](crates/konnect-core/src/tools/pcb_board.rs)
 
@@ -258,6 +258,7 @@ and Windows servers do not.
 | `delete_vias` | Delete vias from the live board in one undo step, selected by UUID and/or position (`{x, y}` within `tolerance_mm`, optionally by net); dry run by default; vias are verified absent afterwards. |
 | `rip_up_nets` | Rip up tracks, arcs and vias in one undo step: named nets whole, and for named footprints only the copper connected to their pads (a walk that stops at other parts' pads; on plane nets also at vias and the pour; on power and ground nets also at the first branch, so a shared trunk and other parts' taps stay; segments go whole; `footprint_walk` reports where it stopped). Optional region (items touching it), locked copper kept unless `include_locked`. Dry run by default; per-net counts and length; items verified absent (Pass 22). `accepted_copper` names nets of a route-lock replay in effect whose copper it rips (Pass 37). |
 | `set_footprint_text` | Restyle the reference or value text of placed footprints (stroke thickness, size, visibility) in one undo step, by reference and/or side. |
+| `set_footprint_attributes` | Set placed footprints' "not in schematic" (`board_only`: fiducials, holes, logos), exclude-from-BOM and exclude-from-position-files in one undo step, by exact reference; the caller chooses, nothing is inferred. |
 
 ### `pcb_components` · 20 tools
 **Purpose:** Place, refresh, move, rotate, flip, align, duplicate and repair PCB footprints; inspect pads; inspect and edit a placed footprint's graphics and 3D models.

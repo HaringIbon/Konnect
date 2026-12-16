@@ -90,6 +90,55 @@ async fn set_footprint_text_keeps_embedded_files_variants_units_and_unknown_fiel
     assert!(sent.value.windows(UNKNOWN_30.len()).any(|w| w == UNKNOWN_30), "a later KiCad's field kept");
 }
 
+/// Review G-M3 (rest): set_footprint_attributes sets KiCad's "not in
+/// schematic" flag (and the two exclude flags) on the named footprint only,
+/// keeps every other field, and a dry run sends nothing.
+#[tokio::test]
+async fn set_footprint_attributes_marks_a_fiducial_board_only_and_keeps_the_rest() {
+    use kiapi::board::types as b;
+    let dir = tempfile::tempdir().unwrap();
+    let board = board_file(dir.path());
+    let field = |name: &str, text: &str| b::Field {
+        name: name.into(),
+        text: Some(b::BoardText { text: Some(kiapi::common::types::Text { text: text.into(), ..Default::default() }), ..Default::default() }),
+        visible: true,
+        ..Default::default()
+    };
+    let fp = |id: &str, reference: &str| b::FootprintInstance {
+        id: Some(kiapi::common::types::Kiid { value: id.into() }),
+        layer: b::BoardLayer::BlFCu as i32,
+        reference_field: Some(field("Reference", reference)),
+        value_field: Some(field("Value", "Fiducial")),
+        attributes: Some(b::FootprintAttributes { exempt_from_courtyard_requirement: true, ..Default::default() }),
+        variants: vec![b::FootprintVariant { name: "lite".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let items = vec![with_unknown(pack_any(&fp("fp-1", "FID1"), "kiapi.board.types.FootprintInstance")), pack_any(&fp("fp-2", "FID2"), "kiapi.board.types.FootprintInstance")];
+    let fake = FakeBoard::new(&crate::tools::pass31_tests::two_part_board(), &["A"], items);
+    let server = fake.serve(&board);
+    let h = handler_with("", server.address()).await;
+    let (err, body) = call(&h, "set_footprint_attributes", json!({"board": board, "references": ["FID1"], "board_only": true, "exclude_from_bom": true, "dry_run": true})).await;
+    assert!(!err, "{body}");
+    assert_eq!(body["footprints"][0]["after"]["board_only"], true, "{body}");
+    assert!(fake.commits.lock().unwrap().is_empty(), "a dry run commits nothing");
+    let (err, body) = call(&h, "set_footprint_attributes", json!({"board": board, "references": ["FID1"], "board_only": true, "exclude_from_bom": true})).await;
+    assert!(!err, "{body}");
+    assert_eq!(body["count"], 1, "{body}");
+    assert_eq!(fake.commits.lock().unwrap().len(), 1, "one commit: {:?}", fake.commits.lock().unwrap());
+    let stored = fake.items.lock().unwrap().clone();
+    let of = |i: usize| b::FootprintInstance::decode(stored[i].value.as_slice()).unwrap();
+    assert!(!of(1).attributes.unwrap().not_in_schematic, "FID2 is not touched");
+    let sent = vec![stored[0].clone()];
+    let back = of(0);
+    let a = back.attributes.unwrap();
+    assert!(a.not_in_schematic && a.exclude_from_bill_of_materials && !a.exclude_from_position_files, "{a:?}");
+    assert!(a.exempt_from_courtyard_requirement, "an attribute the edit does not set is kept");
+    assert_eq!(back.variants.len(), 1);
+    assert!(sent[0].value.windows(UNKNOWN_30.len()).any(|w| w == UNKNOWN_30), "a later KiCad's field kept");
+    let (err, body) = call(&h, "set_footprint_attributes", json!({"board": board, "references": ["NOPE"], "board_only": true})).await;
+    assert!(err || body.to_string().contains("NOPE"), "an unknown reference is refused: {body}");
+}
+
 /// Review G-M1: every place that decodes an item KiCad sent, edits it and
 /// packs it again uses `wire::pack_keeping_unknown`. The scan lists each
 /// `pack_any` of a variable decoded in the 60 lines before it, outside test
