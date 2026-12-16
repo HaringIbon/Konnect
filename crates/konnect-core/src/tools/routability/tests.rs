@@ -291,6 +291,36 @@ fn review_h4_the_row_rule_is_an_estimate_and_never_dooms() {
     assert_eq!((report.interior_crossing_ring, report.ring_gap_capacity, report.layers_lower_bound), (36, 28, Some(2)));
 }
 
+/// Review G-L3: an interior ball whose airwires all end inside the ring (a
+/// part under the BGA, another interior ball) need not cross it, so the
+/// lower bound does not count it; one wired outside still counts.
+#[test]
+fn the_grid_lower_bound_counts_only_nets_that_leave_the_ring() {
+    let mut pads = Vec::new();
+    for j in 0..8 {
+        for i in 0..8 {
+            pads.push(PackagePad { number: format!("{i}{j}"), net: Some(format!("B{i}{j}")), local: (i as f64 * 0.8, j as f64 * 0.8), half: (0.2, 0.2), demand: true, round: true, rule: None });
+        }
+    }
+    let package = Package { reference: "U9".into(), pads, rotation: 0.0 };
+    // Every pad's airwire ends 10 mm away (outside), except the 36 interior
+    // balls, whose far ends sit under the package centre.
+    let destinations: Vec<Vec<(f64, f64)>> = package
+        .pads
+        .iter()
+        .map(|p| {
+            let interior = p.local.0 > 0.1 && p.local.0 < 5.5 && p.local.1 > 0.1 && p.local.1 < 5.5;
+            vec![if interior { (2.8, 2.8) } else { (p.local.0 - 10.0, p.local.1) }]
+        })
+        .collect();
+    let report = escape::analyse_package(&package, &destinations, 0.127, 0.127, (0.127, 0.127));
+    assert_eq!((report.interior_crossing_ring, report.layers_lower_bound), (0, Some(1)), "nothing must cross the ring");
+    let mut one_out = destinations.clone();
+    one_out[9] = vec![(-10.0, 0.8)]; // ball (1,1) is wired outside
+    let report = escape::analyse_package(&package, &one_out, 0.127, 0.127, (0.127, 0.127));
+    assert_eq!(report.interior_crossing_ring, 1);
+}
+
 #[test]
 fn a_ring_pad_wired_to_a_part_underneath_needs_a_via_outside_the_ring() {
     let under = "(footprint \"C\" (layer \"B.Cu\") (at 10 10) (property \"Reference\" \"C9\") \
