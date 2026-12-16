@@ -569,7 +569,7 @@ fn previous_state_schema() -> Value {
                         "ripped": { "type": "array", "items": { "type": "string" } },
                         "then_route_group": { "type": "array", "items": { "type": "string" } },
                         "proposed": { "type": "array", "items": { "type": "string" } },
-                        "rerouted": { "type": "boolean" },
+                        "rerouted": { "type": "boolean", "description": "Set true when you ran the advice (rip-up and/or reroute) since the call that returned this state; the reply says false. Missing is false: an unchanged echo means nothing ran" },
                         "rerouted_before_this_round": { "type": "boolean" },
                         "board_unchanged_since_last_precheck": { "type": "boolean" },
                         "log_note": { "type": "string" },
@@ -1802,11 +1802,13 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let prev_blocked = prev_list("blocked_nets");
     let prev_round = prev.and_then(|p| p["round"].as_u64()).unwrap_or(0);
     let open_now: BTreeSet<String> = demand.iter().map(|w| w.net.clone()).collect();
-    // A real reroute happened since the last round (an import; a caller's
-    // previous_state without the field is taken as one, since it is passed
-    // after following the advice). Two pre-checks with nothing done in
-    // between never stall (review P2).
-    let rerouted = prev.is_some_and(|p| p["rerouted"].as_bool().unwrap_or(true));
+    // A real reroute happened since the last round: an import (the route
+    // log), or a caller's previous_state saying `rerouted: true`. A missing
+    // field is "nothing ran", as the ladder reads it (RN2, review D5): the
+    // reply's own rip_up_state says `rerouted: false`, so an echo of it
+    // after nothing ran is no round. Two pre-checks with nothing done in
+    // between never stall (review P2), on both paths.
+    let rerouted = prev.is_some_and(|p| p["rerouted"].as_bool().unwrap_or(false));
     // Progress is by sets, not counts: some net closed and none opened.
     let shrunk = open_now.is_subset(&prev_open) && open_now.len() < prev_open.len();
     // Pass 28, F4: a round is a rip-up round only when something was ripped
@@ -3015,6 +3017,9 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         "proposed": proposed,
         "then_route_group": next_group,
         "rerouted_before_this_round": rerouted,
+        // Review D5: a previous_state echo of this object says nothing ran;
+        // the caller sets it to true after it ran the advice.
+        "rerouted": false,
         // Nets tried from this board state (F1), kept while what decides
         // their outcome is unchanged (M3; tried_note says when it moved).
         "tried": tried,

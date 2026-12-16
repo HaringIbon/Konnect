@@ -1218,7 +1218,10 @@ fn n1_rip_up_advice_followed_converges_or_says_stop() {
     let ripped: Vec<String> = advice["rip_up_nets"].as_array().unwrap().iter().map(|r| r["net"].as_str().unwrap().to_string()).collect();
     assert_eq!(ripped, ["X", "Y"]);
     // Followed: X and Y ripped and routed again along the same lines; N still open.
-    let second = run(blockers, Some(first["rip_up_state"].clone()));
+    // Review D5: the caller says it ran the advice (`rerouted: true`).
+    let mut followed = first["rip_up_state"].clone();
+    followed["rerouted"] = json!(true);
+    let second = run(blockers, Some(followed.clone()));
     let names: Vec<&str> = second["needs_action"].as_array().unwrap().iter().map(|a| a["action"].as_str().unwrap()).collect();
     assert!(names.contains(&"stop_rip_up") && !names.contains(&"rip_up_and_reroute"), "{names:?}");
     let stop = second["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "stop_rip_up").unwrap();
@@ -1229,7 +1232,7 @@ fn n1_rip_up_advice_followed_converges_or_says_stop() {
     // Followed, and N routed this time: the open set shrank; no stop, no rip-up.
     let routed = format!("{blockers}(segment (start 3.8 10) (end 16.2 10) (width 0.2) (layer \"F.Cu\") (net \"N\"))");
     let m = model(20.0, 20.0, &format!("{parts}{routed}"));
-    let third = analyse(&m, &rules(), &[], None, &Options { previous: Some(first["rip_up_state"].clone()), ..options() }).unwrap();
+    let third = analyse(&m, &rules(), &[], None, &Options { previous: Some(followed), ..options() }).unwrap();
     assert!(third["needs_action"].as_array().unwrap().iter().all(|a| a["action"] != "stop_rip_up" && a["action"] != "rip_up_and_reroute"), "{}", third["needs_action"]);
 }
 
