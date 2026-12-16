@@ -54,3 +54,52 @@ async fn f_l3_delete_vias_refuses_a_negative_tolerance() {
     assert_eq!(r["isError"], true, "{r}");
     assert!(r.to_string().contains("tolerance"), "{r}");
 }
+
+/// F-L4: plan_tie_placement refuses a negative clearance.
+#[tokio::test]
+async fn f_l4_plan_tie_placement_refuses_a_negative_clearance() {
+    let h = handler().await;
+    let r = raw(&h, 1, "plan_tie_placement", json!({"project": "/nonexistent/x.kicad_pro", "clearance": -0.1})).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("not a distance") || r.to_string().contains("minimum of 0"), "{r}");
+}
+
+/// B-L2: a stack with εr below 1 is not used (board) or refused (intent),
+/// so no line formula sees it.
+#[test]
+fn b_l2_a_dielectric_below_vacuum_is_never_modelled() {
+    use crate::tools::layer_stack::LayerStack;
+    let board = |er: &str| konnect_sexp::parse_sexp(&format!(
+        "(kicad_pcb (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal)) (setup (stackup (layer \"F.Cu\" (type \"copper\") (thickness 0.035)) (layer \"dielectric 1\" (type \"core\") (thickness 1.5) (epsilon_r {er})) (layer \"B.Cu\" (type \"copper\") (thickness 0.035)))))"
+    )).unwrap();
+    assert!(LayerStack::from_board(&board("4.5")).is_some());
+    assert!(LayerStack::from_board(&board("0.5")).is_none(), "εr 0.5 is no dielectric");
+    assert!(LayerStack::from_board(&board("0")).is_none());
+    let intent: crate::tools::design_intent::DesignIntent = serde_json::from_value(json!({"schema": 1, "stackup": {"outer_copper_oz": 1.0, "inner_copper_oz": 0.5, "outer_dielectric_mm": 0.2, "er": 0.5}})).unwrap();
+    let why = intent.validate().unwrap_err();
+    assert!(why.contains("below 1"), "{why}");
+}
+
+/// F-L1: an assumed plane for a net whose name ends in a backslash is kept
+/// (its zone text is escaped, so it parses).
+#[test]
+fn f_l1_an_assumed_plane_keeps_a_backslash_net_name() {
+    let tree = konnect_sexp::parse_sexp(
+        "(kicad_pcb (layers (0 \"F.Cu\" signal) (1 \"In1.Cu\" signal) (2 \"In2.Cu\" signal) (31 \"B.Cu\" signal))
+          (gr_rect (start 0 0) (end 20 20) (layer \"Edge.Cuts\")))",
+    )
+    .unwrap();
+    let intent: crate::tools::design_intent::DesignIntent = serde_json::from_value(json!({"schema": 1, "nets": {"GND\\": {"role": "plane"}}})).unwrap();
+    let (zones, _, nets) = crate::tools::fanout::virtual_plane_zones(&tree, &intent).expect("an assumed plane");
+    assert_eq!(nets, vec!["GND\\".to_string()], "{nets:?}");
+    assert!(!zones.is_empty());
+    assert_eq!(zones[0].find("net").and_then(konnect_sexp::net::net_name), Some("GND\\"));
+}
+
+/// E-L6: the legacy `(attr virtual)` reads as KiCad reads it.
+#[test]
+fn e_l6_legacy_attr_virtual_is_exclude_from_bom_and_position_files() {
+    let fp = konnect_sexp::parse_sexp("(footprint \"X\" (attr virtual))").unwrap();
+    let a = crate::tools::library_footprint::attributes(&fp).expect("accepted");
+    assert!(a.exclude_from_bill_of_materials && a.exclude_from_position_files && !a.not_in_schematic, "{a:?}");
+}

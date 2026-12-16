@@ -726,7 +726,7 @@ pub struct Tie {
 }
 
 impl DesignIntent {
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         let positive = |name: &str, value: Option<f64>| match value {
             Some(v) if !(v.is_finite() && v > 0.0) => Err(format!("{name} must be > 0")),
             _ => Ok(()),
@@ -836,6 +836,10 @@ impl DesignIntent {
         if let Some(s) = self.stackup {
             for (name, v) in [("outer_copper_oz", s.outer_copper_oz), ("inner_copper_oz", s.inner_copper_oz), ("outer_dielectric_mm", s.outer_dielectric_mm), ("er", s.er)] {
                 positive(&format!("stackup {name}"), Some(v))?;
+            }
+            // Review B-L2: no dielectric has a relative permittivity below 1.
+            if s.er < 1.0 {
+                return Err(format!("stackup er {} is below 1 (vacuum); a dielectric's relative permittivity is at least 1", s.er));
             }
         }
         Ok(())
@@ -6705,7 +6709,7 @@ pub fn tools() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
-                    "clearance": { "type": "number", "default": 0.2, "description": "Pad-to-pad clearance to other nets, mm" },
+                    "clearance": { "type": "number", "minimum": 0, "default": 0.2, "description": "Pad-to-pad clearance to other nets, mm" },
                     "via_room": { "type": "boolean", "default": true, "description": "Keep a via site for every plane pad near each placed part (the fan-out planner as the constraint)" },
                     "via_size": { "type": "number", "description": "Fan-out via diameter for the via-room check, mm (default: each net's class)" },
                     "via_drill": { "type": "number", "description": "Fan-out via drill for the via-room check, mm (default: each net's class)" },
@@ -7270,6 +7274,10 @@ async fn read_intent_board(args: &Value, ctx: &ToolContext, what: &str) -> anyho
 
 async fn handle_plan_tie_placement(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
     let clearance = args["clearance"].as_f64().unwrap_or(0.2);
+    // Review F-L4: a clearance is a distance >= 0.
+    if !(clearance.is_finite() && clearance >= 0.0) {
+        return Ok(CallToolResult::error(format!("plan_tie_placement: clearance {clearance} is not a distance (>= 0 mm)")));
+    }
     let (intent, board, tree, from) = match read_intent_board(args, ctx, "tie placement plan").await? {
         Ok(v) => v,
         Err(e) => return Ok(e),

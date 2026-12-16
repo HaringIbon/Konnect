@@ -3419,7 +3419,7 @@ pub(crate) fn virtual_plane_zones(tree: &SexpNode, intent: &crate::tools::design
             continue;
         }
         for layer in &layers {
-            let text = format!("(zone (net \"{}\") (layers \"{layer}\") (polygon {pts}) (filled_polygon (layer \"{layer}\") {pts}))", net.replace('"', "\\\""));
+            let text = format!("(zone (net \"{}\") (layers \"{layer}\") (polygon {pts}) (filled_polygon (layer \"{layer}\") {pts}))", net.replace('\\', "\\\\").replace('"', "\\\""));
             zones.push(konnect_sexp::parse_sexp(&text).ok()?);
         }
         parts.push(format!("{net} on {}", layers.join(", ")));

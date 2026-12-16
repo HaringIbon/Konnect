@@ -39,6 +39,12 @@ pub(crate) fn attributes(root: &SexpNode) -> Result<kiapi::board::types::Footpri
             "allow_missing_courtyard" => attributes.exempt_from_courtyard_requirement = true,
             "dnp" => attributes.do_not_populate = true,
             "allow_soldermask_bridges" => attributes.allow_soldermask_bridges = true,
+            // Review E-L6: the legacy token (before 20200826), as KiCad 10.0.8
+            // reads it (docdb kicad-10-0-8-pcb-io-kicad-sexpr-parser 5563).
+            "virtual" => {
+                attributes.exclude_from_position_files = true;
+                attributes.exclude_from_bill_of_materials = true;
+            }
             unsupported => bail!("footprint attribute '{unsupported}' is not supported"),
         }
     }
