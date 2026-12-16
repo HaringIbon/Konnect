@@ -3457,3 +3457,14 @@ Full list with sources: `FORK_CHANGES.md`, "Review fixes round 2b, part 2".
 - `route_path` / `fanout_to_plane` with `drc_gate`: a gate rollback that cannot reach KiCad (KiCad gone) is `commit_outcome: unknown`, `committed: null` (was `committed`), and the rollback text says where the items are now is unknown.
 - `editor_not_ready` (normalised) keeps `commit_outcome` when the original body stated `not_committed`.
 - Rust: `KiCadIpcClient::delete_trace_segment_verified` returns `Result<AfterCommit<Option<IpcTrack>>>`.
+
+## Unreleased (fork): review fixes round 3, chunk 1
+
+Full list: `FORK_CHANGES.md`, "Review fixes round 3, chunk 1".
+
+- **Live writers behind the shared write gate** (add_zone, set_component_placements, move/rotate/flip_component, add_board_outline, set_board_size, add_board_text, delete graphics, add_mounting_hole, add_svg_logo, place_component, repair_corrupted_footprints, update_footprints_from_library, fit_3d_model, update_pcb_from_schematic, apply_pin_swaps): a failure after KiCad acknowledged a change is now kind `failed_after_commit` with `commit_outcome: committed` (or `unknown`, `committed: null`), `failed_step`, `acknowledged_command`. **Behaviour change:** these used to be `editor_not_ready` "Nothing was done; retry" / `handler_error` with `commit_outcome: not_committed`. Do not repeat the call; read the board back.
+- `editor_not_ready` without a stated `commit_outcome`: same kind, but the message no longer says "Nothing was done".
+- `export_manufacturing_package`: **`board_sha256` is the saved file's sha256** (was a canonical hash of the plotted text; that is now `plotted_content_sha256`). New fields `board_content_sha256`, `plotted_content_sha256`, `live_matches_saved`, `incomplete_marker`; `package-check.json` gains `complete`, `warnings`, `file_sha256`. No Gerber zip for an incomplete package; `INCOMPLETE-DO-NOT-UPLOAD.txt` instead. New argument `allow_unsaved_changes` (default false: unsaved live changes make the package incomplete). `checks.drc_refilled` gains `counted_as_errors_by_rule`, `warnings_by_rule`; fab floors and always-blocking copper faults count as errors whatever their severity.
+- `apply_fab_rules`: floor rules carry `(severity error)`; re-run it to rewrite an existing `.kicad_dru`.
+- `update_pcb_from_schematic`: new status **`needs_decision`** (plan clears attributes the symbols do not state), new action `decide_attribute_changes`, new argument `accept_attribute_changes`. **Behaviour change:** such an apply is refused without the argument.
+- `export_specctra_dsn`: new field `clearance_floor` (null unless a DSN clearance was raised to the `.kicad_dru` floor).
