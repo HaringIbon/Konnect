@@ -798,3 +798,74 @@ async fn p37_a_replayed_net_is_not_ripped_as_a_neighbour() {
     assert_eq!(strs(&p["rip_up_state"]["replayed"]), ["/P2"], "{}", p["rip_up_state"]);
     assert!(!rips(&p).contains("/P2"), "{} {}", p["needs_action"], p["tiebreak"]);
 }
+
+/// Review G-L2: the tie planner's three gaps.
+mod review_g_l2 {
+    use crate::tools::design_intent::{plan_ties_reserved, DesignIntent, Tie};
+
+    /// U1 lists its SIG pad first; C1 shares VDD with U1's pin 1.
+    fn board(extra: &str, c1_margin: &str) -> konnect_sexp::SexpNode {
+        konnect_sexp::parse_sexp(&format!(
+            "(kicad_pcb (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))
+              (gr_rect (start 0 0) (end 60 40) (layer \"Edge.Cuts\"))
+              (footprint \"QFP\" (layer \"F.Cu\") (at 20 20) (property \"Reference\" \"U1\")
+                (fp_rect (start -4 -4) (end 4 4) (layer \"F.CrtYd\"))
+                (pad \"2\" smd rect (at -3.5 0.6) (size 1.0 0.3) (layers \"F.Cu\") (net \"SIG\") (solder_mask_margin 0.3))
+                (pad \"1\" smd rect (at -3.5 0) (size 1.0 0.3) (layers \"F.Cu\") (net \"VDD\")))
+              (footprint \"C\" (layer \"F.Cu\") (at 50 30) (property \"Reference\" \"C1\") {c1_margin}
+                (fp_rect (start -1.5 -0.75) (end 1.5 0.75) (layer \"F.CrtYd\"))
+                (pad \"1\" smd rect (at -0.8 0) (size 0.9 0.95) (layers \"F.Cu\") (net \"VDD\"))
+                (pad \"2\" smd rect (at 0.8 0) (size 0.9 0.95) (layers \"F.Cu\") (net \"GND\")))
+              {extra})"
+        ))
+        .unwrap()
+    }
+
+    fn plan(board: &konnect_sexp::SexpNode, pin: Option<&str>) -> (Option<crate::tools::design_intent::TiePlacement>, Vec<serde_json::Value>) {
+        let mut intent = DesignIntent { schema: 1, ..Default::default() };
+        intent.ties.push(Tie { part: "C1".into(), to: "U1".into(), pin: pin.map(str::to_string), max_mm: Some(2.0), ..Default::default() });
+        let (plans, notes) = plan_ties_reserved(board, &intent, 0.2, None, &[], &|_| 0.2);
+        (plans.into_iter().next(), notes)
+    }
+
+    fn c1_pads_at(board: &konnect_sexp::SexpNode, p: &crate::tools::design_intent::TiePlacement) -> Vec<crate::tools::fanout::CopperPad> {
+        let moved = crate::tools::fanout::tree_with_footprint_at(board, "C1", p.x, p.y, p.rotation);
+        crate::tools::fanout::copper_pads(&moved).into_iter().filter(|q| q.reference == "C1").collect()
+    }
+
+    #[test]
+    fn a_tie_without_a_pin_is_to_the_nearest_pad_on_a_shared_net_and_says_so() {
+        let b = board("", "");
+        let (p, notes) = plan(&b, None);
+        let chosen = notes.iter().find(|n| n["status"] == "pin_chosen").unwrap_or_else(|| panic!("{notes:?}"));
+        assert_eq!(chosen["pin"], "1", "{chosen}");
+        let p = p.unwrap_or_else(|| panic!("{notes:?}"));
+        let pin1 = crate::tools::fanout::copper_pads(&b).into_iter().find(|q| q.reference == "U1" && q.number == "1").unwrap();
+        let vdd = c1_pads_at(&b, &p).into_iter().find(|q| q.net.as_deref() == Some("VDD")).unwrap();
+        assert!(crate::tools::fanout::polygon_distance(&vdd.outline, &pin1.outline) <= 2.0 + 1e-6, "C1's VDD pad meets the VDD pin");
+    }
+
+    #[test]
+    fn a_placed_pad_keeps_both_mask_expansions_from_another_parts_pad() {
+        let b = board("", "(solder_mask_margin 0.3)");
+        let (p, notes) = plan(&b, Some("1"));
+        let p = p.unwrap_or_else(|| panic!("{notes:?}"));
+        let sig = crate::tools::fanout::copper_pads(&b).into_iter().find(|q| q.reference == "U1" && q.number == "2").unwrap();
+        let gap = c1_pads_at(&b, &p).iter().map(|q| crate::tools::fanout::polygon_distance(&q.outline, &sig.outline)).fold(f64::INFINITY, f64::min);
+        assert!(gap >= 0.6 - 1e-6, "C1 is {gap:.3} mm from U1's SIG pad: KiCad's mask bridge test needs 0.3 + 0.3");
+    }
+
+    #[test]
+    fn a_rule_area_without_pads_is_never_a_place() {
+        // A keep-out that disallows pads over the whole strip left of U1.
+        let area = "(zone (net 0) (net_name \"\") (layer \"F.Cu\") (keepout (tracks allowed) (vias allowed) (pads not_allowed) (copperpour allowed) (footprints allowed)) (polygon (pts (xy 0 0) (xy 16.2 0) (xy 16.2 40) (xy 0 40))))";
+        let b = board(area, "");
+        let (p, notes) = plan(&b, Some("1"));
+        if let Some(p) = p {
+            for q in c1_pads_at(&b, &p) {
+                assert!(q.outline.iter().all(|c| c.0 > 16.2 - 1e-6), "C1 pad inside the rule area: {:?} {notes:?}", q.outline);
+            }
+        }
+        assert!(notes.iter().any(|n| n["blocking"].get("rule area (keep-out)").is_some()), "{notes:?}");
+    }
+}

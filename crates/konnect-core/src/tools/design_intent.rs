@@ -5958,6 +5958,45 @@ fn mask_expansion(tree: &SexpNode, reference: &str) -> f64 {
     m.max(0.0)
 }
 
+/// Review G-L2: a rule area (keep-out zone) that does not allow pads or
+/// footprints, with its layers.
+struct KeepoutArea {
+    polygon: Vec<(f64, f64)>,
+    layers: Vec<String>,
+    no_pads: bool,
+    no_footprints: bool,
+}
+
+fn keepout_areas(tree: &SexpNode) -> Vec<KeepoutArea> {
+    let mut zones: Vec<&SexpNode> = tree.find_all("zone");
+    for footprint in konnect_sexp::board::footprints(tree) {
+        zones.extend(footprint.find_all("zone"));
+    }
+    zones
+        .into_iter()
+        .filter_map(|zone| {
+            let keepout = zone.find("keepout")?;
+            let not_allowed = |tag: &str| keepout.find(tag).and_then(|n| n.get(1)).and_then(SexpNode::as_str) == Some("not_allowed");
+            let (no_pads, no_footprints) = (not_allowed("pads"), not_allowed("footprints"));
+            if !no_pads && !no_footprints {
+                return None;
+            }
+            let polygon: Vec<(f64, f64)> = zone.find("polygon").and_then(|p| p.find("pts")).map(|pts| pts.find_all("xy").into_iter().filter_map(|xy| Some((xy.get_f64(1)?, xy.get_f64(2)?))).collect()).unwrap_or_default();
+            let mut layers: Vec<String> = zone.find("layers").and_then(|l| l.children()).map(|c| c.iter().skip(1).filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            if let Some(layer) = zone.find_str("layer") {
+                layers.push(layer.to_string());
+            }
+            (polygon.len() >= 3).then_some(KeepoutArea { polygon, layers, no_pads, no_footprints })
+        })
+        .collect()
+}
+
+/// Two polygons overlap (a corner of one inside the other, or edges cross).
+fn polygons_touch(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
+    use crate::tools::fanout::point_in_polygon;
+    a.iter().any(|p| point_in_polygon(*p, b)) || b.iter().any(|p| point_in_polygon(*p, a)) || polygon_distance(a, b) <= 1e-9
+}
+
 fn seg_poly_distance(a: (f64, f64), b: (f64, f64), poly: &[(f64, f64)]) -> f64 {
     let seg = [a, b];
     polygon_distance(&seg, poly).min(if crate::tools::fanout::point_in_polygon(a, poly) { 0.0 } else { f64::INFINITY })
@@ -6004,8 +6043,26 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
             notes.push(json!({"tie": label, "status": "skipped", "reason": "the tie has no distance limit"}));
             continue;
         };
-        let target: Vec<&CopperPad> = pads.iter().filter(|p| p.reference == tie.to && tie.pin.as_deref().is_none_or(|pin| p.number == pin)).collect();
+        let mut target: Vec<&CopperPad> = pads.iter().filter(|p| p.reference == tie.to && tie.pin.as_deref().is_none_or(|pin| p.number == pin)).collect();
         let part: Vec<&CopperPad> = pads.iter().filter(|p| p.reference == tie.part).collect();
+        // Review G-L2: a tie without `pin` is to the target's pad on a net
+        // the part shares that lies nearest the part now (not the target's
+        // first pad, nor a pad of another net). The reply names it; `pin`
+        // in the intent chooses another.
+        let mut chosen_pin: Option<String> = None;
+        if tie.pin.is_none() {
+            let shared: Vec<(&CopperPad, f64)> = target
+                .iter()
+                .filter_map(|t| {
+                    let d = part.iter().filter(|p| p.net.is_some() && p.net == t.net).map(|p| polygon_distance(&p.outline, &t.outline)).fold(f64::INFINITY, f64::min);
+                    d.is_finite().then_some((*t, d))
+                })
+                .collect();
+            if let Some((nearest, _)) = shared.iter().min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.number.cmp(&b.0.number))) {
+                chosen_pin = Some(nearest.number.clone());
+                target = vec![*nearest];
+            }
+        }
         let (Some(me), Some(ic)) = (
             courtyards.iter().position(|c| c.0 == tie.part),
             courtyards.iter().find(|c| c.0 == tie.to).cloned(),
@@ -6023,6 +6080,9 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
         // Pad edge to pad edge by the true pad shapes (a round pad's bounding
         // square sits closer than its copper).
         let distance_now = job.iter().flat_map(|a| target.iter().map(move |b| polygon_distance(&a.outline, &b.outline))).fold(f64::INFINITY, f64::min);
+        if let Some(pin) = &chosen_pin {
+            notes.push(json!({"tie": label, "status": "pin_chosen", "pin": pin, "reason": format!("the tie names no pin: {}.{pin} is {}'s pad on a shared net nearest {} now; set pin in the intent to choose another", tie.to, tie.to, tie.part)}));
+        }
         if distance_now <= max_mm {
             notes.push(json!({"tie": label, "status": "already_met", "distance_mm": r3(distance_now)}));
             continue;
@@ -6047,6 +6107,16 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
         let lateral = (-outward.1, outward.0);
         let others: Vec<Rect> = courtyards.iter().enumerate().filter(|(i, c)| *i != me && c.2 == back).map(|(_, c)| c.1).collect();
         let other_pads: Vec<&CopperPad> = pads.iter().filter(|p| p.reference != tie.part).collect();
+        // Review G-L2: KiCad's solder_mask_bridge test keeps a pad's mask
+        // aperture this far from another part's pad: both expansions
+        // (docdb kicad-10-0-8-drc-test-provider-solder-mask; the project's
+        // solder_mask_to_copper_clearance, 0 by default, is not read here).
+        let mut other_mask: BTreeMap<&str, f64> = BTreeMap::new();
+        for o in &other_pads {
+            other_mask.entry(o.reference.as_str()).or_insert_with(|| mask_expansion(&board_now, &o.reference));
+        }
+        // Review G-L2: rule areas that do not allow pads or footprints.
+        let keepouts = keepout_areas(&board_now);
         let mut found: Vec<(f64, (f64, f64), f64)> = Vec::new();
         // Review D-8: every copper layer the part has pads on (a plated
         // hole: all of them), and its mask expansion.
@@ -6078,10 +6148,23 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
                         let mine = pad_layers.get(pi).copied().flatten();
                         other_pads.iter().any(|o| {
                             let shared = mine.is_none() || !o.smd || Some(o.layer) == mine;
-                            shared && o.net != *n && polygon_distance(c, &o.corners) < clearance
+                            let gap = clearance.max(mask + other_mask.get(o.reference.as_str()).copied().unwrap_or(0.0));
+                            shared && o.net != *n && polygon_distance(c, &o.corners) < gap
                         })
                     });
                     if clash {
+                        continue;
+                    }
+                    let in_keepout = keepouts.iter().any(|k| {
+                        let on_side = |layer: Option<&str>| layer.is_none_or(|l| k.layers.iter().any(|kl| kl == l || kl == "*.Cu" || (kl == "F&B.Cu" && (l == "F.Cu" || l == "B.Cu"))));
+                        let pads_hit = k.no_pads && placed.iter().enumerate().any(|(pi, (_, c))| on_side(pad_layers.get(pi).copied().flatten()) && polygons_touch(c, &k.polygon));
+                        let side = if back { "B.Cu" } else { "F.Cu" };
+                        let body_hit = k.no_footprints && on_side(Some(side)) && polygons_touch(&court, &k.polygon);
+                        pads_hit || body_hit
+                    });
+                    if in_keepout {
+                        corridor_refused += 1;
+                        *blocking.entry("rule area (keep-out)".to_string()).or_default() += 1;
                         continue;
                     }
                     // Pass 34 (N7): clear of reserved corridors and existing
@@ -6118,7 +6201,7 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
             }
         }
         if corridor_refused > 0 {
-            notes.push(json!({"tie": label, "status": "places_refused_for_copper", "count": corridor_refused, "blocking": blocking, "reason": "places whose pads come within the clearance (max of the planner's, the copper's net rule and the part's mask expansion) of a reserved corridor (reserved_routes) or of other nets' copper on a layer the part has pads on; blocking counts them by net and kind (reserved, locked or unlocked track or via)"}));
+            notes.push(json!({"tie": label, "status": "places_refused_for_copper", "count": corridor_refused, "blocking": blocking, "reason": "places whose pads come within the clearance (max of the planner's, the copper's net rule and the part's mask expansion) of a reserved corridor (reserved_routes) or of other nets' copper on a layer the part has pads on, or that put a pad or the part's body in a rule area that does not allow pads or footprints; blocking counts them by net and kind (reserved, locked or unlocked track or via, rule area)"}));
         }
         // Best first; ties broken by position so the order is stable.
         found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1 .0.total_cmp(&b.1 .0)).then(a.1 .1.total_cmp(&b.1 .1)).then(a.2.total_cmp(&b.2)));
