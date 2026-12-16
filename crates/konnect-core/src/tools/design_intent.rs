@@ -2557,9 +2557,27 @@ struct TiePath {
     via_barrel_mm: f64,
     /// Copper layers in path order, from the part to the pin.
     layers: Vec<String>,
-    /// Plane leg: distance between the two vias that drop to the plane.
+    /// Plane leg: distance between the two vias that drop to the plane,
+    /// through the plane layer's copper (review fixes 3, G-M4 rest).
     #[serde(skip_serializing_if = "Option::is_none")]
     plane_span_mm: Option<f64>,
+    /// Plane leg: the straight centre-to-centre distance of the two vias.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plane_span_straight_mm: Option<f64>,
+    /// Plane leg: how much shorter the way through copper may be (the grid's
+    /// uncertainty; 0 when the straight line is all copper).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plane_span_band_mm: Option<f64>,
+    /// Plane leg: how the span was measured (`through_fill`, or why straight).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plane_span_measure: Option<&'static str>,
+    /// Plane leg: the inductance the span's band can take off (nH).
+    #[serde(skip)]
+    plane_band_nh: f64,
+    /// Plane leg: the two vias are not joined through the plane's copper
+    /// within the search reach, or are beyond it (the straight span stood in).
+    #[serde(skip)]
+    plane_span_open: Option<&'static str>,
     /// Σ L′·len over the tracks whose layer has a line model.
     track_inductance_nh: f64,
     /// Σ over the via barrels, see [`barrel_nh`].
@@ -2615,6 +2633,11 @@ impl TiePath {
             via_barrel_mm: r3(walk.barrels.iter().map(|b| b.height).sum()),
             layers: walk.layers,
             plane_span_mm: None,
+            plane_span_straight_mm: None,
+            plane_span_band_mm: None,
+            plane_span_measure: None,
+            plane_band_nh: 0.0,
+            plane_span_open: None,
             track_inductance_nh: walk.track_nh,
             via_inductance_nh: 0.0,
             plane_inductance_nh: None,
@@ -2646,16 +2669,21 @@ impl TiePath {
             })
             .sum();
         let drill = self.barrels.iter().map(|b| b.drill).fold(f64::INFINITY, f64::min);
+        let drill = if drill.is_finite() { drill } else { 0.3 };
         self.plane_inductance_nh = match (self.plane_span_mm, plane_height) {
-            (Some(span), Some(h)) => Some(plane_nh(h, span, if drill.is_finite() { drill } else { 0.3 })),
+            (Some(span), Some(h)) => Some(plane_nh(h, span, drill)),
             _ => None,
+        };
+        self.plane_band_nh = match (self.plane_span_mm, self.plane_span_band_mm, plane_height) {
+            (Some(span), Some(band), Some(h)) if band > 0.0 => plane_nh(h, span, drill) - plane_nh(h, (span - band).max(0.0), drill),
+            _ => 0.0,
         };
         self.est_inductance_nh = self.track_inductance_nh + self.via_inductance_nh + self.plane_inductance_nh.unwrap_or(0.0);
     }
 
     /// The inductance estimate leaves something out, so it is a lower bound.
     fn lower_bound_only(&self) -> bool {
-        self.unmodelled_mm > 0.0 || (self.carried_by == "plane" && self.plane_inductance_nh.is_none())
+        self.unmodelled_mm > 0.0 || (self.carried_by == "plane" && (self.plane_inductance_nh.is_none() || self.plane_span_open.is_some()))
     }
 
     fn rounded(mut self) -> Self {
@@ -2784,7 +2812,35 @@ fn plane_leg_on(graph: &NetGraph, net: &str, zone: &ZoneLayers, (from_pad, near,
     }
     let mut leg = TiePath::new(net, "plane", from_pad, to_pad, walk);
     leg.plane_unfilled = !zone.has_fill(&plane_layer);
-    leg.plane_span_mm = Some(r3((a.0 - b.0).hypot(a.1 - b.1)));
+    // Review fixes 3 (G-M4 rest): the span through the plane's copper (a
+    // slot or a split between the vias makes it long), as the same-layer
+    // pour join; the straight span beside it.
+    let straight = (a.0 - b.0).hypot(a.1 - b.1);
+    let polys: Vec<&[Pt]> = zone.copper(&plane_layer).iter().map(|p| p.as_slice()).collect();
+    let field = CopperField::from_source(&polys, &[a, a, a], POUR_PATH_REACH_MM);
+    // To a circle of one grid step round the far via's centre (a point
+    // alone falls between cell centres), that step added back.
+    let r = field.step();
+    let through = field.measure_to(&[b, b, b], r).map(|t| crate::tools::copper_path::Through { mm: t.mm + r, band_mm: t.band_mm });
+    leg.plane_span_straight_mm = Some(r3(straight));
+    match through {
+        Some(t) => {
+            leg.plane_span_mm = Some(r3(t.mm.max(straight)));
+            leg.plane_span_band_mm = Some(r3(t.band_mm));
+            leg.plane_span_measure = Some("through_fill");
+        }
+        None => {
+            leg.plane_span_mm = Some(r3(straight));
+            leg.plane_span_band_mm = Some(0.0);
+            let why = if straight > POUR_PATH_REACH_MM {
+                "straight: the vias are further apart than the 15 mm search reach, so the way through the plane's copper was not measured (a lower bound)"
+            } else {
+                "straight: the two vias are not joined through the plane layer's copper within 15 mm (a split or a slot), so the straight span is a lower bound"
+            };
+            leg.plane_span_measure = Some(why);
+            leg.plane_span_open = Some(why);
+        }
+    }
     leg.plane_layer = Some(plane_layer);
     leg
 }
@@ -2992,7 +3048,12 @@ fn tie_path_check(
         let budget = limits.budget_nh().unwrap_or(f64::INFINITY);
         let legs: Vec<&TiePath> = results.iter().filter_map(|r| r.leg.as_ref()).collect();
         let total: f64 = legs.iter().map(|l| l.est_inductance_nh).sum();
-        if total > budget {
+        // Review fixes 3 (G-M4 rest): over the budget by less than the
+        // plane spans' measuring band is unverified, not fail.
+        let band_nh: f64 = legs.iter().map(|l| l.plane_band_nh).sum();
+        if total > budget && total - band_nh <= budget {
+            open.push(format!("loop inductance {} nH is over the {budget} nH budget by less than the plane span's measuring band ({} nH): check it in KiCad", r3(total), r3(band_nh)));
+        } else if total > budget {
             over.push(format!("loop inductance {} nH > {budget} nH", r3(total)));
             // The legs a zone could shorten taken out, the rest still exceeds.
             let fixed: f64 = legs.iter().filter(|l| !zone_leg(&l.net)).map(|l| l.est_inductance_nh).sum();
@@ -3015,6 +3076,8 @@ fn tie_path_check(
                     }
                     None => open.push(format!("{}: {} mm of track has no reference plane, so its inductance is not in the estimate", leg.net, leg.unmodelled_mm)),
                 }
+            } else if let Some(why) = leg.plane_span_open.filter(|_| leg.plane_inductance_nh.is_some()) {
+                open.push(format!("{}: plane span {why}", leg.net));
             } else if leg.lower_bound_only() {
                 open.push(format!("{}: no second plane fixes the loop height, so the plane between the vias is not in the estimate", leg.net));
             }
@@ -9330,6 +9393,40 @@ mod second_review_tests {
     }
 
     // ── D4 ──────────────────────────────────────────────────────────────
+
+    /// Review fixes 3 (G-M4 rest): the plane span is the way through the
+    /// plane's copper, round a slot between the two vias, with the straight
+    /// span beside it; vias the plane does not join leave the check open.
+    #[test]
+    fn a_plane_span_round_a_slot_is_measured_through_the_copper() {
+        let c1 = part("C1", "F.Cu", (20.0, 10.0), &[("1", "+3V3", 0.0, 0.0), ("2", "GND", 0.0, 1.0)]);
+        let mut body = format!("{} {c1}", u1_supply());
+        for (net, pin_via, pad_y) in [("+3V3", (10.0, 9.2), 10.0), ("GND", (10.0, 11.8), 11.0)] {
+            body.push_str(&format!(" {} {} {} {}", seg(net, "F.Cu", 0.3, (10.0, pad_y), pin_via), via(net, pin_via), seg(net, "F.Cu", 0.3, (20.0, pad_y), (20.8, pad_y)), via(net, (20.8, pad_y))));
+        }
+        let gnd_fill = "(filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 50 0) (xy 50 50) (xy 0 50)))";
+        let slotted = PLANES.replace(gnd_fill, "(filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 14 0) (xy 14 18) (xy 16 18) (xy 16 0) (xy 50 0) (xy 50 50) (xy 0 50)))");
+        assert_ne!(slotted, PLANES);
+        let gnd_leg = |planes: &str| {
+            let c = path_check(&board(LAYERS4, &format!("{planes} {body}")), tie("C1", "U1", Some("1"), Some("decoupling")));
+            let leg = c.measured["legs"].as_array().and_then(|l| l.iter().find(|l| l["net"] == "GND").cloned()).unwrap_or_else(|| panic!("{c:?}"));
+            (c, leg)
+        };
+        let straight = (10.8_f64).hypot(0.8);
+        let (_, solid) = gnd_leg(PLANES);
+        assert!(close(solid["plane_span_mm"].as_f64().unwrap(), straight) && solid["plane_span_band_mm"] == json!(0.0), "{solid}");
+        assert_eq!(solid["plane_span_measure"], "through_fill");
+        let (_, round) = gnd_leg(&slotted);
+        let span = round["plane_span_mm"].as_f64().unwrap();
+        assert!(close(round["plane_span_straight_mm"].as_f64().unwrap(), straight), "{round}");
+        assert!(span > straight + 5.0, "round the 18 mm slot: {round}");
+        assert!(round["plane_inductance_nh"].as_f64().unwrap() > solid["plane_inductance_nh"].as_f64().unwrap(), "{round}");
+        // Split all the way: the vias are not joined through the plane.
+        let split = PLANES.replace(gnd_fill, "(filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 14 0) (xy 14 50) (xy 0 50))) (filled_polygon (layer \"In1.Cu\") (pts (xy 16 0) (xy 50 0) (xy 50 50) (xy 16 50)))");
+        let (c, leg) = gnd_leg(&split);
+        assert!(leg["plane_span_measure"].as_str().unwrap().starts_with("straight: the two vias are not joined"), "{leg}");
+        assert_ne!(c.status, "pass", "{c:?}");
+    }
 
     /// Capacitor and pin each drop to the planes through their own vias: the
     /// legs are stub + via at each end with the plane between.
