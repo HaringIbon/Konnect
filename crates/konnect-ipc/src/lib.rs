@@ -12,7 +12,7 @@ pub mod wire;
 
 pub use client::{
     is_transport_unreachable, unreachable_reason, ApiStatusError, BoardTargetError,
-    IpcDocumentObservationError, IpcFailure, KiCadIpcClient, PingOutcome, TransportUnreachable,
+    IpcDocumentObservationError, IpcFailure, KiCadIpcClient, MutationLedger, PingOutcome, TransportUnreachable,
     UnreachableReason,
 };
 pub use endpoint::redact_endpoint;

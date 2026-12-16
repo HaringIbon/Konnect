@@ -283,7 +283,39 @@ where
     T: Send + 'static,
     F: FnOnce(&konnect_ipc::client::KiCadIpcClient) -> anyhow::Result<T> + Send + 'static,
 {
-    let observed = live_board::observe(ctx, board_path, move |client, _| f(client)).await?;
+    // Review H-M1: what KiCad acknowledged to this call's client, read after
+    // the closure, so a failure after a change is never "not committed".
+    let ledger_cell: std::sync::Arc<std::sync::Mutex<konnect_ipc::MutationLedger>> = Default::default();
+    let ledger_out = ledger_cell.clone();
+    let observed = live_board::observe(ctx, board_path, move |client, _| {
+        let answer = f(client);
+        *ledger_out.lock().unwrap_or_else(|p| p.into_inner()) = client.mutation_ledger();
+        answer
+    })
+    .await?;
+    let ledger = ledger_cell.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let changed = |message: &str, board_lost: bool| crate::tools::commit_outcome::acknowledged_change_reply(what, &ledger, message, board_lost);
+    if let LiveBoard::Rejected(message) | LiveBoard::Unserved { message, .. } | LiveBoard::Recovered(message) = &observed {
+        if let Some(reply) = changed(message, false) {
+            return Ok(BoardWrite::Refused(reply));
+        }
+    }
+    // A change KiCad took in this call is never followed by a file edit or
+    // a refusal that hides it.
+    if ledger.changed() {
+        match &observed {
+            LiveBoard::Answered(_) | LiveBoard::Uncertain(_) => {}
+            LiveBoard::LostAfterObservation { situation, ipc_unreachable } => {
+                let refusal = lost_board_refusal(board_path, situation, *ipc_unreachable);
+                return Ok(BoardWrite::Refused(crate::tools::commit_outcome::with_outcome(refusal, konnect_ipc::CommitOutcome::Unknown)));
+            }
+            _ => {
+                if let Some(reply) = changed("KiCad stopped serving this board after the change", true) {
+                    return Ok(BoardWrite::Refused(reply));
+                }
+            }
+        }
+    }
     // Final check N2/N7: one startup-race rule for every saved-file gate,
     // asked only where the file path would otherwise be taken (another board
     // listed wins over a command line when the endpoint's process is known

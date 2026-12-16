@@ -241,10 +241,9 @@ impl CallToolResult {
 /// refusal-kind body wrote anything is read from its typed commit outcome
 /// (`commit_outcome`, or the `committed` flag of the same vocabulary, at the
 /// top level or in `error`), never guessed from its text (round 2a L1): only
-/// a body with no commit outcome or `not_committed` is rewritten. Every live
-/// writer states its outcome on an error after its commit (review
-/// F-COMMIT1), so a body without one comes from a call that committed
-/// nothing.
+/// a body with no commit outcome or `not_committed` is rewritten, and only a
+/// stated `not_committed` is told "Nothing was done" (review H-M1: a body
+/// without an outcome may come from a writer that did not state one).
 pub fn normalize_editor_not_ready(result: CallToolResult) -> CallToolResult {
     if !result.is_error {
         return result;
@@ -271,11 +270,19 @@ pub fn normalize_editor_not_ready(result: CallToolResult) -> CallToolResult {
     let message = body
         .and_then(|v| v["message"].as_str().map(str::to_string))
         .unwrap_or(text);
+    // Review H-M1: "Nothing was done" only for a stated `not_committed`. A
+    // body that states no outcome gets the same kind (wait and retry) but
+    // not the claim.
+    let what_was_done = match outcome {
+        Some(_) => "Nothing was done; retry this call in about 15 s.",
+        None => "This reply does not state whether the call changed anything: a read is safe to \
+                 repeat in about 15 s; before repeating a write, read the board back.",
+    };
     let normalised = CallToolResult::error_kind(
         ToolErrorKind::EditorNotReady { retry_after_s: 15, original_kind, reason: message.clone() },
         format!(
             "KiCad is running but not ready yet (AS_NOT_READY: starting, loading a board or a \
-             modal dialog). Nothing was done; retry this call in about 15 s. ({message})"
+             modal dialog). {what_was_done} ({message})"
         ),
     );
     // A stated outcome (not_committed) stays in the reply.
@@ -372,6 +379,10 @@ mod tests {
             let n = normalize_editor_not_ready(raw);
             assert_eq!(extract_error_kind(&n).as_deref(), Some("editor_not_ready"));
         }
+        // Review H-M1: no stated outcome, no "Nothing was done".
+        let plain = normalize_editor_not_ready(CallToolResult::error("KiCad IPC error: KiCad is not ready to reply (AS_NOT_READY)"));
+        let ToolContent::Text { text } = &plain.content[0] else { panic!() };
+        assert!(!text.contains("Nothing was done") && text.contains("read the board back"), "{text}");
         let other = CallToolResult::error("file not found");
         assert_eq!(extract_error_kind(&normalize_editor_not_ready(other)).as_deref(), Some("handler_error"));
         let ok = CallToolResult::text("AS_NOT_READY appears in a successful result");

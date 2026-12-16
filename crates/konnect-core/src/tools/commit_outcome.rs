@@ -61,6 +61,34 @@ pub(crate) fn after_commit_reply(operation: &str, change: &str, failure: &AfterC
     CallToolResult { content: vec![ToolContent::Text { text: body.to_string() }], is_error: true }
 }
 
+/// The reply of a live writer whose IPC closure failed with an `Err` after
+/// KiCad had acknowledged a change to this call's client (review H-M1):
+/// the closure cannot say what it did, the client's ledger can. `what`
+/// names the write ("zone", "component placement batch"); `message` is the
+/// closure's error. `None` when the ledger shows no change, so the caller's
+/// own `not_committed` refusal stands. `board_lost`: KiCad no longer
+/// serves the board, so a committed change may be gone with it (`unknown`).
+pub(crate) fn acknowledged_change_reply(what: &str, ledger: &konnect_ipc::MutationLedger, message: &str, board_lost: bool) -> Option<CallToolResult> {
+    let outcome = match ledger.outcome() {
+        CommitOutcome::NotCommitted => return None,
+        _ if board_lost => CommitOutcome::Unknown,
+        outcome => outcome,
+    };
+    let acknowledged = ledger.last_acknowledged.as_deref().unwrap_or("a change");
+    let change = match outcome {
+        CommitOutcome::Unknown if ledger.staged_in_open_commit => format!("KiCad acknowledged {acknowledged} inside a commit this call did not end"),
+        CommitOutcome::Unknown => format!("KiCad acknowledged {acknowledged}, then stopped serving this board"),
+        _ => format!("KiCad acknowledged {acknowledged}"),
+    };
+    let step = ledger.last_failed.clone().unwrap_or_else(|| "after_commit".to_string());
+    let failure = AfterCommitFailure::new(&step, message).with_outcome(outcome);
+    let mut result = after_commit_reply(&format!("The {what}"), &change, &failure, json!({"acknowledged_command": ledger.last_acknowledged}));
+    let mut body = body_of(&result);
+    body["error"]["operation"] = json!(what);
+    result.content = vec![ToolContent::Text { text: body.to_string() }];
+    Some(result)
+}
+
 /// The reply when a live writer's IPC closure failed before or at its
 /// commit: `commit_outcome: not_committed`, or `unknown` (and kind
 /// `ipc_outcome_unknown`) when the push's outcome is unknown. `verb` is the
