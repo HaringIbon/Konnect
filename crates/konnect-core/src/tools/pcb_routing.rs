@@ -138,16 +138,16 @@ pub fn tools() -> Vec<ToolDef> {
             "delete_zones",
             "Delete copper zones (pours, planes) and rule-area keep-outs from the live board in one \
              undo step, selected by net, layer and/or name (all three filters must match; no \
-             filter selects every zone). Dry run by default: lists what would go. Zones are \
+             filter selects every zone; an empty list is refused, omit the key instead). Dry run by default: lists what would go. Zones are \
              matched in the board text KiCad serialises from memory and deleted by UUID \
              (board-level zones only; a footprint's own zones are never touched).",
             json!({
                 "type": "object",
                 "properties": {
                     "board": { "type": "string" },
-                    "nets": { "type": "array", "items": { "type": "string" } },
-                    "layers": { "type": "array", "items": { "type": "string" } },
-                    "names": { "type": "array", "items": { "type": "string" } },
+                    "nets": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "layers": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "names": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                     "dry_run": { "type": "boolean", "default": true }
                 },
                 "required": ["board"]
@@ -885,17 +885,10 @@ pub(crate) fn netclass_fanout_options_for_tests(board: &Path) -> impl Fn(&str) -
 }
 
 /// KiCad netclass pattern match: `*` and `?` wildcards, otherwise exact.
+/// Review C-L7: the iterative matcher, linear in practice; the recursive one
+/// was exponential in the number of `*`.
 pub(crate) fn glob_matches(pattern: &str, name: &str) -> bool {
-    fn go(p: &[u8], n: &[u8]) -> bool {
-        match (p.first(), n.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
-            (Some(b'?'), Some(_)) => go(&p[1..], &n[1..]),
-            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
-            _ => false,
-        }
-    }
-    go(pattern.as_bytes(), name.as_bytes())
+    wildcard_matches(pattern, name)
 }
 
 async fn handle_fanout_to_plane(
@@ -1575,6 +1568,11 @@ async fn handle_delete_zones(args: &serde_json::Value, ctx: &ToolContext) -> any
     let list = |key: &str| -> Vec<String> {
         args[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
     };
+    // Review C-L0: an empty list is a filter that came out empty (a
+    // caller's computed list), not "no filter": refused, never every zone.
+    if let Some(key) = ["nets", "layers", "names"].into_iter().find(|k| args[*k].as_array().is_some_and(|a| a.is_empty())) {
+        return Ok(CallToolResult::error(format!("delete_zones: {key} is an empty list, which selects no zone; omit {key} to leave it unfiltered")));
+    }
     let (nets, layers, names) = (list("nets"), list("layers"), list("names"));
     let dry_run = args["dry_run"].as_bool().unwrap_or(true);
     let result = with_board_ipc_classified(ctx, &board, move |client, document| {
