@@ -1019,9 +1019,11 @@ pub struct KiCadIpcClient {
 /// class). Every Konnect tool call makes its own client, so this is "in
 /// this call".
 ///
-/// Counted as a change: `CreateItems`, `UpdateItems`, `DeleteItems`,
-/// `FlipItems`, `RevertDocument`, `SaveDocument` and `RunAction` answered
-/// OK. Outside a commit KiCad commits each by itself; inside one they are
+/// Counted as a change: `FlipItems`, `RevertDocument`, `SaveDocument` and
+/// `RunAction` answered OK, and `CreateItems`, `UpdateItems`, `DeleteItems`
+/// that KiCad answered for at least one item (a request whose every item KiCad
+/// refused changed nothing; an OK answer Konnect cannot read is unknown).
+/// Outside a commit KiCad commits each by itself; inside one they are
 /// staged until `EndCommit` (commit: on the board; drop: gone).
 /// `RefillZones` is not counted: it recomputes fills from the zones on the
 /// board, so repeating it changes nothing.
@@ -1037,14 +1039,18 @@ pub struct MutationLedger {
     pub last_acknowledged: Option<String>,
     /// The last command that failed (an error status, or no reply).
     pub last_failed: Option<String>,
+    /// KiCad answered a change command OK, and its per-item answer could not
+    /// be read: whether it changed the board is unknown.
+    pub unreadable_change: bool,
     open_commit: bool,
+    staged_unreadable: bool,
 }
 
 impl MutationLedger {
     /// Whether the board holds a change made through this client.
     pub fn outcome(&self) -> crate::outcome::CommitOutcome {
         use crate::outcome::CommitOutcome;
-        if self.staged_in_open_commit {
+        if self.staged_in_open_commit || self.unreadable_change {
             CommitOutcome::Unknown
         } else if self.committed {
             CommitOutcome::Committed
@@ -1055,16 +1061,21 @@ impl MutationLedger {
 
     /// Whether KiCad acknowledged any change (committed or staged).
     pub fn changed(&self) -> bool {
-        self.committed || self.staged_in_open_commit
+        self.committed || self.staged_in_open_commit || self.unreadable_change
     }
 
-    const CHANGES: [&'static str; 7] = ["CreateItems", "UpdateItems", "DeleteItems", "FlipItems", "RevertDocument", "SaveDocument", "RunAction"];
+    const CHANGES: [&'static str; 4] = ["FlipItems", "RevertDocument", "SaveDocument", "RunAction"];
 
     fn acknowledged(&mut self, type_name: &str) {
         let name = type_name.rsplit('.').next().unwrap_or(type_name);
-        if !Self::CHANGES.contains(&name) {
-            return;
+        if Self::CHANGES.contains(&name) {
+            self.changed_by(name);
         }
+    }
+
+    /// An item command (`CreateItems`, `UpdateItems`, `DeleteItems`) that
+    /// KiCad answered for at least one item.
+    fn changed_by(&mut self, name: &str) {
         self.last_acknowledged = Some(name.to_string());
         if self.open_commit {
             self.staged_in_open_commit = true;
@@ -1079,10 +1090,25 @@ impl MutationLedger {
 
     fn ended_commit(&mut self, action: kiapi::common::commands::CommitAction) {
         if action == kiapi::common::commands::CommitAction::CmaCommit && self.staged_in_open_commit {
-            self.committed = true;
+            if self.staged_unreadable {
+                self.unreadable_change = true;
+            } else {
+                self.committed = true;
+            }
         }
         self.open_commit = false;
         self.staged_in_open_commit = false;
+        self.staged_unreadable = false;
+    }
+
+    fn unreadable(&mut self, name: &str) {
+        self.last_acknowledged = Some(name.to_string());
+        if self.open_commit {
+            self.staged_in_open_commit = true;
+            self.staged_unreadable = true;
+        } else {
+            self.unreadable_change = true;
+        }
     }
 
     fn failed(&mut self, type_name: &str) {
@@ -2353,7 +2379,8 @@ impl KiCadIpcClient {
         let response = unpack_required::<kiapi::common::commands::CreateItemsResponse>(
             self.send_command(&cmd, "kiapi.common.commands.CreateItems")?,
             "CreateItems",
-        )?;
+        )
+        .inspect_err(|_| self.with_ledger(|l| l.unreadable("CreateItems")))?;
         ensure_item_request_ok(response.status, "item creation")?;
         if response.created_items.is_empty() {
             // KiCad 10.0's observed behaviour for a request it ignores: an
@@ -2398,6 +2425,9 @@ impl KiCadIpcClient {
                 rejections.push(format!("item {index}: {} ({message})", code.as_str_name()));
             }
         }
+        if created > 0 {
+            self.with_ledger(|l| l.changed_by("CreateItems"));
+        }
         if created != expected_count {
             anyhow::bail!(
                 "KiCad created {created} of {expected_count} requested items{}{}",
@@ -2432,8 +2462,12 @@ impl KiCadIpcClient {
         let response = unpack_required::<kiapi::common::commands::UpdateItemsResponse>(
             self.send_command(&cmd, "kiapi.common.commands.UpdateItems")?,
             "UpdateItems",
-        )?;
+        )
+        .inspect_err(|_| self.with_ledger(|l| l.unreadable("UpdateItems")))?;
         ensure_item_request_ok(response.status, "item update")?;
+        if response.updated_items.iter().any(|r| r.status.as_ref().is_some_and(|s| s.code() == kiapi::common::commands::ItemStatusCode::IscOk)) {
+            self.with_ledger(|l| l.changed_by("UpdateItems"));
+        }
         if response.updated_items.len() != expected_count {
             anyhow::bail!(
                 "KiCad returned {} update results for {} requested items",
@@ -2494,8 +2528,14 @@ impl KiCadIpcClient {
         let response = unpack_required::<kiapi::common::commands::DeleteItemsResponse>(
             self.send_command(&cmd, "kiapi.common.commands.DeleteItems")?,
             "DeleteItems",
-        )?;
+        )
+        .inspect_err(|_| self.with_ledger(|l| l.unreadable("DeleteItems")))?;
         ensure_item_request_ok(response.status, "item deletion")?;
+        // KiCad 10 never attaches per-item results (see below): an OK
+        // request is a deletion.
+        if response.deleted_items.is_empty() || response.deleted_items.iter().any(|r| r.status() == kiapi::common::commands::ItemDeletionStatus::IdsOk) {
+            self.with_ledger(|l| l.changed_by("DeleteItems"));
+        }
         // KiCad 10 builds per-item results in
         // API_HANDLER_EDITOR::handleDeleteItems and then never attaches them
         // to the response, so `deleted_items` comes back empty on every
@@ -7340,15 +7380,23 @@ mod mutation_ledger_tests {
         l.acknowledged("kiapi.board.commands.RefillZones");
         assert_eq!(l.outcome(), CommitOutcome::NotCommitted);
         l.acknowledged("kiapi.common.commands.CreateItems");
+        assert_eq!(l.outcome(), CommitOutcome::NotCommitted, "an item command counts by its per-item answer");
+        l.changed_by("CreateItems");
         assert_eq!(l.outcome(), CommitOutcome::Committed);
         assert_eq!(l.last_acknowledged.as_deref(), Some("CreateItems"));
+        let mut u = MutationLedger::default();
+        u.unreadable("UpdateItems");
+        assert_eq!(u.outcome(), CommitOutcome::Unknown);
+        let mut f = MutationLedger::default();
+        f.acknowledged("kiapi.board.commands.FlipItems");
+        assert_eq!(f.outcome(), CommitOutcome::Committed);
     }
 
     #[test]
     fn staged_changes_follow_the_end_of_their_commit() {
         let mut l = MutationLedger::default();
         l.began_commit();
-        l.acknowledged("kiapi.common.commands.UpdateItems");
+        l.changed_by("UpdateItems");
         assert_eq!(l.outcome(), CommitOutcome::Unknown, "staged in an open commit");
         l.ended_commit(CommitAction::CmaDrop);
         assert_eq!(l.outcome(), CommitOutcome::NotCommitted, "dropped");
@@ -7356,9 +7404,14 @@ mod mutation_ledger_tests {
         l.ended_commit(CommitAction::CmaCommit);
         assert_eq!(l.outcome(), CommitOutcome::NotCommitted, "an empty commit changes nothing");
         l.began_commit();
-        l.acknowledged("kiapi.common.commands.DeleteItems");
+        l.changed_by("DeleteItems");
         l.ended_commit(CommitAction::CmaCommit);
         assert_eq!(l.outcome(), CommitOutcome::Committed);
+        let mut d = MutationLedger::default();
+        d.began_commit();
+        d.unreadable("UpdateItems");
+        d.ended_commit(CommitAction::CmaDrop);
+        assert_eq!(d.outcome(), CommitOutcome::NotCommitted, "an unreadable answer in a dropped commit is gone with it");
         l.failed("kiapi.common.commands.GetItems");
         assert_eq!(l.outcome(), CommitOutcome::Committed, "a failed read after it changes nothing");
         assert_eq!(l.last_failed.as_deref(), Some("GetItems"));

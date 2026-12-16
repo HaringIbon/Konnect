@@ -173,4 +173,29 @@ mod helper {
         assert_eq!(body["committed"], json!(false), "{body}");
         assert!(fake.items.lock().unwrap().is_empty(), "the dropped batch left nothing");
     }
+
+    /// KiCad created part of a CreateItems request outside a commit: the
+    /// created part is on the board (committed); a request KiCad created
+    /// nothing of changed nothing (not_committed).
+    #[tokio::test]
+    async fn a_partly_created_request_is_committed_and_an_empty_one_is_not() {
+        for (sent, committed) in [(2usize, true), (1, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (board, text) = board_file(dir.path());
+            let mut fake = FakeBoard::new(&text, &["A"], vec![]);
+            fake.short = 1;
+            let server = fake.serve(&board);
+            let ctx = ctx_talking_to(server.address().to_string());
+            let target = board.clone();
+            let write = attempt_ipc_write(&ctx, &board, "board text", move |client| {
+                let document = client.find_open_board(&target)?;
+                client.create_items_in(document, (0..sent).map(|_| footprint()).collect())
+            })
+            .await
+            .unwrap();
+            let body = body_of(write);
+            assert_eq!(body["committed"], json!(committed), "{sent} sent: {body}");
+            assert_eq!(fake.items.lock().unwrap().len(), sent - 1);
+        }
+    }
 }
