@@ -504,11 +504,8 @@ async fn handle_export_manufacturing_package(
     }
     // Review H-L1: the stamp names the saved file; it must still be that file.
     let saved_after = tokio::fs::read(&board).await.map(|b| bytes_sha256(&b));
-    if snapshot.is_some() && saved_after.as_ref().ok() != Some(&board_sha256) {
-        warnings.push(format!(
-            "the saved board file changed while the package was made (sha256 {board_sha256}, now {}): the stamp may not name the file in git. Export again with the board left alone",
-            saved_after.as_ref().map_or_else(|e| format!("unreadable: {e}"), String::clone)
-        ));
+    if let Some(warning) = saved_file_changed_warning(snapshot.is_some(), &board_sha256, &saved_after) {
+        warnings.push(warning);
     }
     // A package of the live board that differs from the saved file cannot be
     // matched with the file in git. The caller may accept it, by name.
@@ -1580,6 +1577,20 @@ fn unsaved_changes(live_matches_saved: Option<bool>, allow_unsaved_changes: bool
     Some(if allow_unsaved_changes { Ok(format!("{line} (accepted: allow_unsaved_changes)")) } else { Err(line) })
 }
 
+/// Review H-L1: a package plotted from a live snapshot names the saved file
+/// in its stamp; a saved file that changed meanwhile is a warning. (Without
+/// a snapshot the saved file is the plotted board, checked on its own.)
+fn saved_file_changed_warning(live_snapshot: bool, board_sha256: &str, saved_after: &std::io::Result<String>) -> Option<String> {
+    if live_snapshot && saved_after.as_ref().ok().map(String::as_str) != Some(board_sha256) {
+        Some(format!(
+            "the saved board file changed while the package was made (sha256 {board_sha256}, now {}): the stamp may not name the file in git. Export again with the board left alone",
+            saved_after.as_ref().map_or_else(|e| format!("unreadable: {e}"), String::clone)
+        ))
+    } else {
+        None
+    }
+}
+
 /// Review R3-L2: the caller took a package of the live board with unsaved
 /// changes (recorded in the stamp and the reply).
 fn unsaved_changes_accepted(live_matches_saved: Option<bool>, allow_unsaved_changes: bool) -> bool {
@@ -2384,6 +2395,20 @@ mod package_export_option_tests {
             json!(["front", "back", "both"])
         );
         assert_eq!(properties["jlcpcb_cpl_corrections_path"]["type"], "string");
+    }
+
+    /// Review R3-L5 (Fable mutant X5): the saved file changing during a
+    /// live export is a warning; unchanged, or no live snapshot, is not.
+    #[test]
+    fn a_saved_file_that_changed_during_a_live_export_is_a_warning() {
+        let same: std::io::Result<String> = Ok("aa".into());
+        let other: std::io::Result<String> = Ok("bb".into());
+        let gone: std::io::Result<String> = Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"));
+        assert_eq!(super::saved_file_changed_warning(true, "aa", &same), None);
+        let w = super::saved_file_changed_warning(true, "aa", &other).expect("a warning");
+        assert!(w.contains("saved board file changed") && w.contains("now bb"), "{w}");
+        assert!(super::saved_file_changed_warning(true, "aa", &gone).is_some_and(|w| w.contains("unreadable")));
+        assert_eq!(super::saved_file_changed_warning(false, "aa", &other), None, "no snapshot: the file is the plotted board");
     }
 
     /// Review R3-L2: an accepted package of unsaved live changes is recorded

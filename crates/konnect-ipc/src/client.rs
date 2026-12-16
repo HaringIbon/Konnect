@@ -7445,6 +7445,38 @@ mod mutation_ledger_tests {
         assert_eq!(l.failed_after_change.as_deref(), Some("GetItems"));
     }
 
+    /// Review R3-L5: every command this crate sends is classified for the
+    /// ledger. A new command fails this test until it is put in one list,
+    /// so a new board change cannot go uncounted.
+    #[test]
+    fn every_command_the_client_sends_is_classified_for_the_ledger() {
+        // Counted on KiCad's OK (MutationLedger::CHANGES).
+        let changes = MutationLedger::CHANGES;
+        // Counted by KiCad's per-item answer (changed_by / unreadable).
+        let items = ["CreateItems", "UpdateItems", "DeleteItems"];
+        // Commit bracket (began_commit / ended_commit).
+        let commits = ["BeginCommit", "EndCommit"];
+        // Not a board change: reads, the selection, and RefillZones (a
+        // repeated refill gives the same fills).
+        let not_changes = [
+            "Ping", "GetVersion", "GetItems", "GetNets", "GetOpenDocuments", "GetSelection", "GetTitleBlockInfo", "GetNetClassForNets",
+            "GetBoundingBox", "GetBoardStackup", "GetBoardLayerName", "GetBoardEnabledLayers", "SaveDocumentToString",
+            "AddToSelection", "RemoveFromSelection", "ClearSelection", "RefillZones",
+        ];
+        let mut sent = std::collections::BTreeSet::new();
+        for source in [include_str!("client.rs")] {
+            for (at, _) in source.match_indices(".commands.") {
+                let name: String = source[at + ".commands.".len()..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+                if !name.is_empty() && !name.ends_with("Response") && source[..at].ends_with(|c: char| c.is_ascii_lowercase()) && source[..at].rsplit('"').next().is_some_and(|p| p.starts_with("kiapi.")) {
+                    sent.insert(name);
+                }
+            }
+        }
+        assert!(sent.contains("CreateItems") && sent.contains("RefillZones"), "the scan finds the commands: {sent:?}");
+        let unclassified: Vec<&String> = sent.iter().filter(|n| ![&changes[..], &items[..], &commits[..], &not_changes[..]].iter().any(|l| l.contains(&n.as_str()))).collect();
+        assert!(unclassified.is_empty(), "commands sent but not classified for MutationLedger: {unclassified:?}");
+    }
+
     /// Review R3-L4: a failure before any change is not the failed step;
     /// the first failure after it is.
     #[test]

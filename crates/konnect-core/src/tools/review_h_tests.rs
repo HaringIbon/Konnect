@@ -153,6 +153,36 @@ mod helper {
         assert_eq!(std::fs::read_to_string(&board).unwrap(), text, "never the file");
     }
 
+    /// Review R3-L5 (Fable mutants X2, X3): KiCad takes a change, then the
+    /// call ends in a board-target failure that is not a loss (the catch-all
+    /// arm). The reply is the change's (outcome unknown: the board went out
+    /// of reach), never a file edit nor a refusal that hides the change.
+    #[tokio::test]
+    async fn a_target_failure_after_a_change_is_the_changes_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, text) = board_file(dir.path());
+        let fake = FakeBoard::new(&text, &["A"], vec![]);
+        let server = fake.serve(&board);
+        let ctx = ctx_talking_to(server.address().to_string());
+        let target = board.clone();
+        let write = attempt_ipc_write(&ctx, &board, "test write", move |client| {
+            let document = client.find_open_board(&target)?;
+            client.create_items_in(document, vec![footprint()])?;
+            Err(anyhow::Error::new(konnect_ipc::client::BoardTargetError::AmbiguousDocument {
+                requested: target.display().to_string(),
+                candidates: vec!["a".into(), "b".into()],
+            }))
+        })
+        .await
+        .unwrap();
+        let body = body_of(write);
+        assert_eq!(body["commit_outcome"], "unknown", "{body}");
+        assert_eq!(body["error"]["operation"], "test write", "{body}");
+        assert!(body["message"].as_str().unwrap().contains("KiCad acknowledged CreateItems, then stopped serving this board"), "{body}");
+        assert_eq!(fake.items.lock().unwrap().len(), 1, "KiCad took the item");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), text, "never the file");
+    }
+
     /// Review R3-L4: a read that failed (and was tolerated) before the
     /// change is not the failed step of a failure after it.
     #[tokio::test]
