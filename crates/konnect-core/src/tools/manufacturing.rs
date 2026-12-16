@@ -570,6 +570,7 @@ async fn handle_export_manufacturing_package(
 
     let complete = warnings.is_empty();
     let checked = check_failures.is_empty();
+    let unsaved_accepted = unsaved_changes_accepted(live_matches_saved, allow_unsaved_changes);
 
     // Review H-M2: an incomplete package says so in the folder itself, not
     // only in this reply; a complete one removes an earlier marker.
@@ -612,6 +613,11 @@ async fn handle_export_manufacturing_package(
         "board_content_sha256": saved_content_sha256,
         "plotted_content_sha256": plotted_sha256,
         "live_matches_saved": live_matches_saved,
+        // Review R3-L2: a package of unsaved live changes, taken by the
+        // caller's choice, says so where it is read later.
+        "unsaved_changes_accepted": unsaved_accepted,
+        "board_sha256_is_of": board_sha256_is_of(live_matches_saved),
+        "notes": &notes_package,
         "board_source": if snapshot.is_some() { "stable_live_ipc_snapshot" } else { "saved_file" },
         "require_checks": require_checks,
         "checked": checked,
@@ -635,7 +641,9 @@ async fn handle_export_manufacturing_package(
     notes.extend(notes_package.iter().cloned());
     let summary = format!(
         "{} for {}. {} verified non-empty files. {}{}",
-        if complete && checked {
+        if complete && unsaved_accepted {
+            "Complete package of the LIVE board with unsaved changes (accepted: allow_unsaved_changes; board_sha256 is the saved file, not what was plotted)"
+        } else if complete && checked {
             "Complete package, checked"
         } else if complete {
             "Complete package, UNCHECKED (require_checks false)"
@@ -701,6 +709,7 @@ async fn handle_export_manufacturing_package(
         "board_content_sha256": saved_content_sha256,
         "plotted_content_sha256": plotted_sha256,
         "live_matches_saved": live_matches_saved,
+        "unsaved_changes_accepted": unsaved_accepted,
         "checked": checked,
         "require_checks": require_checks,
         "checks": checks.json(),
@@ -1560,6 +1569,21 @@ fn unsaved_changes(live_matches_saved: Option<bool>, allow_unsaved_changes: bool
     Some(if allow_unsaved_changes { Ok(format!("{line} (accepted: allow_unsaved_changes)")) } else { Err(line) })
 }
 
+/// Review R3-L2: the caller took a package of the live board with unsaved
+/// changes (recorded in the stamp and the reply).
+fn unsaved_changes_accepted(live_matches_saved: Option<bool>, allow_unsaved_changes: bool) -> bool {
+    live_matches_saved == Some(false) && allow_unsaved_changes
+}
+
+/// Review R3-L2: what the stamp's `board_sha256` is the hash of.
+fn board_sha256_is_of(live_matches_saved: Option<bool>) -> &'static str {
+    if live_matches_saved == Some(false) {
+        "the saved file, NOT the plotted board (unsaved live changes): plotted_content_sha256 is the plotted board"
+    } else {
+        "the saved file, which is the plotted board"
+    }
+}
+
 fn bytes_sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(bytes))
@@ -2351,6 +2375,19 @@ mod package_export_option_tests {
         assert_eq!(properties["jlcpcb_cpl_corrections_path"]["type"], "string");
     }
 
+    /// Review R3-L2: an accepted package of unsaved live changes is recorded
+    /// as such, and the stamp says board_sha256 is not the plotted board.
+    #[test]
+    fn an_accepted_unsaved_package_is_recorded_in_the_stamp() {
+        assert!(super::unsaved_changes_accepted(Some(false), true));
+        assert!(!super::unsaved_changes_accepted(Some(false), false), "not accepted: incomplete instead");
+        assert!(!super::unsaved_changes_accepted(Some(true), true), "nothing unsaved to accept");
+        assert!(!super::unsaved_changes_accepted(None, true));
+        assert!(super::board_sha256_is_of(Some(false)).contains("NOT the plotted board"));
+        assert!(super::board_sha256_is_of(Some(true)).contains("which is the plotted board"));
+        assert!(super::board_sha256_is_of(None).contains("which is the plotted board"));
+    }
+
     /// Review H-L1: unsaved live changes make the package incomplete unless
     /// the caller accepts them; a saved-file package is never asked.
     #[test]
@@ -2609,6 +2646,8 @@ sys.exit(1)
         assert!(!out.join(INCOMPLETE_MARKER).exists(), "the earlier marker is removed");
         assert!(stamp["file_sha256"].as_object().unwrap().contains_key("gerbers-p.zip"), "{stamp:#}");
         assert_eq!(body["incomplete_marker"], serde_json::Value::Null);
+        assert_eq!((stamp["unsaved_changes_accepted"].as_bool(), body["unsaved_changes_accepted"].as_bool()), (Some(false), Some(false)), "{stamp:#}");
+        assert!(stamp["board_sha256_is_of"].as_str().is_some_and(|t| t.contains("which is the plotted board")), "{stamp:#}");
         set_drc(dir.path(), &[("clearance", "error")]);
         let (err, body, _) = export(dir.path(), &out).await;
         assert!(err);
