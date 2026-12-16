@@ -514,13 +514,10 @@ async fn handle_export_manufacturing_package(
     // matched with the file in git. The caller may accept it, by name.
     let live_matches_saved = snapshot.as_ref().map(|_| plotted_sha256 == saved_content_sha256);
     let mut notes_package: Vec<String> = Vec::new();
-    if live_matches_saved == Some(false) {
-        let line = "the live board in KiCad differs in content from the saved file (unsaved changes): the package is of the live board and does not match the file on disk or in git. Save the board in KiCad and export again, or pass allow_unsaved_changes: true to accept a package of the live board".to_string();
-        if allow_unsaved_changes {
-            notes_package.push(format!("{line} (accepted: allow_unsaved_changes)"));
-        } else {
-            warnings.push(line);
-        }
+    match unsaved_changes(live_matches_saved, allow_unsaved_changes) {
+        Some(Ok(note)) => notes_package.push(note),
+        Some(Err(warning)) => warnings.push(warning),
+        None => {}
     }
 
     // JLCPCB's PCB order takes one zip of the Gerber and drill files. Built
@@ -1551,6 +1548,18 @@ fn jlcpcb_bom_designators(source: &str) -> anyhow::Result<BTreeSet<String>> {
 pub(crate) const INCOMPLETE_MARKER: &str = "INCOMPLETE-DO-NOT-UPLOAD.txt";
 
 /// SHA-256 of a file's bytes, as `sha256sum` prints it.
+/// Review H-L1: a live package whose board differs from the saved file
+/// (`live_matches_saved: Some(false)`) is a warning (incomplete), or a note
+/// when the caller accepted it (`allow_unsaved_changes`). `None` when the
+/// live board matches or no live board was read.
+fn unsaved_changes(live_matches_saved: Option<bool>, allow_unsaved_changes: bool) -> Option<std::result::Result<String, String>> {
+    if live_matches_saved != Some(false) {
+        return None;
+    }
+    let line = "the live board in KiCad differs in content from the saved file (unsaved changes): the package is of the live board and does not match the file on disk or in git. Save the board in KiCad and export again, or pass allow_unsaved_changes: true to accept a package of the live board".to_string();
+    Some(if allow_unsaved_changes { Ok(format!("{line} (accepted: allow_unsaved_changes)")) } else { Err(line) })
+}
+
 fn bytes_sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(bytes))
@@ -2340,6 +2349,16 @@ mod package_export_option_tests {
             json!(["front", "back", "both"])
         );
         assert_eq!(properties["jlcpcb_cpl_corrections_path"]["type"], "string");
+    }
+
+    /// Review H-L1: unsaved live changes make the package incomplete unless
+    /// the caller accepts them; a saved-file package is never asked.
+    #[test]
+    fn unsaved_live_changes_are_a_warning_unless_accepted() {
+        assert!(matches!(super::unsaved_changes(Some(false), false), Some(Err(w)) if w.contains("unsaved changes")));
+        assert!(matches!(super::unsaved_changes(Some(false), true), Some(Ok(n)) if n.contains("accepted: allow_unsaved_changes")));
+        assert!(super::unsaved_changes(Some(true), false).is_none());
+        assert!(super::unsaved_changes(None, false).is_none());
     }
 
     #[tokio::test]

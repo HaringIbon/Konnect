@@ -763,18 +763,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             reason.premise()
         )),
         BoardWrite::Refused(result) => {
-            // Preserve the structured uncertain outcome instead of claiming
-            // the sync was a preflight conflict with no applied changes.
-            if matches!(
-                crate::mcp::error::extract_error_kind(&result).as_deref(),
-                Some("ipc_outcome_unknown" | "ipc_batch_recovered" | "failed_after_commit")
-            ) {
-                return Ok(result);
-            }
-            // Review H-M1: a refusal that states the change may be on the
-            // board is never rewritten into a conflict with nothing applied.
-            let stated = crate::mcp::error::commit_outcome_of(&super::commit_outcome::body_of(&result));
-            if stated.is_some_and(|o| o != konnect_ipc::CommitOutcome::NotCommitted) {
+            if refusal_may_have_changed_the_board(&result) {
                 return Ok(result);
             }
             let message = result
@@ -948,6 +937,21 @@ fn sync_diff(plan: &SyncPlan, readback: Option<&Readback>, full: bool) -> serde_
 
 /// The footprints whose fabrication attributes the plan clears (set on the
 /// footprint, not stated by the symbol), as "J3 (exclude_from_bom, …)".
+/// Whether a refused sync must be passed on as it is: its outcome is
+/// uncertain, recovered or after the commit, or it states (Review H-M1) that
+/// the change may be on KiCad's board. Only a refusal that changed nothing
+/// is rewritten into a preflight conflict.
+fn refusal_may_have_changed_the_board(result: &CallToolResult) -> bool {
+    if matches!(
+        crate::mcp::error::extract_error_kind(result).as_deref(),
+        Some("ipc_outcome_unknown" | "ipc_batch_recovered" | "failed_after_commit")
+    ) {
+        return true;
+    }
+    let stated = crate::mcp::error::commit_outcome_of(&super::commit_outcome::body_of(result));
+    stated.is_some_and(|o| o != konnect_ipc::CommitOutcome::NotCommitted)
+}
+
 fn cleared_attributes(plan: &SyncPlan) -> Vec<String> {
     plan.changes
         .iter()
@@ -8304,7 +8308,25 @@ mod tests {
     /// `needs_decision`, offers both choices, and its apply is refused
     /// without `accept_attribute_changes`; with it, the dry run is ready and
     /// the apply clears the attribute.
-    #[tokio::test]
+        /// Review H-M1: a refusal stating the change may be on the board (a lost
+    /// board after a change says unknown) is passed on, not rewritten into a
+    /// conflict with nothing applied; one stating not_committed, or none, is.
+    #[test]
+    fn a_sync_refusal_that_states_a_change_is_kept() {
+        use crate::tools::commit_outcome::with_outcome;
+        let body = |kind: &str| crate::mcp::protocol::CallToolResult {
+            content: vec![crate::mcp::protocol::ToolContent::Text { text: serde_json::json!({"message": "KiCad no longer has the board open", "error": {"kind": kind}}).to_string() }],
+            is_error: true,
+        };
+        let refusal = || body("unsafe_file_fallback");
+        assert!(super::refusal_may_have_changed_the_board(&with_outcome(refusal(), konnect_ipc::CommitOutcome::Unknown)));
+        assert!(super::refusal_may_have_changed_the_board(&with_outcome(refusal(), konnect_ipc::CommitOutcome::Committed)));
+        assert!(!super::refusal_may_have_changed_the_board(&with_outcome(refusal(), konnect_ipc::CommitOutcome::NotCommitted)));
+        assert!(!super::refusal_may_have_changed_the_board(&refusal()));
+        assert!(super::refusal_may_have_changed_the_board(&body("ipc_outcome_unknown")));
+    }
+
+#[tokio::test]
     async fn served_sync_waits_for_a_decision_before_clearing_an_exclusion() {
         let sync = ServedSync::new().await;
         let plain = netlist_with(&[("C1", STOCK_0603, &[("1", "N1"), ("2", "GND")], &[])]);

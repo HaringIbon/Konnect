@@ -125,6 +125,34 @@ mod helper {
         assert!(body["message"].as_str().unwrap().contains("phantom pads"), "{body}");
     }
 
+    /// Review H-M1 (mutation M1-h): KiCad takes a change, then stops
+    /// answering, on a board this session saw live. The refusal is the
+    /// #240 one (no file fallback), with the outcome unknown, never
+    /// "nothing was changed".
+    #[tokio::test]
+    async fn a_board_lost_after_a_change_is_unknown_not_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, text) = board_file(dir.path());
+        let fake = FakeBoard::new(&text, &["A"], vec![]);
+        let server = fake.serve(&board);
+        let ctx = ctx_talking_to(server.address().to_string());
+        let target = board.clone();
+        let write = attempt_ipc_write(&ctx, &board, "test write", move |client| {
+            let document = client.find_open_board(&target)?;
+            client.create_items_in(document, vec![footprint()])?;
+            drop(server);
+            client.get_open_documents()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let body = body_of(write);
+        assert_eq!(body["commit_outcome"], "unknown", "{body}");
+        assert_eq!(body["committed"], Value::Null, "{body}");
+        assert_eq!(fake.items.lock().unwrap().len(), 1, "KiCad took the item");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), text, "never the file");
+    }
+
     /// A change staged in a commit the closure never ended: unknown.
     #[tokio::test]
     async fn a_change_in_an_open_commit_is_unknown() {
