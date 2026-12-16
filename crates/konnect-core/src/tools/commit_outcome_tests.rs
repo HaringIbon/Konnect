@@ -658,3 +658,39 @@ fn an_ipc_tool_failure_after_a_change_is_the_changes_reply() {
     let (_, body) = reply(IpcFailure::Unreachable("connection refused".into()), false);
     assert!(body["message"].as_str().unwrap().starts_with("KiCAD must be running"), "{body}");
 }
+
+/// Review G-L1: a via grid inside a large pad is the caller's choice
+/// (`vias_in_large_pads`), and the reply says what was done.
+#[tokio::test]
+async fn vias_in_large_pads_is_the_callers_choice_and_is_echoed() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("e.kicad_pcb");
+    let text = "(kicad_pcb (version 20241229) (generator \"pcbnew\")
+  (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user))
+  (gr_rect (start 0 0) (end 20 20) (layer \"Edge.Cuts\"))
+  (footprint \"QFN\" (layer \"F.Cu\") (at 10 10) (property \"Reference\" \"U1\")
+    (pad \"33\" smd rect (at 0 0) (size 3.45 3.45) (layers \"F.Cu\") (net \"GND\")))
+  (zone (net \"GND\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20)))
+    (filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20)))))\n";
+
+    std::fs::write(&board, text).unwrap();
+    let fake = FakeBoard::new(text, &["GND"], vec![]);
+    let server = fake.serve(&board);
+    let h = handler_with("", server.address()).await;
+    let run = |extra: Value| {
+        let mut args = json!({"board": board, "nets": ["GND"], "dry_run": true, "drc_gate": false});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let h = &h;
+        async move { call(h, "fanout_to_plane", args).await }
+    };
+    let (err, body) = run(json!({})).await;
+    assert!(!err, "{body}");
+    assert_eq!(body["large_pads"]["vias_in_large_pads"], "grid", "{body}");
+    assert_eq!(body["large_pads"]["via_grid_pads"][0]["pad"], "U1.33", "{body}");
+    let (err, body) = run(json!({"vias_in_large_pads": "never"})).await;
+    assert!(!err, "{body}");
+    assert_eq!(body["large_pads"]["vias_in_large_pads"], "never", "{body}");
+    assert_eq!(body["large_pads"]["via_grid_pads"], json!([]), "{body}");
+    let (err, body) = run(json!({"vias_in_large_pads": "sometimes"})).await;
+    assert!(err, "{body}");
+}

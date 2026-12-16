@@ -1315,6 +1315,13 @@ pub(crate) struct LowInductance {
     /// next to a pad's hole (plated or not), hole edge to hole edge, and the
     /// rule it comes from ([`hole_rules_for_board`]). `None`: not checked.
     pub pad_hole_gap: Option<(f64, String)>,
+    /// Review G-L1: the caller's choice for pads whose short side is at
+    /// least `large_pad_mm` (exposed pads, regulator tabs): a grid of open
+    /// vias inside the pad (`true`, the default) or one stub via like any
+    /// pad (`false`). Echoed in the reply; set into each net's
+    /// `FanoutOptions::large_pad_mm` by fanout_to_plane.
+    pub vias_in_large_pads: bool,
+    pub large_pad_mm: f64,
 }
 
 impl Default for LowInductance {
@@ -1331,6 +1338,8 @@ impl Default for LowInductance {
             ties: Vec::new(),
             scope: None,
             pad_hole_gap: None,
+            vias_in_large_pads: true,
+            large_pad_mm: FanoutOptions::default().large_pad_mm,
         }
     }
 }

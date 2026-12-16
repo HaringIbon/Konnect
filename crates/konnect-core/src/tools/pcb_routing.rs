@@ -300,6 +300,8 @@ pub fn tools() -> Vec<ToolDef> {
                     "mode":        { "type": "string", "enum": ["low_inductance", "legacy"], "default": "low_inductance" },
                     "share_with_ic": { "type": "string", "enum": ["auto", "never"], "default": "auto", "description": "auto: a capacitor pad shares an adjacent IC pin's via when they are on the same side and the planes are > 0.5 mm apart (learnemc widely-spaced); never: own via always" },
                     "via_in_pad":  { "type": "string", "enum": ["never", "filled_capped"], "default": "never", "description": "filled_capped declares filled and capped vias: small pads take the via in the pad, both pads of a two-pad part alike" },
+                    "vias_in_large_pads": { "type": "string", "enum": ["grid", "never"], "default": "grid", "description": "Pads whose short side is at least large_pad_mm (exposed/thermal pads): grid puts open vias inside the pad (paste can wick: check the paste aperture); never gives them one stub via like any pad. Echoed with what it did in large_pads (review G-L1)" },
+                    "large_pad_mm": { "type": "number", "default": 2.0, "description": "A pad whose short side is at least this counts as large (vias_in_large_pads), mm" },
                     "via_hole_gap": { "type": "number", "default": 0.25, "description": "Pad edge to via drill edge, mm (Eurocircuits tombstoning guide)" },
                     "share_max_gap": { "type": "number", "description": "A shared IC via must be this close to the capacitor pad (copper edge to pad edge), mm. Omitted: butted, i.e. no trace beyond the via-against-pad placement ((via_hole_gap + drill/2) - size/2 + 0.05; 0.15 mm for a 0.6/0.3 via), per learnemc-decoupling-widely-spaced-planes. A larger value (e.g. 0.5) is an explicit, unsourced opt-in that allows a short trace" },
                     "avoid_courtyards": { "type": "boolean", "default": true, "description": "No via in another part's courtyard on the pad's side" },
@@ -912,8 +914,32 @@ async fn handle_fanout_to_plane(
         ("clearance", args["clearance"].as_f64()),
         ("max_stub", args["max_stub"].as_f64()),
     ];
+    // Review G-L1: a via grid inside a large pad is the caller's choice.
+    let vias_in_large_pads = match args["vias_in_large_pads"].as_str().unwrap_or("grid") {
+        "grid" => true,
+        "never" => false,
+        _ => {
+            return Ok(CallToolResult::error_kind(
+                ToolErrorKind::InvalidArgument { field: "vias_in_large_pads".into(), reason: "must be 'grid' or 'never'".into() },
+                "invalid vias_in_large_pads: must be 'grid' or 'never'",
+            ))
+        }
+    };
+    let large_pad_mm = match args.get("large_pad_mm") {
+        None | Some(serde_json::Value::Null) => FanoutOptions::default().large_pad_mm,
+        Some(v) => match v.as_f64().filter(|v| v.is_finite() && *v > 0.0) {
+            Some(v) => v,
+            None => {
+                return Ok(CallToolResult::error_kind(
+                    ToolErrorKind::InvalidArgument { field: "large_pad_mm".into(), reason: "must be a number > 0".into() },
+                    "invalid large_pad_mm: must be a number > 0",
+                ))
+            }
+        },
+    };
     let options_for = move |net: &str| {
         let mut options = classes(net);
+        options.large_pad_mm = if vias_in_large_pads { large_pad_mm } else { f64::INFINITY };
         for (key, value) in overrides {
             if let Some(value) = value {
                 match key {
@@ -963,7 +989,7 @@ async fn handle_fanout_to_plane(
         "filled_capped" => true,
         _ => return Ok(invalid("via_in_pad", "must be 'never' or 'filled_capped'")),
     };
-    let mut settings = LowInductance { share_with_ic, via_in_pad, ..LowInductance::default() };
+    let mut settings = LowInductance { share_with_ic, via_in_pad, vias_in_large_pads, large_pad_mm, ..LowInductance::default() };
     if let Some(gap) = args["via_hole_gap"].as_f64() {
         if !(0.0..=2.0).contains(&gap) {
             return Ok(invalid("via_hole_gap", "must be between 0 and 2 mm"));
@@ -1410,6 +1436,14 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             "share_max_gap_mm": settings.share_max_gap_mm.map_or(json!("butted (no connecting trace beyond the own-via gap)"), |g| json!(g)),
             "avoid_courtyards": settings.avoid_courtyards,
         }) },
+        // Review G-L1: what was done with large pads, and the choice.
+        "large_pads": json!({
+            "vias_in_large_pads": if settings.vias_in_large_pads { "grid" } else { "never" },
+            "large_pad_mm": settings.large_pad_mm,
+            "default": "grid",
+            "via_grid_pads": fanout.pads.iter().filter(|d| d.action == "via_grid").map(|d| json!({"pad": d.pad, "reason": d.reason})).collect::<Vec<_>>(),
+            "note": "grid: open vias inside each pad whose short side is at least large_pad_mm (exposed or thermal pads; solder paste can wick into open vias: check the paste aperture). never: such pads get one stub via like any other pad. Konnect's default, not a fab rule: the choice is the caller's",
+        }),
         "pads": action_pads,
         "self_check": check,
     });
