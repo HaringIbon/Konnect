@@ -1712,6 +1712,12 @@ pub(crate) async fn handle_delete_vias(args: &serde_json::Value, ctx: &ToolConte
         return Ok(CallToolResult::error("delete_vias needs 'uuids' or 'at'"));
     }
     let tol = args["tolerance_mm"].as_f64().unwrap_or(0.05);
+    // Review F-L3: a tolerance is a non-negative finite distance. Every via
+    // within it of a position is selected (the dry run, the default, lists
+    // them first).
+    if !(tol.is_finite() && tol >= 0.0) {
+        return Ok(CallToolResult::error(format!("delete_vias: tolerance_mm {tol} is not a distance (>= 0 mm)")));
+    }
     let dry_run = args["dry_run"].as_bool().unwrap_or(true);
     let result = with_board_ipc_classified(ctx, &board, move |client, document| {
         let read = |client: &konnect_ipc::KiCadIpcClient| -> anyhow::Result<Vec<ViaRecord>> {
@@ -3049,8 +3055,17 @@ fn parse_route_path_args(
     if paths.is_empty() && vias.is_empty() {
         return Err(invalid("paths", "give at least one path or via".into()));
     }
+    // Review F-L2: a width, via size or drill that is given is a positive
+    // finite length, and a drill is smaller than its via.
+    let positive = |v: &serde_json::Value| v.is_null() || v.as_f64().is_some_and(|x| x.is_finite() && x > 0.0);
+    if !positive(&args["width"]) {
+        return Err(invalid("width", format!("{} is not a positive width in mm", args["width"])));
+    }
     let mut parsed = Vec::new();
     for (i, path) in paths.iter().enumerate() {
+        if !positive(&path["width"]) {
+            return Err(invalid("paths", format!("path {i}: width {} is not a positive width in mm", path["width"])));
+        }
         let layer = path["layer"].as_str().unwrap_or("").to_string();
         if konnect_ipc::builders::try_layer_from_name(&layer).is_err() || !konnect_sexp::layers::is_copper_name(&layer) {
             return Err(invalid("paths", format!("path {i}: '{layer}' is not a copper layer")));
@@ -3071,6 +3086,16 @@ fn parse_route_path_args(
     for (i, via) in vias.iter().enumerate() {
         if !(via["x"].is_number() && via["y"].is_number()) {
             return Err(invalid("vias", format!("via {i}: x and y are required")));
+        }
+        for key in ["size", "drill"] {
+            if !positive(&via[key]) {
+                return Err(invalid("vias", format!("via {i}: {key} {} is not a positive length in mm", via[key])));
+            }
+        }
+        if let (Some(size), Some(drill)) = (via["size"].as_f64(), via["drill"].as_f64()) {
+            if drill >= size {
+                return Err(invalid("vias", format!("via {i}: drill {drill} mm is not smaller than its size {size} mm")));
+            }
         }
     }
     Ok((parsed, vias))

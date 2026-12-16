@@ -27,3 +27,30 @@ async fn c_l0_an_empty_zone_filter_is_refused() {
         assert!(r.to_string().contains("empty") || r.to_string().contains("less than 1 item"), "{key}: {r}");
     }
 }
+
+/// F-L2: route_path refuses a zero or negative width and a via whose drill
+/// is not smaller than its size, before any IPC.
+#[tokio::test]
+async fn f_l2_route_path_refuses_impossible_widths_and_vias() {
+    let h = handler().await;
+    let path = json!([{"layer": "F.Cu", "points": [{"x": 0, "y": 0}, {"x": 1, "y": 0}]}]);
+    for (args, what) in [
+        (json!({"board": "/nonexistent/x.kicad_pcb", "net": "A", "width": 0, "paths": path}), "positive width"),
+        (json!({"board": "/nonexistent/x.kicad_pcb", "net": "A", "paths": [{"layer": "F.Cu", "width": -0.2, "points": [{"x": 0, "y": 0}, {"x": 1, "y": 0}]}]}), "positive width"),
+        (json!({"board": "/nonexistent/x.kicad_pcb", "net": "A", "vias": [{"x": 0, "y": 0, "size": 0.4, "drill": 0.4}]}), "not smaller than its size"),
+        (json!({"board": "/nonexistent/x.kicad_pcb", "net": "A", "vias": [{"x": 0, "y": 0, "size": 0}]}), "positive length"),
+    ] {
+        let r = raw(&h, 1, "route_path", args.clone()).await;
+        assert_eq!(r["isError"], true, "{args}: {r}");
+        assert!(r.to_string().contains(what), "{args}: {r}");
+    }
+}
+
+/// F-L3: delete_vias refuses a negative tolerance.
+#[tokio::test]
+async fn f_l3_delete_vias_refuses_a_negative_tolerance() {
+    let h = handler().await;
+    let r = raw(&h, 1, "delete_vias", json!({"board": "/nonexistent/x.kicad_pcb", "at": [{"x": 0, "y": 0}], "tolerance_mm": -1})).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("tolerance"), "{r}");
+}

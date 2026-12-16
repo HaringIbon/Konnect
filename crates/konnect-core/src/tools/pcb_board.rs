@@ -1959,7 +1959,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "board": { "type": "string" },
                     "uuids": { "type": "array", "items": { "type": "string" } },
                     "at": { "type": "array", "description": "Positions [{x, y, net?}] in mm", "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "net": { "type": "string" } }, "required": ["x", "y"] } },
-                    "tolerance_mm": { "type": "number", "default": 0.05 },
+                    "tolerance_mm": { "type": "number", "minimum": 0, "default": 0.05, "description": "Every via within this distance of a position is selected" },
                     "dry_run": { "type": "boolean", "default": true }
                 },
                 "required": ["board"]
