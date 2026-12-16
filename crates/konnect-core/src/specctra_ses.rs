@@ -504,14 +504,16 @@ fn locked_routing_counts(board_source: &str, all_fixed: bool) -> Result<(usize, 
     if all_fixed {
         return Ok((tracks.len(), tree.find_all("via").len()));
     }
+    // Review D13: `(locked yes)` or the older bare `locked` atom, as the
+    // native path reads it.
     if tracks
         .iter()
-        .any(|track| track.find_str("locked") != Some("yes"))
+        .any(|track| !crate::tools::routability::is_locked(track))
     {
         bail!("live board contains an existing track segment that is not locked");
     }
     let vias = tree.find_all("via");
-    if vias.iter().any(|via| via.find_str("locked") != Some("yes")) {
+    if vias.iter().any(|via| !crate::tools::routability::is_locked(via)) {
         bail!("live board contains an existing via that is not locked");
     }
     Ok((tracks.len(), vias.len()))
@@ -1104,6 +1106,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review D13: the strict path reads "locked" as the native path does:
+    /// `(locked yes)` or the older bare `locked` atom; `(locked no)` is not.
+    #[test]
+    fn locked_routing_reads_a_bare_locked_atom_as_the_native_path_does() {
+        let board = |lock: &str| format!("(kicad_pcb (segment (start 0 0) (end 1 0) (width 0.2) (layer \"F.Cu\") {lock} (net 1)) (via (at 1 0) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") {lock} (net 1)))");
+        assert_eq!(locked_routing_counts(&board("(locked yes)"), false).unwrap(), (1, 1));
+        assert_eq!(locked_routing_counts(&board("locked"), false).unwrap(), (1, 1));
+        assert!(locked_routing_counts(&board("(locked no)"), false).is_err());
+        assert!(locked_routing_counts(&board(""), false).is_err());
+    }
     use crate::specctra::export_dsn;
     use konnect_ipc::{IpcEffectiveRoutingRules, IpcRoutingRules};
 

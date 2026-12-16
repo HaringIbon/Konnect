@@ -899,7 +899,8 @@ pub(crate) struct TrackItem {
 }
 
 /// Whether a board item is locked: `(locked yes)` or a bare `locked` atom.
-fn is_locked(node: &SexpNode) -> bool {
+/// Review D13: the one reading for the strict and native Specctra paths too.
+pub(crate) fn is_locked(node: &SexpNode) -> bool {
     node.find("locked").is_some_and(|l| l.get(1).and_then(SexpNode::as_str) != Some("no"))
         || node.children().unwrap_or_default().iter().any(|c| c.as_str() == Some("locked"))
 }

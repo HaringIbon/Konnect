@@ -1572,10 +1572,8 @@ fn footprint_kiids(board: &SexpNode) -> Result<BTreeMap<String, String>> {
 /// on top of the board, and an unlocked track the router moved would be added
 /// a second time. The counts bind the manifest to the board.
 fn locked_routing(board: &SexpNode) -> Result<(usize, usize)> {
-    let locked = |node: &&SexpNode| {
-        node.find_str("locked") == Some("yes")
-            || node.children().unwrap_or_default().iter().any(|c| c.as_str() == Some("locked"))
-    };
+    // Review D13: the same reading as the strict path.
+    let locked = |node: &&SexpNode| crate::tools::routability::is_locked(node);
     if !board.find_all("arc").is_empty() {
         bail!("board has a routed arc; existing routing must be straight, locked tracks");
     }

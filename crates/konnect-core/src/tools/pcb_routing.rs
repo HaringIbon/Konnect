@@ -2940,6 +2940,11 @@ mod rip_up_tests {
         assert_eq!(project_for_drc(&already), already, "an error setting is copied verbatim");
         assert_eq!(project_for_drc("{\"meta\": {}}"), "{\"meta\": {}}", "no setting: KiCad's default (error) applies");
         assert_eq!(project_for_drc("not json"), "not json");
+        // Review C-L2: an ignored blocking rule is reported in the copy too.
+        let hidden = r#"{"board": {"design_settings": {"rule_severities": {"shorting_items": "ignore", "clearance": "ignore", "silk_overlap": "ignore"}}}}"#;
+        let fixed: serde_json::Value = serde_json::from_str(&project_for_drc(hidden)).unwrap();
+        let s = &fixed["board"]["design_settings"]["rule_severities"];
+        assert_eq!((s["shorting_items"].as_str(), s["clearance"].as_str(), s["silk_overlap"].as_str()), (Some("error"), Some("error"), Some("ignore")), "{s}");
     }
 
     #[test]
@@ -3989,6 +3994,10 @@ async fn route_path_offline(
             body["checkpoint_before"] = json!(checkpoint);
             body["undo"] = json!(format!("written to the saved file (KiCad does not hold it): restore_checkpoint '{checkpoint}' puts the file back"));
             body["next_step"] = json!("the saved board file holds the route; open it in KiCad, or keep working offline");
+            // Review C-L5: the gate refilled a copy; the written file keeps
+            // the zone fills from before the route.
+            body["zones_stale"] = json!(true);
+            body["zones_note"] = json!("the written file's zone fills are from before this route (the DRC gate refilled a copy): refill the zones (refill_zones with KiCad open, or a DRC run with refill) before exporting");
             *text = body.to_string();
         }
     }
@@ -4601,9 +4610,18 @@ fn project_for_drc(text: &str) -> String {
     let Ok(mut project) = serde_json::from_str::<serde_json::Value>(text) else {
         return text.to_string();
     };
-    let severity = &mut project["board"]["design_settings"]["rule_severities"]["unconnected_items"];
-    if severity.as_str() == Some("ignore") {
-        *severity = serde_json::Value::String("error".into());
+    // Review C-L2: the rules the gate always blocks on are reported too; a
+    // project that ignores them would hide a short or a clearance error from
+    // the gate (KiCad does not report an ignored rule at all).
+    let mut changed = false;
+    for rule in std::iter::once("unconnected_items").chain(ALWAYS_BLOCKING) {
+        let severity = &mut project["board"]["design_settings"]["rule_severities"][rule];
+        if severity.as_str() == Some("ignore") {
+            *severity = serde_json::Value::String("error".into());
+            changed = true;
+        }
+    }
+    if changed {
         return serde_json::to_string_pretty(&project).unwrap_or_else(|_| text.to_string());
     }
     text.to_string()
