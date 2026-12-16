@@ -8349,6 +8349,10 @@ mod tests {
         assert!(!is_error, "{applied:#}");
         assert_eq!(applied["status"], "applied", "{applied:#}");
         assert!(!bom_excluded(&sync), "cleared, as KiCad's update does");
+        // The symbol setting it again is the symbol's word: ready, no accept.
+        let plan = sync.dry_run(&excluded).await;
+        assert_eq!(plan["status"], "ready", "{plan:#}");
+        assert_eq!(plan["diff"]["attributes_changed"]["count"], 1);
     }
 
     /// Item 1 through `tools/call`: a pad moves onto the net of a pour that

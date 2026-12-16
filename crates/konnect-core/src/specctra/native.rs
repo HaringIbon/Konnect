@@ -2712,6 +2712,29 @@ mod group_tests {
         drop(dir);
     }
 
+    /// Review H-L2: a `.kicad_dru` board-wide spacing floor above the class
+    /// clearance raises the DSN's clearances to it, and the export says so.
+    #[test]
+    fn a_dru_spacing_floor_above_the_class_clearance_raises_the_dsn_clearance() {
+        let (dir, path) = board_file(BOARD);
+        std::fs::write(path.with_extension("kicad_pro"), r#"{"net_settings": {"classes": [{"name": "Default", "track_width": 0.2, "clearance": 0.2}]}}"#).unwrap();
+        std::fs::write(
+            path.with_extension("kicad_dru"),
+            "(version 1)\n(rule \"fab: jlcpcb track to pad\"\n  (severity error)\n  (condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\")\n  (constraint physical_clearance (min 0.25mm)))\n",
+        )
+        .unwrap();
+        let export = lower_grouped(&path, BOARD, DSN, Some(&nets(&["/SDA", "/SCL"]))).unwrap();
+        let floor = export.clearance_floor.clone().expect("a clearance was raised");
+        assert_eq!((floor.mm, floor.rule.as_str()), (0.25, "fab: jlcpcb track to pad"));
+        assert!(!floor.raised.is_empty(), "{floor:?}");
+        let root = super::parse_dsn_sexp(&export.bundle.dsn).unwrap();
+        for class in root.find("network").unwrap().find_all("class") {
+            let clearance = class.find("rule").and_then(|r| r.find("clearance")).and_then(|c| c.get(1)).and_then(super::SexpNode::as_str).and_then(|v| v.parse::<f64>().ok());
+            assert!(clearance.is_none_or(|c| c >= 250.0), "{class:?}");
+        }
+        drop(dir);
+    }
+
     #[test]
     fn existing_copper_is_fixed_for_the_group_and_an_obstacle_for_the_rest() {
         let (board, dsn) = with_unlocked_copper();
