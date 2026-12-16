@@ -178,6 +178,21 @@ mod tests {
         assert_eq!(fields(&out).unwrap().iter().filter(|(n, _)| *n == 30).count(), 1);
     }
 
+    /// Review G-M1: a known field KiCad wrote explicitly at its default
+    /// (prost drops it on the round trip, so it looks unknown) is not carried
+    /// over the edit that sets it.
+    #[test]
+    fn an_explicit_default_never_overrides_the_edit() {
+        // FootprintInstance field 5 (locked) written as varint 0.
+        let original = [0x28u8, 0x00];
+        let edited = board::FootprintInstance { locked: crate::gen::kiapi::common::types::LockedState::LsLocked as i32, ..Default::default() };
+        let out = reencode_keeping_unknown(&original, &edited).unwrap();
+        assert_eq!(board::FootprintInstance::decode(out.as_slice()).unwrap().locked, crate::gen::kiapi::common::types::LockedState::LsLocked as i32);
+        // Not set by the edit: carried, and it decodes as the default it was.
+        let out = reencode_keeping_unknown(&original, &board::FootprintInstance::default()).unwrap();
+        assert_eq!(board::FootprintInstance::decode(out.as_slice()).unwrap().locked, 0);
+    }
+
     /// Review A-8: a length-delimited field whose length is near u64::MAX
     /// is an error, not an overflow panic (debug) or a wrapped offset that a
     /// later slice panics on (release).
