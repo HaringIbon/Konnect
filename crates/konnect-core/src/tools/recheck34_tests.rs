@@ -504,3 +504,50 @@ async fn previous_state_round_u64_max_saturates() {
     let p1 = call(&h, 2, "check_routability", json!({"board": path, "airwires": "mst", "previous_state": state})).await;
     assert_eq!(p1["rip_up_state"]["round"], json!(u64::MAX), "{}", p1["rip_up_state"]);
 }
+
+/// Review D5: without a route log, two pre-checks with nothing done in
+/// between (the second given the first's rip_up_state, as log_note asks)
+/// are one round, not a reroute round; with `rerouted: true` it is one.
+#[tokio::test]
+async fn d5_an_echo_after_nothing_ran_is_no_reroute_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    std::fs::write(dir.path().join("X.intent.json"), r#"{"schema": 1}"#).unwrap();
+    std::fs::write(dir.path().join(".konnect"), "not a dir").unwrap();
+    B::new().write(&path);
+    let h = handler().await;
+    let p0 = call(&h, 1, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    assert_eq!(p0["rip_up_state"]["rerouted"], json!(false), "the reply says nothing ran: {}", p0["rip_up_state"]);
+    let p1 = call(&h, 2, "check_routability", json!({"board": path, "airwires": "mst", "previous_state": p0["rip_up_state"]})).await;
+    assert_eq!(p1["rip_up_state"]["round"], p0["rip_up_state"]["round"], "nothing ran: same round");
+    assert_eq!(p1["rip_up_state"]["rerouted_before_this_round"], json!(false));
+    let mut without = p0["rip_up_state"].clone();
+    without.as_object_mut().unwrap().remove("rerouted");
+    let p1b = call(&h, 3, "check_routability", json!({"board": path, "airwires": "mst", "previous_state": without})).await;
+    assert_eq!(p1b["rip_up_state"]["rerouted_before_this_round"], json!(false), "a missing rerouted is false");
+    let mut ran = p1["rip_up_state"].clone();
+    ran["rerouted"] = json!(true);
+    let p2 = call(&h, 4, "check_routability", json!({"board": path, "airwires": "mst", "previous_state": ran})).await;
+    assert_eq!(p2["rip_up_state"]["rerouted_before_this_round"], json!(true));
+    assert_eq!(p2["rip_up_state"]["round"].as_u64(), p1["rip_up_state"]["round"].as_u64().map(|r| r + 1));
+}
+
+/// Review R3-M2: a planner's reply names the planning floor and the
+/// spacing rules it did not plan with.
+#[tokio::test]
+async fn r3_m2_check_routability_reports_the_planning_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("X.kicad_pcb");
+    B::new().write(&path);
+    std::fs::write(
+        path.with_extension("kicad_dru"),
+        "(version 1)\n(rule \"fab: jlcpcb track to pad\" (condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\") (constraint physical_clearance (min 0.2mm)))\n(rule \"HV\" (condition \"A.hasNetclass('HV')\") (constraint clearance (min 1.5mm)))\n",
+    )
+    .unwrap();
+    let h = handler().await;
+    let p = call(&h, 1, "check_routability", json!({"board": path, "airwires": "mst"})).await;
+    let report = &p["clearance_floor_rules"];
+    assert_eq!(report["applied"]["rule"], "fab: jlcpcb track to pad", "{report}");
+    assert_eq!(report["not_applied"][0]["rule"], "HV", "{report}");
+    assert_eq!(report["declined"], json!(false), "{report}");
+}

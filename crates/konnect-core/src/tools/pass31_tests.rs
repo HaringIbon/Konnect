@@ -386,6 +386,8 @@ mod route_path_offline {
         let written = std::fs::read_to_string(&board).unwrap();
         assert_eq!(written.matches("(segment").count(), 3, "{written}");
         assert!(done["checkpoint_before"].is_string());
+        // Review C-L5: the reply says the written fills are stale.
+        assert_eq!(done["zones_stale"], true, "{done}");
         let report = crate::tools::cli::run_drc(&kicad_cli(), &board, false).await.unwrap();
         assert!(report.violations.iter().all(|v| v.severity != "error"), "{:?}", report.violations);
     }
@@ -496,6 +498,8 @@ async fn tidy_routes_straightens_unlocked_jogs_and_leaves_locked_copper() {
     let (err, done) = call(&handler, "tidy_routes", json!({"board": board, "dry_run": false})).await;
     assert!(!err, "{done}");
     assert!(done["checkpoint_before"].is_string());
+    // Review C-L5: the reply says the written fills are stale.
+    assert_eq!(done["zones_stale"], true, "{done}");
     let report = crate::tools::cli::run_drc(&kicad_cli(), &board, false).await.unwrap();
     assert!(report.violations.iter().all(|v| v.severity != "error"), "{:?}", report.violations);
     let unconnected = report.unconnected_items.map(|u| u.len()).unwrap_or(99);

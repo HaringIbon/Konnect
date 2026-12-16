@@ -102,9 +102,19 @@ impl FaultAfterCommit {
     /// As [`Self::wrap`], failing only the first `times` matching commands
     /// after the commit (a read that fails once, then KiCad answers again).
     pub(crate) fn wrap_first(inner: MockIpcServer, fail: &'static [&'static str], status: kiapi::common::ApiStatusCode, times: usize) -> Self {
+        Self::wrap_with(inner, fail, status, times, false)
+    }
+
+    /// As [`Self::wrap`], failing the matching commands from the start (not
+    /// only after a commit): e.g. an `EndCommit` that KiCad does not answer.
+    pub(crate) fn wrap_from_start(inner: MockIpcServer, fail: &'static [&'static str], status: kiapi::common::ApiStatusCode) -> Self {
+        Self::wrap_with(inner, fail, status, usize::MAX, true)
+    }
+
+    fn wrap_with(inner: MockIpcServer, fail: &'static [&'static str], status: kiapi::common::ApiStatusCode, times: usize, from_start: bool) -> Self {
         let left = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(times));
         let inner_address = inner.address().to_string();
-        let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(from_start));
         let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let seen = committed.clone();
         let front = MockIpcServer::spawn("fault-after-commit", move |request| {

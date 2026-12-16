@@ -392,6 +392,19 @@ struct SyncDiagnostic {
     footprint_id: Option<String>,
 }
 
+/// Review G-L4: a footprint on the board that no schematic component
+/// matched. The sync never deletes it; the caller keeps it (and may mark it
+/// board-only so KiCad's parity check does not list it) or deletes it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct BoardOnlyFootprint {
+    reference: String,
+    footprint_id: String,
+    value: String,
+    /// KiCad's "Not in schematic" attribute is set.
+    marked_board_only: bool,
+    locked: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct SyncPlan {
     status: PlanStatus,
@@ -415,6 +428,9 @@ struct SyncPlan {
     removed_nets: Vec<String>,
     /// Set on a conflict: what the plan would have changed.
     would_change: Option<WouldChange>,
+    /// Review G-L4: the board footprints no schematic component matched,
+    /// which the sync keeps; listed so the caller can decide each one.
+    board_only: Vec<BoardOnlyFootprint>,
     /// Added footprints and how many library zones each carries; set by the
     /// handler once the library footprints are prepared.
     #[serde(skip)]
@@ -608,7 +624,8 @@ pub(crate) async fn handle_update_pcb_from_schematic(
     let ipc_board = board.clone();
     let library_board = board.clone();
     let intent_nets = intent_nets(&board);
-    let paths = ResponsePaths { schematic: schematic.clone(), board: board.clone(), full, restore: restore.clone(), intent_nets: intent_nets.0, intent_note: intent_nets.1 };
+    let accept_attribute_changes = args["accept_attribute_changes"].as_bool().unwrap_or(false);
+    let paths = ResponsePaths { schematic: schematic.clone(), board: board.clone(), full, restore: restore.clone(), intent_nets: intent_nets.0, intent_note: intent_nets.1, accept_attribute_changes };
     let style = FieldStyle::of_project(&board);
     let result = attempt_ipc_write(
         ctx,
@@ -666,8 +683,12 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             restage_additions(&mut plan, &prepared, snapshot.state.bounds);
             refresh_revision_with_staging(&mut plan);
 
+            // Review H-M4: a plan that clears fabrication attributes the
+            // symbols do not state waits for the caller's word.
+            let undecided = !accept_attribute_changes && !cleared_attributes(&plan).is_empty();
             if dry_run || plan.status == PlanStatus::Conflict {
                 let status = match plan.status {
+                    PlanStatus::Ready if undecided => "needs_decision",
                     PlanStatus::Ready => "ready",
                     PlanStatus::Noop => "noop",
                     PlanStatus::Conflict => "conflict",
@@ -688,6 +709,11 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             }
             if plan.status == PlanStatus::Noop {
                 return Ok(sync_response(&plan, "noop", hierarchy.len(), None));
+            }
+            if undecided {
+                let mut refused = sync_response(&plan, "needs_decision", hierarchy.len(), None);
+                refused.is_error = true;
+                return Ok(refused);
             }
 
             let (creates, mut updates) = build_mutation_items(&plan, &prepared, &snapshot, &library, &style)?;
@@ -753,12 +779,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             reason.premise()
         )),
         BoardWrite::Refused(result) => {
-            // Preserve the structured uncertain outcome instead of claiming
-            // the sync was a preflight conflict with no applied changes.
-            if matches!(
-                crate::mcp::error::extract_error_kind(&result).as_deref(),
-                Some("ipc_outcome_unknown" | "ipc_batch_recovered" | "failed_after_commit")
-            ) {
+            if super::commit_outcome::refusal_may_have_changed_the_board(&result) {
                 return Ok(result);
             }
             let message = result
@@ -785,6 +806,8 @@ struct ResponsePaths {
     intent_nets: BTreeSet<String>,
     /// Review F-INT1: why the intent could not be read, when it could not.
     intent_note: Option<String>,
+    /// Review H-M4: the caller accepts the cleared attributes the plan shows.
+    accept_attribute_changes: bool,
 }
 
 /// The nets a board's design intent names; empty when it has none. The
@@ -897,6 +920,19 @@ fn sync_diff(plan: &SyncPlan, readback: Option<&Readback>, full: bool) -> serde_
             // The sync never deletes a footprint; board-only ones are kept.
             "removed": [],
             "board_only_kept": plan.counts.board_only_preserved.planned,
+            // Review G-L4: each one, for the caller to decide.
+            "board_only": plan.board_only.iter().map(|f| serde_json::json!({
+                "reference": f.reference,
+                "footprint_id": f.footprint_id,
+                "value": f.value,
+                "marked_board_only": f.marked_board_only,
+                "locked": f.locked,
+                "choices": if f.marked_board_only {
+                    "kept, marked not in schematic; delete_component removes it if it should go"
+                } else {
+                    "kept; KiCad's schematic parity lists it as an extra footprint: mark it with set_footprint_attributes board_only=true (fiducial, hole, logo), delete it with delete_component, or add its symbol to the schematic"
+                },
+            })).collect::<Vec<_>>(),
         },
         "pad_nets_changed": {"count": pads.len(), "pads": capped(&pads, full)},
         "zones": {
@@ -928,6 +964,21 @@ fn sync_diff(plan: &SyncPlan, readback: Option<&Readback>, full: bool) -> serde_
     diff
 }
 
+/// The footprints whose fabrication attributes the plan clears (set on the
+/// footprint, not stated by the symbol), as "J3 (exclude_from_bom, …)".
+fn cleared_attributes(plan: &SyncPlan) -> Vec<String> {
+    plan.changes
+        .iter()
+        .filter_map(|c| match c {
+            PlannedChange::Update { reference, attributes_changed, .. } => {
+                let gone: Vec<&str> = attributes_changed.iter().filter(|a| a.from && !a.to).map(|a| a.attribute).collect();
+                (!gone.is_empty()).then(|| format!("{reference} ({})", gone.join(", ")))
+            }
+            PlannedChange::Add { .. } => None,
+        })
+        .collect()
+}
+
 /// The next steps, first in the response (action-first, Pass 26).
 fn sync_actions(plan: &SyncPlan, status: &str, readback: Option<&Readback>, paths: &ResponsePaths) -> Vec<serde_json::Value> {
     let mut actions = Vec::new();
@@ -944,10 +995,15 @@ fn sync_actions(plan: &SyncPlan, status: &str, readback: Option<&Readback>, path
         RestoreZones::All => serde_json::json!("all"),
         RestoreZones::Only(references) => serde_json::json!(references),
     };
+    let cleared = cleared_attributes(plan);
+    let mut apply_args = serde_json::json!({"schematic": paths.schematic, "board": paths.board, "dry_run": false, "expected_plan_revision": plan.plan_revision});
+    if !restore_arg.is_null() {
+        apply_args["restore_footprint_zones"] = restore_arg.clone();
+    }
     if status == "ready" {
-        let mut args = serde_json::json!({"schematic": paths.schematic, "board": paths.board, "dry_run": false, "expected_plan_revision": plan.plan_revision});
-        if !restore_arg.is_null() {
-            args["restore_footprint_zones"] = restore_arg.clone();
+        let mut args = apply_args.clone();
+        if paths.accept_attribute_changes && !cleared.is_empty() {
+            args["accept_attribute_changes"] = serde_json::json!(true);
         }
         actions.push(serde_json::json!({
             "action": "apply",
@@ -956,18 +1012,23 @@ fn sync_actions(plan: &SyncPlan, status: &str, readback: Option<&Readback>, path
             "why": "the dry run is ready; applying it changes exactly diff, in one KiCad undo step",
         }));
     }
-    let cleared: Vec<String> = plan
-        .changes
-        .iter()
-        .filter_map(|c| match c {
-            PlannedChange::Update { reference, attributes_changed, .. } => {
-                let gone: Vec<&str> = attributes_changed.iter().filter(|a| a.from && !a.to).map(|a| a.attribute).collect();
-                (!gone.is_empty()).then(|| format!("{reference} ({})", gone.join(", ")))
-            }
-            PlannedChange::Add { .. } => None,
-        })
-        .collect();
-    if status == "ready" && !cleared.is_empty() {
+    // Review H-M4: the choice is the caller's, both ways are offered.
+    if status == "needs_decision" {
+        let mut accept = apply_args.clone();
+        accept["accept_attribute_changes"] = serde_json::json!(true);
+        actions.push(serde_json::json!({
+            "action": "decide_attribute_changes",
+            "count": cleared.len(),
+            "tool": null,
+            "cleared": cleared,
+            "options": [
+                {"choice": "keep", "tool": "set_symbol_flags", "why": "set the attributes on the symbols (exclude_from_bom, exclude_from_pos_files, dnp), save the schematic and dry-run again: the plan then keeps them"},
+                {"choice": "accept", "tool": "update_pcb_from_schematic", "args": accept, "why": "apply this plan and clear the attributes, as KiCad's own update does (the symbol decides)"},
+            ],
+            "why": "the plan clears footprint fabrication attributes the symbols do not state; the apply is refused until the caller decides (accept_attribute_changes: true, or the symbols set them); diff.attributes_changed shows old and new",
+        }));
+    }
+    if (status == "ready" || status == "needs_decision") && !cleared.is_empty() {
         actions.push(serde_json::json!({
             "action": "review_cleared_attributes",
             "count": cleared.len(),
@@ -1591,6 +1652,14 @@ fn plan_sync_with(
     let (zones, removed_nets) = plan_zones(board, &changes, &pad_changes, &restored_bounds, &mut diagnostics);
 
     counts.board_only_preserved.planned = board.footprints.len() - matched.len();
+    let mut board_only: Vec<BoardOnlyFootprint> = board
+        .footprints
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !matched.contains(index))
+        .map(|(_, f)| BoardOnlyFootprint { reference: f.reference.clone(), footprint_id: f.footprint_id.clone(), value: f.value.clone(), marked_board_only: f.not_in_schematic, locked: f.locked })
+        .collect();
+    board_only.sort_by(|a, b| a.reference.cmp(&b.reference).then(a.footprint_id.cmp(&b.footprint_id)));
     counts.conflicts.planned = diagnostics.len();
     let would_change = (!diagnostics.is_empty()).then(|| WouldChange {
         footprints_added: changes.iter().filter(|c| matches!(c, PlannedChange::Add { .. })).count(),
@@ -1640,6 +1709,7 @@ fn plan_sync_with(
         embedded_not_added: Vec::new(),
         removed_nets,
         would_change,
+        board_only,
         // Set by the handler from the snapshot this plan was made against.
         staging: None,
     }
@@ -2223,15 +2293,10 @@ fn update_footprint_item(
         add_zones(&mut footprint, zones, pose, extras.inner_layers)?;
     }
 
-    // Fields the vendored proto lacks (KiCad 10.0.7+: embedded files,
-    // variants, unit info) go back exactly as KiCad sent them (Pass 30).
-    let mut packed = konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance");
-    packed.value = konnect_ipc::wire::carry_unknown_fields(
-        &item.value,
-        packed.value,
-        konnect_ipc::wire::FOOTPRINT_INSTANCE_KNOWN_FIELDS,
-    )
-    .context("KiCad sent a footprint Konnect cannot re-encode")?;
+    // Fields a KiCad newer than the vendored proto sends go back exactly as
+    // KiCad sent them (Pass 30, review G-M1).
+    let packed = konnect_ipc::wire::pack_keeping_unknown(&item.value, &footprint, "kiapi.board.types.FootprintInstance")
+        .context("KiCad sent a footprint Konnect cannot re-encode")?;
     Ok(packed)
 }
 
@@ -2309,8 +2374,7 @@ fn apply_footprint_fields(
             });
         // A pad KiCad 10.0.7+ sent keeps its teardrop, zone-layer and fab
         // property fields, which the vendored proto lacks (Pass 30).
-        let mut packed = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
-        packed.value = konnect_ipc::wire::carry_unknown_fields(&child.value, packed.value, konnect_ipc::wire::PAD_KNOWN_FIELDS)
+        let packed = konnect_ipc::wire::pack_keeping_unknown(&child.value, &pad, "kiapi.board.types.Pad")
             .with_context(|| format!("footprint {reference} has a pad Konnect cannot re-encode"))?;
         *child = packed;
     }
@@ -2468,7 +2532,8 @@ fn apply_symbol_fields(
                 let mut slot = Some(field);
                 set_field_text(&mut slot, name, text);
                 field = slot.expect("set");
-                *child = konnect_ipc::builders::pack_any(&field, "kiapi.board.types.Field");
+                // Review G-M1: a later KiCad's field fields go back as sent.
+                *child = konnect_ipc::wire::pack_keeping_unknown(&child.value, &field, "kiapi.board.types.Field")?;
             }
             break;
         }
@@ -4346,7 +4411,7 @@ mod tests {
         assert!(nets.is_empty());
         let design = unassigned_design();
         let plan = plan_sync(UNASSIGNED, &design, &board_with(vec![]));
-        let result = sync_response(&plan, "ready", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: board.clone(), full: false, restore: RestoreZones::None, intent_nets: nets, intent_note: note });
+        let result = sync_response(&plan, "ready", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: board.clone(), full: false, restore: RestoreZones::None, intent_nets: nets, intent_note: note, accept_attribute_changes: false });
         let text = match result.content.first() {
             Some(crate::mcp::protocol::ToolContent::Text { text }) => text.clone(),
             other => panic!("expected text content, got {other:?}"),
@@ -4361,7 +4426,7 @@ mod tests {
     fn the_response_names_the_collection_in_the_plural_and_the_count_in_the_singular() {
         let design = unassigned_design();
         let plan = plan_sync(UNASSIGNED, &design, &board_with(vec![]));
-        let result = sync_response(&plan, "ready", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new(), intent_note: None });
+        let result = sync_response(&plan, "ready", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new(), intent_note: None, accept_attribute_changes: false });
         let text = match result.content.first() {
             Some(crate::mcp::protocol::ToolContent::Text { text }) => text.clone(),
             other => panic!("expected text content, got {other:?}"),
@@ -5196,6 +5261,32 @@ mod tests {
         let pad = &back.definition.unwrap().items[0];
         assert!(pad.value.ends_with(&heatsink), "the pad's fab property survives");
         assert_eq!(kiapi::board::types::Pad::decode(pad.value.as_slice()).unwrap().net.unwrap().name, "GND");
+    }
+
+    /// Review G-L4: every board footprint no component matched is listed
+    /// with its board-only flag and the caller's choices, in the plan and in
+    /// the reply's diff; nothing is removed.
+    #[test]
+    fn board_only_footprints_are_listed_for_the_callers_choice() {
+        let design = ExportedDesign { components: vec![resistor("R1", "/sheet/r1")], skipped: Vec::new(), unassigned: Vec::new() };
+        let mut hole = board_resistor("H1", None);
+        hole.footprint_id = "MountingHole:MountingHole_3.2mm_M3".into();
+        hole.pad_nets.clear();
+        hole.not_in_schematic = true;
+        let mut fid = board_resistor("FID1", None);
+        fid.footprint_id = "Fiducial:Fiducial_1mm_Mask2mm".into();
+        fid.pad_nets.clear();
+        let board = board_with(vec![board_resistor("R1", Some("/sheet/r1")), hole, fid]);
+        let plan = plan_sync("netlist bytes", &design, &board);
+        assert_eq!(plan.counts.board_only_preserved.planned, 2);
+        let refs: Vec<(&str, bool)> = plan.board_only.iter().map(|f| (f.reference.as_str(), f.marked_board_only)).collect();
+        assert_eq!(refs, vec![("FID1", false), ("H1", true)]);
+        let diff = sync_diff(&plan, None, false);
+        let rows = diff["footprints"]["board_only"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{diff}");
+        assert!(rows[0]["choices"].as_str().unwrap().contains("set_footprint_attributes"), "{}", rows[0]);
+        assert_eq!(rows[1]["marked_board_only"], true);
+        assert_eq!(diff["footprints"]["removed"], serde_json::json!([]));
     }
 
     #[test]
@@ -6640,6 +6731,7 @@ mod tests {
             embedded_not_added: Vec::new(),
             removed_nets: Vec::new(),
             would_change: None,
+            board_only: Vec::new(),
             staging: None,
         }
     }
@@ -7431,7 +7523,7 @@ mod tests {
     #[test]
     fn a_plan_that_never_reached_the_board_reports_no_staging() {
         let plan = plan_adding(Vec::new());
-        let body = match &sync_response(&plan, "conflict", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new(), intent_note: None }).content[0] {
+        let body = match &sync_response(&plan, "conflict", 1, None, &ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new(), intent_note: None, accept_attribute_changes: false }).content[0] {
             ToolContent::Text { text } => serde_json::from_str::<serde_json::Value>(text).unwrap(),
             _ => panic!("sync response was not JSON text"),
         };
@@ -8096,7 +8188,7 @@ mod tests {
 		(polygon (pts (xy 1.27 -0.635) (xy -1.27 -0.635) (xy -1.27 0.635) (xy 1.27 0.635)))))"#;
 
     fn response_json(plan: &SyncPlan, status: &str, readback: Option<&super::Readback>) -> serde_json::Value {
-        let paths = ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new(), intent_note: None };
+        let paths = ResponsePaths { schematic: PathBuf::from("a.kicad_sch"), board: PathBuf::from("a.kicad_pcb"), full: false, restore: RestoreZones::None, intent_nets: BTreeSet::new(), intent_note: None, accept_attribute_changes: false };
         match &sync_response(plan, status, 1, readback, &paths).content[0] {
             ToolContent::Text { text } => serde_json::from_str(text).unwrap(),
             _ => panic!("not JSON text"),
@@ -8254,6 +8346,80 @@ mod tests {
             assert_eq!(applied["status"], "applied", "{applied:#}");
             applied
         }
+    }
+
+    /// Review H-M4 through `tools/call`: a plan that clears a footprint's
+    /// "exclude from BOM" (set, and no longer stated by the symbol) is
+    /// `needs_decision`, offers both choices, and its apply is refused
+    /// without `accept_attribute_changes`; with it, the dry run is ready and
+    /// the apply clears the attribute.
+        /// Review H-M1: a refusal stating the change may be on the board (a lost
+    /// board after a change says unknown) is passed on, not rewritten into a
+    /// conflict with nothing applied; one stating not_committed, or none, is.
+    #[test]
+    fn a_sync_refusal_that_states_a_change_is_kept() {
+        use crate::tools::commit_outcome::with_outcome;
+        let body = |kind: &str| crate::mcp::protocol::CallToolResult {
+            content: vec![crate::mcp::protocol::ToolContent::Text { text: serde_json::json!({"message": "KiCad no longer has the board open", "error": {"kind": kind}}).to_string() }],
+            is_error: true,
+        };
+        let refusal = || body("unsafe_file_fallback");
+        assert!(crate::tools::commit_outcome::refusal_may_have_changed_the_board(&with_outcome(refusal(), konnect_ipc::CommitOutcome::Unknown)));
+        assert!(crate::tools::commit_outcome::refusal_may_have_changed_the_board(&with_outcome(refusal(), konnect_ipc::CommitOutcome::Committed)));
+        assert!(!crate::tools::commit_outcome::refusal_may_have_changed_the_board(&with_outcome(refusal(), konnect_ipc::CommitOutcome::NotCommitted)));
+        assert!(!crate::tools::commit_outcome::refusal_may_have_changed_the_board(&refusal()));
+        assert!(crate::tools::commit_outcome::refusal_may_have_changed_the_board(&body("ipc_outcome_unknown")));
+    }
+
+#[tokio::test]
+    async fn served_sync_waits_for_a_decision_before_clearing_an_exclusion() {
+        let sync = ServedSync::new().await;
+        let plain = netlist_with(&[("C1", STOCK_0603, &[("1", "N1"), ("2", "GND")], &[])]);
+        let excluded = plain.replacen("(value \"part\")", "(value \"part\") (property (name \"exclude_from_bom\"))", 1);
+        assert_ne!(plain, excluded);
+        sync.apply_ready(&excluded).await;
+        let bom_excluded = |s: &ServedSync| s.footprint("C1").attributes.unwrap_or_default().exclude_from_bill_of_materials;
+        assert!(bom_excluded(&sync), "the first apply set it from the symbol");
+
+        let plan = sync.dry_run(&plain).await;
+        assert_eq!(plan["status"], "needs_decision", "{plan:#}");
+        let decide = &plan["needs_action"][0];
+        assert_eq!(decide["action"], "decide_attribute_changes", "{plan:#}");
+        assert_eq!(decide["cleared"], serde_json::json!(["C1 (exclude_from_bom)"]));
+        assert_eq!(decide["options"][0]["choice"], "keep");
+        assert_eq!(decide["options"][1]["args"]["accept_attribute_changes"], true);
+        assert!(!plan["needs_action"].as_array().unwrap().iter().any(|a| a["action"] == "apply"), "no plain apply: {plan:#}");
+        assert_eq!(plan["diff"]["attributes_changed"]["count"], 1, "old and new are shown");
+
+        let apply = |accept: Option<bool>, revision: &serde_json::Value| {
+            let mut args = serde_json::json!({"schematic": sync.schematic.to_string_lossy(), "board": sync.board.to_string_lossy(), "dry_run": false, "expected_plan_revision": revision});
+            if let Some(accept) = accept {
+                args["accept_attribute_changes"] = serde_json::json!(accept);
+            }
+            args
+        };
+        let (is_error, refused) = sync.call(apply(None, &plan["plan_revision"])).await;
+        assert!(is_error, "{refused:#}");
+        assert_eq!(refused["status"], "needs_decision", "{refused:#}");
+        assert!(bom_excluded(&sync), "nothing was changed");
+        let (is_error, refused) = sync.call(apply(Some(false), &plan["plan_revision"])).await;
+        assert!(is_error && refused["status"] == "needs_decision", "{refused:#}");
+
+        let mut dry = apply(Some(true), &serde_json::Value::Null);
+        dry["dry_run"] = serde_json::json!(true);
+        dry.as_object_mut().unwrap().remove("expected_plan_revision");
+        let (_, accepted) = sync.call(dry).await;
+        assert_eq!(accepted["status"], "ready", "{accepted:#}");
+        assert_eq!(accepted["needs_action"][0]["args"]["accept_attribute_changes"], true, "{accepted:#}");
+        assert!(accepted["needs_action"].as_array().unwrap().iter().any(|a| a["action"] == "review_cleared_attributes"), "{accepted:#}");
+        let (is_error, applied) = sync.call(apply(Some(true), &plan["plan_revision"])).await;
+        assert!(!is_error, "{applied:#}");
+        assert_eq!(applied["status"], "applied", "{applied:#}");
+        assert!(!bom_excluded(&sync), "cleared, as KiCad's update does");
+        // The symbol setting it again is the symbol's word: ready, no accept.
+        let plan = sync.dry_run(&excluded).await;
+        assert_eq!(plan["status"], "ready", "{plan:#}");
+        assert_eq!(plan["diff"]["attributes_changed"]["count"], 1);
     }
 
     /// Item 1 through `tools/call`: a pad moves onto the net of a pour that

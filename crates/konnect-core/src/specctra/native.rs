@@ -81,6 +81,9 @@ pub(crate) struct NativeExport {
     /// Nets moved into a class of their own because a `.kicad_dru` width
     /// minimum names them and is wider than their class (Pass 26, M3).
     pub widened_classes: Vec<WidenedClass>,
+    /// Review H-L2: the DSN clearances raised to the `.kicad_dru`'s
+    /// board-wide spacing floor; `None` when none was below it.
+    pub clearance_floor: Option<ClearanceFloor>,
     /// Nets left to a solid plane that is split, or has no fill: an open no
     /// route makes (`join_plane_pieces`, `refill_zones`; review H-A).
     pub plane_fill_issues: Vec<serde_json::Value>,
@@ -317,9 +320,20 @@ pub(crate) fn lower_grouped(
     // Intent widths the net classes do not carry (a `.kicad_dru` track-width
     // minimum naming the net) go into the DSN as a class of their own, so the
     // router lays them at the width the import's DRC checks (review M3).
-    let (dsn, widened_classes) = match crate::tools::routability::NetRules::for_board(board_path) {
-        Some(rules) => widen_classes(&dsn, &rules)?,
+    let net_rules = crate::tools::routability::NetRules::for_board(board_path);
+    let (dsn, widened_classes) = match &net_rules {
+        Some(rules) => widen_classes(&dsn, rules)?,
         None => (dsn, Vec::new()),
+    };
+    // Review H-L2: the router keeps the board-wide spacing floor of the
+    // `.kicad_dru` (the fab rules' physical_clearance), not only the class
+    // clearance, which may be smaller.
+    let (dsn, clearance_floor) = match net_rules.as_ref().and_then(|r| r.clearance_floor()) {
+        Some((mm, rule)) => {
+            let (dsn, raised) = raise_clearances(&dsn, mm)?;
+            (dsn, (!raised.is_empty()).then(|| ClearanceFloor { mm, rule: rule.to_string(), raised }))
+        }
+        None => (dsn, None),
     };
     let dsn = edge_clearance_keepouts(&dsn, board_edge_clearance_mm(board_path))?;
     // Pass 33 (board run N2): one board, one DSN text, whatever order KiCad
@@ -674,6 +688,7 @@ pub(crate) fn lower_grouped(
         plane_pads_unconnected,
         plane_status: status.json(),
         widened_classes,
+        clearance_floor,
         plane_fill_issues,
         retyped_signal_layers,
         kept_plane_pads_unconnected,
@@ -1059,6 +1074,71 @@ fn drop_pins(dsn: &str, pads: &[crate::tools::plane_status::PlanePad], board_pad
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// The DSN clearances the export raised to a `.kicad_dru` spacing floor.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct ClearanceFloor {
+    pub mm: f64,
+    pub rule: String,
+    /// "structure" and the class names whose clearance was below the floor,
+    /// each with its old value in µm.
+    pub raised: Vec<(String, u64)>,
+}
+
+/// Raise every untyped `(clearance N)` of the DSN's structure rule and of
+/// each class rule to `floor_mm` where N is smaller. Typed clearances
+/// (`(clearance 50 (type smd_smd))`) are KiCad's own pad-to-pad figures and
+/// stay. Only a DSN in `(unit um)` is changed (as `widen_classes`).
+fn raise_clearances(dsn: &str, floor_mm: f64) -> Result<(String, Vec<(String, u64)>)> {
+    let root = parse_dsn_sexp(dsn)?;
+    if root.find("unit").and_then(|u| u.get(1)).and_then(SexpNode::as_str).is_some_and(|u| u != "um") {
+        return Ok((dsn.to_string(), Vec::new()));
+    }
+    let floor_um = (floor_mm * 1000.0).round() as u64;
+    let mut out = String::with_capacity(dsn.len());
+    let mut raised = Vec::new();
+    let mut rest = dsn;
+    // The owner of the next `(clearance …)`: the last `(class NAME` or
+    // `(structure` opened before it.
+    let mut owner = String::new();
+    loop {
+        let next = ["(class ", "(structure", "(clearance "].iter().filter_map(|t| rest.find(t).map(|at| (at, *t))).min_by_key(|(at, _)| *at);
+        let Some((at, tag)) = next else {
+            out.push_str(rest);
+            break;
+        };
+        match tag {
+            "(class " => {
+                owner = dsn_tokens(&rest[at + 1..]).get(1).cloned().unwrap_or_default();
+                out.push_str(&rest[..at + tag.len()]);
+                rest = &rest[at + tag.len()..];
+            }
+            "(structure" => {
+                owner = "structure".to_string();
+                out.push_str(&rest[..at + tag.len()]);
+                rest = &rest[at + tag.len()..];
+            }
+            _ => {
+                let end = at + balanced_len(&rest[at..]).context("unbalanced DSN clearance")?;
+                let form = &rest[at..end];
+                let tokens = dsn_tokens(&form[1..form.len() - 1]);
+                let value = tokens.get(1).and_then(|v| v.parse::<f64>().ok());
+                out.push_str(&rest[..at]);
+                match value {
+                    // `dsn_tokens` stops at a nested form: a typed
+                    // clearance has one.
+                    Some(v) if tokens.len() == 2 && !form[1..].contains('(') && (v.round() as u64) < floor_um => {
+                        out.push_str(&format!("(clearance {floor_um})"));
+                        raised.push((owner.clone(), v.round() as u64));
+                    }
+                    _ => out.push_str(form),
+                }
+                rest = &rest[end..];
+            }
+        }
+    }
+    Ok((out, raised))
 }
 
 /// A net the export gave its own DSN class, at the width its `.kicad_dru`
@@ -1492,10 +1572,8 @@ fn footprint_kiids(board: &SexpNode) -> Result<BTreeMap<String, String>> {
 /// on top of the board, and an unlocked track the router moved would be added
 /// a second time. The counts bind the manifest to the board.
 fn locked_routing(board: &SexpNode) -> Result<(usize, usize)> {
-    let locked = |node: &&SexpNode| {
-        node.find_str("locked") == Some("yes")
-            || node.children().unwrap_or_default().iter().any(|c| c.as_str() == Some("locked"))
-    };
+    // Review D13: the same reading as the strict path.
+    let locked = |node: &&SexpNode| crate::tools::routability::is_locked(node);
     if !board.find_all("arc").is_empty() {
         bail!("board has a routed arc; existing routing must be straight, locked tracks");
     }
@@ -2632,6 +2710,29 @@ mod group_tests {
         drop(dir);
     }
 
+    /// Review H-L2: a `.kicad_dru` board-wide spacing floor above the class
+    /// clearance raises the DSN's clearances to it, and the export says so.
+    #[test]
+    fn a_dru_spacing_floor_above_the_class_clearance_raises_the_dsn_clearance() {
+        let (dir, path) = board_file(BOARD);
+        std::fs::write(path.with_extension("kicad_pro"), r#"{"net_settings": {"classes": [{"name": "Default", "track_width": 0.2, "clearance": 0.2}]}}"#).unwrap();
+        std::fs::write(
+            path.with_extension("kicad_dru"),
+            "(version 1)\n(rule \"fab: jlcpcb track to pad\"\n  (severity error)\n  (condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\")\n  (constraint physical_clearance (min 0.25mm)))\n",
+        )
+        .unwrap();
+        let export = lower_grouped(&path, BOARD, DSN, Some(&nets(&["/SDA", "/SCL"]))).unwrap();
+        let floor = export.clearance_floor.clone().expect("a clearance was raised");
+        assert_eq!((floor.mm, floor.rule.as_str()), (0.25, "fab: jlcpcb track to pad"));
+        assert!(!floor.raised.is_empty(), "{floor:?}");
+        let root = super::parse_dsn_sexp(&export.bundle.dsn).unwrap();
+        for class in root.find("network").unwrap().find_all("class") {
+            let clearance = class.find("rule").and_then(|r| r.find("clearance")).and_then(|c| c.get(1)).and_then(super::SexpNode::as_str).and_then(|v| v.parse::<f64>().ok());
+            assert!(clearance.is_none_or(|c| c >= 250.0), "{class:?}");
+        }
+        drop(dir);
+    }
+
     #[test]
     fn existing_copper_is_fixed_for_the_group_and_an_obstacle_for_the_rest() {
         let (board, dsn) = with_unlocked_copper();
@@ -2742,6 +2843,25 @@ mod group_tests {
         assert!(!out.contains("route") && !out.contains("protect"));
         super::parse_dsn_sexp(&out).unwrap();
         assert_eq!(fix_wiring("(pcb x)").unwrap(), ("(pcb x)".to_string(), 0));
+    }
+}
+
+#[cfg(test)]
+mod clearance_floor_tests {
+    use super::raise_clearances;
+
+    /// Review H-L2: class and structure clearances below the floor are
+    /// raised; typed ones, and those at or above it, stay.
+    #[test]
+    fn clearances_below_the_floor_are_raised_and_typed_ones_stay() {
+        let dsn = "(pcb x\n  (resolution um 10)\n  (unit um)\n  (structure\n    (layer F.Cu (type signal))\n    (rule (width 150) (clearance 150) (clearance 50 (type smd_smd)))\n  )\n  (network\n    (class Default A B\n      (circuit (use_via V))\n      (rule (width 150) (clearance 150))\n    )\n    (class HV C\n      (rule (width 300) (clearance 500))\n    )\n  )\n)\n";
+        let (out, raised) = raise_clearances(dsn, 0.2).unwrap();
+        assert_eq!(raised, vec![("structure".to_string(), 150), ("Default".to_string(), 150)]);
+        assert!(out.contains("(rule (width 150) (clearance 200) (clearance 50 (type smd_smd)))"), "{out}");
+        assert!(out.contains("(rule (width 150) (clearance 200))"), "{out}");
+        assert!(out.contains("(clearance 500)"), "{out}");
+        let (same, none) = raise_clearances(dsn, 0.1).unwrap();
+        assert_eq!((same.as_str(), none.len()), (dsn, 0));
     }
 }
 

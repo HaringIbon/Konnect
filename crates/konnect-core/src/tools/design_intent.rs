@@ -133,6 +133,12 @@ pub struct DesignIntent {
     pub swap_groups: Vec<SwapGroup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Review R3-M2: the planning clearance. `"dru"` (default): the larger
+    /// of the class clearance and the `.kicad_dru`'s board-wide spacing
+    /// floor; `"class"`: the class clearance (the DRC and fab gates are the
+    /// backstop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance_floor: Option<String>,
 }
 
 /// The kinds of [`SwapGroup`].
@@ -720,11 +726,16 @@ pub struct Tie {
 }
 
 impl DesignIntent {
-    fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         let positive = |name: &str, value: Option<f64>| match value {
             Some(v) if !(v.is_finite() && v > 0.0) => Err(format!("{name} must be > 0")),
             _ => Ok(()),
         };
+        if let Some(choice) = &self.clearance_floor {
+            if choice != "dru" && choice != "class" {
+                return Err(format!("clearance_floor must be \"dru\" or \"class\", not '{choice}'"));
+            }
+        }
         for (net, intent) in &self.nets {
             // Review B-F3: every intent net is written into rule conditions.
             for name in std::iter::once(net).chain(intent.pair.iter()) {
@@ -825,6 +836,10 @@ impl DesignIntent {
         if let Some(s) = self.stackup {
             for (name, v) in [("outer_copper_oz", s.outer_copper_oz), ("inner_copper_oz", s.inner_copper_oz), ("outer_dielectric_mm", s.outer_dielectric_mm), ("er", s.er)] {
                 positive(&format!("stackup {name}"), Some(v))?;
+            }
+            // Review B-L2: no dielectric has a relative permittivity below 1.
+            if s.er < 1.0 {
+                return Err(format!("stackup er {} is below 1 (vacuum); a dielectric's relative permittivity is at least 1", s.er));
             }
         }
         Ok(())
@@ -1664,19 +1679,22 @@ fn merge_prefixed(existing: &str, rules: &[CustomRule], replace: bool, prefix: &
 /// every rule of a `.kicad_dru` with one bad rule (an unknown constraint, a
 /// condition that does not parse: found while writing Pass 31), and every
 /// DRC gate would then run on Board Setup defaults. A sentinel rule after
-/// the file must fire on a one-track board. `None`: kicad-cli unavailable.
-pub(crate) async fn kicad_accepts_rules(cli: &str, dru: &str) -> Option<bool> {
+/// the file must fire on a one-track board. `Err`: why it could not be
+/// checked (review B-L4: kicad-cli not configured, or the check itself
+/// failed, are told apart).
+pub(crate) async fn kicad_accepts_rules(cli: &str, dru: &str) -> Result<bool, String> {
     if cli.is_empty() {
-        return None;
+        return Err("kicad-cli is not configured, so the rules file was not proved to load in KiCad; run run_drc after writing".into());
     }
+    let failed = |what: &str, e: String| format!("the check that KiCad loads the rules file could not run ({what}: {e}), so it was not proved to load; run run_drc after writing");
     const BOARD: &str = "(kicad_pcb (version 20241229) (generator \"konnect\") (generator_version \"10.0\")\n  (general (thickness 1.6) (legacy_teardrops no))\n  (paper \"A4\")\n  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (44 \"Edge.Cuts\" user))\n  (setup (pad_to_mask_clearance 0))\n  (net 0 \"\") (net 1 \"S\")\n  (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type default)) (fill no) (layer \"Edge.Cuts\"))\n  (segment (start 5 10) (end 15 10) (width 0.2) (layer \"F.Cu\") (net 1))\n)\n";
-    let dir = tempfile::tempdir().ok()?;
+    let dir = tempfile::tempdir().map_err(|e| failed("temporary folder", e.to_string()))?;
     let pcb = dir.path().join("sentinel.kicad_pcb");
-    std::fs::write(&pcb, BOARD).ok()?;
+    std::fs::write(&pcb, BOARD).map_err(|e| failed("sentinel board", e.to_string()))?;
     let text = format!("{}\n(rule \"konnect: rules-file sentinel\"\n  (condition \"A.Type == 'track'\")\n  (constraint track_width (min 1000mm)))\n", dru.trim_end());
-    std::fs::write(pcb.with_extension("kicad_dru"), text).ok()?;
-    let report = crate::tools::cli::run_drc(cli, &pcb, false).await.ok()?;
-    Some(report.violations.iter().any(|v| v.description.contains("konnect: rules-file sentinel")))
+    std::fs::write(pcb.with_extension("kicad_dru"), text).map_err(|e| failed("sentinel rules", e.to_string()))?;
+    let report = crate::tools::cli::run_drc(cli, &pcb, false).await.map_err(|e| failed("kicad-cli drc", format!("{e:#}")))?;
+    Ok(report.violations.iter().any(|v| v.description.contains("konnect: rules-file sentinel")))
 }
 
 /// Net classes in the `.kicad_pro`: one `intent_<net>` class per net with a
@@ -2546,9 +2564,27 @@ struct TiePath {
     via_barrel_mm: f64,
     /// Copper layers in path order, from the part to the pin.
     layers: Vec<String>,
-    /// Plane leg: distance between the two vias that drop to the plane.
+    /// Plane leg: distance between the two vias that drop to the plane,
+    /// through the plane layer's copper (review fixes 3, G-M4 rest).
     #[serde(skip_serializing_if = "Option::is_none")]
     plane_span_mm: Option<f64>,
+    /// Plane leg: the straight centre-to-centre distance of the two vias.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plane_span_straight_mm: Option<f64>,
+    /// Plane leg: how much shorter the way through copper may be (the grid's
+    /// uncertainty; 0 when the straight line is all copper).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plane_span_band_mm: Option<f64>,
+    /// Plane leg: how the span was measured (`through_fill`, or why straight).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plane_span_measure: Option<&'static str>,
+    /// Plane leg: the inductance the span's band can take off (nH).
+    #[serde(skip)]
+    plane_band_nh: f64,
+    /// Plane leg: the two vias are not joined through the plane's copper
+    /// within the search reach, or are beyond it (the straight span stood in).
+    #[serde(skip)]
+    plane_span_open: Option<&'static str>,
     /// Σ L′·len over the tracks whose layer has a line model.
     track_inductance_nh: f64,
     /// Σ over the via barrels, see [`barrel_nh`].
@@ -2604,6 +2640,11 @@ impl TiePath {
             via_barrel_mm: r3(walk.barrels.iter().map(|b| b.height).sum()),
             layers: walk.layers,
             plane_span_mm: None,
+            plane_span_straight_mm: None,
+            plane_span_band_mm: None,
+            plane_span_measure: None,
+            plane_band_nh: 0.0,
+            plane_span_open: None,
             track_inductance_nh: walk.track_nh,
             via_inductance_nh: 0.0,
             plane_inductance_nh: None,
@@ -2635,16 +2676,21 @@ impl TiePath {
             })
             .sum();
         let drill = self.barrels.iter().map(|b| b.drill).fold(f64::INFINITY, f64::min);
+        let drill = if drill.is_finite() { drill } else { 0.3 };
         self.plane_inductance_nh = match (self.plane_span_mm, plane_height) {
-            (Some(span), Some(h)) => Some(plane_nh(h, span, if drill.is_finite() { drill } else { 0.3 })),
+            (Some(span), Some(h)) => Some(plane_nh(h, span, drill)),
             _ => None,
+        };
+        self.plane_band_nh = match (self.plane_span_mm, self.plane_span_band_mm, plane_height) {
+            (Some(span), Some(band), Some(h)) if band > 0.0 => plane_nh(h, span, drill) - plane_nh(h, (span - band).max(0.0), drill),
+            _ => 0.0,
         };
         self.est_inductance_nh = self.track_inductance_nh + self.via_inductance_nh + self.plane_inductance_nh.unwrap_or(0.0);
     }
 
     /// The inductance estimate leaves something out, so it is a lower bound.
     fn lower_bound_only(&self) -> bool {
-        self.unmodelled_mm > 0.0 || (self.carried_by == "plane" && self.plane_inductance_nh.is_none())
+        self.unmodelled_mm > 0.0 || (self.carried_by == "plane" && (self.plane_inductance_nh.is_none() || self.plane_span_open.is_some()))
     }
 
     fn rounded(mut self) -> Self {
@@ -2773,7 +2819,35 @@ fn plane_leg_on(graph: &NetGraph, net: &str, zone: &ZoneLayers, (from_pad, near,
     }
     let mut leg = TiePath::new(net, "plane", from_pad, to_pad, walk);
     leg.plane_unfilled = !zone.has_fill(&plane_layer);
-    leg.plane_span_mm = Some(r3((a.0 - b.0).hypot(a.1 - b.1)));
+    // Review fixes 3 (G-M4 rest): the span through the plane's copper (a
+    // slot or a split between the vias makes it long), as the same-layer
+    // pour join; the straight span beside it.
+    let straight = (a.0 - b.0).hypot(a.1 - b.1);
+    let polys: Vec<&[Pt]> = zone.copper(&plane_layer).iter().map(|p| p.as_slice()).collect();
+    let field = CopperField::from_source(&polys, &[a, a, a], POUR_PATH_REACH_MM);
+    // To a circle of one grid step round the far via's centre (a point
+    // alone falls between cell centres), that step added back.
+    let r = field.step();
+    let through = field.measure_to(&[b, b, b], r).map(|t| crate::tools::copper_path::Through { mm: t.mm + r, band_mm: t.band_mm });
+    leg.plane_span_straight_mm = Some(r3(straight));
+    match through {
+        Some(t) => {
+            leg.plane_span_mm = Some(r3(t.mm.max(straight)));
+            leg.plane_span_band_mm = Some(r3(t.band_mm));
+            leg.plane_span_measure = Some("through_fill");
+        }
+        None => {
+            leg.plane_span_mm = Some(r3(straight));
+            leg.plane_span_band_mm = Some(0.0);
+            let why = if straight > POUR_PATH_REACH_MM {
+                "straight: the vias are further apart than the 15 mm search reach, so the way through the plane's copper was not measured (a lower bound)"
+            } else {
+                "straight: the two vias are not joined through the plane layer's copper within 15 mm (a split or a slot), so the straight span is a lower bound"
+            };
+            leg.plane_span_measure = Some(why);
+            leg.plane_span_open = Some(why);
+        }
+    }
     leg.plane_layer = Some(plane_layer);
     leg
 }
@@ -2981,7 +3055,12 @@ fn tie_path_check(
         let budget = limits.budget_nh().unwrap_or(f64::INFINITY);
         let legs: Vec<&TiePath> = results.iter().filter_map(|r| r.leg.as_ref()).collect();
         let total: f64 = legs.iter().map(|l| l.est_inductance_nh).sum();
-        if total > budget {
+        // Review fixes 3 (G-M4 rest): over the budget by less than the
+        // plane spans' measuring band is unverified, not fail.
+        let band_nh: f64 = legs.iter().map(|l| l.plane_band_nh).sum();
+        if total > budget && total - band_nh <= budget {
+            open.push(format!("loop inductance {} nH is over the {budget} nH budget by less than the plane span's measuring band ({} nH): check it in KiCad", r3(total), r3(band_nh)));
+        } else if total > budget {
             over.push(format!("loop inductance {} nH > {budget} nH", r3(total)));
             // The legs a zone could shorten taken out, the rest still exceeds.
             let fixed: f64 = legs.iter().filter(|l| !zone_leg(&l.net)).map(|l| l.est_inductance_nh).sum();
@@ -3004,6 +3083,8 @@ fn tie_path_check(
                     }
                     None => open.push(format!("{}: {} mm of track has no reference plane, so its inductance is not in the estimate", leg.net, leg.unmodelled_mm)),
                 }
+            } else if let Some(why) = leg.plane_span_open.filter(|_| leg.plane_inductance_nh.is_some()) {
+                open.push(format!("{}: plane span {why}", leg.net));
             } else if leg.lower_bound_only() {
                 open.push(format!("{}: no second plane fixes the loop height, so the plane between the vias is not in the estimate", leg.net));
             }
@@ -3544,7 +3625,8 @@ fn sharing_policy(me: (&str, &str), other: (&str, &str), regime: &Regime) -> (&'
                 match regime.name {
                     "closely_spaced" => ("fail", None, format!("{} and {} share it with planes {} mm apart: \"Do not let high-frequency decoupling capacitors share a via with an active device\" {CLOSE}", me.0, other.0, spacing())),
                     "widely_spaced" => ("pass", None, format!("{} and {} share it, same side, planes {} mm apart: \"If the decoupling capacitor can be located near enough to the active device to share the same via, this is optimal\" {WIDE}", me.0, other.0, spacing())),
-                    _ => ("pass", Some(format!("{} shares its plane connection with {}; the plane spacing is unknown ({}), so whether that is optimal (planes > 0.5 mm apart {WIDE}) or to be avoided (≤ 0.5 mm {CLOSE}) is not decided", me.0, other.0, regime.note)), format!("shared with {} (regime unknown)", other.0)),
+                    // Review B-L6: neither source decides it, so not a pass.
+                    _ => ("unverified", Some(format!("{} shares its plane connection with {}; the plane spacing is unknown ({}), so whether that is optimal (planes > 0.5 mm apart {WIDE}) or to be avoided (≤ 0.5 mm {CLOSE}) is not decided", me.0, other.0, regime.note)), format!("shared with {} (regime unknown)", other.0)),
                 }
             }
         }
@@ -5584,6 +5666,17 @@ fn jlcpcb_rules() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+/// Review H-M3: the fab rules that are not floors of what the fab can make.
+/// JLCPCB clips silkscreen from pads and mask openings in its own CAM and
+/// prints text below its minimum size illegibly, not refusing the board, so
+/// these keep KiCad's severity (`silk_overlap` and friends are warnings by
+/// default) and the caller decides on them, listed by rule. Every other fab
+/// rule (copper width and spacing, holes, annular ring, edge) is a floor and
+/// is written `(severity error)` (KiCad 10.0.8: a rule's severity clause
+/// sets the violation's severity, checked with kicad-cli in
+/// `reviews/review-fixes-3-artefacts/h-m3-severity/`).
+const FAB_NOT_FLOORS: [&str; 2] = ["silkscreen text", "pad to silkscreen"];
+
 /// The fab's rules in the order they must be written, general first.
 fn fab_rules(fab: &str) -> Option<Vec<(String, String)>> {
     let table = match fab {
@@ -5595,10 +5688,25 @@ fn fab_rules(fab: &str) -> Option<Vec<(String, String)>> {
             .into_iter()
             .map(|(name, body)| {
                 let full = format!("{FAB_PREFIX}{fab} {name}");
-                (full.clone(), format!("(rule \"{full}\"\n  {body})"))
+                let severity = if FAB_NOT_FLOORS.contains(&name) { "" } else { "(severity error)\n  " };
+                (full.clone(), format!("(rule \"{full}\"\n  {severity}{body})"))
             })
             .collect(),
     )
+}
+
+/// Whether `rule` (a custom rule name KiCad gives in a violation's
+/// description) is a fab floor this tool writes (review H-M3). A package
+/// gate counts its violations as errors whatever their severity, so a
+/// `.kicad_dru` written before the rules carried `(severity error)` is held
+/// to the same floor.
+pub(crate) fn is_fab_floor_rule(rule: &str) -> bool {
+    let Some(rest) = rule.strip_prefix(FAB_PREFIX) else { return false };
+    ["jlcpcb"].iter().any(|fab| {
+        rest.strip_prefix(fab).and_then(|r| r.strip_prefix(' ')).is_some_and(|name| {
+            !FAB_NOT_FLOORS.contains(&name) && fab_rules(fab).is_some_and(|rules| rules.iter().any(|(full, _)| full == rule))
+        })
+    })
 }
 
 async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
@@ -5625,7 +5733,8 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
     let with_custom = merge_custom_rules(&merge_fab_rules(existing.as_deref(), &rules), &custom, replace_custom);
     let merged = merge_prefixed(&with_custom, &minimums, false, BOARD_MIN_PREFIX);
     let broad = broad_custom_rules(&merged, &custom);
-    let accepted = kicad_accepts_rules(&ctx.config.kicad_cli, &merged).await;
+    let accepted_check = kicad_accepts_rules(&ctx.config.kicad_cli, &merged).await;
+    let accepted = accepted_check.as_ref().ok().copied();
     let in_file = managed_rule_names(&merged, CUSTOM_PREFIX);
     let removed: Vec<String> = existing.as_deref().map(|e| managed_rule_names(e, CUSTOM_PREFIX)).unwrap_or_default().into_iter().filter(|n| !in_file.contains(n)).collect();
     let mut plan = json!({
@@ -5710,8 +5819,8 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
             over_classes.len()
         ));
     }
-    if accepted.is_none() {
-        warnings.push("kicad-cli is not configured, so the rules file was not proved to load in KiCad; run run_drc after writing".to_string());
+    if let Err(why) = &accepted_check {
+        warnings.push(why.clone());
     }
     if !warnings.is_empty() {
         plan["warning"] = json!(warnings.join(" "));
@@ -5921,6 +6030,45 @@ fn mask_expansion(tree: &SexpNode, reference: &str) -> f64 {
     m.max(0.0)
 }
 
+/// Review G-L2: a rule area (keep-out zone) that does not allow pads or
+/// footprints, with its layers.
+struct KeepoutArea {
+    polygon: Vec<(f64, f64)>,
+    layers: Vec<String>,
+    no_pads: bool,
+    no_footprints: bool,
+}
+
+fn keepout_areas(tree: &SexpNode) -> Vec<KeepoutArea> {
+    let mut zones: Vec<&SexpNode> = tree.find_all("zone");
+    for footprint in konnect_sexp::board::footprints(tree) {
+        zones.extend(footprint.find_all("zone"));
+    }
+    zones
+        .into_iter()
+        .filter_map(|zone| {
+            let keepout = zone.find("keepout")?;
+            let not_allowed = |tag: &str| keepout.find(tag).and_then(|n| n.get(1)).and_then(SexpNode::as_str) == Some("not_allowed");
+            let (no_pads, no_footprints) = (not_allowed("pads"), not_allowed("footprints"));
+            if !no_pads && !no_footprints {
+                return None;
+            }
+            let polygon: Vec<(f64, f64)> = zone.find("polygon").and_then(|p| p.find("pts")).map(|pts| pts.find_all("xy").into_iter().filter_map(|xy| Some((xy.get_f64(1)?, xy.get_f64(2)?))).collect()).unwrap_or_default();
+            let mut layers: Vec<String> = zone.find("layers").and_then(|l| l.children()).map(|c| c.iter().skip(1).filter_map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            if let Some(layer) = zone.find_str("layer") {
+                layers.push(layer.to_string());
+            }
+            (polygon.len() >= 3).then_some(KeepoutArea { polygon, layers, no_pads, no_footprints })
+        })
+        .collect()
+}
+
+/// Two polygons overlap (a corner of one inside the other, or edges cross).
+fn polygons_touch(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
+    use crate::tools::fanout::point_in_polygon;
+    a.iter().any(|p| point_in_polygon(*p, b)) || b.iter().any(|p| point_in_polygon(*p, a)) || polygon_distance(a, b) <= 1e-9
+}
+
 fn seg_poly_distance(a: (f64, f64), b: (f64, f64), poly: &[(f64, f64)]) -> f64 {
     let seg = [a, b];
     polygon_distance(&seg, poly).min(if crate::tools::fanout::point_in_polygon(a, poly) { 0.0 } else { f64::INFINITY })
@@ -5967,8 +6115,26 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
             notes.push(json!({"tie": label, "status": "skipped", "reason": "the tie has no distance limit"}));
             continue;
         };
-        let target: Vec<&CopperPad> = pads.iter().filter(|p| p.reference == tie.to && tie.pin.as_deref().is_none_or(|pin| p.number == pin)).collect();
+        let mut target: Vec<&CopperPad> = pads.iter().filter(|p| p.reference == tie.to && tie.pin.as_deref().is_none_or(|pin| p.number == pin)).collect();
         let part: Vec<&CopperPad> = pads.iter().filter(|p| p.reference == tie.part).collect();
+        // Review G-L2: a tie without `pin` is to the target's pad on a net
+        // the part shares that lies nearest the part now (not the target's
+        // first pad, nor a pad of another net). The reply names it; `pin`
+        // in the intent chooses another.
+        let mut chosen_pin: Option<String> = None;
+        if tie.pin.is_none() {
+            let shared: Vec<(&CopperPad, f64)> = target
+                .iter()
+                .filter_map(|t| {
+                    let d = part.iter().filter(|p| p.net.is_some() && p.net == t.net).map(|p| polygon_distance(&p.outline, &t.outline)).fold(f64::INFINITY, f64::min);
+                    d.is_finite().then_some((*t, d))
+                })
+                .collect();
+            if let Some((nearest, _)) = shared.iter().min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.number.cmp(&b.0.number))) {
+                chosen_pin = Some(nearest.number.clone());
+                target = vec![*nearest];
+            }
+        }
         let (Some(me), Some(ic)) = (
             courtyards.iter().position(|c| c.0 == tie.part),
             courtyards.iter().find(|c| c.0 == tie.to).cloned(),
@@ -5986,6 +6152,9 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
         // Pad edge to pad edge by the true pad shapes (a round pad's bounding
         // square sits closer than its copper).
         let distance_now = job.iter().flat_map(|a| target.iter().map(move |b| polygon_distance(&a.outline, &b.outline))).fold(f64::INFINITY, f64::min);
+        if let Some(pin) = &chosen_pin {
+            notes.push(json!({"tie": label, "status": "pin_chosen", "pin": pin, "reason": format!("the tie names no pin: {}.{pin} is {}'s pad on a shared net nearest {} now; set pin in the intent to choose another", tie.to, tie.to, tie.part)}));
+        }
         if distance_now <= max_mm {
             notes.push(json!({"tie": label, "status": "already_met", "distance_mm": r3(distance_now)}));
             continue;
@@ -6010,6 +6179,16 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
         let lateral = (-outward.1, outward.0);
         let others: Vec<Rect> = courtyards.iter().enumerate().filter(|(i, c)| *i != me && c.2 == back).map(|(_, c)| c.1).collect();
         let other_pads: Vec<&CopperPad> = pads.iter().filter(|p| p.reference != tie.part).collect();
+        // Review G-L2: KiCad's solder_mask_bridge test keeps a pad's mask
+        // aperture this far from another part's pad: both expansions
+        // (docdb kicad-10-0-8-drc-test-provider-solder-mask; the project's
+        // solder_mask_to_copper_clearance, 0 by default, is not read here).
+        let mut other_mask: BTreeMap<&str, f64> = BTreeMap::new();
+        for o in &other_pads {
+            other_mask.entry(o.reference.as_str()).or_insert_with(|| mask_expansion(&board_now, &o.reference));
+        }
+        // Review G-L2: rule areas that do not allow pads or footprints.
+        let keepouts = keepout_areas(&board_now);
         let mut found: Vec<(f64, (f64, f64), f64)> = Vec::new();
         // Review D-8: every copper layer the part has pads on (a plated
         // hole: all of them), and its mask expansion.
@@ -6041,10 +6220,23 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
                         let mine = pad_layers.get(pi).copied().flatten();
                         other_pads.iter().any(|o| {
                             let shared = mine.is_none() || !o.smd || Some(o.layer) == mine;
-                            shared && o.net != *n && polygon_distance(c, &o.corners) < clearance
+                            let gap = clearance.max(mask + other_mask.get(o.reference.as_str()).copied().unwrap_or(0.0));
+                            shared && o.net != *n && polygon_distance(c, &o.corners) < gap
                         })
                     });
                     if clash {
+                        continue;
+                    }
+                    let in_keepout = keepouts.iter().any(|k| {
+                        let on_side = |layer: Option<&str>| layer.is_none_or(|l| k.layers.iter().any(|kl| kl == l || kl == "*.Cu" || (kl == "F&B.Cu" && (l == "F.Cu" || l == "B.Cu"))));
+                        let pads_hit = k.no_pads && placed.iter().enumerate().any(|(pi, (_, c))| on_side(pad_layers.get(pi).copied().flatten()) && polygons_touch(c, &k.polygon));
+                        let side = if back { "B.Cu" } else { "F.Cu" };
+                        let body_hit = k.no_footprints && on_side(Some(side)) && polygons_touch(&court, &k.polygon);
+                        pads_hit || body_hit
+                    });
+                    if in_keepout {
+                        corridor_refused += 1;
+                        *blocking.entry("rule area (keep-out)".to_string()).or_default() += 1;
                         continue;
                     }
                     // Pass 34 (N7): clear of reserved corridors and existing
@@ -6081,7 +6273,7 @@ pub(crate) fn plan_ties_reserved(tree: &SexpNode, intent: &DesignIntent, clearan
             }
         }
         if corridor_refused > 0 {
-            notes.push(json!({"tie": label, "status": "places_refused_for_copper", "count": corridor_refused, "blocking": blocking, "reason": "places whose pads come within the clearance (max of the planner's, the copper's net rule and the part's mask expansion) of a reserved corridor (reserved_routes) or of other nets' copper on a layer the part has pads on; blocking counts them by net and kind (reserved, locked or unlocked track or via)"}));
+            notes.push(json!({"tie": label, "status": "places_refused_for_copper", "count": corridor_refused, "blocking": blocking, "reason": "places whose pads come within the clearance (max of the planner's, the copper's net rule and the part's mask expansion) of a reserved corridor (reserved_routes) or of other nets' copper on a layer the part has pads on, or that put a pad or the part's body in a rule area that does not allow pads or footprints; blocking counts them by net and kind (reserved, locked or unlocked track or via, rule area)"}));
         }
         // Best first; ties broken by position so the order is stable.
         found.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1 .0.total_cmp(&b.1 .0)).then(a.1 .1.total_cmp(&b.1 .1)).then(a.2.total_cmp(&b.2)));
@@ -6428,7 +6620,8 @@ pub fn tools() -> Vec<ToolDef> {
                     "max_plane_stub_mm": { "type": ["number", "null"], "description": "Longest connecting trace (track outside the pad and the via) from an SMD pad on a plane net to its via to the plane, for nets without their own value; null restores the default (0.5 nH / L′ of a 0.3 mm outer trace, ≈ 1.5 mm on JLC04161H-7628)" },
                     "plane_exceptions": plane_exceptions_schema(),
                     "swap_groups": swap_groups_schema(),
-                    "notes": { "type": "array", "items": { "type": "string" } }
+                    "notes": { "type": "array", "items": { "type": "string" } },
+                    "clearance_floor": { "type": ["string", "null"], "enum": ["dru", "class", null], "description": "Review R3-M2: the clearance the planners (fan-out, route_path, tie planner, check_routability, pin swaps, DSN export) plan tracks at. dru (default): the larger of the class clearance and the .kicad_dru's board-wide spacing floor (rules on item types only, every layer; each planner's reply names it); class: the class clearance, with KiCad's DRC and the fab gate as the backstop. null restores the default" }
                 },
                 "required": ["project"]
             }),
@@ -6521,7 +6714,7 @@ pub fn tools() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
-                    "clearance": { "type": "number", "default": 0.2, "description": "Pad-to-pad clearance to other nets, mm" },
+                    "clearance": { "type": "number", "minimum": 0, "default": 0.2, "description": "Pad-to-pad clearance to other nets, mm" },
                     "via_room": { "type": "boolean", "default": true, "description": "Keep a via site for every plane pad near each placed part (the fan-out planner as the constraint)" },
                     "via_size": { "type": "number", "description": "Fan-out via diameter for the via-room check, mm (default: each net's class)" },
                     "via_drill": { "type": "number", "description": "Fan-out via drill for the via-room check, mm (default: each net's class)" },
@@ -6541,7 +6734,7 @@ pub fn tools() -> Vec<ToolDef> {
                 },
                 "required": ["project"]
             }),
-            |args, ctx| async move { handle_plan_tie_placement(args, ctx).await }
+            |args, ctx| async move { crate::tools::routability::with_floor_report(handle_plan_tie_placement(args, ctx).await, args) }
         ),
         tool!(
             "check_design_intent",
@@ -6814,6 +7007,13 @@ fn handle_set_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
             return Ok(invalid("plane_layers", &format!("'{bad}' is not a copper layer")));
         }
     }
+    // Review R3-M2: the caller's choice of planning clearance.
+    match args.get("clearance_floor") {
+        None => {}
+        Some(Value::Null) => intent.clearance_floor = None,
+        Some(Value::String(v)) if v == "dru" || v == "class" => intent.clearance_floor = Some(v.clone()),
+        Some(_) => return Ok(invalid("clearance_floor", "must be \"dru\", \"class\" or null")),
+    }
     // A number sets the intent-wide limit; an explicit null restores the default.
     match args.get("max_plane_stub_mm") {
         None => {}
@@ -6958,9 +7158,10 @@ async fn handle_apply_design_intent(args: &Value, ctx: &ToolContext) -> anyhow::
     let mut warnings: Vec<String> = reqs.iter().flat_map(|r| r.warnings.iter().map(move |w| format!("{}: {w}", r.net))).collect();
     // Review B-F3: the same proof as apply_fab_rules, so this tool cannot
     // report success for a rules file KiCad drops whole.
-    let accepted = kicad_accepts_rules(&ctx.config.kicad_cli, &new_dru).await;
-    if accepted.is_none() {
-        warnings.push("kicad-cli is not configured, so the rules file was not proved to load in KiCad; run run_drc after writing".to_string());
+    let accepted_check = kicad_accepts_rules(&ctx.config.kicad_cli, &new_dru).await;
+    let accepted = accepted_check.as_ref().ok().copied();
+    if let Err(why) = &accepted_check {
+        warnings.push(why.clone());
     }
     let mut plan = json!({
         "dry_run": dry_run,
@@ -7079,6 +7280,10 @@ async fn read_intent_board(args: &Value, ctx: &ToolContext, what: &str) -> anyho
 
 async fn handle_plan_tie_placement(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
     let clearance = args["clearance"].as_f64().unwrap_or(0.2);
+    // Review F-L4: a clearance is a distance >= 0.
+    if !(clearance.is_finite() && clearance >= 0.0) {
+        return Ok(CallToolResult::error(format!("plan_tie_placement: clearance {clearance} is not a distance (>= 0 mm)")));
+    }
     let (intent, board, tree, from) = match read_intent_board(args, ctx, "tie placement plan").await? {
         Ok(v) => v,
         Err(e) => return Ok(e),
@@ -8286,6 +8491,43 @@ mod drc_oracle {
             .collect()
     }
 
+    /// Review H-M3, by KiCad 10.0.8's kicad-cli: the fab floors are written
+    /// `(severity error)`, so two via holes 0.15 mm apart are an error under
+    /// a project that keeps KiCad's default `hole_to_hole: warning`; the
+    /// silkscreen rules keep KiCad's severity.
+    #[test]
+    #[ignore = "needs kicad-cli"]
+    fn fab_floors_are_errors_whatever_the_project_severity() {
+        let rules = fab_rules("jlcpcb").unwrap();
+        for (name, text) in &rules {
+            let silk = name.contains("silkscreen");
+            assert_eq!(text.contains("(severity error)"), !silk, "{text}");
+            assert_eq!(is_fab_floor_rule(name), !silk, "{name}");
+        }
+        assert!(!is_fab_floor_rule("fab: jlcpcb no such rule") && !is_fab_floor_rule("custom: x"));
+        let dru = merge_fab_rules(None, &rules);
+        let project = json!({"board": {"design_settings": {"rules": {}, "rule_severities": {"hole_to_hole": "warning"}}}, "meta": {"filename": "o.kicad_pro", "version": 3}});
+        let mut b = String::from("(kicad_pcb (version 20241229) (generator \"konnect-test\") (generator_version \"10.0\")\n  (general (thickness 1.6) (legacy_teardrops no))\n  (paper \"A4\")\n  (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user))\n  (setup (pad_to_mask_clearance 0))\n  (net 0 \"\")\n  (net 1 \"A\")\n");
+        b += "  (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type default)) (fill no) (layer \"Edge.Cuts\"))\n";
+        b += &(via(10.0, 10.0, 0.45, 0.3, 1) + &via(10.45, 10.0, 0.45, 0.3, 1));
+        b += ")\n";
+        let _one_at_a_time = KICAD_CLI.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let pcb = dir.path().join("o.kicad_pcb");
+        std::fs::write(&pcb, &b).unwrap();
+        std::fs::write(dir.path().join("o.kicad_dru"), &dru).unwrap();
+        std::fs::write(dir.path().join("o.kicad_pro"), project.to_string()).unwrap();
+        let out = dir.path().join("o.json");
+        std::process::Command::new(kicad_cli()).args(["pcb", "drc", "--format", "json", "--severity-all", "--units", "mm", "-o"]).arg(&out).arg(&pcb).output().expect("kicad-cli");
+        let report: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let holes: Vec<&Value> = report["violations"].as_array().unwrap().iter().filter(|v| v["type"] == "hole_to_hole").collect();
+        assert!(!holes.is_empty(), "{report:#}");
+        for v in holes {
+            assert_eq!(v["severity"], "error", "{v}");
+            assert!(v["description"].as_str().unwrap().contains("rule 'fab: jlcpcb via hole to via hole'"), "{v}");
+        }
+    }
+
     /// Review B-F2: the fab clearance limits are floors. KiCad still checks
     /// every net class's own clearance (a: HV 1.0 mm, b: Default 0.2 mm on
     /// outer tracks, pads and vias), the fab floor still catches a gap a
@@ -9166,6 +9408,40 @@ mod second_review_tests {
 
     // ── D4 ──────────────────────────────────────────────────────────────
 
+    /// Review fixes 3 (G-M4 rest): the plane span is the way through the
+    /// plane's copper, round a slot between the two vias, with the straight
+    /// span beside it; vias the plane does not join leave the check open.
+    #[test]
+    fn a_plane_span_round_a_slot_is_measured_through_the_copper() {
+        let c1 = part("C1", "F.Cu", (20.0, 10.0), &[("1", "+3V3", 0.0, 0.0), ("2", "GND", 0.0, 1.0)]);
+        let mut body = format!("{} {c1}", u1_supply());
+        for (net, pin_via, pad_y) in [("+3V3", (10.0, 9.2), 10.0), ("GND", (10.0, 11.8), 11.0)] {
+            body.push_str(&format!(" {} {} {} {}", seg(net, "F.Cu", 0.3, (10.0, pad_y), pin_via), via(net, pin_via), seg(net, "F.Cu", 0.3, (20.0, pad_y), (20.8, pad_y)), via(net, (20.8, pad_y))));
+        }
+        let gnd_fill = "(filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 50 0) (xy 50 50) (xy 0 50)))";
+        let slotted = PLANES.replace(gnd_fill, "(filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 14 0) (xy 14 18) (xy 16 18) (xy 16 0) (xy 50 0) (xy 50 50) (xy 0 50)))");
+        assert_ne!(slotted, PLANES);
+        let gnd_leg = |planes: &str| {
+            let c = path_check(&board(LAYERS4, &format!("{planes} {body}")), tie("C1", "U1", Some("1"), Some("decoupling")));
+            let leg = c.measured["legs"].as_array().and_then(|l| l.iter().find(|l| l["net"] == "GND").cloned()).unwrap_or_else(|| panic!("{c:?}"));
+            (c, leg)
+        };
+        let straight = (10.8_f64).hypot(0.8);
+        let (_, solid) = gnd_leg(PLANES);
+        assert!(close(solid["plane_span_mm"].as_f64().unwrap(), straight) && solid["plane_span_band_mm"] == json!(0.0), "{solid}");
+        assert_eq!(solid["plane_span_measure"], "through_fill");
+        let (_, round) = gnd_leg(&slotted);
+        let span = round["plane_span_mm"].as_f64().unwrap();
+        assert!(close(round["plane_span_straight_mm"].as_f64().unwrap(), straight), "{round}");
+        assert!(span > straight + 5.0, "round the 18 mm slot: {round}");
+        assert!(round["plane_inductance_nh"].as_f64().unwrap() > solid["plane_inductance_nh"].as_f64().unwrap(), "{round}");
+        // Split all the way: the vias are not joined through the plane.
+        let split = PLANES.replace(gnd_fill, "(filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 14 0) (xy 14 50) (xy 0 50))) (filled_polygon (layer \"In1.Cu\") (pts (xy 16 0) (xy 50 0) (xy 50 50) (xy 16 50)))");
+        let (c, leg) = gnd_leg(&split);
+        assert!(leg["plane_span_measure"].as_str().unwrap().starts_with("straight: the two vias are not joined"), "{leg}");
+        assert_ne!(c.status, "pass", "{c:?}");
+    }
+
     /// Capacitor and pin each drop to the planes through their own vias: the
     /// legs are stub + via at each end with the plane between.
     #[test]
@@ -9618,8 +9894,9 @@ mod plane_connection_tests {
         let close = c5(CLOSE);
         assert_eq!((close.status, close.measured["connection"].as_str()), ("fail", Some("shared_via")), "{close:?}");
         assert!(close.detail.contains("closely-spaced"), "{}", close.detail);
+        // Review B-L6: neither source decides it with the spacing unknown.
         let unknown = c5(None);
-        assert_eq!(unknown.status, "pass", "{unknown:?}");
+        assert_eq!(unknown.status, "unverified", "{unknown:?}");
         assert!(unknown.measured["warnings"][0].as_str().unwrap().contains("unknown"), "{unknown:?}");
         // On the other side of the board: fails whatever the spacing.
         let bottom = format!(

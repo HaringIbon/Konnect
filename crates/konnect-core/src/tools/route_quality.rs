@@ -2106,6 +2106,9 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
         body["written"] = json!(file);
         body["checkpoint_before"] = json!(checkpoint);
         body["undo"] = json!(format!("restore_checkpoint '{checkpoint}'"));
+        // Review C-L5: the written file keeps the zone fills from before.
+        body["zones_stale"] = json!(true);
+        body["zones_note"] = json!("the written file's zone fills are from before this cleanup (the DRC gate refilled a copy): refill the zones (refill_zones with KiCad open, or a DRC run with refill) before exporting");
         remember_tidy(&board, &sha_before, &memory);
         remember_tidy(&board, &sha_after, &memory);
         return Ok(CallToolResult::json(&body));

@@ -283,7 +283,74 @@ where
     T: Send + 'static,
     F: FnOnce(&konnect_ipc::client::KiCadIpcClient) -> anyhow::Result<T> + Send + 'static,
 {
-    let observed = live_board::observe(ctx, board_path, move |client, _| f(client)).await?;
+    // Review H-M1: what KiCad acknowledged to this call's client, read after
+    // the closure, so a failure after a change is never "not committed".
+    let ledger_cell: std::sync::Arc<std::sync::Mutex<konnect_ipc::MutationLedger>> = Default::default();
+    let ledger_out = ledger_cell.clone();
+    let observed = live_board::observe(ctx, board_path, move |client, _| {
+        let answer = f(client);
+        // Review R3-L3: a call that failed inside a commit it opened leaves
+        // the commit open: KiCad keeps the staged change off the board and
+        // refuses this process's next commit. Drop it now, as a failed
+        // run_commit does; if the drop fails the outcome stays unknown.
+        if answer.is_err() && client.mutation_ledger().open_commit_id.is_some() {
+            let _ = client.drop_open_commit();
+        }
+        *ledger_out.lock().unwrap_or_else(|p| p.into_inner()) = client.mutation_ledger();
+        answer
+    })
+    .await?;
+    let ledger = ledger_cell.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let write = attempt_ipc_write_judged(ctx, board_path, what, observed, &ledger)?;
+    // Review R3-L3: the reply names a commit Konnect dropped for this call.
+    Ok(match (write, &ledger.dropped_open_commit) {
+        (BoardWrite::Refused(result), Some(id)) => BoardWrite::Refused(note_dropped_commit(result, id)),
+        (write, _) => write,
+    })
+}
+
+/// Review R3-L3: say in a refusal that Konnect dropped the commit the call
+/// left open.
+fn note_dropped_commit(result: CallToolResult, id: &str) -> CallToolResult {
+    let mut body = crate::tools::commit_outcome::body_of(&result);
+    let note = format!(
+        " The call had opened KiCad commit {id} and not ended it; Konnect dropped it: its staged change is discarded (KiCad keeps a staged change off the board until the commit ends) and later commits from this process are not blocked."
+    );
+    body["message"] = json!(format!("{}{note}", body["message"].as_str().unwrap_or("")));
+    body["dropped_open_commit"] = json!(id);
+    CallToolResult { content: vec![crate::mcp::protocol::ToolContent::Text { text: body.to_string() }], is_error: result.is_error }
+}
+
+/// The write gate's verdict from what `observe` saw and the ledger.
+fn attempt_ipc_write_judged<T>(
+    ctx: &ToolContext,
+    board_path: &std::path::Path,
+    what: &str,
+    observed: LiveBoard<T>,
+    ledger: &konnect_ipc::MutationLedger,
+) -> anyhow::Result<BoardWrite<T>> {
+    let changed = |message: &str, board_lost: bool| crate::tools::commit_outcome::acknowledged_change_reply(what, ledger, message, board_lost);
+    if let LiveBoard::Rejected(message) | LiveBoard::Unserved { message, .. } | LiveBoard::Recovered(message) = &observed {
+        if let Some(reply) = changed(message, false) {
+            return Ok(BoardWrite::Refused(reply));
+        }
+    }
+    // A change KiCad took in this call is never followed by a file edit or
+    // a refusal that hides it.
+    if ledger.changed() {
+        match &observed {
+            LiveBoard::Answered(_) | LiveBoard::Uncertain(_) => {}
+            LiveBoard::LostAfterObservation { situation, ipc_unreachable } => {
+                let refusal = lost_board_refusal(board_path, situation, *ipc_unreachable);
+                return Ok(BoardWrite::Refused(crate::tools::commit_outcome::with_outcome(refusal, konnect_ipc::CommitOutcome::Unknown)));
+            }
+            _ => {
+                if let Some(reply) = changed("KiCad stopped serving this board after the change", true) {
+                    return Ok(BoardWrite::Refused(reply));
+                }
+            }
+        }
+    }
     // Final check N2/N7: one startup-race rule for every saved-file gate,
     // asked only where the file path would otherwise be taken (another board
     // listed wins over a command line when the endpoint's process is known
@@ -444,6 +511,23 @@ fn board_write_outcome(
 
 /// A test-only seam between a fallback's read and its write, where a test
 /// plays the intervening save.
+/// Review A-4: another answer for a board resets its "no board document"
+/// clock.
+#[cfg(test)]
+mod a4_tests {
+    #[test]
+    fn another_answer_resets_the_no_board_document_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("a4.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        assert_eq!(super::first_empty_answer_s(&board), 0);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(super::first_empty_answer_s(&board), 1, "the spell goes on");
+        super::forget_empty_answer(&board);
+        assert_eq!(super::first_empty_answer_s(&board), 0, "a new spell");
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod board_write_hook {
     use std::cell::RefCell;
@@ -881,11 +965,22 @@ pub(crate) fn startup_verdict(answer: KiCadAnswer, processes: &[KiCadProcess], o
 
 /// When this server first saw KiCad list no board document for a board
 /// (the window's clock when the endpoint's process is unknown).
+static FIRST_EMPTY_SEEN: std::sync::Mutex<Option<std::collections::BTreeMap<std::path::PathBuf, std::time::Instant>>> = std::sync::Mutex::new(None);
+
 fn first_empty_answer_s(board: &std::path::Path) -> u64 {
-    static SEEN: std::sync::Mutex<Option<std::collections::BTreeMap<std::path::PathBuf, std::time::Instant>>> = std::sync::Mutex::new(None);
     let key = board.canonicalize().unwrap_or_else(|_| board.to_path_buf());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = FIRST_EMPTY_SEEN.lock().unwrap_or_else(|e| e.into_inner());
     seen.get_or_insert_with(Default::default).entry(key).or_insert_with(std::time::Instant::now).elapsed().as_secs()
+}
+
+/// Review A-4: any other answer for the board ends its "no board document"
+/// spell, so a later one starts a new clock (a KiCad that has just started
+/// is not taken for one that never opens the board).
+fn forget_empty_answer(board: &std::path::Path) {
+    let key = board.canonicalize().unwrap_or_else(|_| board.to_path_buf());
+    if let Some(seen) = FIRST_EMPTY_SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        seen.remove(&key);
+    }
 }
 
 /// Final check N2: the saved-file write's startup-race refusal for this
@@ -893,6 +988,9 @@ fn first_empty_answer_s(board: &std::path::Path) -> u64 {
 pub(crate) fn startup_race_refusal(ctx: &ToolContext, board: &std::path::Path, what: &str, answer: KiCadAnswer) -> Option<CallToolResult> {
     let processes = kicad_processes_for(board);
     let owner = if answer == KiCadAnswer::NoAnswer { None } else { endpoint_owner(&ctx.config.ipc_address).map(|pid| (pid, process_age_s(pid))) };
+    if answer != KiCadAnswer::NoBoardDocument {
+        forget_empty_answer(board);
+    }
     let first_empty = (answer == KiCadAnswer::NoBoardDocument && owner.and_then(|(_, a)| a).is_none()).then(|| first_empty_answer_s(board));
     startup_refusal_for(board, what, startup_verdict(answer, &processes, owner, first_empty, startup_window_s(board)))
 }
@@ -1892,7 +1990,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "board": { "type": "string" },
                     "uuids": { "type": "array", "items": { "type": "string" } },
                     "at": { "type": "array", "description": "Positions [{x, y, net?}] in mm", "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "net": { "type": "string" } }, "required": ["x", "y"] } },
-                    "tolerance_mm": { "type": "number", "default": 0.05 },
+                    "tolerance_mm": { "type": "number", "minimum": 0, "default": 0.05, "description": "Every via within this distance of a position is selected" },
                     "dry_run": { "type": "boolean", "default": true }
                 },
                 "required": ["board"]
@@ -1961,6 +2059,30 @@ pub fn tools() -> Vec<ToolDef> {
                 "required": ["board"]
             }),
             |args, ctx| async move { super::pcb_routing::handle_set_footprint_text(args, ctx).await }
+        )
+        .with_board_access(crate::tools::BoardAccess::LiveOnly),
+        tool!(
+            "set_footprint_attributes",
+            "Set the board-side attributes of placed footprints on the live board in one undo \
+             step: not in schematic (board_only: fiducials, mounting holes, logos that have no \
+             symbol, so KiCad's schematic parity does not list them as extra footprints), \
+             exclude from BOM and exclude from position files. Selects footprints by exact \
+             reference. The caller chooses which footprints are board-only; nothing is inferred. \
+             For a footprint with a schematic symbol, update_pcb_from_schematic sets the two \
+             exclude flags from the symbol again.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string" },
+                    "references": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Exact references" },
+                    "board_only": { "type": "boolean", "description": "KiCad's 'Not in schematic' attribute" },
+                    "exclude_from_bom": { "type": "boolean" },
+                    "exclude_from_pos_files": { "type": "boolean" },
+                    "dry_run": { "type": "boolean", "default": false }
+                },
+                "required": ["board", "references"]
+            }),
+            |args, ctx| async move { super::pcb_routing::handle_set_footprint_attributes(args, ctx).await }
         )
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         super::board_stackup::tool(),

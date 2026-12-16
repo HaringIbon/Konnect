@@ -207,6 +207,11 @@ pub fn tools() -> Vec<ToolDef> {
                     "dry_run": { "type": "boolean", "description": "Plan without changing the board", "default": true },
                     "expected_plan_revision": { "type": "string", "description": "Required for apply; exact revision returned by the latest dry run" },
                     "verbosity": { "type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary: diff lists capped at 20 and compact changes rows; full: every row, and each change's pad_nets map" },
+                    "accept_attribute_changes": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "A plan that clears footprint fabrication attributes (exclude from BOM, exclude from position files, DNP) which the symbols do not state, as KiCad's own update does, has status needs_decision, and its apply is refused. true: accept the cleared attributes of the plan named by expected_plan_revision (diff.attributes_changed shows old and new). To keep them instead, set them on the symbols (set_symbol_flags) and dry-run again."
+                    },
                     "restore_footprint_zones": {
                         "description": "Opt-in: put a library footprint's zones and keep-outs back on existing footprints that have none (reported under embedded_zones.missing and needs_action[restore_footprint_zones]). \"all\", or the references to restore. Without it existing footprints are never given zones; added footprints always carry theirs.",
                         "oneOf": [
@@ -953,20 +958,28 @@ async fn handle_fix_connectivity(
 
     // Never report the requested coordinates as though they were committed.
     // Reparse the saved document and derive every returned endpoint from it.
-    let (committed, _) = read_schematic(&sch_path)?;
+    // Review F-COMMIT1 sweep (round 3): the file is written; a read-back
+    // that fails says so, never a refusal.
+    let written = |error: String| Ok(crate::tools::commit_outcome::file_written_then_failed("fix_connectivity", &sch_path, "read_back", &error, json!({})));
+    let committed = match read_schematic(&sch_path) {
+        Ok((committed, _)) => committed,
+        Err(error) => return written(format!("{error:#}")),
+    };
     let mut observed = Vec::with_capacity(fixes.len());
     for fix in &fixes {
         let actual = match observed_wire_endpoint(&committed, &fix.uuid, fix.endpoint) {
             Ok(point) => point,
-            Err(error) => return Ok(error.into_result()),
+            Err(error) => return written(crate::tools::commit_outcome::body_of(&error.into_result())["message"].as_str().unwrap_or("the wire is not in the written file").to_string()),
         };
         if !points_coincident(actual.0, actual.1, fix.to.0, fix.to.1, 1e-9) {
-            return Ok(stale_connectivity_target(
-                format!("wire {} {} endpoint", fix.uuid, fix.endpoint.name()),
-                format!(
-                    "committed readback was ({}, {}) instead of ({}, {})",
-                    actual.0, actual.1, fix.to.0, fix.to.1
-                ),
+            return written(format!(
+                "wire {} {} endpoint: the written file has ({}, {}) instead of ({}, {})",
+                fix.uuid,
+                fix.endpoint.name(),
+                actual.0,
+                actual.1,
+                fix.to.0,
+                fix.to.1
             ));
         }
         observed.push(json!({

@@ -3457,3 +3457,36 @@ Full list with sources: `FORK_CHANGES.md`, "Review fixes round 2b, part 2".
 - `route_path` / `fanout_to_plane` with `drc_gate`: a gate rollback that cannot reach KiCad (KiCad gone) is `commit_outcome: unknown`, `committed: null` (was `committed`), and the rollback text says where the items are now is unknown.
 - `editor_not_ready` (normalised) keeps `commit_outcome` when the original body stated `not_committed`.
 - Rust: `KiCadIpcClient::delete_trace_segment_verified` returns `Result<AfterCommit<Option<IpcTrack>>>`.
+
+## Unreleased (fork): review fixes round 3, chunk 1
+
+Full list: `FORK_CHANGES.md`, "Review fixes round 3, chunk 1".
+
+- **Live writers behind the shared write gate** (add_zone, set_component_placements, move/rotate/flip_component, add_board_outline, set_board_size, add_board_text, delete_graphics, add_mounting_hole, import_svg_logo, place_component, repair_corrupted_footprints, update_footprints_from_library, fit_3d_model, update_pcb_from_schematic, apply_pin_swaps): a failure after KiCad acknowledged a change is now kind `failed_after_commit` with `commit_outcome: committed` (or `unknown`, `committed: null`), `failed_step`, `acknowledged_command`. **Behaviour change:** these used to be `editor_not_ready` "Nothing was done; retry" / `handler_error` with `commit_outcome: not_committed`. Do not repeat the call; read the board back.
+- `editor_not_ready` without a stated `commit_outcome`: same kind, but the message no longer says "Nothing was done".
+- `export_manufacturing_package`: **`board_sha256` is the saved file's sha256** (was a canonical hash of the plotted text; that is now `plotted_content_sha256`). New fields `board_content_sha256`, `plotted_content_sha256`, `live_matches_saved`, `incomplete_marker`; `package-check.json` gains `complete`, `warnings`, `file_sha256`. No Gerber zip for an incomplete package; `INCOMPLETE-DO-NOT-UPLOAD.txt` instead. New argument `allow_unsaved_changes` (default false: unsaved live changes make the package incomplete). `checks.drc_refilled` gains `counted_as_errors_by_rule`, `warnings_by_rule`; fab floors and always-blocking copper faults count as errors whatever their severity.
+- `apply_fab_rules`: floor rules carry `(severity error)`; re-run it to rewrite an existing `.kicad_dru`.
+- `update_pcb_from_schematic`: new status **`needs_decision`** (plan clears attributes the symbols do not state), new action `decide_attribute_changes`, new argument `accept_attribute_changes`. **Behaviour change:** such an apply is refused without the argument.
+- `export_specctra_dsn`: new field `clearance_floor` (null unless a DSN clearance was raised to the `.kicad_dru` floor).
+
+## Unreleased (fork): review fixes round 3, chunk 2 and the round 3 review fixes
+
+Full list: `FORK_CHANGES.md`, "Review fixes round 3, chunk 2 and the round 3 review fixes".
+
+- **New tool `set_footprint_attributes`** (pcb_board): `{board, references, board_only?, exclude_from_bom?, exclude_from_pos_files?, dry_run?}`; reply `{dry_run, count, footprints: [{reference, before, after, changed, has_symbol}], notes, undo}`.
+- Planners (check_routability, export_specctra_dsn, route_path, fanout_to_plane, plan_tie_placement, suggest_pin_swaps, apply_pin_swaps): new `clearance_floor_rules {applied, declined, found, not_applied, note}`. **Behaviour change:** a `.kicad_dru` clearance rule with a condition other than item types and `A.Net != B.Net`, or with a `(layer)` clause, no longer raises the planning floor (listed in `not_applied`).
+- Design intent: new field `clearance_floor` (`"dru"` default, `"class"`); `set_design_intent` takes it.
+- `export_manufacturing_package`: reply and `package-check.json` gain `unsaved_changes_accepted`; the stamp gains `board_sha256_is_of`, `notes`; an incomplete package also has `gerbers/INCOMPLETE-DO-NOT-UPLOAD.txt`.
+- Live writes: a commit a failed call left open is dropped; the reply is `not_committed` with `dropped_open_commit`. `failed_step` is the first failure after the change. Tools on the `ipc!` path (pcb_routing, pcb_components) reply `failed_after_commit` after a change, and a KiCad refusal on its merits is its own message (was "KiCad must be running").
+- `modify_trace` and `route_diff_pair` are one commit each (one undo step; a failed add keeps the old track).
+- `batch_rotate_labels`: stops at the first failure; reply `rotated`, `failed_index`, `failed_reply`; `commit_outcome` per what the file holds. `fix_connectivity`: a read-back failure after the write is `failed_after_commit`.
+- `run_drc` uncertain replies: `commit_outcome: unknown`.
+- `rip_up_state` / rip-up echo: `rerouted` (false when missing).
+- `score_placement`: argument `max_connector_overhang_mm`; `edge_overhangs[]` is `{reference, overhang_mm, max_overhang_mm}`.
+- `fanout_to_plane`: arguments `vias_in_large_pads` (`grid` | `never`), `large_pad_mm`; reply `large_pads {...}`.
+- `plan_tie_placement`: note status `pin_chosen` (a tie without `pin`); `blocking` may count `"rule area (keep-out)"`; `clearance` must be >= 0.
+- `update_pcb_from_schematic`: `diff.footprints.board_only[]` `{reference, footprint_id, value, marked_board_only, locked, choices}`.
+- `check_design_intent` tie legs on a plane: `plane_span_mm` is through the copper; new `plane_span_straight_mm`, `plane_span_band_mm`, `plane_span_measure`. A shared via with unknown plane spacing is **unverified** (was pass).
+- `suggest_pin_swaps` / `apply_pin_swaps`: `limits.supply_domain` is NOT checked for STM32 parts from ST's open data (was "checked" when no VDDIO2); notes name the unchecked analog, EXTI and supply-domain limits.
+- `delete_zones`: an empty `nets` / `layers` / `names` list is refused (omit it instead). `delete_vias`: `tolerance_mm` >= 0. `route_path`: width, via size and drill must be positive, drill < size; on the saved file the reply has `zones_stale: true`, `zones_note` (also `tidy_routes`).
+- Rust: the vendored proto is KiCad 10.0.8's (`ZoneTeardropSettings`, embedded files, variants, `BeginCommit` header); `konnect_ipc::wire::{reencode_keeping_unknown, pack_keeping_unknown}`; `KiCadIpcClient::drop_open_commit`; `design_intent::kicad_accepts_rules` returns `Result<bool, String>`.

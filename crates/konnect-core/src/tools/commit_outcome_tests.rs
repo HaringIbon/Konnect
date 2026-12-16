@@ -613,3 +613,84 @@ async fn writers_whose_commit_kicad_refuses_say_not_committed() {
         assert!(body["message"].as_str().unwrap().starts_with(tool), "{tool}: {body}");
     }
 }
+
+/// Review F-COMMIT1 sweep (round 3): modify_trace deletes and re-adds in one
+/// commit, so an add that fails leaves the old track on the board.
+#[tokio::test]
+async fn modify_trace_whose_add_fails_keeps_the_old_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let (board, text) = board_file(dir.path());
+    let mut fake = FakeBoard::new(&text, &["A"], vec![track("A", 1, "t-1", (9.2, 10.0), (19.2, 10.0))]);
+    fake.short = 1;
+    let server = fake.serve(&board);
+    let h = handler_with("", server.address()).await;
+    let args = json!({"board": board, "uuid": "t-1", "net_name": "A", "layer": "F.Cu", "x1": 9.2, "y1": 11.0, "x2": 19.2, "y2": 11.0});
+    let (err, body) = call(&h, "modify_trace", args).await;
+    assert!(err, "{body}");
+    let ids: Vec<String> = fake.items.lock().unwrap().iter().map(id_of).collect();
+    assert_eq!(ids, vec!["t-1".to_string()], "the old track is still there: {body}");
+    assert!(fake.commits.lock().unwrap().is_empty(), "nothing published");
+}
+
+/// Review F-COMMIT1 sweep (round 3): the `ipc!` tools' failure reply reads
+/// what KiCad acknowledged.
+#[test]
+fn an_ipc_tool_failure_after_a_change_is_the_changes_reply() {
+    use konnect_ipc::IpcFailure;
+    let reply = |failure: IpcFailure, changed: bool| {
+        let mut ledger = konnect_ipc::MutationLedger::default();
+        if changed {
+            ledger.committed = true;
+            ledger.last_acknowledged = Some("CreateItems".into());
+        }
+        let result = crate::tools::commit_outcome::ipc_tool_failure_reply(failure, &ledger);
+        (result.is_error, crate::tools::commit_outcome::body_of(&result))
+    };
+    let (err, body) = reply(IpcFailure::Rejected("the second step failed".into()), true);
+    assert!(err);
+    assert_eq!((body["error"]["kind"].as_str(), body["commit_outcome"].as_str()), (Some("failed_after_commit"), Some("committed")), "{body}");
+    let (_, body) = reply(IpcFailure::Unreachable("gone".into()), true);
+    assert_eq!(body["commit_outcome"], "unknown", "lost after a change: {body}");
+    let (_, body) = reply(IpcFailure::Uncertain("no answer".into()), true);
+    assert_eq!(body["commit_outcome"], "unknown", "{body}");
+    let (_, body) = reply(IpcFailure::Rejected("a polygon needs at least 3 points".into()), false);
+    assert_eq!(body["message"], "a polygon needs at least 3 points", "a refusal on its merits is its own message: {body}");
+    let (_, body) = reply(IpcFailure::Unreachable("connection refused".into()), false);
+    assert!(body["message"].as_str().unwrap().starts_with("KiCAD must be running"), "{body}");
+}
+
+/// Review G-L1: a via grid inside a large pad is the caller's choice
+/// (`vias_in_large_pads`), and the reply says what was done.
+#[tokio::test]
+async fn vias_in_large_pads_is_the_callers_choice_and_is_echoed() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("e.kicad_pcb");
+    let text = "(kicad_pcb (version 20241229) (generator \"pcbnew\")
+  (layers (0 \"F.Cu\" signal) (4 \"In1.Cu\" signal) (6 \"In2.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user))
+  (gr_rect (start 0 0) (end 20 20) (layer \"Edge.Cuts\"))
+  (footprint \"QFN\" (layer \"F.Cu\") (at 10 10) (property \"Reference\" \"U1\")
+    (pad \"33\" smd rect (at 0 0) (size 3.45 3.45) (layers \"F.Cu\") (net \"GND\")))
+  (zone (net \"GND\") (layers \"In1.Cu\") (polygon (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20)))
+    (filled_polygon (layer \"In1.Cu\") (pts (xy 0 0) (xy 20 0) (xy 20 20) (xy 0 20)))))\n";
+
+    std::fs::write(&board, text).unwrap();
+    let fake = FakeBoard::new(text, &["GND"], vec![]);
+    let server = fake.serve(&board);
+    let h = handler_with("", server.address()).await;
+    let run = |extra: Value| {
+        let mut args = json!({"board": board, "nets": ["GND"], "dry_run": true, "drc_gate": false});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let h = &h;
+        async move { call(h, "fanout_to_plane", args).await }
+    };
+    let (err, body) = run(json!({})).await;
+    assert!(!err, "{body}");
+    assert_eq!(body["large_pads"]["vias_in_large_pads"], "grid", "{body}");
+    assert_eq!(body["large_pads"]["via_grid_pads"][0]["pad"], "U1.33", "{body}");
+    let (err, body) = run(json!({"vias_in_large_pads": "never"})).await;
+    assert!(!err, "{body}");
+    assert_eq!(body["large_pads"]["vias_in_large_pads"], "never", "{body}");
+    assert_eq!(body["large_pads"]["via_grid_pads"], json!([]), "{body}");
+    let (err, body) = run(json!({"vias_in_large_pads": "sometimes"})).await;
+    assert!(err, "{body}");
+}

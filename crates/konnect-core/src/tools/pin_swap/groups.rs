@@ -634,7 +634,20 @@ fn limits(d: &Domain) -> Value {
         (false, _) => "n/a".to_string(),
         (true, Some(st)) => match st.pins.iter().find(|p| p.kind == "Power" && p.name.to_ascii_uppercase().starts_with("VDDIO")) {
             Some(p) => format!("NOT checked: this part has a second I/O supply ({} on pin {}); which pins it powers is not in ST's open pin data, so a net may move between the VDD and {} domains: check the datasheet's pin table, or list only pads of one domain", p.name, p.position, p.name),
-            None => "checked: ST's pin data lists no second I/O supply (VDDIO2) for this part, so its I/O pins share one supply domain".into(),
+            // Review fixes 3 (E-M2): ST's open pin data gives no pin's
+            // supply domain, so its silence is not a pass.
+            None => {
+                let backup: Vec<String> = if st.pins.iter().any(|p| p.kind == "Power" && p.name.eq_ignore_ascii_case("VBAT")) {
+                    d.current
+                        .keys()
+                        .filter_map(|pad| st.by_position(pad).filter(|p| matches!(p.port_pin.as_str(), "PC13" | "PC14" | "PC15")).map(|p| format!("{} (pad {pad})", p.port_pin)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let here = if backup.is_empty() { String::new() } else { format!("; this group has {}, which STM32 datasheets put in the backup (VBAT) domain with low drive and speed: a net moved there or away changes domain", backup.join(", ")) };
+                format!("NOT checked: ST's open pin data gives no pin's supply domain. It lists no second I/O supply (VDDIO2), but the backup domain (PC13–PC15 on STM32 parts with VBAT) and, on some families, VDDA-supplied pins are not in it{here}; check the datasheet's pin table, or list only pads of one domain")
+            }
         },
         (true, None) => "NOT checked: no pin_data, so the I/O supply domain of each pin (VDD, VDDIO2) is not known".into(),
     };

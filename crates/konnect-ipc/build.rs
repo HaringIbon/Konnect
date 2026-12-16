@@ -104,6 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "proto/common/types/base_types.proto",
         "proto/common/types/enums.proto",
         "proto/common/types/project_settings.proto",
+        "proto/common/types/embedded_files.proto",
         "proto/common/commands/base_commands.proto",
         "proto/common/commands/editor_commands.proto",
         "proto/common/commands/project_commands.proto",
