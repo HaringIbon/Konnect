@@ -201,6 +201,8 @@ fn a_peripheral_group_moves_its_signals_jointly_on_one_instance() {
     let notes = firmware_notes(&changes, &group_of, std::slice::from_ref(d), &before, &names);
     assert_eq!(notes[0], "/TX: U1 pin 3 (PB6) as USART1_TX AF0 -> U1 pin 1 (PA9) as USART1_TX AF1");
     assert!(notes.iter().any(|n| n.contains("NOT checked: no pin_data.datasheet")), "{notes:?}");
+    // Review fixes 3 (E-M2): the supply domain, unchecked, is in the notes.
+    assert!(notes.iter().any(|n| n.contains("NOT checked: ST's open pin data gives no pin's supply domain")), "{notes:?}");
     // Two nets on one pad, or a pad outside the configurations, are refused.
     let bad = json!({"assignments": [{"pad": "U1.2", "net": "/TX", "group": "uart"}, {"pad": "U1.3", "net": null, "group": "uart"}]});
     // Round-1 review Low 3: checked directly against ST's functions, not
