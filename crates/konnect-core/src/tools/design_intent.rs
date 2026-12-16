@@ -1679,19 +1679,22 @@ fn merge_prefixed(existing: &str, rules: &[CustomRule], replace: bool, prefix: &
 /// every rule of a `.kicad_dru` with one bad rule (an unknown constraint, a
 /// condition that does not parse: found while writing Pass 31), and every
 /// DRC gate would then run on Board Setup defaults. A sentinel rule after
-/// the file must fire on a one-track board. `None`: kicad-cli unavailable.
-pub(crate) async fn kicad_accepts_rules(cli: &str, dru: &str) -> Option<bool> {
+/// the file must fire on a one-track board. `Err`: why it could not be
+/// checked (review B-L4: kicad-cli not configured, or the check itself
+/// failed, are told apart).
+pub(crate) async fn kicad_accepts_rules(cli: &str, dru: &str) -> Result<bool, String> {
     if cli.is_empty() {
-        return None;
+        return Err("kicad-cli is not configured, so the rules file was not proved to load in KiCad; run run_drc after writing".into());
     }
+    let failed = |what: &str, e: String| format!("the check that KiCad loads the rules file could not run ({what}: {e}), so it was not proved to load; run run_drc after writing");
     const BOARD: &str = "(kicad_pcb (version 20241229) (generator \"konnect\") (generator_version \"10.0\")\n  (general (thickness 1.6) (legacy_teardrops no))\n  (paper \"A4\")\n  (layers (0 \"F.Cu\" signal) (31 \"B.Cu\" signal) (44 \"Edge.Cuts\" user))\n  (setup (pad_to_mask_clearance 0))\n  (net 0 \"\") (net 1 \"S\")\n  (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type default)) (fill no) (layer \"Edge.Cuts\"))\n  (segment (start 5 10) (end 15 10) (width 0.2) (layer \"F.Cu\") (net 1))\n)\n";
-    let dir = tempfile::tempdir().ok()?;
+    let dir = tempfile::tempdir().map_err(|e| failed("temporary folder", e.to_string()))?;
     let pcb = dir.path().join("sentinel.kicad_pcb");
-    std::fs::write(&pcb, BOARD).ok()?;
+    std::fs::write(&pcb, BOARD).map_err(|e| failed("sentinel board", e.to_string()))?;
     let text = format!("{}\n(rule \"konnect: rules-file sentinel\"\n  (condition \"A.Type == 'track'\")\n  (constraint track_width (min 1000mm)))\n", dru.trim_end());
-    std::fs::write(pcb.with_extension("kicad_dru"), text).ok()?;
-    let report = crate::tools::cli::run_drc(cli, &pcb, false).await.ok()?;
-    Some(report.violations.iter().any(|v| v.description.contains("konnect: rules-file sentinel")))
+    std::fs::write(pcb.with_extension("kicad_dru"), text).map_err(|e| failed("sentinel rules", e.to_string()))?;
+    let report = crate::tools::cli::run_drc(cli, &pcb, false).await.map_err(|e| failed("kicad-cli drc", format!("{e:#}")))?;
+    Ok(report.violations.iter().any(|v| v.description.contains("konnect: rules-file sentinel")))
 }
 
 /// Net classes in the `.kicad_pro`: one `intent_<net>` class per net with a
@@ -3622,7 +3625,8 @@ fn sharing_policy(me: (&str, &str), other: (&str, &str), regime: &Regime) -> (&'
                 match regime.name {
                     "closely_spaced" => ("fail", None, format!("{} and {} share it with planes {} mm apart: \"Do not let high-frequency decoupling capacitors share a via with an active device\" {CLOSE}", me.0, other.0, spacing())),
                     "widely_spaced" => ("pass", None, format!("{} and {} share it, same side, planes {} mm apart: \"If the decoupling capacitor can be located near enough to the active device to share the same via, this is optimal\" {WIDE}", me.0, other.0, spacing())),
-                    _ => ("pass", Some(format!("{} shares its plane connection with {}; the plane spacing is unknown ({}), so whether that is optimal (planes > 0.5 mm apart {WIDE}) or to be avoided (≤ 0.5 mm {CLOSE}) is not decided", me.0, other.0, regime.note)), format!("shared with {} (regime unknown)", other.0)),
+                    // Review B-L6: neither source decides it, so not a pass.
+                    _ => ("unverified", Some(format!("{} shares its plane connection with {}; the plane spacing is unknown ({}), so whether that is optimal (planes > 0.5 mm apart {WIDE}) or to be avoided (≤ 0.5 mm {CLOSE}) is not decided", me.0, other.0, regime.note)), format!("shared with {} (regime unknown)", other.0)),
                 }
             }
         }
@@ -5729,7 +5733,8 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
     let with_custom = merge_custom_rules(&merge_fab_rules(existing.as_deref(), &rules), &custom, replace_custom);
     let merged = merge_prefixed(&with_custom, &minimums, false, BOARD_MIN_PREFIX);
     let broad = broad_custom_rules(&merged, &custom);
-    let accepted = kicad_accepts_rules(&ctx.config.kicad_cli, &merged).await;
+    let accepted_check = kicad_accepts_rules(&ctx.config.kicad_cli, &merged).await;
+    let accepted = accepted_check.as_ref().ok().copied();
     let in_file = managed_rule_names(&merged, CUSTOM_PREFIX);
     let removed: Vec<String> = existing.as_deref().map(|e| managed_rule_names(e, CUSTOM_PREFIX)).unwrap_or_default().into_iter().filter(|n| !in_file.contains(n)).collect();
     let mut plan = json!({
@@ -5814,8 +5819,8 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
             over_classes.len()
         ));
     }
-    if accepted.is_none() {
-        warnings.push("kicad-cli is not configured, so the rules file was not proved to load in KiCad; run run_drc after writing".to_string());
+    if let Err(why) = &accepted_check {
+        warnings.push(why.clone());
     }
     if !warnings.is_empty() {
         plan["warning"] = json!(warnings.join(" "));
@@ -7153,9 +7158,10 @@ async fn handle_apply_design_intent(args: &Value, ctx: &ToolContext) -> anyhow::
     let mut warnings: Vec<String> = reqs.iter().flat_map(|r| r.warnings.iter().map(move |w| format!("{}: {w}", r.net))).collect();
     // Review B-F3: the same proof as apply_fab_rules, so this tool cannot
     // report success for a rules file KiCad drops whole.
-    let accepted = kicad_accepts_rules(&ctx.config.kicad_cli, &new_dru).await;
-    if accepted.is_none() {
-        warnings.push("kicad-cli is not configured, so the rules file was not proved to load in KiCad; run run_drc after writing".to_string());
+    let accepted_check = kicad_accepts_rules(&ctx.config.kicad_cli, &new_dru).await;
+    let accepted = accepted_check.as_ref().ok().copied();
+    if let Err(why) = &accepted_check {
+        warnings.push(why.clone());
     }
     let mut plan = json!({
         "dry_run": dry_run,
@@ -9888,8 +9894,9 @@ mod plane_connection_tests {
         let close = c5(CLOSE);
         assert_eq!((close.status, close.measured["connection"].as_str()), ("fail", Some("shared_via")), "{close:?}");
         assert!(close.detail.contains("closely-spaced"), "{}", close.detail);
+        // Review B-L6: neither source decides it with the spacing unknown.
         let unknown = c5(None);
-        assert_eq!(unknown.status, "pass", "{unknown:?}");
+        assert_eq!(unknown.status, "unverified", "{unknown:?}");
         assert!(unknown.measured["warnings"][0].as_str().unwrap().contains("unknown"), "{unknown:?}");
         // On the other side of the board: fails whatever the spacing.
         let bottom = format!(

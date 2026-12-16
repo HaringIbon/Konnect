@@ -103,3 +103,13 @@ fn e_l6_legacy_attr_virtual_is_exclude_from_bom_and_position_files() {
     let a = crate::tools::library_footprint::attributes(&fp).expect("accepted");
     assert!(a.exclude_from_bill_of_materials && a.exclude_from_position_files && !a.not_in_schematic, "{a:?}");
 }
+
+/// B-L4: a rules check that could not run says so; it is not reported as
+/// kicad-cli being unconfigured.
+#[tokio::test]
+async fn b_l4_a_failed_rules_check_is_not_an_unconfigured_cli() {
+    let none = crate::tools::design_intent::kicad_accepts_rules("", "(version 1)").await.unwrap_err();
+    assert!(none.contains("not configured"), "{none}");
+    let failed = crate::tools::design_intent::kicad_accepts_rules("/nonexistent/kicad-cli", "(version 1)").await.unwrap_err();
+    assert!(failed.contains("could not run") && !failed.contains("not configured"), "{failed}");
+}
