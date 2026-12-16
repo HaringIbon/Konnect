@@ -75,7 +75,8 @@ pub fn tools() -> Vec<ToolDef> {
             json!({
                 "type": "object",
                 "properties": {
-                    "board": { "type": "string", "description": "Path to .kicad_pcb file" }
+                    "board": { "type": "string", "description": "Path to .kicad_pcb file" },
+                    "max_connector_overhang_mm": { "type": "number", "minimum": 0, "default": DEFAULT_MAX_CONNECTOR_OVERHANG_MM, "description": "How far an edge-mount connector's (J*) courtyard may reach past the board edge and still be an overhang rather than outside_outline (review B-F8). Not a published limit: Konnect's default, echoed in the reply; set it from the connector's drawing" }
                 },
                 "required": ["board"]
             }),
@@ -239,6 +240,13 @@ async fn handle_score_placement(
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     let board = get_path(args, "board")?;
+    let max_overhang_mm = match args.get("max_connector_overhang_mm") {
+        None | Some(serde_json::Value::Null) => DEFAULT_MAX_CONNECTOR_OVERHANG_MM,
+        Some(v) => match v.as_f64().filter(|m| m.is_finite() && *m >= 0.0) {
+            Some(m) => m,
+            None => return Ok(CallToolResult::error("max_connector_overhang_mm must be a number >= 0")),
+        },
+    };
 
     // The exact board open live in KiCad, when it is this one, is the truthful
     // source: a saved-file read here would silently score a stale snapshot
@@ -339,17 +347,21 @@ async fn handle_score_placement(
     // Edge-mount connectors (USB-C, barrel jacks) overhang the edge by
     // design: a J* whose courtyard crosses the outline while its centre is
     // on the board is reported as an overhang, not a hard failure.
+    // Review B-F8: only up to `max_overhang_mm` past the edge (the reply
+    // gives each overhang and the limit used).
     let mut edge_overhangs: Vec<serde_json::Value> = Vec::new();
-    let is_edge_connector = |c: &FootprintCourtyard, centre_inside: bool| {
-        c.reference.as_deref().is_some_and(|r| ref_prefix(r) == "J") && centre_inside
+    let is_edge_connector = |c: &FootprintCourtyard, centre_inside: bool, overhang_mm: f64| {
+        c.reference.as_deref().is_some_and(|r| ref_prefix(r) == "J") && centre_inside && overhang_mm <= max_overhang_mm + 1e-9
     };
+    let overhang_json = |c: &FootprintCourtyard, overhang_mm: f64| json!({"reference": courtyard_reference(c), "overhang_mm": round3(overhang_mm), "max_overhang_mm": max_overhang_mm});
     if let Some((ox0, oy0, ox1, oy1)) = outline {
         for c in &scan.items {
             let (x0, y0, x1, y1) = c.bbox;
             if x0 < ox0 || y0 < oy0 || x1 > ox1 || y1 > oy1 {
                 let (cx, cy) = bbox_center(c.bbox);
-                if is_edge_connector(c, cx > ox0 && cx < ox1 && cy > oy0 && cy < oy1) {
-                    edge_overhangs.push(json!({"reference": courtyard_reference(c)}));
+                let overhang_mm = (ox0 - x0).max(oy0 - y0).max(x1 - ox1).max(y1 - oy1);
+                if is_edge_connector(c, cx > ox0 && cx < ox1 && cy > oy0 && cy < oy1, overhang_mm) {
+                    edge_overhangs.push(overhang_json(c, overhang_mm));
                     continue;
                 }
                 let reference = courtyard_reference(c);
@@ -370,8 +382,14 @@ async fn handle_score_placement(
             if c.bbox_source == CourtyardSource::AnchorOnly || real.contains_rect(c.bbox) {
                 continue;
             }
-            if is_edge_connector(c, real.contains(bbox_center(c.bbox), 0.0)) {
-                edge_overhangs.push(json!({"reference": courtyard_reference(c)}));
+            let (x0, y0, x1, y1) = c.bbox;
+            let overhang_mm = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                .into_iter()
+                .filter(|p| !real.contains(*p, 0.0))
+                .map(|p| real.edge_distance(p))
+                .fold(0.0, f64::max);
+            if is_edge_connector(c, real.contains(bbox_center(c.bbox), 0.0), overhang_mm) {
+                edge_overhangs.push(overhang_json(c, overhang_mm));
                 continue;
             }
             let (x0, y0, x1, y1) = c.bbox;
@@ -2204,6 +2222,11 @@ fn footprints_with_prefix<'a>(
 
 const MAX_DECOUPLING_NET_REFERENCES: usize = 8;
 
+/// Review B-F8: Konnect's default for `max_connector_overhang_mm` (no
+/// published limit; a USB-C or RJ45 receptacle's courtyard reaches about
+/// 1-2 mm past the edge).
+const DEFAULT_MAX_CONNECTOR_OVERHANG_MM: f64 = 3.0;
+
 struct DecouplingMatch {
     ic: String,
     qualifying_net: String,
@@ -2256,10 +2279,15 @@ fn nearest_decoupling_association<'n>(
         .filter_map(|(reference, bbox)| {
             let ic_nets = nets_by_ref.get(*reference)?;
             let shared = cap_nets.intersection(ic_nets).filter(|net| !is_ground_like_net(net));
-            // Pin-level: the nearest same-net pad pair, on any shared rail.
+            // Pin-level: the nearest same-net pad pair, on a shared net that
+            // is evidence of a supply (review B-F8): upstream's fan-out limit
+            // (a local net), or a rail by name (a board-wide rail feeding
+            // many parts, which the fan-out limit alone never associated).
+            // A many-reference signal net is not.
             let pin_level = shared
                 .clone()
                 .filter_map(|net| Some((*net, pin_distance(reference, net)?, references_by_net.get(net)?.len())))
+                .filter(|(net, _, fanout)| *fanout <= MAX_DECOUPLING_NET_REFERENCES || crate::tools::design_review::is_power_net_name(net.trim_start_matches('/')))
                 .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
             if let Some((net, distance_mm, fanout)) = pin_level {
                 return Some(DecouplingMatch {
@@ -4930,9 +4958,69 @@ mod real_outline_tests {
         let board = format!("(kicad_pcb {outline} {})", part("J1", 15.0, 18.0, (4.0, 3.0)));
         let body = score_text(&board).await;
         assert_eq!(body["hard_failures"].as_array().unwrap().len(), 0, "{body}");
-        assert_eq!(body["edge_overhangs"], json!([{"reference": "J1"}]), "{body}");
+        assert_eq!(body["edge_overhangs"], json!([{"reference": "J1", "overhang_mm": 1.0, "max_overhang_mm": 3.0}]), "{body}");
         // The same overhang on a non-connector is still a hard failure.
         let body = score_text(&format!("(kicad_pcb {outline} {})", part("U1", 15.0, 18.0, (4.0, 3.0)))).await;
         assert_eq!(body["verdict"], "hard_fail", "{body}");
+    }
+
+    /// Review B-F8: a connector reaching 4 mm past the edge is outside the
+    /// outline at the default 3 mm, and an overhang when the caller says 5.
+    #[tokio::test]
+    async fn a_connector_overhang_is_capped_and_the_cap_is_the_callers() {
+        let outline = "(gr_rect (start 0 0) (end 30 20) (layer \"Edge.Cuts\"))";
+        let board = format!("(kicad_pcb {outline} {})", part("J1", 15.0, 18.0, (4.0, 6.0)));
+        let body = score_text(&board).await;
+        assert_eq!(body["verdict"], "hard_fail", "{body}");
+        assert_eq!(body["hard_failures"][0]["kind"], "outside_outline", "{body}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.kicad_pcb");
+        std::fs::write(&path, &board).unwrap();
+        let ctx = crate::tools::pcb_board::board_mock::ctx_talking_to(String::new());
+        let result = handle_score_placement(&json!({ "board": path.to_string_lossy(), "max_connector_overhang_mm": 5.0 }), &ctx).await.unwrap();
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else { panic!("text") };
+        let body: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["hard_failures"].as_array().unwrap().len(), 0, "{body}");
+        assert_eq!(body["edge_overhangs"], json!([{"reference": "J1", "overhang_mm": 4.0, "max_overhang_mm": 5.0}]), "{body}");
+    }
+
+    /// Review B-F8: the pin-level decoupling match keeps a supply filter: a
+    /// rail (by name, any fan-out) or a local net (fan-out within upstream's
+    /// limit); a signal net with many references is no evidence.
+    #[test]
+    fn the_pin_level_decoupling_match_needs_a_rail_or_a_local_net() {
+        use crate::tools::fanout::CopperPad;
+        let pad = |reference: &str, net: &str, x: f64| CopperPad {
+            reference: reference.into(),
+            number: "1".into(),
+            net: Some(net.into()),
+            corners: [(x - 0.5, -0.5), (x + 0.5, -0.5), (x + 0.5, 0.5), (x - 0.5, 0.5)],
+            layer: "F.Cu",
+            smd: true,
+            outline: vec![(x - 0.5, -0.5), (x + 0.5, -0.5), (x + 0.5, 0.5), (x - 0.5, 0.5)],
+            center: (x, 0.0),
+            size: (1.0, 1.0),
+            angle: 0.0,
+            footprint_center: (x, 0.0),
+            footprint_rotation: 0.0,
+            uuid: None,
+        };
+        let check = |net: &'static str, fanout: usize| {
+            let pads = vec![pad("C1", net, 0.0), pad("U1", net, 3.0)];
+            let cap_nets: BTreeSet<&str> = [net, "GND"].into_iter().collect();
+            let mut nets_by_ref: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+            nets_by_ref.insert("U1", [net, "GND"].into_iter().collect());
+            let others: Vec<String> = (0..fanout.saturating_sub(2)).map(|i| format!("R{i}")).collect();
+            let mut refs: BTreeSet<&str> = ["C1", "U1"].into_iter().collect();
+            refs.extend(others.iter().map(String::as_str));
+            let mut references_by_net: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+            references_by_net.insert(net, refs);
+            // A courtyard far away, so only the pin path can match.
+            let candidates = [("U1", (100.0, 100.0, 101.0, 101.0))];
+            nearest_decoupling_association(&candidates, Some(&cap_nets), &nets_by_ref, &references_by_net, (0.0, 0.0), "C1", &pads).map(|m| (m.qualifying_net, m.distance_mm))
+        };
+        assert_eq!(check("+3V3", 30), Some(("+3V3".to_string(), 2.0)), "a rail feeding many parts");
+        assert_eq!(check("/FILT", 3), Some(("/FILT".to_string(), 2.0)), "a local net, as upstream");
+        assert_eq!(check("/DATA", 12), None, "a signal net with many references");
     }
 }
