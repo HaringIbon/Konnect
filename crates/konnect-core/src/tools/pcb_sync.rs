@@ -392,6 +392,19 @@ struct SyncDiagnostic {
     footprint_id: Option<String>,
 }
 
+/// Review G-L4: a footprint on the board that no schematic component
+/// matched. The sync never deletes it; the caller keeps it (and may mark it
+/// board-only so KiCad's parity check does not list it) or deletes it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct BoardOnlyFootprint {
+    reference: String,
+    footprint_id: String,
+    value: String,
+    /// KiCad's "Not in schematic" attribute is set.
+    marked_board_only: bool,
+    locked: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct SyncPlan {
     status: PlanStatus,
@@ -415,6 +428,9 @@ struct SyncPlan {
     removed_nets: Vec<String>,
     /// Set on a conflict: what the plan would have changed.
     would_change: Option<WouldChange>,
+    /// Review G-L4: the board footprints no schematic component matched,
+    /// which the sync keeps; listed so the caller can decide each one.
+    board_only: Vec<BoardOnlyFootprint>,
     /// Added footprints and how many library zones each carries; set by the
     /// handler once the library footprints are prepared.
     #[serde(skip)]
@@ -904,6 +920,19 @@ fn sync_diff(plan: &SyncPlan, readback: Option<&Readback>, full: bool) -> serde_
             // The sync never deletes a footprint; board-only ones are kept.
             "removed": [],
             "board_only_kept": plan.counts.board_only_preserved.planned,
+            // Review G-L4: each one, for the caller to decide.
+            "board_only": plan.board_only.iter().map(|f| serde_json::json!({
+                "reference": f.reference,
+                "footprint_id": f.footprint_id,
+                "value": f.value,
+                "marked_board_only": f.marked_board_only,
+                "locked": f.locked,
+                "choices": if f.marked_board_only {
+                    "kept, marked not in schematic; delete_component removes it if it should go"
+                } else {
+                    "kept; KiCad's schematic parity lists it as an extra footprint: mark it with set_footprint_attributes board_only=true (fiducial, hole, logo), delete it with delete_component, or add its symbol to the schematic"
+                },
+            })).collect::<Vec<_>>(),
         },
         "pad_nets_changed": {"count": pads.len(), "pads": capped(&pads, full)},
         "zones": {
@@ -1623,6 +1652,14 @@ fn plan_sync_with(
     let (zones, removed_nets) = plan_zones(board, &changes, &pad_changes, &restored_bounds, &mut diagnostics);
 
     counts.board_only_preserved.planned = board.footprints.len() - matched.len();
+    let mut board_only: Vec<BoardOnlyFootprint> = board
+        .footprints
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !matched.contains(index))
+        .map(|(_, f)| BoardOnlyFootprint { reference: f.reference.clone(), footprint_id: f.footprint_id.clone(), value: f.value.clone(), marked_board_only: f.not_in_schematic, locked: f.locked })
+        .collect();
+    board_only.sort_by(|a, b| a.reference.cmp(&b.reference).then(a.footprint_id.cmp(&b.footprint_id)));
     counts.conflicts.planned = diagnostics.len();
     let would_change = (!diagnostics.is_empty()).then(|| WouldChange {
         footprints_added: changes.iter().filter(|c| matches!(c, PlannedChange::Add { .. })).count(),
@@ -1672,6 +1709,7 @@ fn plan_sync_with(
         embedded_not_added: Vec::new(),
         removed_nets,
         would_change,
+        board_only,
         // Set by the handler from the snapshot this plan was made against.
         staging: None,
     }
@@ -5225,6 +5263,32 @@ mod tests {
         assert_eq!(kiapi::board::types::Pad::decode(pad.value.as_slice()).unwrap().net.unwrap().name, "GND");
     }
 
+    /// Review G-L4: every board footprint no component matched is listed
+    /// with its board-only flag and the caller's choices, in the plan and in
+    /// the reply's diff; nothing is removed.
+    #[test]
+    fn board_only_footprints_are_listed_for_the_callers_choice() {
+        let design = ExportedDesign { components: vec![resistor("R1", "/sheet/r1")], skipped: Vec::new(), unassigned: Vec::new() };
+        let mut hole = board_resistor("H1", None);
+        hole.footprint_id = "MountingHole:MountingHole_3.2mm_M3".into();
+        hole.pad_nets.clear();
+        hole.not_in_schematic = true;
+        let mut fid = board_resistor("FID1", None);
+        fid.footprint_id = "Fiducial:Fiducial_1mm_Mask2mm".into();
+        fid.pad_nets.clear();
+        let board = board_with(vec![board_resistor("R1", Some("/sheet/r1")), hole, fid]);
+        let plan = plan_sync("netlist bytes", &design, &board);
+        assert_eq!(plan.counts.board_only_preserved.planned, 2);
+        let refs: Vec<(&str, bool)> = plan.board_only.iter().map(|f| (f.reference.as_str(), f.marked_board_only)).collect();
+        assert_eq!(refs, vec![("FID1", false), ("H1", true)]);
+        let diff = sync_diff(&plan, None, false);
+        let rows = diff["footprints"]["board_only"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{diff}");
+        assert!(rows[0]["choices"].as_str().unwrap().contains("set_footprint_attributes"), "{}", rows[0]);
+        assert_eq!(rows[1]["marked_board_only"], true);
+        assert_eq!(diff["footprints"]["removed"], serde_json::json!([]));
+    }
+
     #[test]
     fn removing_a_pad_from_a_routed_net_conflicts_the_whole_plan() {
         let design = ExportedDesign {
@@ -6667,6 +6731,7 @@ mod tests {
             embedded_not_added: Vec::new(),
             removed_nets: Vec::new(),
             would_change: None,
+            board_only: Vec::new(),
             staging: None,
         }
     }
