@@ -13,6 +13,10 @@ This is a fork of [mixelpixx/Konnect](https://github.com/mixelpixx/Konnect), bas
 final `main` (`676efce`, v0.13.0 plus 62 commits). The original repository is archived
 and no longer developed. This fork carries the code on under the same AGPL-3.0 license.
 
+**Modified version.** This is a modified version of mixelpixx/Konnect `676efce`
+(2026-11-01). It has been changed since November 2026; every change is listed, with
+its date, in [FORK_CHANGES.md](FORK_CHANGES.md).
+
 ## Why this fork exists
 
 Konnect lets an AI assistant work a KiCad project directly. This fork exists to make
@@ -30,7 +34,7 @@ with the AI driving the work. Three rules guide every change:
 
 ## What this fork changes and adds
 
-The fork serves **258 tools** (upstream: 228). All upstream tools are kept, and 30 are new.
+The fork serves **259 tools** (upstream: 228). All upstream tools are kept, and 31 are new.
 Every change is listed, with its tests and review, in [FORK_CHANGES.md](FORK_CHANGES.md).
 Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.md).
 
@@ -78,6 +82,8 @@ Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.
   - The plan shows every attribute change before it is applied.
   - New: `set_symbol_flags` sets a symbol's DNP / exclude-from-BOM / exclude-from-position
     flags.
+  - New: `set_footprint_attributes` marks board-only footprints (fiducials, holes) "not in
+    schematic" and sets their exclude flags.
 - **Manufacturing (JLCPCB)**
   - `apply_fab_rules` writes JLCPCB's limits as design rules, without switching off
     net-class clearances.
