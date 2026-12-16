@@ -776,7 +776,9 @@ fn set_lock_state(
                 } else {
                     entry[0] += 1;
                     value.locked = target;
-                    updates.push(konnect_ipc::builders::pack_any(&value, $url));
+                    // Review G-M1: a via's teardrop and free flag, and any
+                    // later KiCad's field, go back as KiCad sent them.
+                    updates.push(konnect_ipc::wire::pack_keeping_unknown(&item.value, &value, $url)?);
                 }
             }};
         }
@@ -2534,7 +2536,9 @@ pub(crate) async fn handle_set_footprint_text(args: &serde_json::Value, ctx: &To
             let Some(field) = field else { continue };
             restyle_field(field, thickness, size, visible);
             changed.push(reference);
-            items.push(konnect_ipc::builders::pack_any(&fp, "kiapi.board.types.FootprintInstance"));
+            // Review G-M1: every field KiCad sent and Konnect did not edit
+            // goes back (embedded files, variants, a later KiCad's fields).
+            items.push(konnect_ipc::wire::pack_keeping_unknown(&item.value, &fp, "kiapi.board.types.FootprintInstance")?);
         }
         if let Some(w) = &wanted {
             let missing: Vec<&String> = w.iter().filter(|r| !changed.contains(r)).collect();

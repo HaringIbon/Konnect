@@ -9,6 +9,8 @@ pub(crate) mod copper_path;
 #[cfg(test)]
 pub(crate) mod commit_outcome_tests;
 #[cfg(test)]
+mod proto_round_trip_tests;
+#[cfg(test)]
 mod review_h_tests;
 #[cfg(test)]
 mod intent_refusal_tests;

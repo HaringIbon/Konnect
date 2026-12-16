@@ -2631,7 +2631,7 @@ impl KiCadIpcClient {
 
     /// Begin a commit (undo group).
     pub fn begin_commit(&self) -> Result<String> {
-        let cmd = kiapi::common::commands::BeginCommit {};
+        let cmd = kiapi::common::commands::BeginCommit::default();
         let response_any = self.send_command(&cmd, "kiapi.common.commands.BeginCommit")?;
         self.with_ledger(MutationLedger::began_commit);
         let response: kiapi::common::commands::BeginCommitResponse =
@@ -2673,6 +2673,7 @@ impl KiCadIpcClient {
             }),
             action: action as i32,
             message: message.to_string(),
+            ..Default::default()
         };
         let answer = self.send_command(&cmd, "kiapi.common.commands.EndCommit")?;
         // KiCad answered OK: the commit was published or dropped.
@@ -4338,6 +4339,7 @@ impl KiCadIpcClient {
                     solder_mask_settings: extras.solder_mask_margin.map(|margin| {
                         kiapi::board::types::SolderMaskOverrides {
                             solder_mask_margin: Some(crate::builders::distance(margin)),
+                            ..Default::default()
                         }
                     }),
                     solder_paste_settings: (extras.solder_paste_margin.is_some()

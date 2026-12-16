@@ -241,6 +241,7 @@ impl FootprintRules {
             footprint.overrides = Some(board::FootprintDesignRuleOverrides {
                 solder_mask: self.solder_mask_margin.map(|margin| board::SolderMaskOverrides {
                     solder_mask_margin: Some(konnect_ipc::builders::distance(margin)),
+                    ..Default::default()
                 }),
                 solder_paste: (self.solder_paste_margin.is_some()
                     || self.solder_paste_margin_ratio.is_some())

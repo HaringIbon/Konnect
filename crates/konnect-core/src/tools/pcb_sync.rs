@@ -2255,15 +2255,10 @@ fn update_footprint_item(
         add_zones(&mut footprint, zones, pose, extras.inner_layers)?;
     }
 
-    // Fields the vendored proto lacks (KiCad 10.0.7+: embedded files,
-    // variants, unit info) go back exactly as KiCad sent them (Pass 30).
-    let mut packed = konnect_ipc::builders::pack_any(&footprint, "kiapi.board.types.FootprintInstance");
-    packed.value = konnect_ipc::wire::carry_unknown_fields(
-        &item.value,
-        packed.value,
-        konnect_ipc::wire::FOOTPRINT_INSTANCE_KNOWN_FIELDS,
-    )
-    .context("KiCad sent a footprint Konnect cannot re-encode")?;
+    // Fields a KiCad newer than the vendored proto sends go back exactly as
+    // KiCad sent them (Pass 30, review G-M1).
+    let packed = konnect_ipc::wire::pack_keeping_unknown(&item.value, &footprint, "kiapi.board.types.FootprintInstance")
+        .context("KiCad sent a footprint Konnect cannot re-encode")?;
     Ok(packed)
 }
 
@@ -2341,8 +2336,7 @@ fn apply_footprint_fields(
             });
         // A pad KiCad 10.0.7+ sent keeps its teardrop, zone-layer and fab
         // property fields, which the vendored proto lacks (Pass 30).
-        let mut packed = konnect_ipc::builders::pack_any(&pad, "kiapi.board.types.Pad");
-        packed.value = konnect_ipc::wire::carry_unknown_fields(&child.value, packed.value, konnect_ipc::wire::PAD_KNOWN_FIELDS)
+        let packed = konnect_ipc::wire::pack_keeping_unknown(&child.value, &pad, "kiapi.board.types.Pad")
             .with_context(|| format!("footprint {reference} has a pad Konnect cannot re-encode"))?;
         *child = packed;
     }
@@ -2500,7 +2494,8 @@ fn apply_symbol_fields(
                 let mut slot = Some(field);
                 set_field_text(&mut slot, name, text);
                 field = slot.expect("set");
-                *child = konnect_ipc::builders::pack_any(&field, "kiapi.board.types.Field");
+                // Review G-M1: a later KiCad's field fields go back as sent.
+                *child = konnect_ipc::wire::pack_keeping_unknown(&child.value, &field, "kiapi.board.types.Field")?;
             }
             break;
         }
