@@ -176,6 +176,12 @@ mod tests {
         assert_eq!(back.locked, crate::gen::kiapi::common::types::LockedState::LsLocked as i32, "the edit wins");
         // An unknown field the edit cannot set is still carried once.
         assert_eq!(fields(&out).unwrap().iter().filter(|(n, _)| *n == 30).count(), 1);
+        // A known field the edit clears stays cleared (never carried back).
+        let mut cleared = board::FootprintInstance::decode(bytes.as_slice()).unwrap();
+        cleared.variants.clear();
+        let back = board::FootprintInstance::decode(reencode_keeping_unknown(&bytes, &cleared).unwrap().as_slice()).unwrap();
+        assert!(back.variants.is_empty(), "a cleared field is not resurrected: {:?}", back.variants);
+        assert_eq!(back.symbol_units.len(), 1);
     }
 
     /// Review G-M1: a known field KiCad wrote explicitly at its default
