@@ -736,6 +736,51 @@ pub(crate) struct PackageChecks {
     /// violation or unconnected item, by rule and the items it names), not
     /// only different counts.
     pub findings_differ: bool,
+    /// Review H-M3: refilled, the violations counted as errors although
+    /// KiCad gave them a lower severity (a fab floor, or a copper fault the
+    /// write gate always blocks), by (KiCad rule key, custom rule name).
+    pub promoted: Vec<RuleCount>,
+    /// Refilled, the warnings not counted, by rule: which to accept stays
+    /// with the caller.
+    pub warnings_by_rule: Vec<RuleCount>,
+}
+
+/// Violations of one KiCad rule key and one custom rule (when KiCad names
+/// one in the description).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct RuleCount {
+    pub rule: String,
+    pub custom_rule: Option<String>,
+    pub count: usize,
+}
+
+impl RuleCount {
+    fn json(&self) -> serde_json::Value {
+        json!({"rule": self.rule, "custom_rule": self.custom_rule, "count": self.count})
+    }
+}
+
+/// The custom rule KiCad names in a violation's description
+/// (`… (rule 'fab: jlcpcb via hole to via hole' min 0.2000 mm; …)`).
+fn custom_rule_of(v: &cli::DrcViolation) -> Option<String> {
+    let at = v.description.find("rule '")? + "rule '".len();
+    let end = v.description[at..].find('\'')?;
+    Some(v.description[at..at + end].to_string())
+}
+
+/// Review H-M3: what the package gate counts as an error. KiCad's error
+/// severity; a copper fault the write gate always blocks
+/// (`pcb_routing::ALWAYS_BLOCKING`); a violation of a fab floor rule.
+fn gate_error(v: &cli::DrcViolation) -> bool {
+    crate::tools::pcb_routing::blocks(v) || custom_rule_of(v).is_some_and(|r| crate::tools::design_intent::is_fab_floor_rule(&r))
+}
+
+fn by_rule<'a>(violations: impl Iterator<Item = &'a cli::DrcViolation>) -> Vec<RuleCount> {
+    let mut counts: std::collections::BTreeMap<(String, Option<String>), usize> = Default::default();
+    for v in violations {
+        *counts.entry((v.rule.clone(), custom_rule_of(v))).or_insert(0) += 1;
+    }
+    counts.into_iter().map(|((rule, custom_rule), count)| RuleCount { rule, custom_rule, count }).collect()
 }
 
 /// What a DRC report found, comparable between two runs on the same text:
@@ -775,7 +820,15 @@ impl PackageChecks {
         }
         if let Some((errors, unconnected, _)) = self.refilled {
             if errors > 0 {
-                out.push(format!("checks: KiCad's DRC (zones refilled, project rules) finds {errors} error(s); run_drc for the list"));
+                let promoted = if self.promoted.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", of them counted as errors although KiCad reports a lower severity: {}",
+                        self.promoted.iter().map(|r| format!("{} {}{}", r.count, r.rule, r.custom_rule.as_ref().map(|c| format!(" ('{c}')")).unwrap_or_default())).collect::<Vec<_>>().join(", ")
+                    )
+                };
+                out.push(format!("checks: KiCad's DRC (zones refilled, project rules) finds {errors} error(s){promoted}; run_drc for the list"));
             }
             match unconnected {
                 Some(0) => {}
@@ -800,7 +853,14 @@ impl PackageChecks {
         json!({
             "ran": self.error.is_none(),
             "error": self.error,
-            "drc_refilled": self.refilled.map(|(e, u, w)| json!({"errors": e, "unconnected": u, "warnings": w})),
+            "drc_refilled": self.refilled.map(|(e, u, w)| json!({
+                "errors": e,
+                "unconnected": u,
+                "warnings": w,
+                "counted_as_errors_by_rule": self.promoted.iter().map(RuleCount::json).collect::<Vec<_>>(),
+                "warnings_by_rule": self.warnings_by_rule.iter().map(RuleCount::json).collect::<Vec<_>>(),
+            })),
+            "errors_counted": "KiCad's errors, violations of a fab floor rule (fab: …, all but silkscreen) and the copper faults the write gate always blocks (shorting_items, tracks_crossing, clearance, hole_clearance), whatever their severity; other warnings are listed by rule, not counted",
             "drc_as_saved": self.as_saved.map(|(e, u)| json!({"errors": e, "unconnected": u})),
             "fills": self.fills(),
             "rules": "the project's .kicad_pro and .kicad_dru beside the board",
@@ -808,14 +868,16 @@ impl PackageChecks {
     }
 
     pub(crate) fn from_reports(refilled: &cli::DrcReport, as_saved: &cli::DrcReport) -> Self {
-        let errors = |r: &cli::DrcReport| r.violations.iter().filter(|v| v.severity == "error").count();
-        let warnings = refilled.violations.iter().filter(|v| v.severity == "warning").count();
+        let errors = |r: &cli::DrcReport| r.violations.iter().filter(|v| gate_error(v)).count();
+        let warnings = refilled.violations.iter().filter(|v| v.severity == "warning" && !gate_error(v)).count();
         let unconnected = |r: &cli::DrcReport| r.unconnected_items.as_ref().map(Vec::len);
         PackageChecks {
             error: None,
             refilled: Some((errors(refilled), unconnected(refilled), warnings)),
             as_saved: Some((errors(as_saved), unconnected(as_saved))),
             findings_differ: findings(refilled) != findings(as_saved),
+            promoted: by_rule(refilled.violations.iter().filter(|v| v.severity != "error" && gate_error(v))),
+            warnings_by_rule: by_rule(refilled.violations.iter().filter(|v| v.severity == "warning" && !gate_error(v))),
         }
     }
 }
@@ -2072,7 +2134,9 @@ mod package_export_option_tests {
     }
 
     fn report(errors: usize, unconnected: Option<usize>) -> cli::DrcReport {
-        let violation = |severity: &str| cli::DrcViolation { severity: severity.into(), description: "x".into(), rule: "clearance".into(), pos: None, items: Vec::new() };
+        // A warning of a rule the gate does not count (review H-M3: a
+        // clearance warning counts as an error).
+        let violation = |severity: &str| cli::DrcViolation { severity: severity.into(), description: "x".into(), rule: if severity == "error" { "clearance" } else { "silk_overlap" }.into(), pos: None, items: Vec::new() };
         cli::DrcReport {
             violations: (0..errors).map(|_| violation("error")).chain([violation("warning")]).collect(),
             unconnected_items: unconnected.map(|n| (0..n).map(|_| violation("error")).collect()),
@@ -2113,6 +2177,49 @@ mod package_export_option_tests {
         let failed = PackageChecks { error: Some("kicad-cli exited 1".into()), ..Default::default() };
         assert!(failed.failures()[0].starts_with("unchecked: KiCad's DRC could not run"));
         assert_eq!(failed.json()["ran"], false);
+    }
+
+    /// Review H-M3: the package gate counts fab floors and the write gate's
+    /// copper faults as errors whatever their severity; other warnings are
+    /// listed by rule and not counted.
+    #[test]
+    fn the_package_gate_counts_fab_floors_and_copper_faults_and_lists_other_warnings() {
+        let v = |rule: &str, severity: &str, custom: Option<&str>| cli::DrcViolation {
+            severity: severity.into(),
+            description: custom.map_or("x".to_string(), |c| format!("Drilled hole too close to other hole (rule '{c}' min 0.2000 mm; actual 0.1500 mm)")),
+            rule: rule.into(),
+            pos: None,
+            items: Vec::new(),
+        };
+        let r = cli::DrcReport {
+            violations: vec![
+                v("hole_to_hole", "warning", Some("fab: jlcpcb via hole to via hole")),
+                v("clearance", "warning", None),
+                v("silk_overlap", "warning", Some("fab: jlcpcb pad to silkscreen")),
+                v("silk_overlap", "warning", Some("fab: jlcpcb pad to silkscreen")),
+                v("hole_to_hole", "warning", None),
+                v("track_width", "error", Some("fab: jlcpcb track width, outer")),
+            ],
+            unconnected_items: Some(Vec::new()),
+            schematic_parity: None,
+            ownership_diagnostic: None,
+            schematic_parity_diagnostic: None,
+        };
+        let c = PackageChecks::from_reports(&r, &r);
+        assert_eq!(c.refilled, Some((3, Some(0), 3)), "{c:?}");
+        assert_eq!(c.promoted, vec![
+            RuleCount { rule: "clearance".into(), custom_rule: None, count: 1 },
+            RuleCount { rule: "hole_to_hole".into(), custom_rule: Some("fab: jlcpcb via hole to via hole".into()), count: 1 },
+        ]);
+        assert_eq!(c.warnings_by_rule, vec![
+            RuleCount { rule: "hole_to_hole".into(), custom_rule: None, count: 1 },
+            RuleCount { rule: "silk_overlap".into(), custom_rule: Some("fab: jlcpcb pad to silkscreen".into()), count: 2 },
+        ]);
+        let failure = c.failures().join(" ");
+        assert!(failure.contains("3 error(s)") && failure.contains("hole_to_hole ('fab: jlcpcb via hole to via hole')"), "{failure}");
+        let j = c.json();
+        assert_eq!(j["drc_refilled"]["warnings_by_rule"][1]["count"], 2, "{j:#}");
+        assert_eq!(j["drc_refilled"]["counted_as_errors_by_rule"][0]["rule"], "clearance", "{j:#}");
     }
 
     /// Review 2b2 L-4: the board file changes between the checks and the

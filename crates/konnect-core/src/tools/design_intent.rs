@@ -5584,6 +5584,17 @@ fn jlcpcb_rules() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+/// Review H-M3: the fab rules that are not floors of what the fab can make.
+/// JLCPCB clips silkscreen from pads and mask openings in its own CAM and
+/// prints text below its minimum size illegibly, not refusing the board, so
+/// these keep KiCad's severity (`silk_overlap` and friends are warnings by
+/// default) and the caller decides on them, listed by rule. Every other fab
+/// rule (copper width and spacing, holes, annular ring, edge) is a floor and
+/// is written `(severity error)` (KiCad 10.0.8: a rule's severity clause
+/// sets the violation's severity, checked with kicad-cli in
+/// `reviews/review-fixes-3-artefacts/h-m3-severity/`).
+const FAB_NOT_FLOORS: [&str; 2] = ["silkscreen text", "pad to silkscreen"];
+
 /// The fab's rules in the order they must be written, general first.
 fn fab_rules(fab: &str) -> Option<Vec<(String, String)>> {
     let table = match fab {
@@ -5595,10 +5606,25 @@ fn fab_rules(fab: &str) -> Option<Vec<(String, String)>> {
             .into_iter()
             .map(|(name, body)| {
                 let full = format!("{FAB_PREFIX}{fab} {name}");
-                (full.clone(), format!("(rule \"{full}\"\n  {body})"))
+                let severity = if FAB_NOT_FLOORS.contains(&name) { "" } else { "(severity error)\n  " };
+                (full.clone(), format!("(rule \"{full}\"\n  {severity}{body})"))
             })
             .collect(),
     )
+}
+
+/// Whether `rule` (a custom rule name KiCad gives in a violation's
+/// description) is a fab floor this tool writes (review H-M3). A package
+/// gate counts its violations as errors whatever their severity, so a
+/// `.kicad_dru` written before the rules carried `(severity error)` is held
+/// to the same floor.
+pub(crate) fn is_fab_floor_rule(rule: &str) -> bool {
+    let Some(rest) = rule.strip_prefix(FAB_PREFIX) else { return false };
+    ["jlcpcb"].iter().any(|fab| {
+        rest.strip_prefix(fab).and_then(|r| r.strip_prefix(' ')).is_some_and(|name| {
+            !FAB_NOT_FLOORS.contains(&name) && fab_rules(fab).is_some_and(|rules| rules.iter().any(|(full, _)| full == rule))
+        })
+    })
 }
 
 async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
@@ -8284,6 +8310,43 @@ mod drc_oracle {
             .filter(|v| v["type"] == "clearance")
             .map(|v| (v["description"].as_str().unwrap_or("").to_string(), v["items"][0]["pos"]["y"].as_f64().unwrap_or(f64::NAN)))
             .collect()
+    }
+
+    /// Review H-M3, by KiCad 10.0.8's kicad-cli: the fab floors are written
+    /// `(severity error)`, so two via holes 0.15 mm apart are an error under
+    /// a project that keeps KiCad's default `hole_to_hole: warning`; the
+    /// silkscreen rules keep KiCad's severity.
+    #[test]
+    #[ignore = "needs kicad-cli"]
+    fn fab_floors_are_errors_whatever_the_project_severity() {
+        let rules = fab_rules("jlcpcb").unwrap();
+        for (name, text) in &rules {
+            let silk = name.contains("silkscreen");
+            assert_eq!(text.contains("(severity error)"), !silk, "{text}");
+            assert_eq!(is_fab_floor_rule(name), !silk, "{name}");
+        }
+        assert!(!is_fab_floor_rule("fab: jlcpcb no such rule") && !is_fab_floor_rule("custom: x"));
+        let dru = merge_fab_rules(None, &rules);
+        let project = json!({"board": {"design_settings": {"rules": {}, "rule_severities": {"hole_to_hole": "warning"}}}, "meta": {"filename": "o.kicad_pro", "version": 3}});
+        let mut b = String::from("(kicad_pcb (version 20241229) (generator \"konnect-test\") (generator_version \"10.0\")\n  (general (thickness 1.6) (legacy_teardrops no))\n  (paper \"A4\")\n  (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user))\n  (setup (pad_to_mask_clearance 0))\n  (net 0 \"\")\n  (net 1 \"A\")\n");
+        b += "  (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type default)) (fill no) (layer \"Edge.Cuts\"))\n";
+        b += &(via(10.0, 10.0, 0.45, 0.3, 1) + &via(10.45, 10.0, 0.45, 0.3, 1));
+        b += ")\n";
+        let _one_at_a_time = KICAD_CLI.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let pcb = dir.path().join("o.kicad_pcb");
+        std::fs::write(&pcb, &b).unwrap();
+        std::fs::write(dir.path().join("o.kicad_dru"), &dru).unwrap();
+        std::fs::write(dir.path().join("o.kicad_pro"), project.to_string()).unwrap();
+        let out = dir.path().join("o.json");
+        std::process::Command::new(kicad_cli()).args(["pcb", "drc", "--format", "json", "--severity-all", "--units", "mm", "-o"]).arg(&out).arg(&pcb).output().expect("kicad-cli");
+        let report: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        let holes: Vec<&Value> = report["violations"].as_array().unwrap().iter().filter(|v| v["type"] == "hole_to_hole").collect();
+        assert!(!holes.is_empty(), "{report:#}");
+        for v in holes {
+            assert_eq!(v["severity"], "error", "{v}");
+            assert!(v["description"].as_str().unwrap().contains("rule 'fab: jlcpcb via hole to via hole'"), "{v}");
+        }
     }
 
     /// Review B-F2: the fab clearance limits are floors. KiCad still checks

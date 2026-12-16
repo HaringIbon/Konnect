@@ -4490,9 +4490,9 @@ fn violation_key(violation: &cli::DrcViolation) -> String {
 /// Copper faults that block a change whatever severity the project gives
 /// them: a project that downgrades clearance to a warning must not let a
 /// short through the gate.
-const ALWAYS_BLOCKING: [&str; 4] = ["shorting_items", "tracks_crossing", "clearance", "hole_clearance"];
+pub(crate) const ALWAYS_BLOCKING: [&str; 4] = ["shorting_items", "tracks_crossing", "clearance", "hole_clearance"];
 
-fn blocks(violation: &cli::DrcViolation) -> bool {
+pub(crate) fn blocks(violation: &cli::DrcViolation) -> bool {
     violation.severity == "error" || ALWAYS_BLOCKING.contains(&violation.rule.as_str())
 }
 
