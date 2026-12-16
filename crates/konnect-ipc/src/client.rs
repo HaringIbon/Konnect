@@ -1045,6 +1045,11 @@ pub struct MutationLedger {
     /// Review R3-L4: the first command that failed after KiCad acknowledged
     /// a change (an earlier, tolerated failure is not the failed step).
     pub failed_after_change: Option<String>,
+    /// Review R3-L3: a commit this client opened and did not end, by id.
+    pub open_commit_id: Option<String>,
+    /// Review R3-L3: the id of a commit left open by the call that this
+    /// client then dropped (so later commits are not refused).
+    pub dropped_open_commit: Option<String>,
     open_commit: bool,
     staged_unreadable: bool,
 }
@@ -1100,6 +1105,7 @@ impl MutationLedger {
             }
         }
         self.open_commit = false;
+        self.open_commit_id = None;
         self.staged_in_open_commit = false;
         self.staged_unreadable = false;
     }
@@ -2637,9 +2643,22 @@ impl KiCadIpcClient {
         if id.is_empty() {
             anyhow::bail!("KiCad returned an empty commit identifier");
         }
+        self.with_ledger(|l| l.open_commit_id = Some(id.clone()));
         Ok(id)
     }
 
+    /// Review R3-L3: drop a commit this client opened and did not end (a
+    /// call that failed inside it). KiCad keeps a staged change off the
+    /// board until the commit ends, and refuses another commit from this
+    /// process while it is open; the drop discards the staged change, as a
+    /// failed `run_commit` does. Returns the dropped id, or `None` when no
+    /// commit was open or the drop failed (the ledger still says unknown).
+    pub fn drop_open_commit(&self) -> Option<String> {
+        let id = self.mutation_ledger().open_commit_id?;
+        self.end_commit(&id, kiapi::common::commands::CommitAction::CmaDrop, "Konnect: drop a commit a failed call left open").ok()?;
+        self.with_ledger(|l| l.dropped_open_commit = Some(id.clone()));
+        Some(id)
+    }
 
     /// End a commit (push or drop).
     pub fn end_commit(

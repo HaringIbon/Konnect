@@ -175,9 +175,11 @@ mod helper {
         assert_committed_after(&body, "after_commit");
     }
 
-    /// A change staged in a commit the closure never ended: unknown.
+    /// Review R3-L3: a change staged in a commit the closure never ended:
+    /// Konnect drops the commit (the staged change is discarded, the next
+    /// commit is not blocked) and says so: not committed.
     #[tokio::test]
-    async fn a_change_in_an_open_commit_is_unknown() {
+    async fn a_commit_left_open_is_dropped_and_the_reply_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let (board, text) = board_file(dir.path());
         let fake = FakeBoard::new(&text, &["A"], vec![]);
@@ -193,9 +195,37 @@ mod helper {
         .await
         .unwrap();
         let body = body_of(write);
+        assert_eq!(body["commit_outcome"], "not_committed", "{body}");
+        assert!(body["dropped_open_commit"].is_string(), "{body}");
+        assert!(body["message"].as_str().unwrap().contains("Konnect dropped it"), "{body}");
+        assert_eq!(fake.commits.lock().unwrap().len(), 0, "nothing published");
+    }
+
+    /// A change staged in a commit the closure never ended, and the drop
+    /// fails too: unknown, and the reply says what that means (R3-L3).
+    #[tokio::test]
+    async fn a_change_in_an_open_commit_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, text) = board_file(dir.path());
+        let fake = FakeBoard::new(&text, &["A"], vec![]);
+        let server = FaultAfterCommit::wrap_from_start(fake.serve(&board), &["EndCommit"], kiapi::common::ApiStatusCode::AsBadRequest);
+        let ctx = ctx_talking_to(server.address().to_string());
+        let target = board.clone();
+        let write = attempt_ipc_write(&ctx, &board, "test write", move |client| {
+            let document = client.find_open_board(&target)?;
+            client.begin_commit()?;
+            client.create_items_in(document, vec![footprint()])?;
+            anyhow::bail!("a step inside the commit failed")
+        })
+        .await
+        .unwrap();
+        let body = body_of(write);
         assert_eq!(body["commit_outcome"], "unknown", "{body}");
         assert_eq!(body["committed"], Value::Null, "{body}");
-        assert!(!body["message"].as_str().unwrap().contains("Nothing was done"), "{body}");
+        let message = body["message"].as_str().unwrap();
+        assert!(!message.contains("Nothing was done"), "{body}");
+        assert!(message.contains("not on the board until that commit ends") && message.contains("refuses further commits"), "{body}");
+        assert!(body.get("dropped_open_commit").is_none(), "{body}");
     }
 
     /// A failure before any change keeps the `not_committed` refusal, and a

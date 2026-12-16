@@ -289,12 +289,47 @@ where
     let ledger_out = ledger_cell.clone();
     let observed = live_board::observe(ctx, board_path, move |client, _| {
         let answer = f(client);
+        // Review R3-L3: a call that failed inside a commit it opened leaves
+        // the commit open: KiCad keeps the staged change off the board and
+        // refuses this process's next commit. Drop it now, as a failed
+        // run_commit does; if the drop fails the outcome stays unknown.
+        if answer.is_err() && client.mutation_ledger().open_commit_id.is_some() {
+            let _ = client.drop_open_commit();
+        }
         *ledger_out.lock().unwrap_or_else(|p| p.into_inner()) = client.mutation_ledger();
         answer
     })
     .await?;
     let ledger = ledger_cell.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    let changed = |message: &str, board_lost: bool| crate::tools::commit_outcome::acknowledged_change_reply(what, &ledger, message, board_lost);
+    let write = attempt_ipc_write_judged(ctx, board_path, what, observed, &ledger)?;
+    // Review R3-L3: the reply names a commit Konnect dropped for this call.
+    Ok(match (write, &ledger.dropped_open_commit) {
+        (BoardWrite::Refused(result), Some(id)) => BoardWrite::Refused(note_dropped_commit(result, id)),
+        (write, _) => write,
+    })
+}
+
+/// Review R3-L3: say in a refusal that Konnect dropped the commit the call
+/// left open.
+fn note_dropped_commit(result: CallToolResult, id: &str) -> CallToolResult {
+    let mut body = crate::tools::commit_outcome::body_of(&result);
+    let note = format!(
+        " The call had opened KiCad commit {id} and not ended it; Konnect dropped it: its staged change is discarded (KiCad keeps a staged change off the board until the commit ends) and later commits from this process are not blocked."
+    );
+    body["message"] = json!(format!("{}{note}", body["message"].as_str().unwrap_or("")));
+    body["dropped_open_commit"] = json!(id);
+    CallToolResult { content: vec![crate::mcp::protocol::ToolContent::Text { text: body.to_string() }], is_error: result.is_error }
+}
+
+/// The write gate's verdict from what `observe` saw and the ledger.
+fn attempt_ipc_write_judged<T>(
+    ctx: &ToolContext,
+    board_path: &std::path::Path,
+    what: &str,
+    observed: LiveBoard<T>,
+    ledger: &konnect_ipc::MutationLedger,
+) -> anyhow::Result<BoardWrite<T>> {
+    let changed = |message: &str, board_lost: bool| crate::tools::commit_outcome::acknowledged_change_reply(what, ledger, message, board_lost);
     if let LiveBoard::Rejected(message) | LiveBoard::Unserved { message, .. } | LiveBoard::Recovered(message) = &observed {
         if let Some(reply) = changed(message, false) {
             return Ok(BoardWrite::Refused(reply));

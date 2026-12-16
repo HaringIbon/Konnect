@@ -76,7 +76,10 @@ pub(crate) fn acknowledged_change_reply(what: &str, ledger: &konnect_ipc::Mutati
     };
     let acknowledged = ledger.last_acknowledged.as_deref().unwrap_or("a change");
     let change = match outcome {
-        CommitOutcome::Unknown if ledger.staged_in_open_commit => format!("KiCad acknowledged {acknowledged} inside a commit this call did not end"),
+        // Review R3-L3: what an open commit means on KiCad 10.0.8.
+        CommitOutcome::Unknown if ledger.staged_in_open_commit => format!(
+            "KiCad acknowledged {acknowledged} inside a commit this call did not end, and Konnect could not drop it: the staged item is not on the board until that commit ends, and KiCad refuses further commits from this Konnect process until it is ended (restart the Konnect server, or close and reopen the board in KiCad, to clear it)"
+        ),
         CommitOutcome::Unknown => format!("KiCad acknowledged {acknowledged}, then stopped serving this board"),
         _ => format!("KiCad acknowledged {acknowledged}"),
     };
