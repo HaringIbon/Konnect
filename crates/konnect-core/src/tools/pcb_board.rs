@@ -511,6 +511,23 @@ fn board_write_outcome(
 
 /// A test-only seam between a fallback's read and its write, where a test
 /// plays the intervening save.
+/// Review A-4: another answer for a board resets its "no board document"
+/// clock.
+#[cfg(test)]
+mod a4_tests {
+    #[test]
+    fn another_answer_resets_the_no_board_document_clock() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("a4.kicad_pcb");
+        std::fs::write(&board, "(kicad_pcb)").unwrap();
+        assert_eq!(super::first_empty_answer_s(&board), 0);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(super::first_empty_answer_s(&board), 1, "the spell goes on");
+        super::forget_empty_answer(&board);
+        assert_eq!(super::first_empty_answer_s(&board), 0, "a new spell");
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod board_write_hook {
     use std::cell::RefCell;
@@ -948,11 +965,22 @@ pub(crate) fn startup_verdict(answer: KiCadAnswer, processes: &[KiCadProcess], o
 
 /// When this server first saw KiCad list no board document for a board
 /// (the window's clock when the endpoint's process is unknown).
+static FIRST_EMPTY_SEEN: std::sync::Mutex<Option<std::collections::BTreeMap<std::path::PathBuf, std::time::Instant>>> = std::sync::Mutex::new(None);
+
 fn first_empty_answer_s(board: &std::path::Path) -> u64 {
-    static SEEN: std::sync::Mutex<Option<std::collections::BTreeMap<std::path::PathBuf, std::time::Instant>>> = std::sync::Mutex::new(None);
     let key = board.canonicalize().unwrap_or_else(|_| board.to_path_buf());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = FIRST_EMPTY_SEEN.lock().unwrap_or_else(|e| e.into_inner());
     seen.get_or_insert_with(Default::default).entry(key).or_insert_with(std::time::Instant::now).elapsed().as_secs()
+}
+
+/// Review A-4: any other answer for the board ends its "no board document"
+/// spell, so a later one starts a new clock (a KiCad that has just started
+/// is not taken for one that never opens the board).
+fn forget_empty_answer(board: &std::path::Path) {
+    let key = board.canonicalize().unwrap_or_else(|_| board.to_path_buf());
+    if let Some(seen) = FIRST_EMPTY_SEEN.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        seen.remove(&key);
+    }
 }
 
 /// Final check N2: the saved-file write's startup-race refusal for this
@@ -960,6 +988,9 @@ fn first_empty_answer_s(board: &std::path::Path) -> u64 {
 pub(crate) fn startup_race_refusal(ctx: &ToolContext, board: &std::path::Path, what: &str, answer: KiCadAnswer) -> Option<CallToolResult> {
     let processes = kicad_processes_for(board);
     let owner = if answer == KiCadAnswer::NoAnswer { None } else { endpoint_owner(&ctx.config.ipc_address).map(|pid| (pid, process_age_s(pid))) };
+    if answer != KiCadAnswer::NoBoardDocument {
+        forget_empty_answer(board);
+    }
     let first_empty = (answer == KiCadAnswer::NoBoardDocument && owner.and_then(|(_, a)| a).is_none()).then(|| first_empty_answer_s(board));
     startup_refusal_for(board, what, startup_verdict(answer, &processes, owner, first_empty, startup_window_s(board)))
 }

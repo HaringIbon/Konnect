@@ -215,8 +215,12 @@ fn write_checkpoint_with(board: &Path, content: &str, label: &str, source: &str)
     }
     konnect_sexp::write_new_atomic(&dir.join(format!("{id}.kicad_pcb")), content)?;
     let mut sidecars = serde_json::Map::new();
+    // Review A-3: the project files beside the real board file, as restore
+    // writes them (a board named through a symlink elsewhere has none, or
+    // another project's, beside the link).
+    let real = board.canonicalize().unwrap_or_else(|_| board.to_path_buf());
     for suffix in SIDECARS {
-        if let Ok(text) = std::fs::read_to_string(sidecar_path(board, suffix)) {
+        if let Ok(text) = std::fs::read_to_string(sidecar_path(&real, suffix)) {
             konnect_sexp::write_new_atomic(&dir.join(format!("{id}.{suffix}")), &text)?;
             sidecars.insert(suffix.to_string(), json!(sha256(&text)));
         }
@@ -356,10 +360,13 @@ fn routing(tree: &SexpNode) -> BTreeMap<String, NetRouting> {
         e.length_mm += len;
         *e.copper.entry(format!("{}@{:.3}", t.layer, t.width)).or_insert(0.0) += len;
     }
+    // Review A-5: an arc's net through the net table, so a KiCad <= 9 board's
+    // numeric (net 3) names its net (tracks and vias already do).
+    let table = konnect_sexp::board::net_table(tree);
     for arc in tree.find_all("arc") {
         let p = |tag: &str| arc.find(tag).and_then(|n| Some((n.get_f64(1)?, n.get_f64(2)?)));
         if let (Some(s), Some(m), Some(e)) = (p("start"), p("mid"), p("end")) {
-            let net = arc.find("net").and_then(konnect_sexp::net::net_name).unwrap_or("").to_string();
+            let net = table.item_net(arc).unwrap_or_default();
             let pts = crate::tools::fanout::sample_arc(s, m, e, 16);
             let entry = out.entry(net).or_default();
             let len = pts.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum::<f64>();
@@ -529,7 +536,8 @@ async fn handle_diff(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallTool
     let mut files = serde_json::Map::new();
     for suffix in SIDECARS {
         let then = meta["sidecars"][suffix].as_str();
-        let current = std::fs::read_to_string(sidecar_path(&board, suffix)).ok().map(|t| sha256(&t));
+        // Review A-3: compared with the files beside the real board file.
+        let current = std::fs::read_to_string(sidecar_path(&board.canonicalize().unwrap_or_else(|_| board.to_path_buf()), suffix)).ok().map(|t| sha256(&t));
         let state = match (then, current.as_deref()) {
             (None, None) => continue,
             (Some(a), Some(b)) if a == b => "unchanged",
@@ -1373,6 +1381,33 @@ async fn restore_inner(args: &Value, ctx: &ToolContext) -> anyhow::Result<CallTo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review A-3: a checkpoint of a board named through a symlink holds the
+    /// project files beside the real board, not beside the link.
+    #[test]
+    fn a_checkpoint_through_a_symlink_holds_the_real_projects_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("real")).unwrap();
+        std::fs::create_dir_all(dir.path().join("link")).unwrap();
+        let real = dir.path().join("real/b.kicad_pcb");
+        let link = dir.path().join("link/ln.kicad_pcb");
+        std::fs::write(&real, "(kicad_pcb)").unwrap();
+        std::fs::write(dir.path().join("real/b.kicad_dru"), "(version 1) (rule \"real\")").unwrap();
+        std::fs::write(dir.path().join("link/ln.kicad_dru"), "(version 1) (rule \"link side\")").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let id = write_checkpoint(&link, "(kicad_pcb)", "a3", "saved").unwrap();
+        let stored = std::fs::read_to_string(checkpoint_dir(&link).join(format!("{id}.kicad_dru"))).unwrap();
+        assert!(stored.contains("real") && !stored.contains("link side"), "{stored}");
+    }
+
+    /// Review A-5: on a KiCad <= 9 board (numeric nets) an arc's routing is
+    /// under its net's name, not under "".
+    #[test]
+    fn a_numeric_net_arc_is_routing_of_its_named_net() {
+        let board = |arc: &str| konnect_sexp::parse_sexp(&format!("(kicad_pcb (net 0 \"\") (net 3 \"SIG\") {arc})")).unwrap();
+        let routed = routing(&board("(arc (start 0 0) (mid 1 1) (end 2 0) (width 0.2) (layer \"F.Cu\") (net 3))"));
+        assert!(routed.contains_key("SIG") && !routed.contains_key(""), "{:?}", routed.keys().collect::<Vec<_>>());
+    }
 
     #[test]
     fn diff_names_moved_parts_and_routing_changes() {
