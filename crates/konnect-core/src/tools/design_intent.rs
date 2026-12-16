@@ -133,6 +133,12 @@ pub struct DesignIntent {
     pub swap_groups: Vec<SwapGroup>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Review R3-M2: the planning clearance. `"dru"` (default): the larger
+    /// of the class clearance and the `.kicad_dru`'s board-wide spacing
+    /// floor; `"class"`: the class clearance (the DRC and fab gates are the
+    /// backstop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance_floor: Option<String>,
 }
 
 /// The kinds of [`SwapGroup`].
@@ -725,6 +731,11 @@ impl DesignIntent {
             Some(v) if !(v.is_finite() && v > 0.0) => Err(format!("{name} must be > 0")),
             _ => Ok(()),
         };
+        if let Some(choice) = &self.clearance_floor {
+            if choice != "dru" && choice != "class" {
+                return Err(format!("clearance_floor must be \"dru\" or \"class\", not '{choice}'"));
+            }
+        }
         for (net, intent) in &self.nets {
             // Review B-F3: every intent net is written into rule conditions.
             for name in std::iter::once(net).chain(intent.pair.iter()) {
@@ -6454,7 +6465,8 @@ pub fn tools() -> Vec<ToolDef> {
                     "max_plane_stub_mm": { "type": ["number", "null"], "description": "Longest connecting trace (track outside the pad and the via) from an SMD pad on a plane net to its via to the plane, for nets without their own value; null restores the default (0.5 nH / L′ of a 0.3 mm outer trace, ≈ 1.5 mm on JLC04161H-7628)" },
                     "plane_exceptions": plane_exceptions_schema(),
                     "swap_groups": swap_groups_schema(),
-                    "notes": { "type": "array", "items": { "type": "string" } }
+                    "notes": { "type": "array", "items": { "type": "string" } },
+                    "clearance_floor": { "type": ["string", "null"], "enum": ["dru", "class", null], "description": "Review R3-M2: the clearance the planners (fan-out, route_path, tie planner, check_routability, pin swaps, DSN export) plan tracks at. dru (default): the larger of the class clearance and the .kicad_dru's board-wide spacing floor (rules on item types only, every layer; each planner's reply names it); class: the class clearance, with KiCad's DRC and the fab gate as the backstop. null restores the default" }
                 },
                 "required": ["project"]
             }),
@@ -6567,7 +6579,7 @@ pub fn tools() -> Vec<ToolDef> {
                 },
                 "required": ["project"]
             }),
-            |args, ctx| async move { handle_plan_tie_placement(args, ctx).await }
+            |args, ctx| async move { crate::tools::routability::with_floor_report(handle_plan_tie_placement(args, ctx).await, args) }
         ),
         tool!(
             "check_design_intent",
@@ -6839,6 +6851,13 @@ fn handle_set_design_intent(args: &Value) -> anyhow::Result<CallToolResult> {
         if let Some(bad) = intent.plane_layers.iter().find(|l| !l.ends_with(".Cu")) {
             return Ok(invalid("plane_layers", &format!("'{bad}' is not a copper layer")));
         }
+    }
+    // Review R3-M2: the caller's choice of planning clearance.
+    match args.get("clearance_floor") {
+        None => {}
+        Some(Value::Null) => intent.clearance_floor = None,
+        Some(Value::String(v)) if v == "dru" || v == "class" => intent.clearance_floor = Some(v.clone()),
+        Some(_) => return Ok(invalid("clearance_floor", "must be \"dru\", \"class\" or null")),
     }
     // A number sets the intent-wide limit; an explicit null restores the default.
     match args.get("max_plane_stub_mm") {

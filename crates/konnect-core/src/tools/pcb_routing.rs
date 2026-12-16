@@ -245,7 +245,7 @@ pub fn tools() -> Vec<ToolDef> {
                 },
                 "required": ["board"]
             }),
-            |args, ctx| async move { handle_route_path(args, ctx).await }
+            |args, ctx| async move { crate::tools::routability::with_floor_report(handle_route_path(args, ctx).await, args) }
         )
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
         tool!(
@@ -312,7 +312,7 @@ pub fn tools() -> Vec<ToolDef> {
                 },
                 "required": ["board"]
             }),
-            |args, ctx| async move { handle_fanout_to_plane(args, ctx).await }
+            |args, ctx| async move { crate::tools::routability::with_floor_report(handle_fanout_to_plane(args, ctx).await, args) }
         )
         .with_board_access(crate::tools::BoardAccess::ApplyModeDependent),
         tool!(

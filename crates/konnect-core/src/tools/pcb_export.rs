@@ -319,7 +319,7 @@ pub fn tools() -> Vec<ToolDef> {
                 },
                 "required": ["board", "output"]
             }),
-            |args, ctx| async move { handle_export_specctra_dsn(args, ctx).await }
+            |args, ctx| async move { crate::tools::routability::with_floor_report(handle_export_specctra_dsn(args, ctx).await, args) }
         ),
         tool!(
             "render_board_png",

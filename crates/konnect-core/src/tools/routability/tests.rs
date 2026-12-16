@@ -1298,3 +1298,66 @@ fn a_board_wide_fab_floor_raises_a_smaller_class_clearance() {
     assert_eq!(r.class_rule("/SIG"), (0.15, 0.15), "the class itself is unchanged");
     assert_eq!(NetRules::from_project(Some(&project)).clearance_floor(), None);
 }
+
+/// Review R3-M2 / R3-L1 (the reviewer's probe as assertions): only a rule
+/// on item types alone (any case), on every layer, is the planning floor;
+/// class, region, part, pair, zone, graphic and layer rules are listed as
+/// not applied, with why.
+#[test]
+fn only_rules_on_item_types_on_every_layer_are_the_planning_floor() {
+    let cases: &[(&str, &str, Option<f64>)] = &[
+        ("fab track to pad", "(condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\") (constraint physical_clearance (min 0.2mm))", Some(0.2)),
+        ("capital types", "(condition \"A.Type == 'Pad' && B.Type == 'Track'\") (constraint clearance (min 0.3mm))", Some(0.3)),
+        ("no condition", "(constraint clearance (min 0.25mm))", Some(0.25)),
+        ("hasNetclass", "(condition \"A.hasNetclass('HV')\") (constraint clearance (min 1.5mm))", None),
+        ("insideArea", "(condition \"A.insideArea('HV')\") (constraint clearance (min 1.5mm))", None),
+        ("intersectsCourtyard", "(condition \"A.intersectsCourtyard('U3')\") (constraint clearance (min 0.6mm))", None),
+        ("track to zone", "(condition \"A.Type == 'track' && B.Type == 'zone'\") (constraint clearance (min 0.5mm))", None),
+        ("track to graphic", "(condition \"A.Type == 'track' && B.Type == 'graphic'\") (constraint physical_clearance (min 0.8mm))", None),
+        ("inDiffPair", "(condition \"A.inDiffPair('*')\") (constraint clearance (min 0.4mm))", None),
+        ("via to via", "(condition \"A.Type == 'via' && B.Type == 'via'\") (constraint clearance (min 0.7mm))", None),
+        ("one layer", "(layer \"In1.Cu\") (constraint clearance (min 0.4mm))", None),
+        ("or", "(condition \"A.Type == 'track' || A.Type == 'zone'\") (constraint clearance (min 0.4mm))", None),
+    ];
+    for (what, body, floor) in cases {
+        let r = NetRules::from_project(None).with_dru(&format!("(version 1)\n(rule \"{what}\" {body})\n"));
+        assert_eq!(r.clearance_floor().map(|(mm, _)| mm), *floor, "{what}");
+        let report = r.floor_report();
+        if floor.is_none() {
+            let listed = report["not_applied"].as_array().unwrap();
+            assert_eq!(listed.len(), 1, "{what}: {report}");
+            assert_eq!(listed[0]["rule"], *what, "{what}: {report}");
+            assert!(listed[0]["why"].as_str().is_some_and(|w| !w.is_empty()), "{what}: {report}");
+        } else {
+            assert_eq!(report["applied"]["rule"], *what, "{what}: {report}");
+        }
+    }
+    // A net's own rule is the net's, not a floor nor "not applied".
+    let named = NetRules::from_project(None).with_dru("(version 1)\n(rule \"hv\" (condition \"A.NetClass == 'HV'\") (constraint clearance (min 1.5mm)))\n");
+    assert_eq!(named.clearance_floor(), None);
+    assert_eq!(named.floor_report()["not_applied"], json!([]));
+}
+
+/// Review R3-M2: the caller declines the floor (intent clearance_floor:
+/// "class"): planning at class clearance, the report says so.
+#[test]
+fn a_declined_floor_plans_at_class_clearance_and_says_so() {
+    let project = json!({"net_settings": {"classes": [{"name": "Default", "track_width": 0.15, "clearance": 0.15}]}});
+    let dru = "(version 1)\n(rule \"fab: jlcpcb track to pad\" (condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\") (constraint physical_clearance (min 0.2mm)))\n";
+    let r = NetRules::from_project(Some(&project)).with_dru(dru).declining_floor();
+    assert_eq!(r.rule("/SIG"), (0.15, 0.15));
+    assert_eq!(r.clearance_floor(), None);
+    let report = r.floor_report();
+    assert_eq!(report["declined"], json!(true));
+    assert_eq!(report["found"]["rule"], "fab: jlcpcb track to pad");
+    assert!(report["note"].as_str().unwrap().contains("backstop"), "{report}");
+    // Through the intent file beside the board.
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("b.kicad_pcb");
+    std::fs::write(&board, "(kicad_pcb)").unwrap();
+    std::fs::write(board.with_extension("kicad_pro"), project.to_string()).unwrap();
+    std::fs::write(board.with_extension("kicad_dru"), dru).unwrap();
+    assert_eq!(NetRules::for_board(&board).unwrap().rule("/SIG"), (0.15, 0.2), "default: the floor");
+    std::fs::write(dir.path().join("b.intent.json"), r#"{"schema": 1, "clearance_floor": "class"}"#).unwrap();
+    assert_eq!(NetRules::for_board(&board).unwrap().rule("/SIG"), (0.15, 0.15), "declined");
+}

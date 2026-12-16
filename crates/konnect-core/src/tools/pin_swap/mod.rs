@@ -90,7 +90,7 @@ pub fn tools() -> Vec<ToolDef> {
                 },
                 "required": ["board"]
             }),
-            |args, ctx| async move { handle_suggest(args, ctx).await }
+            |args, ctx| async move { crate::tools::routability::with_floor_report(handle_suggest(args, ctx).await, args) }
         ),
         tool!(
             "apply_pin_swaps",
@@ -131,7 +131,7 @@ pub fn tools() -> Vec<ToolDef> {
                 },
                 "required": ["board", "assignments"]
             }),
-            |args, ctx| async move { handle_apply(args, ctx).await }
+            |args, ctx| async move { crate::tools::routability::with_floor_report(handle_apply(args, ctx).await, args) }
         )
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
     ]
