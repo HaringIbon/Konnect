@@ -27,23 +27,27 @@ macro_rules! ipc {
     // The closure also receives the document KiCad resolved for the board.
     ($ctx:expr, $args:expr, |$c:ident, $doc:pat_param| $body:expr) => {{
         let requested_board = get_path($args, "board")?;
-        match with_bound_board_ipc_classified($ctx, &requested_board, move |$c, $doc| $body).await?
-        {
+        // Review F-COMMIT1 sweep (round 3): what KiCad acknowledged to this
+        // call's client, read after the body, so a failure after a change
+        // is that change's reply.
+        let ledger_cell: std::sync::Arc<std::sync::Mutex<konnect_ipc::MutationLedger>> = Default::default();
+        let ledger_out = ledger_cell.clone();
+        let answer = with_bound_board_ipc_classified($ctx, &requested_board, move |$c, $doc| {
+            #[allow(clippy::redundant_closure_call)]
+            let answer = (|| $body)();
+            *ledger_out.lock().unwrap_or_else(|p| p.into_inner()) = $c.mutation_ledger();
+            answer
+        })
+        .await?;
+        let ledger = ledger_cell.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match answer {
             Ok(BoardBinding::Bound(v)) => v,
-            Err(konnect_ipc::IpcFailure::Target { error, .. }) => {
-                return Ok(crate::tools::ipc_target_error_result(&error))
-            }
             Ok(BoardBinding::Unserved { message, .. }) => {
-                return Ok(CallToolResult::error(format!(
-                    "KiCAD must be running with the board loaded (IPC error: {message})"
-                )))
+                return Ok(crate::tools::commit_outcome::acknowledged_change_reply("board change", &ledger, &message, true).unwrap_or_else(|| {
+                    CallToolResult::error(format!("KiCAD must be running with the board loaded (IPC error: {message})"))
+                }))
             }
-            Err(error) => {
-                return Ok(CallToolResult::error(format!(
-                    "KiCAD must be running with the board loaded (IPC error: {})",
-                    error.message()
-                )))
-            }
+            Err(failure) => return Ok(crate::tools::commit_outcome::ipc_tool_failure_reply(failure, &ledger)),
         }
     }};
 }
@@ -6259,10 +6263,13 @@ async fn handle_modify_trace(
     let uuid_ipc = uuid.clone();
     let net_ipc = net_name.clone();
     let layer_ipc = layer.clone();
-    ipc!(ctx, args, |c| {
+    // Review F-COMMIT1 sweep (round 3): the delete and the add are one
+    // commit (one undo step), so a failed add drops the delete with it
+    // instead of leaving the board without the track.
+    ipc!(ctx, args, |c| c.run_commit("Modify trace", |c| {
         c.delete_track(&uuid_ipc)?;
         c.add_track(&net_ipc, &layer_ipc, width, x1, y1, x2, y2)
-    });
+    }));
     Ok(CallToolResult::json(&json!({
         "modified_uuid": uuid,
         "net": net_name, "layer": layer, "width": width,
@@ -6951,7 +6958,9 @@ async fn handle_route_diff_pair(
     let np_ipc = net_pos.clone();
     let nn_ipc = net_neg.clone();
     let layer_ipc = layer.clone();
-    ipc!(ctx, args, |c| {
+    // Review F-COMMIT1 sweep (round 3): both traces in one commit, so a
+    // failed second trace never leaves half a pair on the board.
+    ipc!(ctx, args, |c| c.run_commit("Route differential pair", |c| {
         c.add_track(
             &np_ipc,
             &layer_ipc,
@@ -6970,7 +6979,7 @@ async fn handle_route_diff_pair(
             x2 - perp_x,
             y2 - perp_y,
         )
-    });
+    }));
 
     Ok(CallToolResult::json(&json!({
         "net_pos": net_pos, "net_neg": net_neg,

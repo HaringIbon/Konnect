@@ -958,20 +958,28 @@ async fn handle_fix_connectivity(
 
     // Never report the requested coordinates as though they were committed.
     // Reparse the saved document and derive every returned endpoint from it.
-    let (committed, _) = read_schematic(&sch_path)?;
+    // Review F-COMMIT1 sweep (round 3): the file is written; a read-back
+    // that fails says so, never a refusal.
+    let written = |error: String| Ok(crate::tools::commit_outcome::file_written_then_failed("fix_connectivity", &sch_path, "read_back", &error, json!({})));
+    let committed = match read_schematic(&sch_path) {
+        Ok((committed, _)) => committed,
+        Err(error) => return written(format!("{error:#}")),
+    };
     let mut observed = Vec::with_capacity(fixes.len());
     for fix in &fixes {
         let actual = match observed_wire_endpoint(&committed, &fix.uuid, fix.endpoint) {
             Ok(point) => point,
-            Err(error) => return Ok(error.into_result()),
+            Err(error) => return written(crate::tools::commit_outcome::body_of(&error.into_result())["message"].as_str().unwrap_or("the wire is not in the written file").to_string()),
         };
         if !points_coincident(actual.0, actual.1, fix.to.0, fix.to.1, 1e-9) {
-            return Ok(stale_connectivity_target(
-                format!("wire {} {} endpoint", fix.uuid, fix.endpoint.name()),
-                format!(
-                    "committed readback was ({}, {}) instead of ({}, {})",
-                    actual.0, actual.1, fix.to.0, fix.to.1
-                ),
+            return written(format!(
+                "wire {} {} endpoint: the written file has ({}, {}) instead of ({}, {})",
+                fix.uuid,
+                fix.endpoint.name(),
+                actual.0,
+                actual.1,
+                fix.to.0,
+                fix.to.1
             ));
         }
         observed.push(json!({

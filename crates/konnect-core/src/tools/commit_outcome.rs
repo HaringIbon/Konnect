@@ -61,6 +61,31 @@ pub(crate) fn after_commit_reply(operation: &str, change: &str, failure: &AfterC
     CallToolResult { content: vec![ToolContent::Text { text: body.to_string() }], is_error: true }
 }
 
+/// Review F-COMMIT1 sweep (round 3): a saved-file writer that wrote its file
+/// and then failed (a read-back, a later item of a batch). Kind
+/// `failed_after_commit`, `commit_outcome: committed`: the file holds the
+/// change; never a refusal that reads as "nothing was written".
+pub(crate) fn file_written_then_failed(operation: &str, path: &std::path::Path, step: &str, error: &str, extra: Value) -> CallToolResult {
+    let mut body = json!({
+        "message": format!("{operation} wrote {}, then the step '{step}' failed: {error}. Do not repeat this call: the file holds the change. Read it back and decide from what it holds.", path.display()),
+        "error": ToolErrorKind::FailedAfterCommit {
+            operation: operation.to_string(),
+            failed_step: step.to_string(),
+            commit_outcome: CommitOutcome::Committed,
+            retry_safe: false,
+            reason: error.to_string(),
+        },
+        "committed": true,
+        "commit_outcome": CommitOutcome::Committed,
+        "failed_step": step,
+        "written": path.display().to_string(),
+    });
+    if let (Value::Object(m), Value::Object(e)) = (&mut body, extra) {
+        m.extend(e);
+    }
+    CallToolResult { content: vec![ToolContent::Text { text: body.to_string() }], is_error: true }
+}
+
 /// The reply of a live writer whose IPC closure failed with an `Err` after
 /// KiCad had acknowledged a change to this call's client (review H-M1):
 /// the closure cannot say what it did, the client's ledger can. `what`
@@ -92,6 +117,29 @@ pub(crate) fn acknowledged_change_reply(what: &str, ledger: &konnect_ipc::Mutati
     body["error"]["operation"] = json!(what);
     result.content = vec![ToolContent::Text { text: body.to_string() }];
     Some(result)
+}
+
+/// Review F-COMMIT1 sweep (round 3): the reply of the `ipc!` tools (the
+/// one-call writers of `pcb_routing.rs` and `pcb_components.rs`) for a
+/// failed call, read with what KiCad acknowledged to the call's client, as
+/// `attempt_ipc_write` does: a failure after KiCad took a change is that
+/// change's reply (`failed_after_commit`, committed or unknown), never "KiCAD
+/// must be running" nor a plain refusal.
+pub(crate) fn ipc_tool_failure_reply(failure: konnect_ipc::IpcFailure, ledger: &konnect_ipc::MutationLedger) -> CallToolResult {
+    use konnect_ipc::IpcFailure;
+    let lost = matches!(failure, IpcFailure::Unreachable(_) | IpcFailure::Target { .. });
+    if !matches!(failure, IpcFailure::Uncertain(_)) {
+        if let Some(reply) = acknowledged_change_reply("board change", ledger, &failure.message(), lost) {
+            return reply;
+        }
+    }
+    match failure {
+        IpcFailure::Unreachable(message) => CallToolResult::error(format!("KiCAD must be running with the board loaded (IPC error: {message})")),
+        IpcFailure::Target { error, .. } => crate::tools::ipc_target_error_result(&error),
+        IpcFailure::Rejected(message) => CallToolResult::error(message),
+        IpcFailure::Recovered(message) => crate::tools::ipc_recovered_result(&message),
+        IpcFailure::Uncertain(message) => crate::tools::ipc_uncertain_result(&message),
+    }
 }
 
 /// The reply when a live writer's IPC closure failed before or at its

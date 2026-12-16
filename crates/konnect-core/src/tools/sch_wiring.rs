@@ -2079,7 +2079,7 @@ async fn handle_batch_rotate_labels(
         Err(e) => return Ok(e),
     };
     let mut rotated = 0usize;
-    for label_arg in &labels {
+    for (index, label_arg) in labels.iter().enumerate() {
         let full_args = json!({
             "schematic": sch_path.display().to_string(),
             "net": label_arg["net"],
@@ -2087,7 +2087,28 @@ async fn handle_batch_rotate_labels(
             "y": label_arg["y"],
             "rotation": label_arg["rotation"]
         });
-        handle_rotate_label(&full_args, ctx).await?;
+        // Review F-COMMIT1 sweep (round 3): each label is its own write. A
+        // label refused (or failing) stops the batch, and the reply says how
+        // many earlier labels the file already holds; a refusal was counted
+        // as rotated before.
+        let failure = match handle_rotate_label(&full_args, ctx).await {
+            Ok(result) if !result.is_error => None,
+            Ok(result) => Some(crate::tools::commit_outcome::body_of(&result)),
+            Err(error) => Some(json!({ "message": format!("{error:#}") })),
+        };
+        if let Some(failure) = failure {
+            let step = format!("label {index}");
+            let reason = failure["message"].as_str().unwrap_or("refused").to_string();
+            let extra = json!({ "rotated": rotated, "failed_index": index, "failed_reply": failure });
+            if rotated == 0 {
+                let mut body = extra;
+                body["message"] = json!(format!("batch_rotate_labels: label {index} was not rotated: {reason}. Nothing was written."));
+                body["committed"] = json!(false);
+                body["commit_outcome"] = json!(konnect_ipc::CommitOutcome::NotCommitted);
+                return Ok(CallToolResult { content: vec![crate::mcp::protocol::ToolContent::Text { text: body.to_string() }], is_error: true });
+            }
+            return Ok(crate::tools::commit_outcome::file_written_then_failed("batch_rotate_labels", &sch_path, &step, &reason, extra));
+        }
         rotated += 1;
     }
     Ok(CallToolResult::json(&json!({ "rotated": rotated })))
@@ -3670,6 +3691,32 @@ mod label_tests {
             }
             None => "<none>".to_string(),
         }
+    }
+
+    /// Review F-COMMIT1 sweep (round 3): a label the batch cannot rotate
+    /// stops it; the reply says how many earlier labels the file holds (it
+    /// counted a refused label as rotated before).
+    #[tokio::test]
+    async fn a_batch_rotation_that_fails_part_way_says_what_the_file_holds() {
+        let (_d, path) = sch_with(
+            "  (global_label \"EN\"\n    (shape input)\n    (at 10 20 0)\n    (uuid \"88888888-8888-8888-8888-888888888888\")\n  )",
+        );
+        let batch = |labels: serde_json::Value| {
+            let path = path.clone();
+            async move {
+                let result = handle_batch_rotate_labels(&json!({ "schematic": path.display().to_string(), "labels": labels }), &test_ctx()).await.unwrap();
+                (result.is_error, crate::tools::commit_outcome::body_of(&result))
+            }
+        };
+        let (err, body) = batch(json!([{ "net": "EN", "x": 10, "y": 20, "rotation": 180 }, { "net": "NOPE", "x": 1, "y": 1, "rotation": 90 }])).await;
+        assert!(err, "{body}");
+        assert_eq!(body["commit_outcome"], "committed", "{body}");
+        assert_eq!(body["error"]["kind"], "failed_after_commit", "{body}");
+        assert_eq!((body["rotated"].as_u64(), body["failed_index"].as_u64()), (Some(1), Some(1)), "{body}");
+        assert_eq!(justify_of(&std::fs::read_to_string(&path).unwrap(), "EN"), "right", "the first label is in the file");
+        let (err, body) = batch(json!([{ "net": "NOPE", "x": 1, "y": 1, "rotation": 90 }])).await;
+        assert!(err, "{body}");
+        assert_eq!((body["commit_outcome"].as_str(), body["rotated"].as_u64()), (Some("not_committed"), Some(0)), "{body}");
     }
 
     #[tokio::test]

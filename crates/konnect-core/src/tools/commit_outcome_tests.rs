@@ -613,3 +613,48 @@ async fn writers_whose_commit_kicad_refuses_say_not_committed() {
         assert!(body["message"].as_str().unwrap().starts_with(tool), "{tool}: {body}");
     }
 }
+
+/// Review F-COMMIT1 sweep (round 3): modify_trace deletes and re-adds in one
+/// commit, so an add that fails leaves the old track on the board.
+#[tokio::test]
+async fn modify_trace_whose_add_fails_keeps_the_old_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let (board, text) = board_file(dir.path());
+    let mut fake = FakeBoard::new(&text, &["A"], vec![track("A", 1, "t-1", (9.2, 10.0), (19.2, 10.0))]);
+    fake.short = 1;
+    let server = fake.serve(&board);
+    let h = handler_with("", server.address()).await;
+    let args = json!({"board": board, "uuid": "t-1", "net_name": "A", "layer": "F.Cu", "x1": 9.2, "y1": 11.0, "x2": 19.2, "y2": 11.0});
+    let (err, body) = call(&h, "modify_trace", args).await;
+    assert!(err, "{body}");
+    let ids: Vec<String> = fake.items.lock().unwrap().iter().map(id_of).collect();
+    assert_eq!(ids, vec!["t-1".to_string()], "the old track is still there: {body}");
+    assert!(fake.commits.lock().unwrap().is_empty(), "nothing published");
+}
+
+/// Review F-COMMIT1 sweep (round 3): the `ipc!` tools' failure reply reads
+/// what KiCad acknowledged.
+#[test]
+fn an_ipc_tool_failure_after_a_change_is_the_changes_reply() {
+    use konnect_ipc::IpcFailure;
+    let reply = |failure: IpcFailure, changed: bool| {
+        let mut ledger = konnect_ipc::MutationLedger::default();
+        if changed {
+            ledger.committed = true;
+            ledger.last_acknowledged = Some("CreateItems".into());
+        }
+        let result = crate::tools::commit_outcome::ipc_tool_failure_reply(failure, &ledger);
+        (result.is_error, crate::tools::commit_outcome::body_of(&result))
+    };
+    let (err, body) = reply(IpcFailure::Rejected("the second step failed".into()), true);
+    assert!(err);
+    assert_eq!((body["error"]["kind"].as_str(), body["commit_outcome"].as_str()), (Some("failed_after_commit"), Some("committed")), "{body}");
+    let (_, body) = reply(IpcFailure::Unreachable("gone".into()), true);
+    assert_eq!(body["commit_outcome"], "unknown", "lost after a change: {body}");
+    let (_, body) = reply(IpcFailure::Uncertain("no answer".into()), true);
+    assert_eq!(body["commit_outcome"], "unknown", "{body}");
+    let (_, body) = reply(IpcFailure::Rejected("a polygon needs at least 3 points".into()), false);
+    assert_eq!(body["message"], "a polygon needs at least 3 points", "a refusal on its merits is its own message: {body}");
+    let (_, body) = reply(IpcFailure::Unreachable("connection refused".into()), false);
+    assert!(body["message"].as_str().unwrap().starts_with("KiCAD must be running"), "{body}");
+}
