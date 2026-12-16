@@ -763,7 +763,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             reason.premise()
         )),
         BoardWrite::Refused(result) => {
-            if refusal_may_have_changed_the_board(&result) {
+            if super::commit_outcome::refusal_may_have_changed_the_board(&result) {
                 return Ok(result);
             }
             let message = result
@@ -937,21 +937,6 @@ fn sync_diff(plan: &SyncPlan, readback: Option<&Readback>, full: bool) -> serde_
 
 /// The footprints whose fabrication attributes the plan clears (set on the
 /// footprint, not stated by the symbol), as "J3 (exclude_from_bom, …)".
-/// Whether a refused sync must be passed on as it is: its outcome is
-/// uncertain, recovered or after the commit, or it states (Review H-M1) that
-/// the change may be on KiCad's board. Only a refusal that changed nothing
-/// is rewritten into a preflight conflict.
-fn refusal_may_have_changed_the_board(result: &CallToolResult) -> bool {
-    if matches!(
-        crate::mcp::error::extract_error_kind(result).as_deref(),
-        Some("ipc_outcome_unknown" | "ipc_batch_recovered" | "failed_after_commit")
-    ) {
-        return true;
-    }
-    let stated = crate::mcp::error::commit_outcome_of(&super::commit_outcome::body_of(result));
-    stated.is_some_and(|o| o != konnect_ipc::CommitOutcome::NotCommitted)
-}
-
 fn cleared_attributes(plan: &SyncPlan) -> Vec<String> {
     plan.changes
         .iter()
@@ -8319,11 +8304,11 @@ mod tests {
             is_error: true,
         };
         let refusal = || body("unsafe_file_fallback");
-        assert!(super::refusal_may_have_changed_the_board(&with_outcome(refusal(), konnect_ipc::CommitOutcome::Unknown)));
-        assert!(super::refusal_may_have_changed_the_board(&with_outcome(refusal(), konnect_ipc::CommitOutcome::Committed)));
-        assert!(!super::refusal_may_have_changed_the_board(&with_outcome(refusal(), konnect_ipc::CommitOutcome::NotCommitted)));
-        assert!(!super::refusal_may_have_changed_the_board(&refusal()));
-        assert!(super::refusal_may_have_changed_the_board(&body("ipc_outcome_unknown")));
+        assert!(crate::tools::commit_outcome::refusal_may_have_changed_the_board(&with_outcome(refusal(), konnect_ipc::CommitOutcome::Unknown)));
+        assert!(crate::tools::commit_outcome::refusal_may_have_changed_the_board(&with_outcome(refusal(), konnect_ipc::CommitOutcome::Committed)));
+        assert!(!crate::tools::commit_outcome::refusal_may_have_changed_the_board(&with_outcome(refusal(), konnect_ipc::CommitOutcome::NotCommitted)));
+        assert!(!crate::tools::commit_outcome::refusal_may_have_changed_the_board(&refusal()));
+        assert!(crate::tools::commit_outcome::refusal_may_have_changed_the_board(&body("ipc_outcome_unknown")));
     }
 
 #[tokio::test]

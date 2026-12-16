@@ -136,6 +136,21 @@ pub(crate) fn with_outcome(result: CallToolResult, outcome: CommitOutcome) -> Ca
     CallToolResult { content: vec![ToolContent::Text { text: body.to_string() }], is_error: result.is_error }
 }
 
+/// Whether a refused live write must be passed on as it is (sync, footprint update): its outcome is
+/// uncertain, recovered or after the commit, or it states (Review H-M1) that
+/// the change may be on KiCad's board. Only a refusal that changed nothing
+/// is rewritten into a preflight conflict.
+pub(crate) fn refusal_may_have_changed_the_board(result: &CallToolResult) -> bool {
+    if matches!(
+        crate::mcp::error::extract_error_kind(result).as_deref(),
+        Some("ipc_outcome_unknown" | "ipc_batch_recovered" | "failed_after_commit")
+    ) {
+        return true;
+    }
+    let stated = crate::mcp::error::commit_outcome_of(&body_of(result));
+    stated.is_some_and(|o| o != konnect_ipc::CommitOutcome::NotCommitted)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
