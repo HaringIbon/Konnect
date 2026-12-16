@@ -207,6 +207,11 @@ pub fn tools() -> Vec<ToolDef> {
                     "dry_run": { "type": "boolean", "description": "Plan without changing the board", "default": true },
                     "expected_plan_revision": { "type": "string", "description": "Required for apply; exact revision returned by the latest dry run" },
                     "verbosity": { "type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary: diff lists capped at 20 and compact changes rows; full: every row, and each change's pad_nets map" },
+                    "accept_attribute_changes": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "A plan that clears footprint fabrication attributes (exclude from BOM, exclude from position files, DNP) which the symbols do not state, as KiCad's own update does, has status needs_decision, and its apply is refused. true: accept the cleared attributes of the plan named by expected_plan_revision (diff.attributes_changed shows old and new). To keep them instead, set them on the symbols (set_symbol_flags) and dry-run again."
+                    },
                     "restore_footprint_zones": {
                         "description": "Opt-in: put a library footprint's zones and keep-outs back on existing footprints that have none (reported under embedded_zones.missing and needs_action[restore_footprint_zones]). \"all\", or the references to restore. Without it existing footprints are never given zones; added footprints always carry theirs.",
                         "oneOf": [
