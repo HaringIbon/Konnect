@@ -573,12 +573,17 @@ async fn handle_export_manufacturing_package(
     let unsaved_accepted = unsaved_changes_accepted(live_matches_saved, allow_unsaved_changes);
 
     // Review H-M2: an incomplete package says so in the folder itself, not
-    // only in this reply; a complete one removes an earlier marker.
+    // only in this reply; a complete one removes an earlier marker. Review
+    // R3-L6: in the gerbers/ folder too, so that folder zipped by hand
+    // carries it.
     let marker = output_dir.join(INCOMPLETE_MARKER);
+    let gerber_marker = gerber_dir.join(INCOMPLETE_MARKER);
     let marker_written = if complete {
-        if marker.exists() {
-            if let Err(e) = std::fs::remove_file(&marker) {
-                notes_package.push(format!("the earlier {} could not be removed ({e})", marker.display()));
+        for m in [&marker, &gerber_marker] {
+            if m.exists() {
+                if let Err(e) = std::fs::remove_file(m) {
+                    notes_package.push(format!("the earlier {} could not be removed ({e})", m.display()));
+                }
             }
         }
         None
@@ -588,13 +593,19 @@ async fn handle_export_manufacturing_package(
             board.display(),
             warnings.iter().map(|w| format!("- {w}")).collect::<Vec<_>>().join("\n")
         );
-        match std::fs::write(&marker, text) {
-            Ok(()) => Some(marker.to_string_lossy().to_string()),
-            Err(e) => {
-                notes_package.push(format!("{} could not be written ({e})", marker.display()));
-                None
+        let mut written = None;
+        for m in [&marker, &gerber_marker] {
+            if !m.parent().is_some_and(|d| d.is_dir()) {
+                continue;
+            }
+            match std::fs::write(m, &text) {
+                Ok(()) => {
+                    written.get_or_insert_with(|| m.to_string_lossy().to_string());
+                }
+                Err(e) => notes_package.push(format!("{} could not be written ({e})", m.display())),
             }
         }
+        written
     };
 
     // The stamp: which board, which checks, which files (review G-M2, H-M2).
@@ -2638,12 +2649,14 @@ sys.exit(1)
         set_drc(dir.path(), &[("clearance", "error")]);
         let _ = export(dir.path(), &out).await;
         assert!(out.join(INCOMPLETE_MARKER).exists());
+        assert!(out.join("gerbers").join(INCOMPLETE_MARKER).exists(), "R3-L6: the gerbers folder carries it too");
         set_drc(dir.path(), &[]);
         let (err, body, stamp) = export(dir.path(), &out).await;
         assert!(!err, "{body:#}");
         assert_eq!((body["complete"].as_bool(), stamp["complete"].as_bool()), (Some(true), Some(true)));
         assert!(out.join("gerbers-p.zip").exists());
         assert!(!out.join(INCOMPLETE_MARKER).exists(), "the earlier marker is removed");
+        assert!(!out.join("gerbers").join(INCOMPLETE_MARKER).exists(), "and the one in gerbers/");
         assert!(stamp["file_sha256"].as_object().unwrap().contains_key("gerbers-p.zip"), "{stamp:#}");
         assert_eq!(body["incomplete_marker"], serde_json::Value::Null);
         assert_eq!((stamp["unsaved_changes_accepted"].as_bool(), body["unsaved_changes_accepted"].as_bool()), (Some(false), Some(false)), "{stamp:#}");
