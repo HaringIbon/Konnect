@@ -1042,6 +1042,9 @@ pub struct MutationLedger {
     /// KiCad answered a change command OK, and its per-item answer could not
     /// be read: whether it changed the board is unknown.
     pub unreadable_change: bool,
+    /// Review R3-L4: the first command that failed after KiCad acknowledged
+    /// a change (an earlier, tolerated failure is not the failed step).
+    pub failed_after_change: Option<String>,
     open_commit: bool,
     staged_unreadable: bool,
 }
@@ -1112,7 +1115,11 @@ impl MutationLedger {
     }
 
     fn failed(&mut self, type_name: &str) {
-        self.last_failed = Some(type_name.rsplit('.').next().unwrap_or(type_name).to_string());
+        let name = type_name.rsplit('.').next().unwrap_or(type_name).to_string();
+        if self.changed() && self.failed_after_change.is_none() {
+            self.failed_after_change = Some(name.clone());
+        }
+        self.last_failed = Some(name);
     }
 }
 
@@ -2632,6 +2639,7 @@ impl KiCadIpcClient {
         }
         Ok(id)
     }
+
 
     /// End a commit (push or drop).
     pub fn end_commit(
@@ -7414,6 +7422,21 @@ mod mutation_ledger_tests {
         assert_eq!(d.outcome(), CommitOutcome::NotCommitted, "an unreadable answer in a dropped commit is gone with it");
         l.failed("kiapi.common.commands.GetItems");
         assert_eq!(l.outcome(), CommitOutcome::Committed, "a failed read after it changes nothing");
+        assert_eq!(l.last_failed.as_deref(), Some("GetItems"));
+        assert_eq!(l.failed_after_change.as_deref(), Some("GetItems"));
+    }
+
+    /// Review R3-L4: a failure before any change is not the failed step;
+    /// the first failure after it is.
+    #[test]
+    fn the_failed_step_is_the_first_failure_after_the_change() {
+        let mut l = MutationLedger::default();
+        l.failed("kiapi.board.commands.GetNets");
+        assert_eq!(l.failed_after_change, None);
+        l.changed_by("CreateItems");
+        l.failed("kiapi.board.commands.RefillZones");
+        l.failed("kiapi.common.commands.GetItems");
+        assert_eq!(l.failed_after_change.as_deref(), Some("RefillZones"));
         assert_eq!(l.last_failed.as_deref(), Some("GetItems"));
     }
 }

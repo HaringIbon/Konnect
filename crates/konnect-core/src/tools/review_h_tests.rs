@@ -153,6 +153,28 @@ mod helper {
         assert_eq!(std::fs::read_to_string(&board).unwrap(), text, "never the file");
     }
 
+    /// Review R3-L4: a read that failed (and was tolerated) before the
+    /// change is not the failed step of a failure after it.
+    #[tokio::test]
+    async fn the_failed_step_is_the_one_after_the_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let (board, text) = board_file(dir.path());
+        let fake = FakeBoard::new(&text, &["A"], vec![]);
+        let server = FaultAfterCommit::wrap_from_start(fake.serve(&board), &["GetNets"], kiapi::common::ApiStatusCode::AsBadRequest);
+        let ctx = ctx_talking_to(server.address().to_string());
+        let target = board.clone();
+        let write = attempt_ipc_write(&ctx, &board, "test write", move |client| {
+            let document = client.find_open_board(&target)?;
+            let _tolerated = client.get_nets_in(document.clone());
+            client.create_items_in(document, vec![footprint()])?;
+            anyhow::bail!("the tool's own check after the change failed")
+        })
+        .await
+        .unwrap();
+        let body = body_of(write);
+        assert_committed_after(&body, "after_commit");
+    }
+
     /// A change staged in a commit the closure never ended: unknown.
     #[tokio::test]
     async fn a_change_in_an_open_commit_is_unknown() {

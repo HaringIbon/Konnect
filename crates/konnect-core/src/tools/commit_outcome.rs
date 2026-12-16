@@ -80,7 +80,9 @@ pub(crate) fn acknowledged_change_reply(what: &str, ledger: &konnect_ipc::Mutati
         CommitOutcome::Unknown => format!("KiCad acknowledged {acknowledged}, then stopped serving this board"),
         _ => format!("KiCad acknowledged {acknowledged}"),
     };
-    let step = ledger.last_failed.clone().unwrap_or_else(|| "after_commit".to_string());
+    // Review R3-L4: the step that failed after the change, not an earlier
+    // tolerated failure.
+    let step = ledger.failed_after_change.clone().unwrap_or_else(|| "after_commit".to_string());
     let failure = AfterCommitFailure::new(&step, message).with_outcome(outcome);
     let mut result = after_commit_reply(&format!("The {what}"), &change, &failure, json!({"acknowledged_command": ledger.last_acknowledged}));
     let mut body = body_of(&result);
