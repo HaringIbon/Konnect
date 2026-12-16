@@ -1261,3 +1261,37 @@ fn the_tiebreak_group_is_a_structured_field() {
     let fine = analyse(&empty, &rules(), &[], None, &options()).unwrap();
     assert!(fine["tiebreak"].is_null(), "{}", fine["verdict"]);
 }
+
+/// Review H-L2: the fab rules' board-wide spacing floors (physical
+/// clearance, no net) raise a smaller class clearance for planning; a rule
+/// for pads or plated holes only, or one naming a net, is no floor.
+#[test]
+fn a_board_wide_fab_floor_raises_a_smaller_class_clearance() {
+    let project = json!({"net_settings": {"classes": [{"name": "Default", "track_width": 0.15, "clearance": 0.15}]}});
+    let dru = "(version 1)
+(rule \"fab: jlcpcb track spacing, outer\"
+  (severity error)
+  (layer outer)
+  (condition \"A.Type == 'track' && B.Type == A.Type && A.Net != B.Net\")
+  (constraint physical_clearance (min 0.127mm)))
+(rule \"fab: jlcpcb track to pad\"
+  (severity error)
+  (condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\")
+  (constraint physical_clearance (min 0.2mm)))
+(rule \"fab: jlcpcb pad/via to pad/via\"
+  (condition \"A.isPlated() && B.isPlated() && A.Net != B.Net\")
+  (constraint physical_clearance (min 0.3mm)))
+(rule \"pads\"
+  (condition \"A.Type == 'pad' && B.Type == 'pad'\")
+  (constraint clearance (min 0.4mm)))
+(rule \"hv\"
+  (condition \"A.NetName == '/HV'\")
+  (constraint clearance (min 0.5mm)))
+";
+    let r = NetRules::from_project(Some(&project)).with_dru(dru);
+    assert_eq!(r.clearance_floor(), Some((0.2, "fab: jlcpcb track to pad")));
+    assert_eq!(r.rule("/SIG"), (0.15, 0.2), "planned at the floor, not the class 0.15");
+    assert_eq!(r.rule("/HV"), (0.15, 0.5), "a net's own rule still wins when larger");
+    assert_eq!(r.class_rule("/SIG"), (0.15, 0.15), "the class itself is unchanged");
+    assert_eq!(NetRules::from_project(Some(&project)).clearance_floor(), None);
+}

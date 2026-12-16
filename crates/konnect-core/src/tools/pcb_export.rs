@@ -953,6 +953,14 @@ async fn export_specctra_with_kicad(
             native.widened_classes.iter().map(|w| format!("{} {} um (class {} um)", w.net, w.width_um, w.was_um)).collect::<Vec<_>>().join(", ")
         ));
     }
+    if let Some(floor) = &native.clearance_floor {
+        warnings.push(format!(
+            "The DSN clearance of {} was below the .kicad_dru's board-wide spacing floor ('{}', {} mm) and was raised to it, so the router keeps what the import's DRC checks (clearance_floor).",
+            floor.raised.iter().map(|(owner, was)| format!("{owner} ({was} um)")).collect::<Vec<_>>().join(", "),
+            floor.rule,
+            floor.mm
+        ));
+    }
     if native.custom_rules {
         warnings.push(
             "The board's .kicad_dru custom rules are not in the DSN, except track-width \
@@ -1040,6 +1048,7 @@ async fn export_specctra_with_kicad(
             "plane_pads_unconnected": native.plane_pads_unconnected.len(),
             "plane_status": native.plane_status,
             "widened_classes": native.widened_classes,
+            "clearance_floor": native.clearance_floor,
             "plane_fill_issues": native.plane_fill_issues,
             "kept_plane_pads_unconnected": native.kept_plane_pads_unconnected,
             "kept_nets_already_joined": native.kept_nets_already_joined,

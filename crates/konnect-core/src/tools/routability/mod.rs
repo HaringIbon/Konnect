@@ -633,6 +633,13 @@ pub(crate) struct NetRules {
     /// and per class (Pass 26 review, Low 8).
     dru_clearance: BTreeMap<String, f64>,
     dru_class_clearance: BTreeMap<String, f64>,
+    /// Review H-L2: the largest board-wide copper spacing floor a track
+    /// meets (a `physical_clearance` or `clearance` minimum of a rule that
+    /// names no net or class and may apply to a track), with its rule name.
+    /// The fab rules put their spacing floors here (`fab: jlcpcb track to
+    /// pad` 0.2 mm); KiCad holds every track to them beside the class
+    /// clearance, so planning at a smaller class clearance is refused.
+    dru_floor: Option<(f64, String)>,
     /// `netclass_assignments`: an explicit net → class map, which KiCad
     /// applies before the patterns.
     assignments: BTreeMap<String, String>,
@@ -691,6 +698,7 @@ impl NetRules {
             dru_class_width: BTreeMap::new(),
             dru_clearance: BTreeMap::new(),
             dru_class_clearance: BTreeMap::new(),
+            dru_floor: None,
             assignments,
             patterns,
         }
@@ -725,10 +733,6 @@ impl NetRules {
         let names = crate::tools::kicad_dru::condition_names;
         for rule in tree.find_all("rule") {
             let name = rule.get(1).and_then(SexpNode::as_str).unwrap_or("").to_string();
-            let Some(condition) = rule.find("condition").and_then(|c| c.get(1)).and_then(SexpNode::as_str) else { continue };
-            if condition.contains("!=") {
-                continue;
-            }
             let min_of = |kind: &str| {
                 rule.find_all("constraint")
                     .into_iter()
@@ -736,6 +740,26 @@ impl NetRules {
                     .filter_map(|c| c.find("min").and_then(|m| m.get(1)).and_then(SexpNode::as_str).and_then(mm))
                     .fold(None, |a: Option<f64>, w| Some(a.map_or(w, |a| a.max(w))))
             };
+            let condition = rule.find("condition").and_then(|c| c.get(1)).and_then(SexpNode::as_str);
+            // Review H-L2: a board-wide spacing floor (no net, no class).
+            // Read conservatively: any layer, and any rule that may apply to
+            // a track (it names the track type, or no item type at all and
+            // is not about plated holes only).
+            let board_wide = condition.is_none_or(|c| names(c, "NetName", &["A", "B"]).is_empty() && names(c, "NetClass", &["A", "B"]).is_empty());
+            let tracks = condition.is_none_or(|c| c.contains("'track'") || !(c.contains("Type ==") || c.contains("Pad_Type") || c.contains("isPlated")));
+            if board_wide && tracks {
+                for kind in ["physical_clearance", "clearance"] {
+                    if let Some(v) = min_of(kind) {
+                        if self.dru_floor.as_ref().is_none_or(|(f, _)| v > *f) {
+                            self.dru_floor = Some((v, name.clone()));
+                        }
+                    }
+                }
+            }
+            let Some(condition) = condition else { continue };
+            if condition.contains("!=") {
+                continue;
+            }
             // A track width is the track's own (A); a clearance names either item.
             if let Some(width) = min_of("track_width") {
                 for net in names(condition, "NetName", &["A"]) {
@@ -800,8 +824,15 @@ impl NetRules {
     /// any `.kicad_dru` minimum that names the net.
     pub(crate) fn rule(&self, net: &str) -> (f64, f64) {
         let (w, s) = self.class_rule(net);
-        let s = [self.dru_clearance.get(net), self.dru_class_clearance.get(&self.class_of(net))].into_iter().flatten().fold(s, |a, &b| a.max(b));
+        let floor = self.dru_floor.as_ref().map(|(f, _)| f);
+        let s = [self.dru_clearance.get(net), self.dru_class_clearance.get(&self.class_of(net)), floor].into_iter().flatten().fold(s, |a, &b| a.max(b));
         (self.dru_width(net).map_or(w, |(d, _)| d.max(w)), s)
+    }
+
+    /// The board-wide copper spacing floor of the `.kicad_dru` that tracks
+    /// are planned at (review H-L2): (mm, rule name).
+    pub(crate) fn clearance_floor(&self) -> Option<(f64, &str)> {
+        self.dru_floor.as_ref().map(|(f, n)| (*f, n.as_str()))
     }
 
     pub(crate) fn default_rule(&self) -> (f64, f64) {
