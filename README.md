@@ -5,44 +5,108 @@
 <img src="resources/images/KiCAD-MCP-Server-rust.svg" alt="KiCAD-MCP-Server Logo" height="240" />
 
 
-# Konnect has moved to Konnect-EDA
-
-## [Go to Konnect-EDA →](https://github.com/Orchis-ai-LLC/Konnect-EDA)
+# Konnect — HaringIbon fork
 
 </div>
 
-This repository is being archived, which makes it read-only. Development continues
-at Konnect-EDA, from Orchis.ai LLC.
+This is a fork of [mixelpixx/Konnect](https://github.com/mixelpixx/Konnect), based on its
+final `main` (`676efce`, v0.13.0 plus 62 commits). The original repository is archived
+and no longer developed. This fork carries the code on under the same AGPL-3.0 license.
 
-## It stays free, unless you're a business
+## Why this fork exists
 
-Konnect-EDA is now commercial and closed source. Here's what that means for you:
+Konnect lets an AI assistant work a KiCad project directly. This fork exists to make
+that safe and dependable enough to take a real board from schematic to a JLCPCB order,
+with the AI driving the work. Three rules guide every change:
 
-- **Everyone, businesses included:** free until version 1.0.
-- **Personal, hobby, student and open-hardware work:** still free after 1.0. You'll
-  need a license key, and that key is free too.
-- **Businesses:** a paid license from 1.0.
+- **A write never loses or corrupts a design.** Every file write is checked against what
+  was read, and every live edit reports truthfully whether KiCad took it.
+- **A check never says "pass" when the thing is not true.** Checks answer pass, fail or
+  *unverified*, and say what they could not check.
+- **A tool may remove computation, never choice.** Tools do the repeated geometry and
+  bookkeeping. Design, layout and trade-off decisions stay with the AI (or you): a tool
+  either applies a sourced rule and reports it with an override, or returns the options
+  with numbers.
 
-Business licenses pay for the work, and that's what lets us keep it free for
-everyone else.
+## What this fork changes and adds
 
-**Nothing here is being taken away.** The code and releases in this repository stay
-available under the AGPL-3.0. The original
-[KiCAD MCP Server](https://github.com/mixelpixx/KiCAD-MCP-Server) stays open source
-under the MIT license and is still maintained. The boards you design are always yours.
+The fork serves **258 tools** (upstream: 228). All upstream tools are kept, and 30 are new.
+Every change is listed, with its tests and review, in [FORK_CHANGES.md](FORK_CHANGES.md).
+Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.md).
 
-## Where to go now
+- **Safe writes**
+  - File writes are revision-checked: a file changed since it was read is not overwritten
+    (`conflict`). Writes are atomic, follow symlinks to the real file, and respect KiCad's
+    project lock files.
+  - `rename_project` commits as one journaled transaction and rolls back on conflict.
+  - Live writers report a typed commit outcome (`committed`, `not_committed` or
+    `unknown`), so a caller can tell a refused change from one that failed after KiCad
+    took it, and does not repeat a change that was already made.
+  - A panic in a tool no longer ends the server, and calculator and pin-swap inputs that
+    used to hang it no longer do.
+  - `checkpoint_board`, `restore_checkpoint` and `diff_board` take, restore and compare
+    board snapshots.
+- **Design intent** (`set_design_intent`, `get_design_intent`, `apply_design_intent`,
+  `check_design_intent`, `engineering_calc`)
+  - A per-board intent file records what the design needs: net classes, impedance-
+    controlled pairs, length and skew limits, decoupling, net ties, planes and their
+    connections.
+  - `check_design_intent` checks the board against it: pairs over their plane, skew on
+    fully routed nets only, pour connections measured through the copper fill, tie paths
+    against their pF/nH budgets.
+  - An invalid intent file makes the tools that read it refuse instead of using an empty
+    intent.
+- **Routing toolflow**
+  - Hand-routing tools: `route_path`, `fanout_to_plane` (low-inductance fan-out to planes),
+    `plan_tie_placement`, `rip_up_nets`, `tidy_routes`, `delete_vias`, `lock_routing`.
+  - Freerouting chain: KiCad's own Specctra export (rotated pads, keep-outs, 4-layer boards
+    with inner planes), grouped autoroute jobs, per-net import, seeded job order, and a
+    `check_routability` pre-check that says what blocks a net before a long run.
+  - Pad geometry follows KiCad: shape offsets and trapezoid pads.
+- **Reproducible rebuilds:** `save_route_lock` records the accepted copper, and
+  `replay_route_lock` replays it on a clean rebuild, so a rebuild gives identical copper.
+- **Pin swaps:** `suggest_pin_swaps` and `apply_pin_swaps` work from peripheral and
+  function groups, and list what they did not check.
+- **Placement**
+  - Placed footprints keep the library's pad-level settings (mask and paste margins,
+    clearances, pad properties), footprint zones and keep-outs.
+  - New: `add_keepout_area`, `delete_zones`, `set_footprint_text`.
+- **Schematic-to-board sync**
+  - `update_pcb_from_schematic` handles pad-net changes with zones present, keeps
+    footprint zones, and copies LCSC/MPN fields and the DNP and exclude flags as KiCad
+    does.
+  - The plan shows every attribute change before it is applied.
+  - New: `set_symbol_flags` sets a symbol's DNP / exclude-from-BOM / exclude-from-position
+    flags.
+- **Manufacturing (JLCPCB)**
+  - `apply_fab_rules` writes JLCPCB's limits as design rules, without switching off
+    net-class clearances.
+  - `assign_lcsc_parts` checks LCSC numbers against part and package, with explicit
+    confirmations where it cannot compare.
+  - `export_manufacturing_package` is tied to two DRC runs (refilled and as saved), fill
+    freshness and the board's hash, and says plainly when a package is not complete.
+- **Truthful renders:** `check_model_fit` and `fetch_lcsc_model` check and fetch the
+  part's own 3D model; `render_board_png` (with overlay) and `render_board_3d` render
+  the board as it will be built.
+- **How changes are made:** every round is reviewed independently, mutation-tested and
+  checked live against KiCad 10.0.8 before it is merged.
 
-- **Downloads:** the [Konnect-EDA releases page](https://github.com/Orchis-ai-LLC/Konnect-EDA/releases).
-  The first release is coming soon.
-- **Bugs and feature requests:** the
-  [Konnect-EDA issue tracker](https://github.com/Orchis-ai-LLC/Konnect-EDA/issues).
-- **Want to help build it?** [Sign up to contribute](https://orchis.ai/konnect/join).
-- **Contributed to Konnect?** Please [complete your sign-off](https://orchis.ai/konnect/sign-off)
-  by November 20.
-- **Using it at a company?** See [licensing](https://konnect-eda.orchis.ai/licensing/).
+## Using this fork
 
-Thank you to everyone who built Konnect with us.
+- **Build from source** (see [Build from source](#build-from-source) below). This fork
+  has no release packages; the release and plugin-manager downloads mentioned below are
+  the original project's and do not contain these changes.
+- **Tested on:** Linux with KiCad 10.0.8 (including headless pcbnew under Xvfb). Windows
+  and macOS are untested for the fork's changes.
+- **Branches:**
+  - `main`: reviewed and fully tested.
+  - `dev`: integration; finished work is merged here, tested, then merged into `main`.
+  - `upstream-main`: tracks the original repository.
+- **Support links** further down (Discord, issues, roadmap) belong to the original
+  project; this fork's issues are on its own GitHub page.
+- **Licensing:** the fork's changes are under the AGPL-3.0. The commercial-license offer
+  in the License section is the original authors' and does not cover this fork's
+  changes.
 
 ---
 

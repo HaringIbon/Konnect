@@ -7,7 +7,7 @@ Three passes so far:
 
 ## Pass 1: safe-write fixes
 
-This fork (`HaringIbon/Konnect`, branch `safe-writes`) is based on the final
+This fork (`HaringIbon/Konnect`; branches `main` and `dev`, formerly `safe-writes`) is based on the final
 upstream `mixelpixx/Konnect` `main` (`676efce`, v0.13.0 + 62 commits). Upstream
 was archived on 2026-11-02 and development moved to the closed-source
 Konnect-EDA.
