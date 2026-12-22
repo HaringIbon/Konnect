@@ -78,7 +78,7 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
         name: "pcb_board",
         description: "Board outline, layers, zones, mounting holes, board text, SVG logo import, board checkpoints, diff and restore",
         category: "pcb",
-        tool_count: 19,
+        tool_count: 20,
     },
     ToolsetMeta {
         name: "pcb_components",
@@ -94,9 +94,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "design_intent",
-        description: "Design intent (net roles, current and impedance targets, part ties), engineering calculators, intent-to-rules and checks against the board",
+        description: "Design intent (net roles, current and impedance targets, part ties), engineering calculators, intent-to-rules, checks against the board, and length tuning",
         category: "pcb",
-        tool_count: 7,
+        tool_count: 8,
     },
     ToolsetMeta {
         name: "placement",

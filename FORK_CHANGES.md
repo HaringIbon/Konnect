@@ -3200,3 +3200,14 @@ A design intent file next to the board that cannot be read used to be treated as
 | N-1 | `after_commit_reply`'s next step follows the outcome (`not_committed`: the board is back as before). |
 | N-2 | A second set-aside of a route log in one second gets `.corrupt-<s>-2`. |
 | N-3 | `managed_rule_names` skips rules in comment lines. |
+
+## Pass 36: macOS, Java, PCBWay, stackups and length tuning
+
+| Item | Change |
+|---|---|
+| Shorts KiCad hides | On load KiCad gives copper that reaches no pad of its own net the net of the pads it touches. A new track over a stitching via or stub of another net then reads as one net, and DRC reports no short (KiCad 10.0.9). `hidden_shorts` finds the overlap from the nets in the board text and `drc_with_project_rules`, which every gate uses, adds it as `shorting_items`. Tracks, arcs, vias and pads; not zone fills. Limit: copper KiCad's editor has already re-netted before the board is read back cannot be told apart. |
+| `tune_track_length` (new) | Meander on one straight track, to a length or to match a net. Same acceptance as `tidy_routes` (`route_quality::accept`, `commit_edits_live`). Its tracks are created locked, so `tidy_routes` and the autorouter keep them. One segment per call; no differential-pair coupled tuning, and via length is not counted. |
+| `set_board_stackup` (new) | Writes a stackup into a closed board file. **This departs from upstream's decision in #716** not to write stackups while KiCad has no live command for it: KiCad holding the board is a refusal, the copper layers cannot change, KiCad must load the candidate, and the file is checkpointed. |
+| `apply_fab_rules` `pcbway` | Track 0.1 mm, spacing 0.1 mm, holes 0.15-6.0 mm, annular ring 0.15 mm, legend 0.15 / 0.8 mm, from pcbway.com/capabilities.html (standard table, read 2026-12-21). What that table leaves out is returned as `not_covered` with a warning. |
+| Freerouting and Java | `java_path` setting; `check_freerouting` names the Java release the JAR needs and the one found, and is `available` only when routing can start. |
+| macOS | KiCad's exporter runs with the Python in KiCad's app bundle; it used the system `python3`, which has no `pcbnew`, so exporting a closed board for Freerouting failed. `fetch_lcsc_model`'s library guard resolves symlinks for folders that do not exist yet. README: KiCad and its API socket are found without a configuration file. |

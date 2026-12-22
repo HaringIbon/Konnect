@@ -918,8 +918,25 @@ fn written_path(file: &Path, board_dir: &Path) -> String {
     }
 }
 
+/// `p` with every symlink resolved, for a path that may not exist yet: the
+/// nearest existing ancestor is resolved and the missing rest appended.
+/// Falling back to the unresolved path would compare `/var/…` with a library
+/// at `/private/var/…` (macOS) and miss that one is inside the other.
+fn resolve_existing_part(p: &Path) -> PathBuf {
+    let absolute = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    for ancestor in absolute.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(ancestor) {
+            return match absolute.strip_prefix(ancestor) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real,
+            };
+        }
+    }
+    absolute
+}
+
 fn is_library_dir(dir: &Path, vars: &BTreeMap<String, String>) -> bool {
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon = resolve_existing_part;
     let d = canon(dir);
     let mut libs: Vec<PathBuf> = crate::kicad_install::share_roots().into_iter().map(|r| r.join("3dmodels")).collect();
     libs.extend(crate::tools::find_kicad_library_dirs("3dmodels"));

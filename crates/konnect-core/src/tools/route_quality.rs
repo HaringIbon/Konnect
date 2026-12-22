@@ -1648,6 +1648,10 @@ pub(crate) fn remove_items(text: &str, ids: &BTreeSet<String>) -> String {
 }
 
 /// The board text with `edits` applied, and the KIIDs created per edit.
+/// The [`TidyEdit`] kind of `tune_track_length`. Its tracks are created
+/// locked: tidying or autorouting would straighten them again.
+pub(crate) const MEANDER: &str = "meander";
+
 pub(crate) fn apply_edits(text: &str, edits: &[&TidyEdit]) -> anyhow::Result<(String, Vec<Vec<String>>)> {
     let ids: BTreeSet<String> = edits.iter().flat_map(|e| e.remove.iter().cloned()).collect();
     let mut out = remove_items(text, &ids);
@@ -1658,7 +1662,7 @@ pub(crate) fn apply_edits(text: &str, edits: &[&TidyEdit]) -> anyhow::Result<(St
             continue;
         }
         let routed = crate::tools::pcb_routing::RoutedNet { net: e.net.clone(), segments: e.add.clone(), vias: vec![], length: e.length_after };
-        let (next, new_ids) = crate::tools::pcb_routing::insert_routes(&out, &[routed], false)?;
+        let (next, new_ids) = crate::tools::pcb_routing::insert_routes(&out, &[routed], e.kind == MEANDER)?;
         out = next;
         created.push(new_ids);
     }
@@ -1708,7 +1712,7 @@ async fn judge(cli: &str, board: &std::path::Path, before: &str, edits: &[&TidyE
 /// The edits KiCad's DRC and the intent accept: blamed edits are dropped,
 /// an unblamed failure is bisected (each half against the board with the
 /// halves already accepted).
-async fn accept(cli: &str, board: &std::path::Path, before: &str, edits: Vec<TidyEdit>, intent: Option<&crate::tools::design_intent::DesignIntent>) -> anyhow::Result<(Vec<TidyEdit>, Vec<(TidyEdit, String)>, usize)> {
+pub(crate) async fn accept(cli: &str, board: &std::path::Path, before: &str, edits: Vec<TidyEdit>, intent: Option<&crate::tools::design_intent::DesignIntent>) -> anyhow::Result<(Vec<TidyEdit>, Vec<(TidyEdit, String)>, usize)> {
     let intent_before: BTreeMap<(String, String), String> = match (intent, konnect_sexp::parse_sexp(before)) {
         (Some(intent), Ok(tree)) => crate::tools::design_intent::check_statuses(&tree, intent).into_iter().map(|(k, s, st)| ((k, s), st)).collect(),
         _ => BTreeMap::new(),
@@ -1912,6 +1916,55 @@ pub(crate) fn without_replayed(tree: &SexpNode, only: BTreeSet<String>, replayed
     (if rest.is_empty() { BTreeSet::from(["\u{0}no net".to_string()]) } else { rest }, left)
 }
 
+/// Replace copper on KiCad's board in one undo step named `label` (each
+/// edit's old items deleted, its new tracks created), then run the DRC gate on
+/// the board KiCad has afterwards. Refused when that board is no longer
+/// `before`. The caller takes a checkpoint first and puts it back when the
+/// gate fails ([`gate_failed`]) or could not run.
+pub(crate) async fn commit_edits_live(ctx: &crate::tools::ToolContext, board: &std::path::Path, file: &std::path::Path, before: &str, edits: Vec<TidyEdit>, tool: &'static str, label: &'static str) -> anyhow::Result<Result<konnect_ipc::AfterCommit<Value>, konnect_ipc::IpcFailure>> {
+    let cli = ctx.config.kicad_cli.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let edits_live = edits;
+    let file_live = file.to_path_buf();
+    let before_live = before.to_string();
+    crate::tools::with_board_ipc_classified(ctx, board, move |client, document| -> anyhow::Result<konnect_ipc::AfterCommit<Value>> {
+        use konnect_ipc::gen::kiapi::common::types::LockedState;
+        let now = client.save_document_to_string_in(document.clone())?;
+        if now != before_live {
+            anyhow::bail!("KiCad's board changed since it was checked; call {tool} again");
+        }
+        let remove: Vec<String> = live_remove_list(&edits_live);
+        let mut items = Vec::new();
+        for e in &edits_live {
+            let code = client.resolve_net_code_in(document.clone(), &e.net)?;
+            for (layer, w, a, b) in &e.add {
+                let mut t = konnect_ipc::builders::build_track(&e.net, code, layer, *w, a.0, a.1, b.0, b.1);
+                t.locked = if e.kind == MEANDER { LockedState::LsLocked } else { LockedState::LsUnlocked } as i32;
+                items.push(konnect_ipc::builders::pack_any(&t, "kiapi.board.types.Track"));
+            }
+        }
+        let expected = items.len();
+        client.run_commit(label, |client| {
+            client.delete_items_in(document.clone(), remove.clone())?;
+            let created = client.create_items_in_returning(document.clone(), items)?;
+            if created.len() != expected {
+                anyhow::bail!("KiCad created {} of {} tracks", created.len(), expected);
+            }
+            Ok(())
+        })?;
+        // Review F-COMMIT1 / C-M1: the tidy is on KiCad's board from here.
+        let after = konnect_ipc::after_commit!("read_back", client.save_document_to_string_in(document.clone()));
+        let refill = before_live.contains("(zone");
+        let (baseline, _) = konnect_ipc::after_commit!("drc_gate", runtime.block_on(crate::tools::pcb_routing::drc_with_project_rules(&cli, &file_live, &before_live, refill)));
+        let (report, _) = konnect_ipc::after_commit!("drc_gate", runtime.block_on(crate::tools::pcb_routing::drc_with_project_rules(&cli, &file_live, &after, refill)));
+        let added = crate::tools::pcb_routing::new_drc_errors(&baseline, &report).len();
+        let count = |r: &crate::tools::cli::DrcReport| r.unconnected_items.as_ref().map(Vec::len);
+        let rose: Vec<String> = crate::tools::pcb_routing::nets_with_more_unconnected(&baseline, &report).into_iter().collect();
+        Ok(Ok(json!({"new_drc_errors": added, "unconnected_before": count(&baseline), "unconnected_after": count(&report), "nets_with_more_unconnected": rose, "board_after_sha256": crate::tools::route_log::sha256_hex(&after)})))
+    })
+    .await
+}
+
 /// `tidy_routes`: plan, judge by DRC and the intent, then commit live or
 /// write the saved file (KiCad closed).
 pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolContext) -> anyhow::Result<crate::mcp::protocol::CallToolResult> {
@@ -2113,47 +2166,7 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
     // Live: one commit deleting the old copper and creating the new, then
     // the DRC gate on KiCad's board.
     let checkpoint = crate::tools::board_history::write_checkpoint(&board, &before, "before-tidy", "live")?;
-    let cli = ctx.config.kicad_cli.clone();
-    let runtime = tokio::runtime::Handle::current();
-    let edits_live = accepted.clone();
-    let file_live = file.clone();
-    let before_live = before.clone();
-    let committed = crate::tools::with_board_ipc_classified(ctx, &board, move |client, document| -> anyhow::Result<konnect_ipc::AfterCommit<Value>> {
-        use konnect_ipc::gen::kiapi::common::types::LockedState;
-        let now = client.save_document_to_string_in(document.clone())?;
-        if now != before_live {
-            anyhow::bail!("KiCad's board changed since it was checked; call tidy_routes again");
-        }
-        let remove: Vec<String> = live_remove_list(&edits_live);
-        let mut items = Vec::new();
-        for e in &edits_live {
-            let code = client.resolve_net_code_in(document.clone(), &e.net)?;
-            for (layer, w, a, b) in &e.add {
-                let mut t = konnect_ipc::builders::build_track(&e.net, code, layer, *w, a.0, a.1, b.0, b.1);
-                t.locked = LockedState::LsUnlocked as i32;
-                items.push(konnect_ipc::builders::pack_any(&t, "kiapi.board.types.Track"));
-            }
-        }
-        let expected = items.len();
-        client.run_commit("Tidy routes", |client| {
-            client.delete_items_in(document.clone(), remove.clone())?;
-            let created = client.create_items_in_returning(document.clone(), items)?;
-            if created.len() != expected {
-                anyhow::bail!("KiCad created {} of {} tracks", created.len(), expected);
-            }
-            Ok(())
-        })?;
-        // Review F-COMMIT1 / C-M1: the tidy is on KiCad's board from here.
-        let after = konnect_ipc::after_commit!("read_back", client.save_document_to_string_in(document.clone()));
-        let refill = before_live.contains("(zone");
-        let (baseline, _) = konnect_ipc::after_commit!("drc_gate", runtime.block_on(crate::tools::pcb_routing::drc_with_project_rules(&cli, &file_live, &before_live, refill)));
-        let (report, _) = konnect_ipc::after_commit!("drc_gate", runtime.block_on(crate::tools::pcb_routing::drc_with_project_rules(&cli, &file_live, &after, refill)));
-        let added = crate::tools::pcb_routing::new_drc_errors(&baseline, &report).len();
-        let count = |r: &crate::tools::cli::DrcReport| r.unconnected_items.as_ref().map(Vec::len);
-        let rose: Vec<String> = crate::tools::pcb_routing::nets_with_more_unconnected(&baseline, &report).into_iter().collect();
-        Ok(Ok(json!({"new_drc_errors": added, "unconnected_before": count(&baseline), "unconnected_after": count(&report), "nets_with_more_unconnected": rose, "board_after_sha256": crate::tools::route_log::sha256_hex(&after)})))
-    })
-    .await?;
+    let committed = commit_edits_live(ctx, &board, &file, &before, accepted.clone(), "tidy_routes", "Tidy routes").await?;
     match committed {
         Ok(Err(after)) => {
             // The gate could not run on KiCad's board: no copper that was not
@@ -2206,16 +2219,21 @@ pub(crate) async fn handle_tidy_routes(args: &Value, ctx: &crate::tools::ToolCon
 /// what the recovery restore really did (Pass 31 final check N1): rolled
 /// back only when the restore succeeded; otherwise the failing copper is
 /// still on KiCad's board and the checkpoint is the remedy.
-pub(crate) fn gate_failure_body(mut body: Value, checkpoint: &str, recovery: &crate::tools::board_history::Recovery) -> Value {
+pub(crate) fn gate_failure_body(body: Value, checkpoint: &str, recovery: &crate::tools::board_history::Recovery) -> Value {
+    gate_failure_body_for("tidy_routes", "Tidy routes", body, checkpoint, recovery)
+}
+
+/// [`gate_failure_body`] for the tool and undo step named.
+pub(crate) fn gate_failure_body_for(tool: &str, label: &str, mut body: Value, checkpoint: &str, recovery: &crate::tools::board_history::Recovery) -> Value {
     use crate::mcp::error::ToolErrorKind;
     let message = if recovery.restored {
         format!(
-            "tidy_routes rolled back: KiCad's board after the commit failed the DRC gate the offline trial passed ({}); checkpoint '{checkpoint}' was restored: {}",
+            "{tool} rolled back: KiCad's board after the commit failed the DRC gate the offline trial passed ({}); checkpoint '{checkpoint}' was restored: {}",
             body["drc_gate"], recovery.summary
         )
     } else {
         format!(
-            "tidy_routes NOT rolled back: KiCad's board after the commit failed the DRC gate the offline trial passed ({}), and restoring checkpoint '{checkpoint}' failed ({}). The failing copper is still on KiCad's board: call restore_checkpoint '{checkpoint}' (or Ctrl-Z once in KiCad, 'Tidy routes') before anything else",
+            "{tool} NOT rolled back: KiCad's board after the commit failed the DRC gate the offline trial passed ({}), and restoring checkpoint '{checkpoint}' failed ({}). The failing copper is still on KiCad's board: call restore_checkpoint '{checkpoint}' (or Ctrl-Z once in KiCad, '{label}') before anything else",
             body["drc_gate"], recovery.summary
         )
     };
@@ -2226,7 +2244,7 @@ pub(crate) fn gate_failure_body(mut body: Value, checkpoint: &str, recovery: &cr
     body["commit_outcome"] = json!(outcome);
     body["committed"] = json!(outcome.committed_flag());
     if !recovery.restored {
-        body["needs_action"] = json!([{"action": "restore_checkpoint", "tool": "restore_checkpoint", "args": {"checkpoint": checkpoint}, "why": "the tidy commit failed the live DRC gate and its automatic rollback failed"}]);
+        body["needs_action"] = json!([{"action": "restore_checkpoint", "tool": "restore_checkpoint", "args": {"checkpoint": checkpoint}, "why": "the commit failed the live DRC gate and its automatic rollback failed"}]);
     }
     body["message"] = json!(message.clone());
     body["error"] = json!(ToolErrorKind::HandlerError { reason: message });

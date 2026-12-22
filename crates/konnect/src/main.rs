@@ -172,6 +172,9 @@ async fn main() -> Result<()> {
     // below: it holds the lock that proves this process is still alive.
     let _run_record = run_registry::sweep_and_register(&config.transport);
 
+    if let Some(java) = &config.java_path {
+        konnect_core::configure_java(java);
+    }
     let server_config = konnect_core::tools::ServerConfig {
         kicad_cli: config.kicad_cli.clone(),
         kicad_binary: config.kicad_binary.clone(),

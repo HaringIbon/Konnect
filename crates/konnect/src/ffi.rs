@@ -63,6 +63,9 @@ pub unsafe extern "C" fn kicad_plugin_init(config_path: *const c_char) -> c_int 
             .with_env_filter(filter)
             .try_init();
         ipc_source.log(&config.ipc_address);
+        if let Some(java) = &config.java_path {
+            konnect_core::configure_java(java);
+        }
         let server_config = konnect_core::tools::ServerConfig {
             kicad_cli: config.kicad_cli.clone(),
             kicad_binary: config.kicad_binary.clone(),

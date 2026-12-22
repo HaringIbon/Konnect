@@ -138,21 +138,24 @@ pub(crate) struct GroupReport {
 }
 
 /// The Python that can `import pcbnew`: `KONNECT_KICAD_PYTHON` when set, else
-/// the interpreter KiCad ships beside `kicad-cli` (Windows, macOS), else
+/// the interpreter KiCad ships with `kicad-cli` (Windows, macOS), else
 /// `python3` (Linux packages install `pcbnew` into the system Python).
 pub(crate) fn kicad_python(kicad_cli: &str) -> PathBuf {
     if let Some(explicit) = std::env::var_os("KONNECT_KICAD_PYTHON") {
         return PathBuf::from(explicit);
     }
-    if let Some(dir) = Path::new(kicad_cli).parent() {
-        for name in ["python.exe", "python3"] {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    PathBuf::from("python3")
+    python_beside(&crate::tools::cli::resolve_cli_executable(kicad_cli)).unwrap_or_else(|| PathBuf::from("python3"))
+}
+
+/// The interpreter KiCad ships with this `kicad-cli`: beside it (Windows), or
+/// in the app bundle's Python framework (macOS: `Contents/MacOS/kicad-cli`,
+/// `Contents/Frameworks/Python.framework`).
+fn python_beside(kicad_cli: &Path) -> Option<PathBuf> {
+    let dir = kicad_cli.parent()?;
+    ["python.exe", "python3", "../Frameworks/Python.framework/Versions/Current/bin/python3"]
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|candidate| candidate.is_file())
 }
 
 /// Run KiCad's exporter on `snapshot` and build the bundle.
@@ -2769,3 +2772,26 @@ mod edge_clearance_tests {
 #[cfg(test)]
 #[path = "review_d_native.rs"]
 mod review_d_native;
+
+#[cfg(test)]
+mod python_tests {
+    use super::*;
+
+    #[test]
+    fn kicads_own_python_is_found_beside_the_cli_or_in_the_app_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let touch = |p: &str| {
+            let path = dir.path().join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            path
+        };
+        let mac = touch("KiCad.app/Contents/MacOS/kicad-cli");
+        assert_eq!(python_beside(&mac), None);
+        let framework = touch("KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3");
+        assert_eq!(python_beside(&mac).unwrap().canonicalize().unwrap(), framework.canonicalize().unwrap());
+        let windows = touch("bin/kicad-cli.exe");
+        let python = touch("bin/python.exe");
+        assert_eq!(python_beside(&windows), Some(python));
+    }
+}

@@ -4003,7 +4003,7 @@ fn segments_intersect(a: Point, b: Point, c: Point, d: Point) -> bool {
     (d1 > 0.0) != (d2 > 0.0) && (d3 > 0.0) != (d4 > 0.0)
 }
 
-fn segment_segment_distance(a: Point, b: Point, c: Point, d: Point) -> f64 {
+pub(crate) fn segment_segment_distance(a: Point, b: Point, c: Point, d: Point) -> f64 {
     if segments_intersect(a, b, c, d) {
         return 0.0;
     }
@@ -4025,7 +4025,7 @@ fn point_polygon_distance(p: Point, polygon: &[Point]) -> f64 {
     polygon_edges(polygon).map(|(a, b)| point_segment_distance(p, a, b)).fold(f64::INFINITY, f64::min)
 }
 
-fn segment_polygon_distance(a: Point, b: Point, polygon: &[Point]) -> f64 {
+pub(crate) fn segment_polygon_distance(a: Point, b: Point, polygon: &[Point]) -> f64 {
     if point_in_polygon(a, polygon) || point_in_polygon(b, polygon) {
         return 0.0;
     }

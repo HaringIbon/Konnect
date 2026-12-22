@@ -3457,3 +3457,14 @@ Full list with sources: `FORK_CHANGES.md`, "Review fixes round 2b, part 2".
 - `route_path` / `fanout_to_plane` with `drc_gate`: a gate rollback that cannot reach KiCad (KiCad gone) is `commit_outcome: unknown`, `committed: null` (was `committed`), and the rollback text says where the items are now is unknown.
 - `editor_not_ready` (normalised) keeps `commit_outcome` when the original body stated `not_committed`.
 - Rust: `KiCadIpcClient::delete_trace_segment_verified` returns `Result<AfterCommit<Option<IpcTrack>>>`.
+
+## Unreleased (fork): Pass 36
+
+Full list: `FORK_CHANGES.md`, "Pass 36".
+
+- New tools `set_board_stackup` (`pcb_board`, closed boards only) and `tune_track_length` (`design_intent`).
+- **Behaviour change:** every DRC gate (`route_path`, `fanout_to_plane`, `bga_fanout`, `tidy_routes`, `apply_specctra_ses`, `replay_route_lock`, `export_manufacturing_package`) counts a `shorting_items` error for touching copper of two nets that KiCad does not report because one item reaches no pad of its own net. `run_drc` returns KiCad's report unchanged.
+- **Behaviour change:** `check_freerouting` `available` is `bridge_available`: false when the JAR and Java are found but cannot route. New fields `java_path`, `java_required`, `java_found` (null unless Java is too old) and `note`.
+- `apply_fab_rules`: `fab` accepts `pcbway`; the reply gains `not_covered`.
+- New configuration key `java_path` (blank or unset: `java` from `PATH`).
+- `fetch_lcsc_model` refuses a new folder inside a KiCad library that is reached through a symlink.

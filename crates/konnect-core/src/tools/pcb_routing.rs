@@ -4403,7 +4403,12 @@ pub(crate) async fn drc_with_project_rules(
     if let Some(text) = &project_text {
         std::fs::write(copy.with_extension("kicad_pro"), text).context("write project for DRC")?;
     }
-    let report = cli::run_drc(cli_path, &copy, refill_zones).await?;
+    let mut report = cli::run_drc(cli_path, &copy, refill_zones).await?;
+    // KiCad merges the nets of touching copper when one item reaches no pad,
+    // and then reports no short.
+    if let Ok(tree) = konnect_sexp::parse_sexp(source) {
+        report.violations.extend(crate::tools::hidden_shorts::hidden_shorts(&tree, &report));
+    }
     // `run_drc` deletes KiCad's own JSON once it has parsed it (the file this
     // used to read, so `apply_specctra_ses` wrote an empty `.drc.json`); the
     // parsed report is what is kept.

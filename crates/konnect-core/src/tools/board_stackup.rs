@@ -1,9 +1,9 @@
 //! The board's physical stackup, read from the board KiCad holds open (#716).
 //!
-//! Read-only by design. KiCad 10 declares `UpdateBoardStackup` but does not
-//! implement it, and #716 settled that Konnect will not write a stackup into a
-//! board file meanwhile: the answer names KiCad's Board Setup as the place to
-//! change one. There is no saved-file fallback either — reading the file's
+//! Read-only. KiCad 10 declares `UpdateBoardStackup` but does not implement
+//! it, so an open board's stackup is changed in KiCad's Board Setup. #716
+//! settled that upstream Konnect would not write one into a board file; this
+//! fork does, for a board KiCad does not hold (`set_board_stackup`). There is no saved-file fallback either — reading the file's
 //! `(stackup …)` block would be a second parser of KiCad's format — so a board
 //! KiCad does not hold open is refused.
 
@@ -29,9 +29,9 @@ const THICKNESS_TOLERANCE_MM: f64 = 0.001;
 /// εr and loss tangent are compared to within this.
 const PROPERTY_TOLERANCE: f64 = 1e-6;
 
-const BOARD_SETUP_HINT: &str = "Konnect cannot change a stackup: KiCad 10 declares \
-     UpdateBoardStackup but does not implement it (#716). Change it in KiCad's Board Setup, \
-     under Board Stackup, then read it again.";
+const BOARD_SETUP_HINT: &str = "Konnect cannot change an open board's stackup: KiCad 10 \
+     declares UpdateBoardStackup but does not implement it (#716). Change it in KiCad's Board \
+     Setup, under Board Stackup, or close the board and use set_board_stackup, then read it again.";
 
 /// KiCad's own default finish is "None" (`BOARD_STACKUP::BOARD_STACKUP`), and
 /// "None" is also a finish its list offers, so the answer cannot tell a board
