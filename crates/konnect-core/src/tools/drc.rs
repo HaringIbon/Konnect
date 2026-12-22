@@ -56,13 +56,18 @@ pub(crate) fn report_write_failure(
 }
 
 fn uncertain(board: &Path, operation: &str, reason: impl std::fmt::Display) -> CallToolResult {
-    CallToolResult::error_kind(
-        ToolErrorKind::MutationOutcomeUncertain {
-            operation: operation.into(),
-            path: board.display().to_string(),
-            reason: reason.to_string(),
-        },
-        format!("{operation}: {reason}. The operation was not accepted as verified. Inspect the requested board in KiCad and its saved file before retrying; do not repeat possibly applied work blindly."),
+    // Review F-COMMIT1 sweep (round 3): the live refill or save may have
+    // happened; the shared outcome field says so.
+    crate::tools::commit_outcome::with_outcome(
+        CallToolResult::error_kind(
+            ToolErrorKind::MutationOutcomeUncertain {
+                operation: operation.into(),
+                path: board.display().to_string(),
+                reason: reason.to_string(),
+            },
+            format!("{operation}: {reason}. The operation was not accepted as verified. Inspect the requested board in KiCad and its saved file before retrying; do not repeat possibly applied work blindly."),
+        ),
+        konnect_ipc::CommitOutcome::Unknown,
     )
 }
 

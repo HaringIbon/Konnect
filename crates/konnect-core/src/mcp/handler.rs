@@ -3205,9 +3205,15 @@ mod rip_up_state_dispatch_tests {
         assert_eq!(std::fs::read_dir(&root).unwrap().filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().to_string()).collect::<std::collections::BTreeSet<_>>(), ["b.kicad_pcb".to_string(), ".konnect".to_string()].into_iter().collect());
         assert_eq!(first["rip_up_state"]["log"], json!(root.join(".konnect/route-log/b.json")));
         // P1: the returned state is accepted back through the schema.
+        // Review D5: a plain echo says nothing ran (rerouted: false), so the
+        // round stays; the caller's rerouted: true advances it.
         let echoed = call(&handler, 2, args(json!({"previous_state": first["rip_up_state"].clone()}))).await;
         assert_eq!(echoed["rip_up_state"]["source"], "previous_state");
-        assert_eq!(echoed["rip_up_state"]["round"], 2, "the round advances");
+        assert_eq!(echoed["rip_up_state"]["round"], 1, "nothing ran: the round stays");
+        let mut ran = first["rip_up_state"].clone();
+        ran["rerouted"] = json!(true);
+        let followed = call(&handler, 2, args(json!({"previous_state": ran}))).await;
+        assert_eq!(followed["rip_up_state"]["round"], 2, "the round advances");
         // P2: two pre-checks with nothing done in between never say stop.
         let again = call(&handler, 3, args(json!({}))).await;
         assert_eq!(again["rip_up_state"]["source"], "route_log");
@@ -3340,7 +3346,9 @@ mod rip_up_state_dispatch_tests {
         let first = call(&handler, 1, args.clone()).await;
         let offered: Vec<String> = first["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "rip_up_and_reroute").unwrap()["rip_up_nets"].as_array().unwrap().iter().map(|n| n["net"].as_str().unwrap().to_string()).collect();
         assert!(!offered.is_empty());
-        assert!(first["rip_up_state"].get("rerouted").is_none(), "Low 2: no 'rerouted' on a first call");
+        // Pass 28 Low 2 removed `rerouted`; review D5 puts it back as false
+        // (nothing ran), so an echo of this state is no reroute round.
+        assert_eq!(first["rip_up_state"]["rerouted"], json!(false), "D5: a first call says nothing ran");
         log_event(&path, "import", &[], &["N"], 0);
         let after = call(&handler, 2, args).await;
         let names = actions(&after);

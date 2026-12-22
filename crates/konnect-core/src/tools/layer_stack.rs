@@ -103,7 +103,12 @@ impl LayerStack {
                 }
             }
         }
-        (copper.len() >= 2 && gaps.len() == copper.len() - 1).then_some(Self { copper, gaps, source: "board stackup" })
+        // Review B-L2: a dielectric with εr below 1 (or not finite) or no
+        // thickness is no physical stack; the line formulas return NaN on
+        // it, so the board's stack is not used (the intent's stands in, and
+        // says so by its source).
+        let physical = gaps.iter().all(|g| g.er.is_finite() && g.er >= 1.0 && g.thickness_mm.is_finite() && g.thickness_mm > 0.0);
+        (physical && copper.len() >= 2 && gaps.len() == copper.len() - 1).then_some(Self { copper, gaps, source: "board stackup" })
     }
 
     /// The intent's stack for a board with these copper layers: outer

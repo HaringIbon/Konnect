@@ -27,23 +27,27 @@ macro_rules! ipc {
     // The closure also receives the document KiCad resolved for the board.
     ($ctx:expr, $args:expr, |$c:ident, $doc:pat_param| $body:expr) => {{
         let requested_board = get_path($args, "board")?;
-        match with_bound_board_ipc_classified($ctx, &requested_board, move |$c, $doc| $body).await?
-        {
+        // Review F-COMMIT1 sweep (round 3): what KiCad acknowledged to this
+        // call's client, read after the body, so a failure after a change
+        // is that change's reply.
+        let ledger_cell: std::sync::Arc<std::sync::Mutex<konnect_ipc::MutationLedger>> = Default::default();
+        let ledger_out = ledger_cell.clone();
+        let answer = with_bound_board_ipc_classified($ctx, &requested_board, move |$c, $doc| {
+            #[allow(clippy::redundant_closure_call)]
+            let answer = (|| $body)();
+            *ledger_out.lock().unwrap_or_else(|p| p.into_inner()) = $c.mutation_ledger();
+            answer
+        })
+        .await?;
+        let ledger = ledger_cell.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match answer {
             Ok(BoardBinding::Bound(v)) => v,
-            Err(konnect_ipc::IpcFailure::Target { error, .. }) => {
-                return Ok(crate::tools::ipc_target_error_result(&error))
-            }
             Ok(BoardBinding::Unserved { message, .. }) => {
-                return Ok(CallToolResult::error(format!(
-                    "KiCAD must be running with the board loaded (IPC error: {message})"
-                )))
+                return Ok(crate::tools::commit_outcome::acknowledged_change_reply("board change", &ledger, &message, true).unwrap_or_else(|| {
+                    CallToolResult::error(format!("KiCAD must be running with the board loaded (IPC error: {message})"))
+                }))
             }
-            Err(error) => {
-                return Ok(CallToolResult::error(format!(
-                    "KiCAD must be running with the board loaded (IPC error: {})",
-                    error.message()
-                )))
-            }
+            Err(failure) => return Ok(crate::tools::commit_outcome::ipc_tool_failure_reply(failure, &ledger)),
         }
     }};
 }
@@ -134,16 +138,16 @@ pub fn tools() -> Vec<ToolDef> {
             "delete_zones",
             "Delete copper zones (pours, planes) and rule-area keep-outs from the live board in one \
              undo step, selected by net, layer and/or name (all three filters must match; no \
-             filter selects every zone). Dry run by default: lists what would go. Zones are \
+             filter selects every zone; an empty list is refused, omit the key instead). Dry run by default: lists what would go. Zones are \
              matched in the board text KiCad serialises from memory and deleted by UUID \
              (board-level zones only; a footprint's own zones are never touched).",
             json!({
                 "type": "object",
                 "properties": {
                     "board": { "type": "string" },
-                    "nets": { "type": "array", "items": { "type": "string" } },
-                    "layers": { "type": "array", "items": { "type": "string" } },
-                    "names": { "type": "array", "items": { "type": "string" } },
+                    "nets": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "layers": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "names": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                     "dry_run": { "type": "boolean", "default": true }
                 },
                 "required": ["board"]
@@ -245,7 +249,7 @@ pub fn tools() -> Vec<ToolDef> {
                 },
                 "required": ["board"]
             }),
-            |args, ctx| async move { handle_route_path(args, ctx).await }
+            |args, ctx| async move { crate::tools::routability::with_floor_report(handle_route_path(args, ctx).await, args) }
         )
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
         tool!(
@@ -296,6 +300,8 @@ pub fn tools() -> Vec<ToolDef> {
                     "mode":        { "type": "string", "enum": ["low_inductance", "legacy"], "default": "low_inductance" },
                     "share_with_ic": { "type": "string", "enum": ["auto", "never"], "default": "auto", "description": "auto: a capacitor pad shares an adjacent IC pin's via when they are on the same side and the planes are > 0.5 mm apart (learnemc widely-spaced); never: own via always" },
                     "via_in_pad":  { "type": "string", "enum": ["never", "filled_capped"], "default": "never", "description": "filled_capped declares filled and capped vias: small pads take the via in the pad, both pads of a two-pad part alike" },
+                    "vias_in_large_pads": { "type": "string", "enum": ["grid", "never"], "default": "grid", "description": "Pads whose short side is at least large_pad_mm (exposed/thermal pads): grid puts open vias inside the pad (paste can wick: check the paste aperture); never gives them one stub via like any pad. Echoed with what it did in large_pads (review G-L1)" },
+                    "large_pad_mm": { "type": "number", "default": 2.0, "description": "A pad whose short side is at least this counts as large (vias_in_large_pads), mm" },
                     "via_hole_gap": { "type": "number", "default": 0.25, "description": "Pad edge to via drill edge, mm (Eurocircuits tombstoning guide)" },
                     "share_max_gap": { "type": "number", "description": "A shared IC via must be this close to the capacitor pad (copper edge to pad edge), mm. Omitted: butted, i.e. no trace beyond the via-against-pad placement ((via_hole_gap + drill/2) - size/2 + 0.05; 0.15 mm for a 0.6/0.3 via), per learnemc-decoupling-widely-spaced-planes. A larger value (e.g. 0.5) is an explicit, unsourced opt-in that allows a short trace" },
                     "avoid_courtyards": { "type": "boolean", "default": true, "description": "No via in another part's courtyard on the pad's side" },
@@ -312,7 +318,7 @@ pub fn tools() -> Vec<ToolDef> {
                 },
                 "required": ["board"]
             }),
-            |args, ctx| async move { handle_fanout_to_plane(args, ctx).await }
+            |args, ctx| async move { crate::tools::routability::with_floor_report(handle_fanout_to_plane(args, ctx).await, args) }
         )
         .with_board_access(crate::tools::BoardAccess::ApplyModeDependent),
         tool!(
@@ -776,7 +782,9 @@ fn set_lock_state(
                 } else {
                     entry[0] += 1;
                     value.locked = target;
-                    updates.push(konnect_ipc::builders::pack_any(&value, $url));
+                    // Review G-M1: a via's teardrop and free flag, and any
+                    // later KiCad's field, go back as KiCad sent them.
+                    updates.push(konnect_ipc::wire::pack_keeping_unknown(&item.value, &value, $url)?);
                 }
             }};
         }
@@ -877,17 +885,10 @@ pub(crate) fn netclass_fanout_options_for_tests(board: &Path) -> impl Fn(&str) -
 }
 
 /// KiCad netclass pattern match: `*` and `?` wildcards, otherwise exact.
+/// Review C-L7: the iterative matcher, linear in practice; the recursive one
+/// was exponential in the number of `*`.
 pub(crate) fn glob_matches(pattern: &str, name: &str) -> bool {
-    fn go(p: &[u8], n: &[u8]) -> bool {
-        match (p.first(), n.first()) {
-            (None, None) => true,
-            (Some(b'*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
-            (Some(b'?'), Some(_)) => go(&p[1..], &n[1..]),
-            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
-            _ => false,
-        }
-    }
-    go(pattern.as_bytes(), name.as_bytes())
+    wildcard_matches(pattern, name)
 }
 
 async fn handle_fanout_to_plane(
@@ -906,8 +907,32 @@ async fn handle_fanout_to_plane(
         ("clearance", args["clearance"].as_f64()),
         ("max_stub", args["max_stub"].as_f64()),
     ];
+    // Review G-L1: a via grid inside a large pad is the caller's choice.
+    let vias_in_large_pads = match args["vias_in_large_pads"].as_str().unwrap_or("grid") {
+        "grid" => true,
+        "never" => false,
+        _ => {
+            return Ok(CallToolResult::error_kind(
+                ToolErrorKind::InvalidArgument { field: "vias_in_large_pads".into(), reason: "must be 'grid' or 'never'".into() },
+                "invalid vias_in_large_pads: must be 'grid' or 'never'",
+            ))
+        }
+    };
+    let large_pad_mm = match args.get("large_pad_mm") {
+        None | Some(serde_json::Value::Null) => FanoutOptions::default().large_pad_mm,
+        Some(v) => match v.as_f64().filter(|v| v.is_finite() && *v > 0.0) {
+            Some(v) => v,
+            None => {
+                return Ok(CallToolResult::error_kind(
+                    ToolErrorKind::InvalidArgument { field: "large_pad_mm".into(), reason: "must be a number > 0".into() },
+                    "invalid large_pad_mm: must be a number > 0",
+                ))
+            }
+        },
+    };
     let options_for = move |net: &str| {
         let mut options = classes(net);
+        options.large_pad_mm = if vias_in_large_pads { large_pad_mm } else { f64::INFINITY };
         for (key, value) in overrides {
             if let Some(value) = value {
                 match key {
@@ -957,7 +982,7 @@ async fn handle_fanout_to_plane(
         "filled_capped" => true,
         _ => return Ok(invalid("via_in_pad", "must be 'never' or 'filled_capped'")),
     };
-    let mut settings = LowInductance { share_with_ic, via_in_pad, ..LowInductance::default() };
+    let mut settings = LowInductance { share_with_ic, via_in_pad, vias_in_large_pads, large_pad_mm, ..LowInductance::default() };
     if let Some(gap) = args["via_hole_gap"].as_f64() {
         if !(0.0..=2.0).contains(&gap) {
             return Ok(invalid("via_hole_gap", "must be between 0 and 2 mm"));
@@ -1404,6 +1429,14 @@ pub(crate) fn fanout_response((fanout, before, created, gate, after): FanoutOutc
             "share_max_gap_mm": settings.share_max_gap_mm.map_or(json!("butted (no connecting trace beyond the own-via gap)"), |g| json!(g)),
             "avoid_courtyards": settings.avoid_courtyards,
         }) },
+        // Review G-L1: what was done with large pads, and the choice.
+        "large_pads": json!({
+            "vias_in_large_pads": if settings.vias_in_large_pads { "grid" } else { "never" },
+            "large_pad_mm": settings.large_pad_mm,
+            "default": "grid",
+            "via_grid_pads": fanout.pads.iter().filter(|d| d.action == "via_grid").map(|d| json!({"pad": d.pad, "reason": d.reason})).collect::<Vec<_>>(),
+            "note": "grid: open vias inside each pad whose short side is at least large_pad_mm (exposed or thermal pads; solder paste can wick into open vias: check the paste aperture). never: such pads get one stub via like any other pad. Konnect's default, not a fab rule: the choice is the caller's",
+        }),
         "pads": action_pads,
         "self_check": check,
     });
@@ -1535,6 +1568,11 @@ async fn handle_delete_zones(args: &serde_json::Value, ctx: &ToolContext) -> any
     let list = |key: &str| -> Vec<String> {
         args[key].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
     };
+    // Review C-L0: an empty list is a filter that came out empty (a
+    // caller's computed list), not "no filter": refused, never every zone.
+    if let Some(key) = ["nets", "layers", "names"].into_iter().find(|k| args[*k].as_array().is_some_and(|a| a.is_empty())) {
+        return Ok(CallToolResult::error(format!("delete_zones: {key} is an empty list, which selects no zone; omit {key} to leave it unfiltered")));
+    }
     let (nets, layers, names) = (list("nets"), list("layers"), list("names"));
     let dry_run = args["dry_run"].as_bool().unwrap_or(true);
     let result = with_board_ipc_classified(ctx, &board, move |client, document| {
@@ -1674,6 +1712,12 @@ pub(crate) async fn handle_delete_vias(args: &serde_json::Value, ctx: &ToolConte
         return Ok(CallToolResult::error("delete_vias needs 'uuids' or 'at'"));
     }
     let tol = args["tolerance_mm"].as_f64().unwrap_or(0.05);
+    // Review F-L3: a tolerance is a non-negative finite distance. Every via
+    // within it of a position is selected (the dry run, the default, lists
+    // them first).
+    if !(tol.is_finite() && tol >= 0.0) {
+        return Ok(CallToolResult::error(format!("delete_vias: tolerance_mm {tol} is not a distance (>= 0 mm)")));
+    }
     let dry_run = args["dry_run"].as_bool().unwrap_or(true);
     let result = with_board_ipc_classified(ctx, &board, move |client, document| {
         let read = |client: &konnect_ipc::KiCadIpcClient| -> anyhow::Result<Vec<ViaRecord>> {
@@ -2534,7 +2578,9 @@ pub(crate) async fn handle_set_footprint_text(args: &serde_json::Value, ctx: &To
             let Some(field) = field else { continue };
             restyle_field(field, thickness, size, visible);
             changed.push(reference);
-            items.push(konnect_ipc::builders::pack_any(&fp, "kiapi.board.types.FootprintInstance"));
+            // Review G-M1: every field KiCad sent and Konnect did not edit
+            // goes back (embedded files, variants, a later KiCad's fields).
+            items.push(konnect_ipc::wire::pack_keeping_unknown(&item.value, &fp, "kiapi.board.types.FootprintInstance")?);
         }
         if let Some(w) = &wanted {
             let missing: Vec<&String> = w.iter().filter(|r| !changed.contains(r)).collect();
@@ -2559,6 +2605,85 @@ pub(crate) async fn handle_set_footprint_text(args: &serde_json::Value, ctx: &To
         }))),
         // Review 2b2 L-1: the typed commit outcome.
         Err(failure) => Ok(crate::tools::commit_outcome::live_failure_reply("set_footprint_text", "refused", &failure)),
+    }
+}
+
+/// Review G-M3 (rest): set a placed footprint's board-side attributes. Every
+/// field KiCad sent and this edit does not set goes back unchanged.
+pub(crate) async fn handle_set_footprint_attributes(args: &serde_json::Value, ctx: &ToolContext) -> anyhow::Result<CallToolResult> {
+    use konnect_ipc::gen::kiapi::board::types::FootprintInstance;
+    use konnect_ipc::gen::kiapi::common::types::KiCadObjectType;
+    let board = get_path(args, "board")?;
+    let wanted: Vec<String> = args["references"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    if wanted.is_empty() {
+        return Ok(CallToolResult::error("set_footprint_attributes needs references: the exact references to change"));
+    }
+    let board_only = args["board_only"].as_bool();
+    let no_bom = args["exclude_from_bom"].as_bool();
+    let no_pos = args["exclude_from_pos_files"].as_bool();
+    if board_only.is_none() && no_bom.is_none() && no_pos.is_none() {
+        return Ok(CallToolResult::error("set_footprint_attributes needs board_only, exclude_from_bom and/or exclude_from_pos_files"));
+    }
+    let dry_run = args["dry_run"].as_bool().unwrap_or(false);
+    let result = with_board_ipc_classified(ctx, &board, move |client, document| {
+        let mut rows = Vec::new();
+        let mut items = Vec::new();
+        let mut seen = Vec::new();
+        for item in client.get_items_in(document.clone(), KiCadObjectType::KotPcbFootprint)? {
+            let Ok(mut fp) = FootprintInstance::decode(item.value.as_slice()) else { continue };
+            let reference = fp.reference_field.as_ref().and_then(|f| f.text.as_ref()).and_then(|t| t.text.as_ref()).map(|t| t.text.clone()).unwrap_or_default();
+            if !wanted.contains(&reference) {
+                continue;
+            }
+            seen.push(reference.clone());
+            let attributes = fp.attributes.get_or_insert_with(Default::default);
+            let before = json!({"board_only": attributes.not_in_schematic, "exclude_from_bom": attributes.exclude_from_bill_of_materials, "exclude_from_pos_files": attributes.exclude_from_position_files});
+            if let Some(v) = board_only {
+                attributes.not_in_schematic = v;
+            }
+            if let Some(v) = no_bom {
+                attributes.exclude_from_bill_of_materials = v;
+            }
+            if let Some(v) = no_pos {
+                attributes.exclude_from_position_files = v;
+            }
+            let after = json!({"board_only": attributes.not_in_schematic, "exclude_from_bom": attributes.exclude_from_bill_of_materials, "exclude_from_pos_files": attributes.exclude_from_position_files});
+            let has_symbol = !fp.symbol_path.as_ref().map(|p| p.path.is_empty()).unwrap_or(true);
+            let changed = before != after;
+            rows.push(json!({"reference": reference, "before": before, "after": after, "changed": changed, "has_symbol": has_symbol}));
+            if changed {
+                items.push(konnect_ipc::wire::pack_keeping_unknown(&item.value, &fp, "kiapi.board.types.FootprintInstance")?);
+            }
+        }
+        let missing: Vec<&String> = wanted.iter().filter(|r| !seen.contains(r)).collect();
+        if !missing.is_empty() {
+            anyhow::bail!("no footprint {missing:?} on this board");
+        }
+        if !dry_run && !items.is_empty() {
+            client.run_commit("Set footprint attributes", |client| client.update_items_in(document.clone(), items.clone()))?;
+        }
+        Ok(rows)
+    })
+    .await?;
+    match result {
+        Ok(rows) => {
+            let changed = rows.iter().filter(|r| r["changed"] == true).count();
+            let mut notes = Vec::new();
+            if board_only == Some(true) && rows.iter().any(|r| r["has_symbol"] == true) {
+                notes.push("a footprint marked board_only still has a schematic symbol link; KiCad's parity check then compares it with that symbol as before");
+            }
+            if (no_bom.is_some() || no_pos.is_some()) && rows.iter().any(|r| r["has_symbol"] == true) {
+                notes.push("update_pcb_from_schematic sets exclude_from_bom / exclude_from_pos_files of a footprint with a symbol from the symbol (set_symbol_flags) again");
+            }
+            Ok(CallToolResult::json(&json!({
+                "dry_run": dry_run,
+                "count": changed,
+                "footprints": rows,
+                "notes": notes,
+                "undo": if dry_run || changed == 0 { "nothing changed" } else { "one KiCad undo step ('Set footprint attributes')" },
+            })))
+        }
+        Err(failure) => Ok(crate::tools::commit_outcome::live_failure_reply("set_footprint_attributes", "refused", &failure)),
     }
 }
 
@@ -2815,6 +2940,11 @@ mod rip_up_tests {
         assert_eq!(project_for_drc(&already), already, "an error setting is copied verbatim");
         assert_eq!(project_for_drc("{\"meta\": {}}"), "{\"meta\": {}}", "no setting: KiCad's default (error) applies");
         assert_eq!(project_for_drc("not json"), "not json");
+        // Review C-L2: an ignored blocking rule is reported in the copy too.
+        let hidden = r#"{"board": {"design_settings": {"rule_severities": {"shorting_items": "ignore", "clearance": "ignore", "silk_overlap": "ignore"}}}}"#;
+        let fixed: serde_json::Value = serde_json::from_str(&project_for_drc(hidden)).unwrap();
+        let s = &fixed["board"]["design_settings"]["rule_severities"];
+        assert_eq!((s["shorting_items"].as_str(), s["clearance"].as_str(), s["silk_overlap"].as_str()), (Some("error"), Some("error"), Some("ignore")), "{s}");
     }
 
     #[test]
@@ -2930,8 +3060,17 @@ fn parse_route_path_args(
     if paths.is_empty() && vias.is_empty() {
         return Err(invalid("paths", "give at least one path or via".into()));
     }
+    // Review F-L2: a width, via size or drill that is given is a positive
+    // finite length, and a drill is smaller than its via.
+    let positive = |v: &serde_json::Value| v.is_null() || v.as_f64().is_some_and(|x| x.is_finite() && x > 0.0);
+    if !positive(&args["width"]) {
+        return Err(invalid("width", format!("{} is not a positive width in mm", args["width"])));
+    }
     let mut parsed = Vec::new();
     for (i, path) in paths.iter().enumerate() {
+        if !positive(&path["width"]) {
+            return Err(invalid("paths", format!("path {i}: width {} is not a positive width in mm", path["width"])));
+        }
         let layer = path["layer"].as_str().unwrap_or("").to_string();
         if konnect_ipc::builders::try_layer_from_name(&layer).is_err() || !konnect_sexp::layers::is_copper_name(&layer) {
             return Err(invalid("paths", format!("path {i}: '{layer}' is not a copper layer")));
@@ -2952,6 +3091,16 @@ fn parse_route_path_args(
     for (i, via) in vias.iter().enumerate() {
         if !(via["x"].is_number() && via["y"].is_number()) {
             return Err(invalid("vias", format!("via {i}: x and y are required")));
+        }
+        for key in ["size", "drill"] {
+            if !positive(&via[key]) {
+                return Err(invalid("vias", format!("via {i}: {key} {} is not a positive length in mm", via[key])));
+            }
+        }
+        if let (Some(size), Some(drill)) = (via["size"].as_f64(), via["drill"].as_f64()) {
+            if drill >= size {
+                return Err(invalid("vias", format!("via {i}: drill {drill} mm is not smaller than its size {size} mm")));
+            }
         }
     }
     Ok((parsed, vias))
@@ -3845,6 +3994,10 @@ async fn route_path_offline(
             body["checkpoint_before"] = json!(checkpoint);
             body["undo"] = json!(format!("written to the saved file (KiCad does not hold it): restore_checkpoint '{checkpoint}' puts the file back"));
             body["next_step"] = json!("the saved board file holds the route; open it in KiCad, or keep working offline");
+            // Review C-L5: the gate refilled a copy; the written file keeps
+            // the zone fills from before the route.
+            body["zones_stale"] = json!(true);
+            body["zones_note"] = json!("the written file's zone fills are from before this route (the DRC gate refilled a copy): refill the zones (refill_zones with KiCad open, or a DRC run with refill) before exporting");
             *text = body.to_string();
         }
     }
@@ -4462,9 +4615,18 @@ fn project_for_drc(text: &str) -> String {
     let Ok(mut project) = serde_json::from_str::<serde_json::Value>(text) else {
         return text.to_string();
     };
-    let severity = &mut project["board"]["design_settings"]["rule_severities"]["unconnected_items"];
-    if severity.as_str() == Some("ignore") {
-        *severity = serde_json::Value::String("error".into());
+    // Review C-L2: the rules the gate always blocks on are reported too; a
+    // project that ignores them would hide a short or a clearance error from
+    // the gate (KiCad does not report an ignored rule at all).
+    let mut changed = false;
+    for rule in std::iter::once("unconnected_items").chain(ALWAYS_BLOCKING) {
+        let severity = &mut project["board"]["design_settings"]["rule_severities"][rule];
+        if severity.as_str() == Some("ignore") {
+            *severity = serde_json::Value::String("error".into());
+            changed = true;
+        }
+    }
+    if changed {
         return serde_json::to_string_pretty(&project).unwrap_or_else(|_| text.to_string());
     }
     text.to_string()
@@ -4495,9 +4657,9 @@ fn violation_key(violation: &cli::DrcViolation) -> String {
 /// Copper faults that block a change whatever severity the project gives
 /// them: a project that downgrades clearance to a warning must not let a
 /// short through the gate.
-const ALWAYS_BLOCKING: [&str; 4] = ["shorting_items", "tracks_crossing", "clearance", "hole_clearance"];
+pub(crate) const ALWAYS_BLOCKING: [&str; 4] = ["shorting_items", "tracks_crossing", "clearance", "hole_clearance"];
 
-fn blocks(violation: &cli::DrcViolation) -> bool {
+pub(crate) fn blocks(violation: &cli::DrcViolation) -> bool {
     violation.severity == "error" || ALWAYS_BLOCKING.contains(&violation.rule.as_str())
 }
 
@@ -6260,10 +6422,13 @@ async fn handle_modify_trace(
     let uuid_ipc = uuid.clone();
     let net_ipc = net_name.clone();
     let layer_ipc = layer.clone();
-    ipc!(ctx, args, |c| {
+    // Review F-COMMIT1 sweep (round 3): the delete and the add are one
+    // commit (one undo step), so a failed add drops the delete with it
+    // instead of leaving the board without the track.
+    ipc!(ctx, args, |c| c.run_commit("Modify trace", |c| {
         c.delete_track(&uuid_ipc)?;
         c.add_track(&net_ipc, &layer_ipc, width, x1, y1, x2, y2)
-    });
+    }));
     Ok(CallToolResult::json(&json!({
         "modified_uuid": uuid,
         "net": net_name, "layer": layer, "width": width,
@@ -6952,7 +7117,9 @@ async fn handle_route_diff_pair(
     let np_ipc = net_pos.clone();
     let nn_ipc = net_neg.clone();
     let layer_ipc = layer.clone();
-    ipc!(ctx, args, |c| {
+    // Review F-COMMIT1 sweep (round 3): both traces in one commit, so a
+    // failed second trace never leaves half a pair on the board.
+    ipc!(ctx, args, |c| c.run_commit("Route differential pair", |c| {
         c.add_track(
             &np_ipc,
             &layer_ipc,
@@ -6971,7 +7138,7 @@ async fn handle_route_diff_pair(
             x2 - perp_x,
             y2 - perp_y,
         )
-    });
+    }));
 
     Ok(CallToolResult::json(&json!({
         "net_pos": net_pos, "net_neg": net_neg,

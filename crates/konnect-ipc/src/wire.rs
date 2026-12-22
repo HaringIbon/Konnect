@@ -34,12 +34,36 @@ impl KnownFields {
     }
 }
 
-/// The fields of `kiapi.board.types.Pad` in the vendored proto: 1 to 13 and
-/// `fab_property` (16, declared for Fable review G-H1). `teardrop` (14) and
-/// `zone_layer_overrides` (15) are still unknown and carried as bytes.
-pub const PAD_KNOWN_FIELDS: KnownFields = KnownFields { up_to: 13, also: &[16] };
-/// The fields of `kiapi.board.types.FootprintInstance` in the vendored proto.
-pub const FOOTPRINT_INSTANCE_KNOWN_FIELDS: KnownFields = KnownFields::up_to(17);
+/// The fields of `kiapi.board.types.Pad` in the vendored proto (KiCad
+/// 10.0.8 since review G-M1): 1 to 16.
+pub const PAD_KNOWN_FIELDS: KnownFields = KnownFields { up_to: 16, also: &[] };
+/// The fields of `kiapi.board.types.FootprintInstance` in the vendored proto
+/// (10.0.8: up to 21, 19 reserved).
+pub const FOOTPRINT_INSTANCE_KNOWN_FIELDS: KnownFields = KnownFields::up_to(21);
+
+/// Review G-M1: `edited`, encoded, followed by every top-level field of
+/// `original` that prost did not keep when it decoded `original` as `M` and
+/// that `edited` does not set: the fields of a KiCad newer than the vendored
+/// proto. Which fields `M` knows is found by a round trip, so there is no
+/// list to keep up to date; a field the edit sets is never carried over it.
+/// (Unknown fields nested inside a known sub-message are not reached; the
+/// vendored proto is KiCad 10.0.8's, so none are known to exist.)
+pub fn reencode_keeping_unknown<M: prost::Message + Default>(original: &[u8], edited: &M) -> Result<Vec<u8>> {
+    let kept: std::collections::BTreeSet<u32> = fields(&M::decode(original)?.encode_to_vec())?.into_iter().map(|(n, _)| n).collect();
+    let mut out = edited.encode_to_vec();
+    let set: std::collections::BTreeSet<u32> = fields(&out)?.into_iter().map(|(n, _)| n).collect();
+    for (number, range) in fields(original)? {
+        if !kept.contains(&number) && !set.contains(&number) {
+            out.extend_from_slice(&original[range]);
+        }
+    }
+    Ok(out)
+}
+
+/// [`reencode_keeping_unknown`] as an `Any` of `type_url`.
+pub fn pack_keeping_unknown<M: prost::Message + Default>(original: &[u8], edited: &M, type_url: &str) -> Result<prost_types::Any> {
+    Ok(prost_types::Any { type_url: format!("type.googleapis.com/{type_url}"), value: reencode_keeping_unknown(original, edited)? })
+}
 
 fn varint(bytes: &[u8], at: &mut usize) -> Result<u64> {
     let mut value = 0u64;
@@ -114,17 +138,65 @@ mod tests {
     use crate::gen::kiapi::board::types as board;
     use prost::Message;
 
-    /// Field 15 (KiCad 10.0.7+ `zone_layer_overrides`), which the vendored
-    /// proto does not declare: one length-delimited entry of two bytes.
-    const UNKNOWN_15: [u8; 4] = [0x7a, 0x02, 0x08, 0x03];
+    /// Field 30, which no KiCad declares yet (a later KiCad's field): one
+    /// length-delimited entry of two bytes.
+    const UNKNOWN_30: [u8; 5] = [0xf2, 0x01, 0x02, 0x08, 0x03];
     /// Field 16 (`fab_property`) as KiCad sends it: varint 6 (`PFP_HEATSINK`).
     const FAB_HEATSINK: [u8; 3] = [0x80, 0x01, 0x06];
 
     fn pad_with_fab_property() -> Vec<u8> {
         let mut bytes = board::Pad { number: "EP".into(), ..Default::default() }.encode_to_vec();
-        bytes.extend_from_slice(&UNKNOWN_15);
+        bytes.extend_from_slice(&UNKNOWN_30);
         bytes.extend_from_slice(&FAB_HEATSINK);
         bytes
+    }
+
+    /// Review G-M1: the round-trip carry keeps a field no proto declares,
+    /// never duplicates a declared one (a repeated field would double), and
+    /// never lets the original override a field the edit set.
+    #[test]
+    fn the_round_trip_carry_keeps_only_what_prost_cannot_see() {
+        let original = board::FootprintInstance {
+            variants: vec![board::FootprintVariant { name: "A".into(), do_not_populate: true, ..Default::default() }],
+            symbol_units: vec![board::FootprintUnitInfo { name: "U1A".into(), pin_numbers: vec!["1".into()] }],
+            embedded_files: Some(crate::gen::kiapi::common::types::EmbeddedFiles::default()),
+            locked: crate::gen::kiapi::common::types::LockedState::LsUnlocked as i32,
+            ..Default::default()
+        };
+        let mut bytes = original.encode_to_vec();
+        bytes.extend_from_slice(&UNKNOWN_30);
+        let mut edited = board::FootprintInstance::decode(bytes.as_slice()).unwrap();
+        edited.locked = crate::gen::kiapi::common::types::LockedState::LsLocked as i32;
+        let out = reencode_keeping_unknown(&bytes, &edited).unwrap();
+        assert!(out.windows(UNKNOWN_30.len()).any(|w| w == UNKNOWN_30), "the unknown field is kept");
+        let back = board::FootprintInstance::decode(out.as_slice()).unwrap();
+        assert_eq!(back.variants.len(), 1, "a declared repeated field is not doubled");
+        assert_eq!(back.symbol_units.len(), 1);
+        assert!(back.embedded_files.is_some());
+        assert_eq!(back.locked, crate::gen::kiapi::common::types::LockedState::LsLocked as i32, "the edit wins");
+        // An unknown field the edit cannot set is still carried once.
+        assert_eq!(fields(&out).unwrap().iter().filter(|(n, _)| *n == 30).count(), 1);
+        // A known field the edit clears stays cleared (never carried back).
+        let mut cleared = board::FootprintInstance::decode(bytes.as_slice()).unwrap();
+        cleared.variants.clear();
+        let back = board::FootprintInstance::decode(reencode_keeping_unknown(&bytes, &cleared).unwrap().as_slice()).unwrap();
+        assert!(back.variants.is_empty(), "a cleared field is not resurrected: {:?}", back.variants);
+        assert_eq!(back.symbol_units.len(), 1);
+    }
+
+    /// Review G-M1: a known field KiCad wrote explicitly at its default
+    /// (prost drops it on the round trip, so it looks unknown) is not carried
+    /// over the edit that sets it.
+    #[test]
+    fn an_explicit_default_never_overrides_the_edit() {
+        // FootprintInstance field 5 (locked) written as varint 0.
+        let original = [0x28u8, 0x00];
+        let edited = board::FootprintInstance { locked: crate::gen::kiapi::common::types::LockedState::LsLocked as i32, ..Default::default() };
+        let out = reencode_keeping_unknown(&original, &edited).unwrap();
+        assert_eq!(board::FootprintInstance::decode(out.as_slice()).unwrap().locked, crate::gen::kiapi::common::types::LockedState::LsLocked as i32);
+        // Not set by the edit: carried, and it decodes as the default it was.
+        let out = reencode_keeping_unknown(&original, &board::FootprintInstance::default()).unwrap();
+        assert_eq!(board::FootprintInstance::decode(out.as_slice()).unwrap().locked, 0);
     }
 
     /// Review A-8: a length-delimited field whose length is near u64::MAX
@@ -158,10 +230,10 @@ mod tests {
         let mut pad = board::Pad::decode(original.as_slice()).unwrap();
         pad.net = Some(board::Net { code: None, name: "GND".into() });
         let reencoded = pad.encode_to_vec();
-        assert!(!reencoded.windows(4).any(|w| w == UNKNOWN_15), "prost loses field 15");
+        assert!(!reencoded.windows(5).any(|w| w == UNKNOWN_30), "prost loses field 30");
         assert_eq!(pad.fab_property, board::PadFabricationProperty::PfpHeatsink as i32, "field 16 is declared now");
         let carried = carry_unknown_fields(&original, reencoded, PAD_KNOWN_FIELDS).unwrap();
-        assert!(carried.windows(4).any(|w| w == UNKNOWN_15), "the carry keeps it");
+        assert!(carried.windows(5).any(|w| w == UNKNOWN_30), "the carry keeps it");
         // A declared field is re-encoded by prost, never carried a second time.
         assert_eq!(fields(&carried).unwrap().iter().filter(|(n, _)| *n == 16).count(), 1);
         let back = board::Pad::decode(carried.as_slice()).unwrap();
@@ -186,8 +258,7 @@ mod tests {
                 .max()
                 .unwrap()
         };
-        // The Pad's highest declared field is one of the listed extras.
-        assert_eq!(max("Pad"), *PAD_KNOWN_FIELDS.also.iter().max().unwrap());
+        assert_eq!(max("Pad"), PAD_KNOWN_FIELDS.up_to);
         assert!(proto.contains("kiapi.common.types.KIID parent = 13;"));
         assert_eq!(max("FootprintInstance"), FOOTPRINT_INSTANCE_KNOWN_FIELDS.up_to);
     }
@@ -195,7 +266,8 @@ mod tests {
     #[test]
     fn a_merge_patch_sets_the_zone_net_and_keeps_fields_the_proto_lacks() {
         // A captured KiCad 10 copper zone, plus CopperZoneSettings field 11
-        // (corner_smoothing, 10.0.7+) appended inside field 6 as KiCad sends it.
+        // (corner_smoothing, declared since the 10.0.8 proto; the merge never
+        // decodes it) appended inside field 6 as KiCad sends it.
         let zone = board::Zone {
             name: "GND plane".into(),
             settings: Some(board::zone::Settings::CopperSettings(board::CopperZoneSettings {
@@ -232,7 +304,7 @@ mod tests {
         assert_eq!(copper.net.unwrap().name, "+3V3");
         assert_eq!(copper.min_island_area, 7, "the original's settings survive the merge");
         assert_eq!(back.name, "GND plane");
-        assert!(merged.windows(2).any(|w| w == [0x58, 0x03]), "the unknown nested field is still on the wire");
+        assert!(merged.windows(2).any(|w| w == [0x58, 0x03]), "the nested field the patch did not set is still on the wire");
     }
 
     #[test]

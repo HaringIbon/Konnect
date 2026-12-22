@@ -178,7 +178,7 @@ pub fn tools() -> Vec<ToolDef> {
             },
             "required": ["board"]
         }),
-        |args, ctx| async move { handle_check_routability(args, ctx).await }
+        |args, ctx| async move { with_floor_report(handle_check_routability(args, ctx).await, args) }
     )]
 }
 
@@ -569,7 +569,7 @@ fn previous_state_schema() -> Value {
                         "ripped": { "type": "array", "items": { "type": "string" } },
                         "then_route_group": { "type": "array", "items": { "type": "string" } },
                         "proposed": { "type": "array", "items": { "type": "string" } },
-                        "rerouted": { "type": "boolean" },
+                        "rerouted": { "type": "boolean", "description": "Set true when you ran the advice (rip-up and/or reroute) since the call that returned this state; the reply says false. Missing is false: an unchanged echo means nothing ran" },
                         "rerouted_before_this_round": { "type": "boolean" },
                         "board_unchanged_since_last_precheck": { "type": "boolean" },
                         "log_note": { "type": "string" },
@@ -633,6 +633,21 @@ pub(crate) struct NetRules {
     /// and per class (Pass 26 review, Low 8).
     dru_clearance: BTreeMap<String, f64>,
     dru_class_clearance: BTreeMap<String, f64>,
+    /// Review H-L2: the largest board-wide copper spacing floor a track
+    /// meets (a `physical_clearance` or `clearance` minimum of a rule that
+    /// names no net or class and may apply to a track), with its rule name.
+    /// The fab rules put their spacing floors here (`fab: jlcpcb track to
+    /// pad` 0.2 mm); KiCad holds every track to them beside the class
+    /// clearance, so planning at a smaller class clearance is refused.
+    dru_floor: Option<(f64, String)>,
+    /// Review R3-M2: spacing rules that name no net but were not read as a
+    /// floor (a class, region, layer, zone, graphic, pair or other condition
+    /// the reader does not take as every track pair): (rule, mm, why).
+    floor_not_applied: Vec<(String, f64, String)>,
+    /// Review R3-M2: the caller declined the floor (design intent
+    /// `clearance_floor: "class"`): planning at class clearance, the DRC and
+    /// fab gates are the backstop.
+    floor_declined: bool,
     /// `netclass_assignments`: an explicit net → class map, which KiCad
     /// applies before the patterns.
     assignments: BTreeMap<String, String>,
@@ -691,6 +706,9 @@ impl NetRules {
             dru_class_width: BTreeMap::new(),
             dru_clearance: BTreeMap::new(),
             dru_class_clearance: BTreeMap::new(),
+            dru_floor: None,
+            floor_not_applied: Vec::new(),
+            floor_declined: false,
             assignments,
             patterns,
         }
@@ -705,10 +723,24 @@ impl NetRules {
         let project = std::fs::read_to_string(board.with_extension("kicad_pro")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
         let mut rules = Self::from_project(project.as_ref());
         rules.vias.entry("Default".to_string()).or_insert((0.6, 0.3));
-        Some(match std::fs::read_to_string(board.with_extension("kicad_dru")) {
+        let mut rules = match std::fs::read_to_string(board.with_extension("kicad_dru")) {
             Ok(dru) => rules.with_dru(&dru),
             Err(_) => rules,
-        })
+        };
+        // Review R3-M2: the caller's recorded choice (set_design_intent
+        // clearance_floor). An unreadable intent keeps the floor (the tools
+        // that need the intent refuse on their own).
+        if crate::tools::design_intent::intent_for_board(board).is_ok_and(|(intent, _)| intent.clearance_floor.as_deref() == Some("class")) {
+            rules.floor_declined = true;
+        }
+        Some(rules)
+    }
+
+    /// Review R3-M2: plan at class clearance (the caller declined the floor).
+    #[cfg(test)]
+    pub(crate) fn declining_floor(mut self) -> Self {
+        self.floor_declined = true;
+        self
     }
 
     #[cfg(test)]
@@ -725,10 +757,6 @@ impl NetRules {
         let names = crate::tools::kicad_dru::condition_names;
         for rule in tree.find_all("rule") {
             let name = rule.get(1).and_then(SexpNode::as_str).unwrap_or("").to_string();
-            let Some(condition) = rule.find("condition").and_then(|c| c.get(1)).and_then(SexpNode::as_str) else { continue };
-            if condition.contains("!=") {
-                continue;
-            }
             let min_of = |kind: &str| {
                 rule.find_all("constraint")
                     .into_iter()
@@ -736,6 +764,31 @@ impl NetRules {
                     .filter_map(|c| c.find("min").and_then(|m| m.get(1)).and_then(SexpNode::as_str).and_then(mm))
                     .fold(None, |a: Option<f64>, w| Some(a.map_or(w, |a| a.max(w))))
             };
+            let condition = rule.find("condition").and_then(|c| c.get(1)).and_then(SexpNode::as_str);
+            // Review H-L2 / R3-M2: a board-wide spacing floor. Only a rule
+            // that holds every track pair it names on every copper layer: no
+            // layer clause, and no condition or one of item types alone
+            // (track, pad, via; a track in the pair) and `A.Net != B.Net`.
+            // Any other spacing rule that names no net or class is listed as
+            // not applied, with why (planning then does not follow it; the
+            // DRC gates do).
+            let spacing = ["physical_clearance", "clearance"].iter().filter_map(|k| min_of(k)).fold(None, |a: Option<f64>, v| Some(a.map_or(v, |a| a.max(v))));
+            let names_nets = condition.is_some_and(|c| !names(c, "NetName", &["A", "B"]).is_empty() || !names(c, "NetClass", &["A", "B"]).is_empty());
+            if let (Some(v), false) = (spacing, names_nets) {
+                let why = if rule.find("layer").is_some() { Some("it is limited to a layer".to_string()) } else { condition.and_then(|c| floor_condition_refusal(c)) };
+                match why {
+                    None => {
+                        if self.dru_floor.as_ref().is_none_or(|(f, _)| v > *f) {
+                            self.dru_floor = Some((v, name.clone()));
+                        }
+                    }
+                    Some(why) => self.floor_not_applied.push((name.clone(), v, why)),
+                }
+            }
+            let Some(condition) = condition else { continue };
+            if condition.contains("!=") {
+                continue;
+            }
             // A track width is the track's own (A); a clearance names either item.
             if let Some(width) = min_of("track_width") {
                 for net in names(condition, "NetName", &["A"]) {
@@ -800,8 +853,31 @@ impl NetRules {
     /// any `.kicad_dru` minimum that names the net.
     pub(crate) fn rule(&self, net: &str) -> (f64, f64) {
         let (w, s) = self.class_rule(net);
-        let s = [self.dru_clearance.get(net), self.dru_class_clearance.get(&self.class_of(net))].into_iter().flatten().fold(s, |a, &b| a.max(b));
+        let floor = self.dru_floor.as_ref().filter(|_| !self.floor_declined).map(|(f, _)| f);
+        let s = [self.dru_clearance.get(net), self.dru_class_clearance.get(&self.class_of(net)), floor].into_iter().flatten().fold(s, |a, &b| a.max(b));
         (self.dru_width(net).map_or(w, |(d, _)| d.max(w)), s)
+    }
+
+    /// The board-wide copper spacing floor of the `.kicad_dru` that tracks
+    /// are planned at (review H-L2): (mm, rule name).
+    pub(crate) fn clearance_floor(&self) -> Option<(f64, &str)> {
+        self.dru_floor.as_ref().filter(|_| !self.floor_declined).map(|(f, n)| (*f, n.as_str()))
+    }
+
+    /// Review R3-M2: what the planning floor is and why, for the reply of
+    /// every tool that plans with these rules.
+    pub(crate) fn floor_report(&self) -> Value {
+        json!({
+            "applied": self.clearance_floor().map(|(mm, rule)| json!({"mm": mm, "rule": rule})),
+            "declined": self.floor_declined,
+            "found": self.dru_floor.as_ref().map(|(mm, rule)| json!({"mm": mm, "rule": rule})),
+            "not_applied": self.floor_not_applied.iter().map(|(rule, mm, why)| json!({"rule": rule, "mm": mm, "why": why})).collect::<Vec<_>>(),
+            "note": if self.floor_declined {
+                "planning at class clearance (design intent clearance_floor: \"class\"); KiCad's DRC and the fab gate are the backstop for the .kicad_dru spacing rules"
+            } else {
+                "planning clearance is the larger of the class clearance and the .kicad_dru's board-wide spacing floor (rules on item types only, every layer); set_design_intent clearance_floor: \"class\" plans at class clearance instead. Rules in not_applied are checked by KiCad's DRC, not planned"
+            },
+        })
     }
 
     pub(crate) fn default_rule(&self) -> (f64, f64) {
@@ -823,7 +899,8 @@ pub(crate) struct TrackItem {
 }
 
 /// Whether a board item is locked: `(locked yes)` or a bare `locked` atom.
-fn is_locked(node: &SexpNode) -> bool {
+/// Review D13: the one reading for the strict and native Specctra paths too.
+pub(crate) fn is_locked(node: &SexpNode) -> bool {
     node.find("locked").is_some_and(|l| l.get(1).and_then(SexpNode::as_str) != Some("no"))
         || node.children().unwrap_or_default().iter().any(|c| c.as_str() == Some("locked"))
 }
@@ -1771,11 +1848,13 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
     let prev_blocked = prev_list("blocked_nets");
     let prev_round = prev.and_then(|p| p["round"].as_u64()).unwrap_or(0);
     let open_now: BTreeSet<String> = demand.iter().map(|w| w.net.clone()).collect();
-    // A real reroute happened since the last round (an import; a caller's
-    // previous_state without the field is taken as one, since it is passed
-    // after following the advice). Two pre-checks with nothing done in
-    // between never stall (review P2).
-    let rerouted = prev.is_some_and(|p| p["rerouted"].as_bool().unwrap_or(true));
+    // A real reroute happened since the last round: an import (the route
+    // log), or a caller's previous_state saying `rerouted: true`. A missing
+    // field is "nothing ran", as the ladder reads it (RN2, review D5): the
+    // reply's own rip_up_state says `rerouted: false`, so an echo of it
+    // after nothing ran is no round. Two pre-checks with nothing done in
+    // between never stall (review P2), on both paths.
+    let rerouted = prev.is_some_and(|p| p["rerouted"].as_bool().unwrap_or(false));
     // Progress is by sets, not counts: some net closed and none opened.
     let shrunk = open_now.is_subset(&prev_open) && open_now.len() < prev_open.len();
     // Pass 28, F4: a round is a rip-up round only when something was ripped
@@ -2984,6 +3063,9 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         "proposed": proposed,
         "then_route_group": next_group,
         "rerouted_before_this_round": rerouted,
+        // Review D5: a previous_state echo of this object says nothing ran;
+        // the caller sets it to true after it ran the advice.
+        "rerouted": false,
         // Nets tried from this board state (F1), kept while what decides
         // their outcome is unchanged (M3; tried_note says when it moved).
         "tried": tried,
@@ -3223,3 +3305,63 @@ fn rotation_hints(
     out
 }
 
+/// Review R3-M2 / R3-L1: why a spacing rule's condition is not a
+/// board-wide floor, or `None` when it is: every `&&` term is an item type
+/// (`A.Type == 'track'`, KiCad's names in any case: track, pad, via) or
+/// `A.Net != B.Net`, and a track is in the pair (no type term on a side
+/// means any item).
+pub(crate) fn floor_condition_refusal(condition: &str) -> Option<String> {
+    if condition.contains("||") {
+        return Some("its condition has an 'or'".into());
+    }
+    let mut types: [Option<String>; 2] = [None, None];
+    for term in condition.split("&&") {
+        let t: String = term.trim().trim_start_matches('(').trim_end_matches(')').split_whitespace().collect::<Vec<_>>().join(" ");
+        let lower = t.to_ascii_lowercase();
+        if lower == "a.net != b.net" || lower == "b.net != a.net" {
+            continue;
+        }
+        let typed = ["a", "b"].iter().enumerate().find_map(|(i, side)| {
+            let rest = lower.strip_prefix(&format!("{side}.type =="))?.trim();
+            let name = rest.strip_prefix('\'')?.strip_suffix('\'')?;
+            Some((i, name.to_string()))
+        });
+        match typed {
+            Some((i, name)) if ["track", "pad", "via"].contains(&name.as_str()) => {
+                if types[i].as_ref().is_some_and(|n| *n != name) {
+                    return Some(format!("its condition '{t}' contradicts another item type"));
+                }
+                types[i] = Some(name);
+            }
+            Some((_, name)) => return Some(format!("it is about '{name}' items, not track pairs")),
+            None => return Some(format!("its condition '{t}' is not an item type (a class, region, part, pair or other test)")),
+        }
+    }
+    match &types {
+        [Some(a), Some(b)] if a != "track" && b != "track" => Some(format!("it is about {a} to {b}, not tracks")),
+        _ => None,
+    }
+}
+
+/// Review R3-M2: add the planning-clearance report (`clearance_floor_rules`,
+/// [`NetRules::floor_report`]) to a planner's JSON reply. The board is the
+/// call's `board` argument, or the board of its `project`; a reply that is
+/// not a JSON object is left as it is.
+pub(crate) fn with_floor_report(result: anyhow::Result<CallToolResult>, args: &Value) -> anyhow::Result<CallToolResult> {
+    let mut result = result?;
+    let board = args["board"].as_str().map(std::path::PathBuf::from).or_else(|| {
+        let project = std::path::PathBuf::from(args["project"].as_str()?);
+        Some(if project.is_dir() { return None } else { project.with_extension("kicad_pcb") })
+    });
+    let Some(rules) = board.as_deref().and_then(NetRules::for_board) else { return Ok(result) };
+    for content in &mut result.content {
+        if let crate::mcp::protocol::ToolContent::Text { text } = content {
+            if let Ok(Value::Object(mut body)) = serde_json::from_str::<Value>(text) {
+                body.insert("clearance_floor_rules".to_string(), rules.floor_report());
+                *text = Value::Object(body).to_string();
+            }
+            break;
+        }
+    }
+    Ok(result)
+}

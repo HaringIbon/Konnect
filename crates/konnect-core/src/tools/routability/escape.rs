@@ -28,7 +28,8 @@
 //!
 //! **Doom is a true lower bound** (`layers_lower_bound`), at the fab minimum
 //! and on the favourable reading: every interior signal (one that has no pad
-//! of its own net on the outer ring) must cross the closed loop through the
+//! of its own net on the outer ring, and, review G-L3, an airwire end outside
+//! the ring or none known) must cross the closed loop through the
 //! outer ring's pad centres on some layer. On the pads' own layer it crosses
 //! in a gap between two ring pads, at most Wang's C traces per gap (corner
 //! gaps included); on any other layer nothing is assumed in the way, so the
@@ -254,7 +255,7 @@ fn net_pad(pad: &PackagePad) -> NetPad {
 /// rules; `layers_needed_at_class_rules` and `needs_neck_down` say whether
 /// the class widths alone would need more.
 pub(crate) fn analyse_package(package: &Package, destinations: &[Vec<Pt>], w: f64, s: f64, fab: (f64, f64)) -> EscapeReport {
-    let at = |w: f64, s: f64| analyse_grid(package, w, s).unwrap_or_else(|| analyse_perimeter(package, destinations, w, s));
+    let at = |w: f64, s: f64| analyse_grid(package, destinations, w, s).unwrap_or_else(|| analyse_perimeter(package, destinations, w, s));
     let mut report = at(w, s);
     let necked = at(fab.0.min(w), fab.1.min(s));
     report.layers_needed_at_class_rules = report.layers_needed;
@@ -276,7 +277,7 @@ pub(crate) fn analyse_package(package: &Package, destinations: &[Vec<Pt>], w: f6
     report
 }
 
-fn analyse_grid(package: &Package, w: f64, s: f64) -> Option<EscapeReport> {
+fn analyse_grid(package: &Package, destinations: &[Vec<Pt>], w: f64, s: f64) -> Option<EscapeReport> {
     let pads = &package.pads;
     if pads.len() < 9 || pads.iter().filter(|p| p.round).count() * 5 < pads.len() * 4 {
         return None;
@@ -301,9 +302,18 @@ fn analyse_grid(package: &Package, w: f64, s: f64) -> Option<EscapeReport> {
     // ring) against the loop through the outer ring's centres.
     let outer_nets: BTreeSet<&str> = pads.iter().filter(|p| ring_of(p) == Some(0)).filter_map(|p| p.net.as_deref()).collect();
     // Counted by net: two balls of one net need one crossing (review Low 7).
+    // Review G-L3: only a net with a destination outside the loop must
+    // cross it (one whose airwires all end inside does not); a pad with no
+    // known destination still counts.
+    let (lo, hi) = ((xs[0], ys[0]), (xs[xs.len() - 1], ys[ys.len() - 1]));
+    let leaves = |i: usize| {
+        destinations.get(i).is_none_or(|ends| ends.is_empty() || ends.iter().any(|e| e.0 < lo.0 - 0.02 || e.0 > hi.0 + 0.02 || e.1 < lo.1 - 0.02 || e.1 > hi.1 + 0.02))
+    };
     let interior_pads: Vec<&PackagePad> = pads
         .iter()
-        .filter(|p| p.demand && ring_of(p).is_some_and(|r| r > 0) && p.net.as_deref().is_none_or(|n| !outer_nets.contains(n)))
+        .enumerate()
+        .filter(|(i, p)| p.demand && ring_of(p).is_some_and(|r| r > 0) && p.net.as_deref().is_none_or(|n| !outer_nets.contains(n)) && leaves(*i))
+        .map(|(_, p)| p)
         .collect();
     let interior = interior_pads.iter().filter_map(|p| p.net.as_deref()).collect::<BTreeSet<_>>().len() + interior_pads.iter().filter(|p| p.net.is_none()).count();
     let outer_sites = pads.iter().filter(|p| ring_of(p) == Some(0)).count();

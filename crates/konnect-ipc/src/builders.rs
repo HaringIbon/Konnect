@@ -234,6 +234,7 @@ pub fn build_track(
         layer: layer_from_name(layer) as i32,
         net: Some(net(net_name, net_code)),
         parent: None,
+        ..Default::default()
     }
 }
 
@@ -261,6 +262,7 @@ pub fn build_track_arc(
         layer: layer_from_name(layer) as i32,
         net: Some(net(net_name, net_code)),
         parent: None,
+        ..Default::default()
     }
 }
 
@@ -352,6 +354,7 @@ pub fn build_via_span(
         net: Some(net(net_name, net_code)),
         r#type: via_type as i32,
         parent: None,
+        ..Default::default()
     }
 }
 
@@ -395,7 +398,7 @@ pub struct ZoneSpec<'a> {
 /// hand KiCad a fill that ignores every clearance it knows about.
 pub fn build_zone(spec: &ZoneSpec<'_>, net_code: i32) -> kiapi::board::types::Zone {
     use kiapi::board::types::{
-        CopperZoneSettings, IslandRemovalMode, TeardropSettings, TeardropType,
+        CopperZoneSettings, IslandRemovalMode, ZoneTeardropSettings, ZoneTeardropType,
         ThermalSpokeSettings, ZoneBorderSettings, ZoneBorderStyle, ZoneConnectionSettings,
         ZoneFillMode, ZoneType,
     };
@@ -437,9 +440,10 @@ pub fn build_zone(spec: &ZoneSpec<'_>, net_code: i32) -> kiapi::board::types::Zo
         // Only read when fill_mode is ZFM_HATCHED.
         hatch_settings: None,
         net: Some(net(spec.net_name, net_code)),
-        teardrop: Some(TeardropSettings {
-            r#type: TeardropType::TdtNone as i32,
+        teardrop: Some(ZoneTeardropSettings {
+            r#type: ZoneTeardropType::ZtdtNone as i32,
         }),
+        ..Default::default()
     };
 
     kiapi::board::types::Zone {
@@ -608,6 +612,7 @@ fn board_shape(
         id: None, // KiCAD assigns
         locked: kiapi::common::types::LockedState::LsUnlocked as i32,
         parent: None,
+        ..Default::default()
     }
 }
 

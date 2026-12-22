@@ -90,7 +90,7 @@ pub fn tools() -> Vec<ToolDef> {
                 },
                 "required": ["board"]
             }),
-            |args, ctx| async move { handle_suggest(args, ctx).await }
+            |args, ctx| async move { crate::tools::routability::with_floor_report(handle_suggest(args, ctx).await, args) }
         ),
         tool!(
             "apply_pin_swaps",
@@ -131,7 +131,7 @@ pub fn tools() -> Vec<ToolDef> {
                 },
                 "required": ["board", "assignments"]
             }),
-            |args, ctx| async move { handle_apply(args, ctx).await }
+            |args, ctx| async move { crate::tools::routability::with_floor_report(handle_apply(args, ctx).await, args) }
         )
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
     ]
@@ -444,7 +444,8 @@ fn firmware_notes(changes: &Changes, group_of: &BTreeMap<PadKey, String>, domain
     // groups this swap touches.
     let touched: BTreeSet<&String> = group_of.values().collect();
     for d in domains.iter().filter(|d| touched.contains(&d.group.id) && matches!(d.group.kind.as_str(), "gpio" | "peripheral")) {
-        for key in ["io_structure", "pin_speed"] {
+        // Review fixes 3 (E-M2): the analog, EXTI and supply-domain limits too.
+        for key in ["io_structure", "pin_speed", "analog", "exti", "supply_domain"] {
             if let Some(t) = d.limits[key].as_str().filter(|t| t.starts_with("NOT")) {
                 notes.push(format!("{} ({}): {t}", d.group.part, d.group.id));
             }

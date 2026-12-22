@@ -13,6 +13,10 @@ This is a fork of [mixelpixx/Konnect](https://github.com/mixelpixx/Konnect), bas
 final `main` (`676efce`, v0.13.0 plus 62 commits). The original repository is archived
 and no longer developed. This fork carries the code on under the same AGPL-3.0 license.
 
+**Modified version.** This is a modified version of mixelpixx/Konnect `676efce`
+(2026-11-01). It has been changed since November 2026; every change is listed, with
+its date, in [FORK_CHANGES.md](FORK_CHANGES.md).
+
 ## Why this fork exists
 
 Konnect lets an AI assistant work a KiCad project directly. This fork exists to make
@@ -30,7 +34,7 @@ with the AI driving the work. Three rules guide every change:
 
 ## What this fork changes and adds
 
-The fork serves **260 tools** (upstream: 228). All upstream tools are kept, and 32 are new.
+The fork serves **261 tools** (upstream: 228). All upstream tools are kept, and 33 are new.
 Every change is listed, with its tests and review, in [FORK_CHANGES.md](FORK_CHANGES.md).
 Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.md).
 
@@ -88,6 +92,8 @@ Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.
   - The plan shows every attribute change before it is applied.
   - New: `set_symbol_flags` sets a symbol's DNP / exclude-from-BOM / exclude-from-position
     flags.
+  - New: `set_footprint_attributes` marks board-only footprints (fiducials, holes) "not in
+    schematic" and sets their exclude flags.
 - **Manufacturing (JLCPCB, and PCBWay design rules)**
   - `apply_fab_rules` writes JLCPCB's limits as design rules, without switching off
     net-class clearances. With `fab: "pcbway"` it writes the few limits PCBWay publishes
@@ -127,7 +133,7 @@ Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.
 Rust binary — that lets Claude and other AI assistants design schematics and PCBs
 through the [Model Context Protocol](https://modelcontextprotocol.io) (MCP).
 
-**260 tools across 22 on-demand toolsets.** Schematic capture, PCB layout and
+**261 tools across 22 on-demand toolsets.** Schematic capture, PCB layout and
 routing, ERC/DRC, design-review audits, JLCPCB part search, reference
 circuits, and a full manufacturing export pipeline — with bundled skills and agents
 that teach Claude KiCAD conventions out of the box.
@@ -168,7 +174,7 @@ through its own S-expression engine with atomic writes (write, fsync, rename), U
 preservation, and round-trip tests — no third-party schematic library with known
 gaps, no text-manipulation workarounds.
 
-**Context economy is a feature.** Exposing all 260 tools to an LLM costs roughly 23K
+**Context economy is a feature.** Exposing all 261 tools to an LLM costs roughly 23K
 tokens of context on every listing. Konnect's router loads a starter kit (~2K
 tokens) and lets the model pull in toolsets on demand — plus built-in observability
 (`get_recent_calls`, `server_stats`, JSONL call logs) so the model can diagnose its

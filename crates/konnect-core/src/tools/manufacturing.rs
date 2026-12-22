@@ -80,8 +80,13 @@ pub fn tools() -> Vec<ToolDef> {
                     },
                     "require_checks": {
                         "type": "boolean",
-                        "description": "The package is checked on the exact board text it is plotted from: KiCad's DRC with the project rules, zones refilled (0 errors, 0 unconnected) and as saved (the stored fills; a difference means the fills are stale). true (default): a failed or missing check makes the package incomplete. false: the package can be complete without them; the reply then says 'unchecked' and lists what failed. The board's SHA-256 and the checks are written to package-check.json in output_dir.",
+                        "description": "The package is checked on the exact board text it is plotted from: KiCad's DRC with the project rules, zones refilled (0 errors, 0 unconnected) and as saved (the stored fills; a difference means the fills are stale). true (default): a failed or missing check makes the package incomplete. false: the package can be complete without them; the reply then says 'unchecked' and lists what failed. package-check.json in output_dir records complete, the warnings, the checks, the saved board file's sha256 (board_sha256, as sha256sum prints it), the content hashes of the saved file and of the plotted text, and the sha256 of every file. The Gerber zip is built only for a complete package; an incomplete one leaves INCOMPLETE-DO-NOT-UPLOAD.txt instead.",
                         "default": true
+                    },
+                    "allow_unsaved_changes": {
+                        "type": "boolean",
+                        "description": "When the board is open in KiCad, the package is plotted from KiCad's live board. If that differs in content from the saved file (unsaved changes), the package cannot be matched with the file on disk or in git. false (default): that makes the package incomplete. true: accepted and listed in notes.",
+                        "default": false
                     }
                 },
                 "required": ["board", "output_dir"]
@@ -244,7 +249,18 @@ async fn handle_export_manufacturing_package(
     // is plotted from, and to that text's hash.
     let require_checks = args["require_checks"].as_bool().unwrap_or(true);
     let export_text = tokio::fs::read_to_string(&export_board).await.with_context(|| format!("read {}", export_board.display()))?;
-    let board_sha256 = crate::tools::route_log::sha256_hex(&export_text);
+    // Review H-L1: three hashes, each named for what it is of. The plotted
+    // text's content hash (canonical tokens, `route_log::sha256_hex`) ties the
+    // checks to the files; `board_sha256` is the saved file's bytes, so it
+    // matches `sha256sum` of the file on disk or in a git checkout; the saved
+    // file's content hash tells "KiCad holds unsaved changes" from "same
+    // board" (the live text and the saved file of one state hash the same).
+    let plotted_sha256 = crate::tools::route_log::sha256_hex(&export_text);
+    let saved_bytes = tokio::fs::read(&board).await.with_context(|| format!("read {}", board.display()))?;
+    let board_sha256 = bytes_sha256(&saved_bytes);
+    let saved_content_sha256 = crate::tools::route_log::sha256_hex(&String::from_utf8_lossy(&saved_bytes));
+    drop(saved_bytes);
+    let allow_unsaved_changes = args["allow_unsaved_changes"].as_bool().unwrap_or(false);
     let checks = package_checks(cli_path, &board, &export_text).await;
     let mut check_failures = checks.failures();
     if require_checks {
@@ -299,34 +315,6 @@ async fn handle_export_manufacturing_package(
         Err(e) => {
             error!(error = %e, "[BETA] Drill export failed");
             warnings.push(format!("Drill export failed: {e}"));
-        }
-    }
-
-    // JLCPCB's PCB order takes one zip of the Gerber and drill files. Built
-    // only from this run's verified files, so a stale file in the directory
-    // cannot ride along.
-    let stem = board.file_stem().and_then(|s| s.to_str()).unwrap_or("board");
-    let zip_path = output_dir.join(format!("gerbers-{stem}.zip"));
-    // Review E-L8: a zip from an earlier run is never left beside this run's
-    // files (it is the file a person would upload).
-    if is_jlcpcb && !warnings.is_empty() && zip_path.exists() {
-        match std::fs::remove_file(&zip_path) {
-            Ok(()) => warnings.push(format!("No Gerber zip was built (the Gerber or drill export failed); the earlier {} was removed", zip_path.display())),
-            Err(e) => warnings.push(format!("No Gerber zip was built, and the earlier {} could not be removed ({e}): do not upload it", zip_path.display())),
-        }
-    }
-    if is_jlcpcb && warnings.is_empty() {
-        let members: Vec<PathBuf> = verified_paths.iter().filter(|p| p.starts_with(&gerber_dir)).cloned().collect();
-        match write_zip(&zip_path, &members) {
-            Ok(()) => {
-                verified_paths.push(zip_path.clone());
-                files_generated.push(json!({
-                    "type": "gerber_zip",
-                    "path": zip_path.to_str().unwrap_or(""),
-                    "members": members.len()
-                }));
-            }
-            Err(e) => warnings.push(format!("Gerber zip failed: {e:#}")),
         }
     }
 
@@ -506,13 +494,60 @@ async fn handle_export_manufacturing_package(
     // that was checked and hashed; the file must still be that text, or
     // the package is not the checked board.
     let after = tokio::fs::read_to_string(&export_board).await.map(|t| crate::tools::route_log::sha256_hex(&t));
-    if after.as_ref().ok() != Some(&board_sha256) {
+    if after.as_ref().ok() != Some(&plotted_sha256) {
         let line = format!(
-            "the board file changed while the package was made (checked and hashed {board_sha256}, now {}): the files may not be the checked board. Export again with the board left alone",
+            "the board file changed while the package was made (checked and hashed {plotted_sha256}, now {}): the files may not be the checked board. Export again with the board left alone",
             after.as_ref().map_or_else(|e| format!("unreadable: {e}"), String::clone)
         );
         warnings.push(line.clone());
         check_failures.push(line);
+    }
+    // Review H-L1: the stamp names the saved file; it must still be that file.
+    let saved_after = tokio::fs::read(&board).await.map(|b| bytes_sha256(&b));
+    if let Some(warning) = saved_file_changed_warning(snapshot.is_some(), &board_sha256, &saved_after) {
+        warnings.push(warning);
+    }
+    // A package of the live board that differs from the saved file cannot be
+    // matched with the file in git. The caller may accept it, by name.
+    let live_matches_saved = snapshot.as_ref().map(|_| plotted_sha256 == saved_content_sha256);
+    let mut notes_package: Vec<String> = Vec::new();
+    match unsaved_changes(live_matches_saved, allow_unsaved_changes) {
+        Some(Ok(note)) => notes_package.push(note),
+        Some(Err(warning)) => warnings.push(warning),
+        None => {}
+    }
+
+    // JLCPCB's PCB order takes one zip of the Gerber and drill files. Built
+    // only from this run's verified files, so a stale file in the directory
+    // cannot ride along, and only for a package with no warning at all
+    // (review H-M2: the zip is the file a person uploads; round 2c built it
+    // before the BOM, LCSC and board-changed checks, so an INCOMPLETE package
+    // kept one).
+    let stem = board.file_stem().and_then(|s| s.to_str()).unwrap_or("board");
+    let zip_path = output_dir.join(format!("gerbers-{stem}.zip"));
+    if is_jlcpcb && warnings.is_empty() {
+        let members: Vec<PathBuf> = verified_paths.iter().filter(|p| p.starts_with(&gerber_dir)).cloned().collect();
+        match write_zip(&zip_path, &members) {
+            Ok(()) => {
+                verified_paths.push(zip_path.clone());
+                files_generated.push(json!({
+                    "type": "gerber_zip",
+                    "path": zip_path.to_str().unwrap_or(""),
+                    "members": members.len()
+                }));
+            }
+            Err(e) => warnings.push(format!("Gerber zip failed: {e:#}")),
+        }
+    }
+    // Review E-L8, H-M2: no zip of an earlier run, and none of this run,
+    // beside the files of an incomplete package.
+    if !warnings.is_empty() && zip_path.exists() {
+        match std::fs::remove_file(&zip_path) {
+            Ok(()) => notes_package.push(format!("No Gerber zip: the package is incomplete; the earlier {} was removed", zip_path.display())),
+            Err(e) => warnings.push(format!("the package is incomplete and the earlier {} could not be removed ({e}): do not upload it", zip_path.display())),
+        }
+    } else if !warnings.is_empty() && is_jlcpcb {
+        notes_package.push("No Gerber zip: the package is incomplete".to_string());
     }
 
     // Derive the public file list only from artifacts the CLI boundary already
@@ -532,17 +567,72 @@ async fn handle_export_manufacturing_package(
 
     let complete = warnings.is_empty();
     let checked = check_failures.is_empty();
+    let unsaved_accepted = unsaved_changes_accepted(live_matches_saved, allow_unsaved_changes);
 
-    // The stamp: which board text, which checks (review G-M2).
+    // Review H-M2: an incomplete package says so in the folder itself, not
+    // only in this reply; a complete one removes an earlier marker. Review
+    // R3-L6: in the gerbers/ folder too, so that folder zipped by hand
+    // carries it.
+    let marker = output_dir.join(INCOMPLETE_MARKER);
+    let gerber_marker = gerber_dir.join(INCOMPLETE_MARKER);
+    let marker_written = if complete {
+        for m in [&marker, &gerber_marker] {
+            if m.exists() {
+                if let Err(e) = std::fs::remove_file(m) {
+                    notes_package.push(format!("the earlier {} could not be removed ({e})", m.display()));
+                }
+            }
+        }
+        None
+    } else {
+        let text = format!(
+            "INCOMPLETE manufacturing package: do not upload these files.\n\nBoard: {}\nsha256 of the saved board file: {board_sha256}\n\nWarnings:\n{}\n",
+            board.display(),
+            warnings.iter().map(|w| format!("- {w}")).collect::<Vec<_>>().join("\n")
+        );
+        let mut written = None;
+        for m in [&marker, &gerber_marker] {
+            if !m.parent().is_some_and(|d| d.is_dir()) {
+                continue;
+            }
+            match std::fs::write(m, &text) {
+                Ok(()) => {
+                    written.get_or_insert_with(|| m.to_string_lossy().to_string());
+                }
+                Err(e) => notes_package.push(format!("{} could not be written ({e})", m.display())),
+            }
+        }
+        written
+    };
+
+    // The stamp: which board, which checks, which files (review G-M2, H-M2).
+    let file_sha256: serde_json::Map<String, serde_json::Value> = all_files
+        .iter()
+        .map(|f| {
+            let hash = std::fs::read(output_dir.join(f)).map(|b| bytes_sha256(&b)).unwrap_or_else(|e| format!("unreadable: {e}"));
+            (f.clone(), json!(hash))
+        })
+        .collect();
     let check_file = output_dir.join("package-check.json");
     let stamp = json!({
+        "complete": complete,
         "board": board,
         "board_sha256": board_sha256,
+        "board_content_sha256": saved_content_sha256,
+        "plotted_content_sha256": plotted_sha256,
+        "live_matches_saved": live_matches_saved,
+        // Review R3-L2: a package of unsaved live changes, taken by the
+        // caller's choice, says so where it is read later.
+        "unsaved_changes_accepted": unsaved_accepted,
+        "board_sha256_is_of": board_sha256_is_of(live_matches_saved),
+        "notes": &notes_package,
         "board_source": if snapshot.is_some() { "stable_live_ipc_snapshot" } else { "saved_file" },
         "require_checks": require_checks,
         "checked": checked,
         "checks": checks.json(),
+        "warnings": &warnings,
         "files": &all_files,
+        "file_sha256": file_sha256,
     });
     let check_file_written = match std::fs::write(&check_file, serde_json::to_string_pretty(&stamp)?) {
         Ok(()) => Some(check_file.to_string_lossy().to_string()),
@@ -556,9 +646,12 @@ async fn handle_export_manufacturing_package(
     // see without making the package incomplete.
     let mut notes = bom_removal_notes(&cpl_not_placed, &bom_not_placed_removed);
     notes.extend(notes_unchecked.iter().cloned());
+    notes.extend(notes_package.iter().cloned());
     let summary = format!(
         "{} for {}. {} verified non-empty files. {}{}",
-        if complete && checked {
+        if complete && unsaved_accepted {
+            "Complete package of the LIVE board with unsaved changes (accepted: allow_unsaved_changes; board_sha256 is the saved file, not what was plotted)"
+        } else if complete && checked {
             "Complete package, checked"
         } else if complete {
             "Complete package, UNCHECKED (require_checks false)"
@@ -621,10 +714,15 @@ async fn handle_export_manufacturing_package(
         "project_settings_source": "saved_kicad_pro_if_present",
         "warnings": warnings,
         "board_sha256": board_sha256,
+        "board_content_sha256": saved_content_sha256,
+        "plotted_content_sha256": plotted_sha256,
+        "live_matches_saved": live_matches_saved,
+        "unsaved_changes_accepted": unsaved_accepted,
         "checked": checked,
         "require_checks": require_checks,
         "checks": checks.json(),
         "check_file": check_file_written,
+        "incomplete_marker": marker_written,
         "summary": summary,
         "next_steps": next_steps
     }))
@@ -652,6 +750,51 @@ pub(crate) struct PackageChecks {
     /// violation or unconnected item, by rule and the items it names), not
     /// only different counts.
     pub findings_differ: bool,
+    /// Review H-M3: refilled, the violations counted as errors although
+    /// KiCad gave them a lower severity (a fab floor, or a copper fault the
+    /// write gate always blocks), by (KiCad rule key, custom rule name).
+    pub promoted: Vec<RuleCount>,
+    /// Refilled, the warnings not counted, by rule: which to accept stays
+    /// with the caller.
+    pub warnings_by_rule: Vec<RuleCount>,
+}
+
+/// Violations of one KiCad rule key and one custom rule (when KiCad names
+/// one in the description).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct RuleCount {
+    pub rule: String,
+    pub custom_rule: Option<String>,
+    pub count: usize,
+}
+
+impl RuleCount {
+    fn json(&self) -> serde_json::Value {
+        json!({"rule": self.rule, "custom_rule": self.custom_rule, "count": self.count})
+    }
+}
+
+/// The custom rule KiCad names in a violation's description
+/// (`… (rule 'fab: jlcpcb via hole to via hole' min 0.2000 mm; …)`).
+fn custom_rule_of(v: &cli::DrcViolation) -> Option<String> {
+    let at = v.description.find("rule '")? + "rule '".len();
+    let end = v.description[at..].find('\'')?;
+    Some(v.description[at..at + end].to_string())
+}
+
+/// Review H-M3: what the package gate counts as an error. KiCad's error
+/// severity; a copper fault the write gate always blocks
+/// (`pcb_routing::ALWAYS_BLOCKING`); a violation of a fab floor rule.
+fn gate_error(v: &cli::DrcViolation) -> bool {
+    crate::tools::pcb_routing::blocks(v) || custom_rule_of(v).is_some_and(|r| crate::tools::design_intent::is_fab_floor_rule(&r))
+}
+
+fn by_rule<'a>(violations: impl Iterator<Item = &'a cli::DrcViolation>) -> Vec<RuleCount> {
+    let mut counts: std::collections::BTreeMap<(String, Option<String>), usize> = Default::default();
+    for v in violations {
+        *counts.entry((v.rule.clone(), custom_rule_of(v))).or_insert(0) += 1;
+    }
+    counts.into_iter().map(|((rule, custom_rule), count)| RuleCount { rule, custom_rule, count }).collect()
 }
 
 /// What a DRC report found, comparable between two runs on the same text:
@@ -691,7 +834,15 @@ impl PackageChecks {
         }
         if let Some((errors, unconnected, _)) = self.refilled {
             if errors > 0 {
-                out.push(format!("checks: KiCad's DRC (zones refilled, project rules) finds {errors} error(s); run_drc for the list"));
+                let promoted = if self.promoted.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        ", of them counted as errors although KiCad reports a lower severity: {}",
+                        self.promoted.iter().map(|r| format!("{} {}{}", r.count, r.rule, r.custom_rule.as_ref().map(|c| format!(" ('{c}')")).unwrap_or_default())).collect::<Vec<_>>().join(", ")
+                    )
+                };
+                out.push(format!("checks: KiCad's DRC (zones refilled, project rules) finds {errors} error(s){promoted}; run_drc for the list"));
             }
             match unconnected {
                 Some(0) => {}
@@ -716,7 +867,14 @@ impl PackageChecks {
         json!({
             "ran": self.error.is_none(),
             "error": self.error,
-            "drc_refilled": self.refilled.map(|(e, u, w)| json!({"errors": e, "unconnected": u, "warnings": w})),
+            "drc_refilled": self.refilled.map(|(e, u, w)| json!({
+                "errors": e,
+                "unconnected": u,
+                "warnings": w,
+                "counted_as_errors_by_rule": self.promoted.iter().map(RuleCount::json).collect::<Vec<_>>(),
+                "warnings_by_rule": self.warnings_by_rule.iter().map(RuleCount::json).collect::<Vec<_>>(),
+            })),
+            "errors_counted": "KiCad's errors, violations of a fab floor rule (fab: …, all but silkscreen) and the copper faults the write gate always blocks (shorting_items, tracks_crossing, clearance, hole_clearance), whatever their severity; other warnings are listed by rule, not counted",
             "drc_as_saved": self.as_saved.map(|(e, u)| json!({"errors": e, "unconnected": u})),
             "fills": self.fills(),
             "rules": "the project's .kicad_pro and .kicad_dru beside the board",
@@ -724,14 +882,16 @@ impl PackageChecks {
     }
 
     pub(crate) fn from_reports(refilled: &cli::DrcReport, as_saved: &cli::DrcReport) -> Self {
-        let errors = |r: &cli::DrcReport| r.violations.iter().filter(|v| v.severity == "error").count();
-        let warnings = refilled.violations.iter().filter(|v| v.severity == "warning").count();
+        let errors = |r: &cli::DrcReport| r.violations.iter().filter(|v| gate_error(v)).count();
+        let warnings = refilled.violations.iter().filter(|v| v.severity == "warning" && !gate_error(v)).count();
         let unconnected = |r: &cli::DrcReport| r.unconnected_items.as_ref().map(Vec::len);
         PackageChecks {
             error: None,
             refilled: Some((errors(refilled), unconnected(refilled), warnings)),
             as_saved: Some((errors(as_saved), unconnected(as_saved))),
             findings_differ: findings(refilled) != findings(as_saved),
+            promoted: by_rule(refilled.violations.iter().filter(|v| v.severity != "error" && gate_error(v))),
+            warnings_by_rule: by_rule(refilled.violations.iter().filter(|v| v.severity == "warning" && !gate_error(v))),
         }
     }
 }
@@ -1401,6 +1561,56 @@ fn jlcpcb_bom_designators(source: &str) -> anyhow::Result<BTreeSet<String>> {
     Ok(designators)
 }
 
+/// The file an incomplete package leaves in its folder (review H-M2).
+pub(crate) const INCOMPLETE_MARKER: &str = "INCOMPLETE-DO-NOT-UPLOAD.txt";
+
+/// SHA-256 of a file's bytes, as `sha256sum` prints it.
+/// Review H-L1: a live package whose board differs from the saved file
+/// (`live_matches_saved: Some(false)`) is a warning (incomplete), or a note
+/// when the caller accepted it (`allow_unsaved_changes`). `None` when the
+/// live board matches or no live board was read.
+fn unsaved_changes(live_matches_saved: Option<bool>, allow_unsaved_changes: bool) -> Option<std::result::Result<String, String>> {
+    if live_matches_saved != Some(false) {
+        return None;
+    }
+    let line = "the live board in KiCad differs in content from the saved file (unsaved changes): the package is of the live board and does not match the file on disk or in git. Save the board in KiCad and export again, or pass allow_unsaved_changes: true to accept a package of the live board".to_string();
+    Some(if allow_unsaved_changes { Ok(format!("{line} (accepted: allow_unsaved_changes)")) } else { Err(line) })
+}
+
+/// Review H-L1: a package plotted from a live snapshot names the saved file
+/// in its stamp; a saved file that changed meanwhile is a warning. (Without
+/// a snapshot the saved file is the plotted board, checked on its own.)
+fn saved_file_changed_warning(live_snapshot: bool, board_sha256: &str, saved_after: &std::io::Result<String>) -> Option<String> {
+    if live_snapshot && saved_after.as_ref().ok().map(String::as_str) != Some(board_sha256) {
+        Some(format!(
+            "the saved board file changed while the package was made (sha256 {board_sha256}, now {}): the stamp may not name the file in git. Export again with the board left alone",
+            saved_after.as_ref().map_or_else(|e| format!("unreadable: {e}"), String::clone)
+        ))
+    } else {
+        None
+    }
+}
+
+/// Review R3-L2: the caller took a package of the live board with unsaved
+/// changes (recorded in the stamp and the reply).
+fn unsaved_changes_accepted(live_matches_saved: Option<bool>, allow_unsaved_changes: bool) -> bool {
+    live_matches_saved == Some(false) && allow_unsaved_changes
+}
+
+/// Review R3-L2: what the stamp's `board_sha256` is the hash of.
+fn board_sha256_is_of(live_matches_saved: Option<bool>) -> &'static str {
+    if live_matches_saved == Some(false) {
+        "the saved file, NOT the plotted board (unsaved live changes): plotted_content_sha256 is the plotted board"
+    } else {
+        "the saved file, which is the plotted board"
+    }
+}
+
+fn bytes_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
 fn write_zip(zip_path: &Path, members: &[PathBuf]) -> anyhow::Result<()> {
     use std::io::Write;
     if members.is_empty() {
@@ -1979,7 +2189,9 @@ mod package_export_option_tests {
     }
 
     fn report(errors: usize, unconnected: Option<usize>) -> cli::DrcReport {
-        let violation = |severity: &str| cli::DrcViolation { severity: severity.into(), description: "x".into(), rule: "clearance".into(), pos: None, items: Vec::new() };
+        // A warning of a rule the gate does not count (review H-M3: a
+        // clearance warning counts as an error).
+        let violation = |severity: &str| cli::DrcViolation { severity: severity.into(), description: "x".into(), rule: if severity == "error" { "clearance" } else { "silk_overlap" }.into(), pos: None, items: Vec::new() };
         cli::DrcReport {
             violations: (0..errors).map(|_| violation("error")).chain([violation("warning")]).collect(),
             unconnected_items: unconnected.map(|n| (0..n).map(|_| violation("error")).collect()),
@@ -2020,6 +2232,49 @@ mod package_export_option_tests {
         let failed = PackageChecks { error: Some("kicad-cli exited 1".into()), ..Default::default() };
         assert!(failed.failures()[0].starts_with("unchecked: KiCad's DRC could not run"));
         assert_eq!(failed.json()["ran"], false);
+    }
+
+    /// Review H-M3: the package gate counts fab floors and the write gate's
+    /// copper faults as errors whatever their severity; other warnings are
+    /// listed by rule and not counted.
+    #[test]
+    fn the_package_gate_counts_fab_floors_and_copper_faults_and_lists_other_warnings() {
+        let v = |rule: &str, severity: &str, custom: Option<&str>| cli::DrcViolation {
+            severity: severity.into(),
+            description: custom.map_or("x".to_string(), |c| format!("Drilled hole too close to other hole (rule '{c}' min 0.2000 mm; actual 0.1500 mm)")),
+            rule: rule.into(),
+            pos: None,
+            items: Vec::new(),
+        };
+        let r = cli::DrcReport {
+            violations: vec![
+                v("hole_to_hole", "warning", Some("fab: jlcpcb via hole to via hole")),
+                v("clearance", "warning", None),
+                v("silk_overlap", "warning", Some("fab: jlcpcb pad to silkscreen")),
+                v("silk_overlap", "warning", Some("fab: jlcpcb pad to silkscreen")),
+                v("hole_to_hole", "warning", None),
+                v("track_width", "error", Some("fab: jlcpcb track width, outer")),
+            ],
+            unconnected_items: Some(Vec::new()),
+            schematic_parity: None,
+            ownership_diagnostic: None,
+            schematic_parity_diagnostic: None,
+        };
+        let c = PackageChecks::from_reports(&r, &r);
+        assert_eq!(c.refilled, Some((3, Some(0), 3)), "{c:?}");
+        assert_eq!(c.promoted, vec![
+            RuleCount { rule: "clearance".into(), custom_rule: None, count: 1 },
+            RuleCount { rule: "hole_to_hole".into(), custom_rule: Some("fab: jlcpcb via hole to via hole".into()), count: 1 },
+        ]);
+        assert_eq!(c.warnings_by_rule, vec![
+            RuleCount { rule: "hole_to_hole".into(), custom_rule: None, count: 1 },
+            RuleCount { rule: "silk_overlap".into(), custom_rule: Some("fab: jlcpcb pad to silkscreen".into()), count: 2 },
+        ]);
+        let failure = c.failures().join(" ");
+        assert!(failure.contains("3 error(s)") && failure.contains("hole_to_hole ('fab: jlcpcb via hole to via hole')"), "{failure}");
+        let j = c.json();
+        assert_eq!(j["drc_refilled"]["warnings_by_rule"][1]["count"], 2, "{j:#}");
+        assert_eq!(j["drc_refilled"]["counted_as_errors_by_rule"][0]["rule"], "clearance", "{j:#}");
     }
 
     /// Review 2b2 L-4: the board file changes between the checks and the
@@ -2100,9 +2355,12 @@ mod package_export_option_tests {
         assert!(!err, "{body:#}");
         assert_eq!(body["checked"], true, "{body:#}");
         assert_eq!(body["checks"]["fills"], "no_difference_found");
-        assert_eq!(body["board_sha256"], crate::tools::route_log::sha256_hex(current));
+        // Review H-L1: the saved file's bytes, as sha256sum prints them.
+        assert_eq!(body["board_sha256"], bytes_sha256(current.as_bytes()));
+        assert_eq!(body["plotted_content_sha256"], crate::tools::route_log::sha256_hex(current));
         let stamp: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out.join("package-check.json")).unwrap()).unwrap();
         assert_eq!(stamp["board_sha256"], body["board_sha256"]);
+        assert_eq!(stamp["complete"], true);
         assert!(body["summary"].as_str().unwrap().starts_with("Complete package, checked"), "{body:#}");
 
         let stale = include_str!("../../tests/fixtures/package_check/stale.kicad_pcb");
@@ -2137,6 +2395,43 @@ mod package_export_option_tests {
             json!(["front", "back", "both"])
         );
         assert_eq!(properties["jlcpcb_cpl_corrections_path"]["type"], "string");
+    }
+
+    /// Review R3-L5 (Fable mutant X5): the saved file changing during a
+    /// live export is a warning; unchanged, or no live snapshot, is not.
+    #[test]
+    fn a_saved_file_that_changed_during_a_live_export_is_a_warning() {
+        let same: std::io::Result<String> = Ok("aa".into());
+        let other: std::io::Result<String> = Ok("bb".into());
+        let gone: std::io::Result<String> = Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone"));
+        assert_eq!(super::saved_file_changed_warning(true, "aa", &same), None);
+        let w = super::saved_file_changed_warning(true, "aa", &other).expect("a warning");
+        assert!(w.contains("saved board file changed") && w.contains("now bb"), "{w}");
+        assert!(super::saved_file_changed_warning(true, "aa", &gone).is_some_and(|w| w.contains("unreadable")));
+        assert_eq!(super::saved_file_changed_warning(false, "aa", &other), None, "no snapshot: the file is the plotted board");
+    }
+
+    /// Review R3-L2: an accepted package of unsaved live changes is recorded
+    /// as such, and the stamp says board_sha256 is not the plotted board.
+    #[test]
+    fn an_accepted_unsaved_package_is_recorded_in_the_stamp() {
+        assert!(super::unsaved_changes_accepted(Some(false), true));
+        assert!(!super::unsaved_changes_accepted(Some(false), false), "not accepted: incomplete instead");
+        assert!(!super::unsaved_changes_accepted(Some(true), true), "nothing unsaved to accept");
+        assert!(!super::unsaved_changes_accepted(None, true));
+        assert!(super::board_sha256_is_of(Some(false)).contains("NOT the plotted board"));
+        assert!(super::board_sha256_is_of(Some(true)).contains("which is the plotted board"));
+        assert!(super::board_sha256_is_of(None).contains("which is the plotted board"));
+    }
+
+    /// Review H-L1: unsaved live changes make the package incomplete unless
+    /// the caller accepts them; a saved-file package is never asked.
+    #[test]
+    fn unsaved_live_changes_are_a_warning_unless_accepted() {
+        assert!(matches!(super::unsaved_changes(Some(false), false), Some(Err(w)) if w.contains("unsaved changes")));
+        assert!(matches!(super::unsaved_changes(Some(false), true), Some(Ok(n)) if n.contains("accepted: allow_unsaved_changes")));
+        assert!(super::unsaved_changes(Some(true), false).is_none());
+        assert!(super::unsaved_changes(None, false).is_none());
     }
 
     #[tokio::test]
@@ -2182,7 +2477,8 @@ mod package_export_option_tests {
         let body = result_json(&result);
         assert_eq!(body["complete"], false);
         assert!(!stale.exists(), "the earlier zip is removed");
-        assert!(body["warnings"].to_string().contains("the earlier"), "{body}");
+        assert!(body["notes"].to_string().contains("the earlier"), "{body}");
+        assert!(dir.path().join("package").join(INCOMPLETE_MARKER).exists(), "the folder says it is incomplete");
         assert_eq!(body["files"], json!([]));
         assert!(body["warnings"].as_array().unwrap().len() >= 2, "{body}");
         assert!(body["next_steps"]
@@ -2273,6 +2569,128 @@ mod package_export_option_tests {
             other => panic!("expected text result, got {other:?}"),
         };
         assert!(text.contains("requires fab_house='jlcpcb'"));
+    }
+}
+
+/// Review H-M2 + H-L1: the folder of an incomplete package does not look
+/// ready, and the stamp says what it is of. A fake kicad-cli plots one
+/// Gerber and one drill file and answers DRC with `FAKE_DRC_ERRORS` errors
+/// (read from a file beside it, so parallel tests do not share it).
+#[cfg(all(test, unix))]
+pub(crate) mod review_h_package_tests {
+    use super::*;
+
+    /// Named after the DRC answer it gives, so the DRC cache (keyed on the
+    /// CLI path) never serves another answer's report.
+    pub(crate) fn fake_cli(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let spec = std::fs::read(dir.join("drc.json")).unwrap_or_default();
+        let cli = dir.join(format!("fake-kicad-cli-{}", &bytes_sha256(&spec)[..12]));
+        let script = r#"#!/usr/bin/env python3
+import sys, json, os
+args = sys.argv[1:]
+here = os.path.dirname(os.path.abspath(sys.argv[0]))
+def arg(name):
+    return args[args.index(name) + 1]
+board = args[-1]
+stem = os.path.splitext(os.path.basename(board))[0]
+if 'drc' in args:
+    spec = json.load(open(os.path.join(here, 'drc.json'))) if os.path.exists(os.path.join(here, 'drc.json')) else []
+    json.dump({'violations': spec, 'unconnected_items': [], 'schematic_parity': []}, open(arg('--output'), 'w'))
+    sys.exit(0)
+if 'gerbers' in args:
+    open(os.path.join(arg('--output'), stem + '-F_Cu.gbr'), 'w').write('G04 fake*\n')
+    sys.exit(0)
+if 'drill' in args:
+    open(os.path.join(arg('--output'), stem + '-PTH.drl'), 'w').write('M48\n')
+    sys.exit(0)
+sys.exit(1)
+"#;
+        std::fs::write(&cli, script).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        cli
+    }
+
+    /// DRC violations the fake reports: (rule, severity).
+    pub(crate) fn set_drc(dir: &Path, violations: &[(&str, &str)]) {
+        let v: Vec<serde_json::Value> = violations.iter().map(|(rule, severity)| json!({"type": rule, "severity": severity, "description": format!("{rule} violation"), "items": []})).collect();
+        std::fs::write(dir.join("drc.json"), serde_json::to_string(&v).unwrap()).unwrap();
+    }
+
+    pub(crate) fn ctx(cli: &Path) -> ToolContext {
+        ToolContext::new(
+            crate::tools::ServerConfig { kicad_cli: cli.display().to_string(), kicad_binary: String::new(), ipc_address: String::new(), project_dir: None, jlcpcb_db_path: None, auto_load_toolsets: false, eager_toolsets: false },
+            std::sync::Arc::new(crate::router::ToolRouter::new()),
+        )
+    }
+
+    pub(crate) const BOARD: &str = "(kicad_pcb (version 20260206) (generator \"pcbnew\") (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal) (25 \"Edge.Cuts\" user)))\n";
+
+    pub(crate) async fn export(dir: &Path, out: &Path) -> (bool, serde_json::Value, serde_json::Value) {
+        let board = dir.join("p.kicad_pcb");
+        if !board.exists() {
+            std::fs::write(&board, BOARD).unwrap();
+        }
+        let cli = fake_cli(dir);
+        let args = json!({"board": board, "output_dir": out, "fab_house": "jlcpcb", "include_assembly": false, "gerber_layers": ["F.Cu"]});
+        let result = handle_export_manufacturing_package(&args, &ctx(&cli)).await.unwrap();
+        let text = match result.content.first() { Some(crate::mcp::protocol::ToolContent::Text { text }) => text.clone(), _ => panic!() };
+        let stamp = serde_json::from_str(&std::fs::read_to_string(out.join("package-check.json")).unwrap()).unwrap();
+        (result.is_error, serde_json::from_str(&text).unwrap(), stamp)
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_package_has_no_zip_and_a_marker_and_says_so_in_its_stamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("fab");
+        set_drc(dir.path(), &[("clearance", "error")]);
+        let (err, body, stamp) = export(dir.path(), &out).await;
+        assert!(err, "{body:#}");
+        assert_eq!(body["complete"], false);
+        assert!(!out.join("gerbers-p.zip").exists(), "no zip for an incomplete package");
+        assert!(out.join(INCOMPLETE_MARKER).exists(), "the folder says it is incomplete");
+        assert_eq!(body["incomplete_marker"], out.join(INCOMPLETE_MARKER).to_string_lossy().to_string());
+        let marker = std::fs::read_to_string(out.join(INCOMPLETE_MARKER)).unwrap();
+        assert!(marker.contains("do not upload") && marker.contains("1 error(s)"), "{marker}");
+        assert_eq!(stamp["complete"], false, "{stamp:#}");
+        assert_eq!(stamp["warnings"], body["warnings"]);
+        assert!(!stamp["warnings"].as_array().unwrap().is_empty());
+        // Hashes: the saved file's bytes (sha256sum), the content of the
+        // plotted text, every file.
+        assert_eq!(stamp["board_sha256"], bytes_sha256(BOARD.as_bytes()));
+        assert_eq!(stamp["plotted_content_sha256"], crate::tools::route_log::sha256_hex(BOARD));
+        assert_eq!(stamp["board_content_sha256"], stamp["plotted_content_sha256"]);
+        assert_eq!(stamp["live_matches_saved"], serde_json::Value::Null, "no live board");
+        let hashes = stamp["file_sha256"].as_object().unwrap();
+        assert_eq!(hashes.len(), 2, "{stamp:#}");
+        assert_eq!(hashes["gerbers/p-F_Cu.gbr"], bytes_sha256(b"G04 fake*\n"));
+        assert!(body["notes"].to_string().contains("No Gerber zip"), "{body:#}");
+    }
+
+    #[tokio::test]
+    async fn a_complete_package_zips_removes_the_marker_and_a_later_incomplete_run_removes_the_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("fab");
+        set_drc(dir.path(), &[("clearance", "error")]);
+        let _ = export(dir.path(), &out).await;
+        assert!(out.join(INCOMPLETE_MARKER).exists());
+        assert!(out.join("gerbers").join(INCOMPLETE_MARKER).exists(), "R3-L6: the gerbers folder carries it too");
+        set_drc(dir.path(), &[]);
+        let (err, body, stamp) = export(dir.path(), &out).await;
+        assert!(!err, "{body:#}");
+        assert_eq!((body["complete"].as_bool(), stamp["complete"].as_bool()), (Some(true), Some(true)));
+        assert!(out.join("gerbers-p.zip").exists());
+        assert!(!out.join(INCOMPLETE_MARKER).exists(), "the earlier marker is removed");
+        assert!(!out.join("gerbers").join(INCOMPLETE_MARKER).exists(), "and the one in gerbers/");
+        assert!(stamp["file_sha256"].as_object().unwrap().contains_key("gerbers-p.zip"), "{stamp:#}");
+        assert_eq!(body["incomplete_marker"], serde_json::Value::Null);
+        assert_eq!((stamp["unsaved_changes_accepted"].as_bool(), body["unsaved_changes_accepted"].as_bool()), (Some(false), Some(false)), "{stamp:#}");
+        assert!(stamp["board_sha256_is_of"].as_str().is_some_and(|t| t.contains("which is the plotted board")), "{stamp:#}");
+        set_drc(dir.path(), &[("clearance", "error")]);
+        let (err, body, _) = export(dir.path(), &out).await;
+        assert!(err);
+        assert!(!out.join("gerbers-p.zip").exists(), "the complete run's zip is gone");
+        assert!(body["notes"].to_string().contains("was removed"), "{body:#}");
     }
 }
 

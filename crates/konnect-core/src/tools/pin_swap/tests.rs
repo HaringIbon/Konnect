@@ -201,6 +201,8 @@ fn a_peripheral_group_moves_its_signals_jointly_on_one_instance() {
     let notes = firmware_notes(&changes, &group_of, std::slice::from_ref(d), &before, &names);
     assert_eq!(notes[0], "/TX: U1 pin 3 (PB6) as USART1_TX AF0 -> U1 pin 1 (PA9) as USART1_TX AF1");
     assert!(notes.iter().any(|n| n.contains("NOT checked: no pin_data.datasheet")), "{notes:?}");
+    // Review fixes 3 (E-M2): the supply domain, unchecked, is in the notes.
+    assert!(notes.iter().any(|n| n.contains("NOT checked: ST's open pin data gives no pin's supply domain")), "{notes:?}");
     // Two nets on one pad, or a pad outside the configurations, are refused.
     let bad = json!({"assignments": [{"pad": "U1.2", "net": "/TX", "group": "uart"}, {"pad": "U1.3", "net": null, "group": "uart"}]});
     // Round-1 review Low 3: checked directly against ST's functions, not
@@ -1651,7 +1653,9 @@ fn an_analog_net_keeps_an_adc_pin_and_the_limits_say_what_was_checked() {
     }
     assert!(d.limits["analog"].as_str().unwrap().starts_with("checked for nets named as analog"));
     assert!(d.limits["exti"].as_str().unwrap().starts_with("checked"));
-    assert!(d.limits["supply_domain"].as_str().unwrap().starts_with("checked: ST's pin data lists no second I/O supply"));
+    // Review fixes 3 (E-M2): ST's pin data gives no supply domain, so it
+    // never reads as checked.
+    assert!(d.limits["supply_domain"].as_str().unwrap().starts_with("NOT checked: ST's open pin data gives no pin's supply domain"), "{}", d.limits);
     // Without pin data nothing of this is known, and the limits say so.
     let mut bare = gpio_group(&["1", "2", "3", "4"]);
     bare.pin_data = None;
@@ -1666,6 +1670,12 @@ fn an_analog_net_keeps_an_adc_pin_and_the_limits_say_what_was_checked() {
     let p = prepare(&intent, &model_of(&text, &intent), dir.path(), None);
     let s = p.domains[0].limits["supply_domain"].as_str().unwrap().to_string();
     assert!(s.starts_with("NOT checked") && s.contains("VDDIO2 on pin 36"), "{s}");
+    // A part with VBAT and PC13 in the group: the backup-domain pad is named.
+    std::fs::write(dir.path().join("mcu.xml"), mcu_xml(&[("1", "PA0", &["ADC_IN0"]), ("2", "PC13", &[]), ("3", "PB8", &[]), ("4", "PB9", &[])], &[("6", "VBAT")])).unwrap();
+    let intent = intent_with(vec![gpio_group(&["1", "2", "3", "4"])]);
+    let p = prepare(&intent, &model_of(&text, &intent), dir.path(), None);
+    let s = p.domains[0].limits["supply_domain"].as_str().unwrap().to_string();
+    assert!(s.starts_with("NOT checked") && s.contains("PC13 (pad 2)") && s.contains("backup (VBAT) domain"), "{s}");
 }
 
 /// Review E-M2: two interrupt nets never newly share an STM32 EXTI line,

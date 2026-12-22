@@ -1664,7 +1664,7 @@ const RAIL_SIGNAL_SUFFIXES: &[&str] = &[
     "ADC", "CTRL", "FLT", "FAULT", "ALERT",
 ];
 
-fn is_power_net_name(name: &str) -> bool {
+pub(crate) fn is_power_net_name(name: &str) -> bool {
     let upper = name.to_uppercase();
     if upper
         .split(['_', '-'])

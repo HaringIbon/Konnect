@@ -61,6 +61,87 @@ pub(crate) fn after_commit_reply(operation: &str, change: &str, failure: &AfterC
     CallToolResult { content: vec![ToolContent::Text { text: body.to_string() }], is_error: true }
 }
 
+/// Review F-COMMIT1 sweep (round 3): a saved-file writer that wrote its file
+/// and then failed (a read-back, a later item of a batch). Kind
+/// `failed_after_commit`, `commit_outcome: committed`: the file holds the
+/// change; never a refusal that reads as "nothing was written".
+pub(crate) fn file_written_then_failed(operation: &str, path: &std::path::Path, step: &str, error: &str, extra: Value) -> CallToolResult {
+    let mut body = json!({
+        "message": format!("{operation} wrote {}, then the step '{step}' failed: {error}. Do not repeat this call: the file holds the change. Read it back and decide from what it holds.", path.display()),
+        "error": ToolErrorKind::FailedAfterCommit {
+            operation: operation.to_string(),
+            failed_step: step.to_string(),
+            commit_outcome: CommitOutcome::Committed,
+            retry_safe: false,
+            reason: error.to_string(),
+        },
+        "committed": true,
+        "commit_outcome": CommitOutcome::Committed,
+        "failed_step": step,
+        "written": path.display().to_string(),
+    });
+    if let (Value::Object(m), Value::Object(e)) = (&mut body, extra) {
+        m.extend(e);
+    }
+    CallToolResult { content: vec![ToolContent::Text { text: body.to_string() }], is_error: true }
+}
+
+/// The reply of a live writer whose IPC closure failed with an `Err` after
+/// KiCad had acknowledged a change to this call's client (review H-M1):
+/// the closure cannot say what it did, the client's ledger can. `what`
+/// names the write ("zone", "component placement batch"); `message` is the
+/// closure's error. `None` when the ledger shows no change, so the caller's
+/// own `not_committed` refusal stands. `board_lost`: KiCad no longer
+/// serves the board, so a committed change may be gone with it (`unknown`).
+pub(crate) fn acknowledged_change_reply(what: &str, ledger: &konnect_ipc::MutationLedger, message: &str, board_lost: bool) -> Option<CallToolResult> {
+    let outcome = match ledger.outcome() {
+        CommitOutcome::NotCommitted => return None,
+        _ if board_lost => CommitOutcome::Unknown,
+        outcome => outcome,
+    };
+    let acknowledged = ledger.last_acknowledged.as_deref().unwrap_or("a change");
+    let change = match outcome {
+        // Review R3-L3: what an open commit means on KiCad 10.0.8.
+        CommitOutcome::Unknown if ledger.staged_in_open_commit => format!(
+            "KiCad acknowledged {acknowledged} inside a commit this call did not end, and Konnect could not drop it: the staged item is not on the board until that commit ends, and KiCad refuses further commits from this Konnect process until it is ended (restart the Konnect server, or close and reopen the board in KiCad, to clear it)"
+        ),
+        CommitOutcome::Unknown => format!("KiCad acknowledged {acknowledged}, then stopped serving this board"),
+        _ => format!("KiCad acknowledged {acknowledged}"),
+    };
+    // Review R3-L4: the step that failed after the change, not an earlier
+    // tolerated failure.
+    let step = ledger.failed_after_change.clone().unwrap_or_else(|| "after_commit".to_string());
+    let failure = AfterCommitFailure::new(&step, message).with_outcome(outcome);
+    let mut result = after_commit_reply(&format!("The {what}"), &change, &failure, json!({"acknowledged_command": ledger.last_acknowledged}));
+    let mut body = body_of(&result);
+    body["error"]["operation"] = json!(what);
+    result.content = vec![ToolContent::Text { text: body.to_string() }];
+    Some(result)
+}
+
+/// Review F-COMMIT1 sweep (round 3): the reply of the `ipc!` tools (the
+/// one-call writers of `pcb_routing.rs` and `pcb_components.rs`) for a
+/// failed call, read with what KiCad acknowledged to the call's client, as
+/// `attempt_ipc_write` does: a failure after KiCad took a change is that
+/// change's reply (`failed_after_commit`, committed or unknown), never "KiCAD
+/// must be running" nor a plain refusal.
+pub(crate) fn ipc_tool_failure_reply(failure: konnect_ipc::IpcFailure, ledger: &konnect_ipc::MutationLedger) -> CallToolResult {
+    use konnect_ipc::IpcFailure;
+    let lost = matches!(failure, IpcFailure::Unreachable(_) | IpcFailure::Target { .. });
+    if !matches!(failure, IpcFailure::Uncertain(_)) {
+        if let Some(reply) = acknowledged_change_reply("board change", ledger, &failure.message(), lost) {
+            return reply;
+        }
+    }
+    match failure {
+        IpcFailure::Unreachable(message) => CallToolResult::error(format!("KiCAD must be running with the board loaded (IPC error: {message})")),
+        IpcFailure::Target { error, .. } => crate::tools::ipc_target_error_result(&error),
+        IpcFailure::Rejected(message) => CallToolResult::error(message),
+        IpcFailure::Recovered(message) => crate::tools::ipc_recovered_result(&message),
+        IpcFailure::Uncertain(message) => crate::tools::ipc_uncertain_result(&message),
+    }
+}
+
 /// The reply when a live writer's IPC closure failed before or at its
 /// commit: `commit_outcome: not_committed`, or `unknown` (and kind
 /// `ipc_outcome_unknown`) when the push's outcome is unknown. `verb` is the
@@ -106,6 +187,21 @@ pub(crate) fn with_outcome(result: CallToolResult, outcome: CommitOutcome) -> Ca
     body["commit_outcome"] = json!(outcome);
     body["committed"] = json!(outcome.committed_flag());
     CallToolResult { content: vec![ToolContent::Text { text: body.to_string() }], is_error: result.is_error }
+}
+
+/// Whether a refused live write must be passed on as it is (sync, footprint update): its outcome is
+/// uncertain, recovered or after the commit, or it states (Review H-M1) that
+/// the change may be on KiCad's board. Only a refusal that changed nothing
+/// is rewritten into a preflight conflict.
+pub(crate) fn refusal_may_have_changed_the_board(result: &CallToolResult) -> bool {
+    if matches!(
+        crate::mcp::error::extract_error_kind(result).as_deref(),
+        Some("ipc_outcome_unknown" | "ipc_batch_recovered" | "failed_after_commit")
+    ) {
+        return true;
+    }
+    let stated = crate::mcp::error::commit_outcome_of(&body_of(result));
+    stated.is_some_and(|o| o != konnect_ipc::CommitOutcome::NotCommitted)
 }
 
 #[cfg(test)]

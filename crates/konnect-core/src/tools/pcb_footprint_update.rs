@@ -315,6 +315,10 @@ pub(crate) async fn handle_update_footprints_from_library(
              file directly. Open the requested board in KiCad and retry.",
             reason.premise()
         )),
+        // Review R3-M1: a refusal that states the update may be on KiCad's
+        // board (committed, unknown, recovered, after the commit) is the
+        // reply; only one that changed nothing becomes a preflight conflict.
+        BoardWrite::Refused(result) if crate::tools::commit_outcome::refusal_may_have_changed_the_board(&result) => result,
         BoardWrite::Refused(result) => {
             let message = result
                 .content
@@ -2521,6 +2525,7 @@ mod tests {
             symbol_sheet_filename: "keyboard.kicad_sch".to_string(),
             symbol_footprint_filters: "Test:*".to_string(),
             parent: None,
+            ..Default::default()
         }
     }
 
@@ -3622,10 +3627,17 @@ mod tests {
         }
     }
 
-    fn spawn_planner_mock(
+    fn spawn_planner_mock(board: &Path, footprint: prost_types::Any, fail_update: bool) -> PlannerMock {
+        spawn_planner_mock_with(board, footprint, fail_update, false)
+    }
+
+    /// `fail_end_commit`: EndCommit answers an error (Review R3-M1: KiCad
+    /// holds the staged update and this call cannot say whether it ended).
+    fn spawn_planner_mock_with(
         board: &Path,
         footprint: prost_types::Any,
         fail_update: bool,
+        fail_end_commit: bool,
     ) -> PlannerMock {
         use nng::options::Options;
 
@@ -3738,10 +3750,21 @@ mod tests {
                     let end = kiapi::common::commands::EndCommit::decode(message.value.as_slice())
                         .unwrap();
                     captured.lock().unwrap().commit_actions.push(end.action());
+                    if fail_end_commit {
+                        kiapi::common::ApiResponse {
+                            status: Some(kiapi::common::ApiResponseStatus {
+                                status: kiapi::common::ApiStatusCode::AsBadRequest as i32,
+                                error_message: "mock EndCommit failure".to_string(),
+                            }),
+                            header: None,
+                            message: None,
+                        }
+                    } else {
                     api_reply(builders::pack_any(
                         &kiapi::common::commands::EndCommitResponse {},
                         "kiapi.common.commands.EndCommitResponse",
                     ))
+                    }
                 } else {
                     panic!("unexpected mock request {}", message.type_url);
                 };
@@ -3860,5 +3883,28 @@ mod tests {
             capture.commit_actions,
             vec![kiapi::common::commands::CommitAction::CmaDrop]
         );
+    }
+
+    /// Review R3-M1: an apply whose EndCommit fails after KiCad took the
+    /// staged update is not "conflict, nothing applied": the typed outcome
+    /// (unknown) is the reply.
+    #[tokio::test]
+    async fn an_apply_whose_commit_end_fails_keeps_its_unknown_outcome() {
+        let (_temp, board, items) = plan_fixture();
+        let mock = spawn_planner_mock_with(&board, items[2].clone(), false, true);
+        let context = test_context(&mock.url);
+        let dry_run = handle_update_footprints_from_library(&serde_json::json!({ "board": board }), &context).await.unwrap();
+        let revision = result_json(&dry_run)["plan_revision"].as_str().unwrap().to_string();
+        let failed = handle_update_footprints_from_library(
+            &serde_json::json!({ "board": board, "dry_run": false, "expected_plan_revision": revision }),
+            &context,
+        )
+        .await
+        .unwrap();
+        let body = result_json(&failed);
+        assert!(failed.is_error, "{body}");
+        assert_ne!(body["status"], "conflict", "{body}");
+        assert_eq!(body["commit_outcome"], "unknown", "{body}");
+        assert_eq!(body["error"]["kind"], "ipc_outcome_unknown", "{body}");
     }
 }

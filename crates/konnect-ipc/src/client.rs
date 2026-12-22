@@ -1009,6 +1009,124 @@ pub struct KiCadIpcClient {
     client_name: String,
     bound_board: std::sync::Mutex<Option<BoundBoardTarget>>,
     recovery: Option<std::sync::Mutex<RecoveryWindow>>,
+    /// What KiCad acknowledged to this client (review H-M1); shared with a
+    /// recovery-scoped copy of the client.
+    ledger: std::sync::Arc<std::sync::Mutex<MutationLedger>>,
+}
+
+/// What KiCad acknowledged to one client, so a caller whose closure failed
+/// can say whether the board holds a change (review H-M1, F-COMMIT1 as a
+/// class). Every Konnect tool call makes its own client, so this is "in
+/// this call".
+///
+/// Counted as a change: `FlipItems`, `RevertDocument`, `SaveDocument` and
+/// `RunAction` answered OK, and `CreateItems`, `UpdateItems`, `DeleteItems`
+/// that KiCad answered for at least one item (a request whose every item KiCad
+/// refused changed nothing; an OK answer Konnect cannot read is unknown).
+/// Outside a commit KiCad commits each by itself; inside one they are
+/// staged until `EndCommit` (commit: on the board; drop: gone).
+/// `RefillZones` is not counted: it recomputes fills from the zones on the
+/// board, so repeating it changes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MutationLedger {
+    /// KiCad acknowledged a change outside a commit, or a commit that held
+    /// staged changes.
+    pub committed: bool,
+    /// A commit is open and holds acknowledged changes: KiCad shows them, but
+    /// whether they stay depends on an `EndCommit` this client did not send.
+    pub staged_in_open_commit: bool,
+    /// The last change command KiCad acknowledged.
+    pub last_acknowledged: Option<String>,
+    /// The last command that failed (an error status, or no reply).
+    pub last_failed: Option<String>,
+    /// KiCad answered a change command OK, and its per-item answer could not
+    /// be read: whether it changed the board is unknown.
+    pub unreadable_change: bool,
+    /// Review R3-L4: the first command that failed after KiCad acknowledged
+    /// a change (an earlier, tolerated failure is not the failed step).
+    pub failed_after_change: Option<String>,
+    /// Review R3-L3: a commit this client opened and did not end, by id.
+    pub open_commit_id: Option<String>,
+    /// Review R3-L3: the id of a commit left open by the call that this
+    /// client then dropped (so later commits are not refused).
+    pub dropped_open_commit: Option<String>,
+    open_commit: bool,
+    staged_unreadable: bool,
+}
+
+impl MutationLedger {
+    /// Whether the board holds a change made through this client.
+    pub fn outcome(&self) -> crate::outcome::CommitOutcome {
+        use crate::outcome::CommitOutcome;
+        if self.staged_in_open_commit || self.unreadable_change {
+            CommitOutcome::Unknown
+        } else if self.committed {
+            CommitOutcome::Committed
+        } else {
+            CommitOutcome::NotCommitted
+        }
+    }
+
+    /// Whether KiCad acknowledged any change (committed or staged).
+    pub fn changed(&self) -> bool {
+        self.committed || self.staged_in_open_commit || self.unreadable_change
+    }
+
+    const CHANGES: [&'static str; 4] = ["FlipItems", "RevertDocument", "SaveDocument", "RunAction"];
+
+    fn acknowledged(&mut self, type_name: &str) {
+        let name = type_name.rsplit('.').next().unwrap_or(type_name);
+        if Self::CHANGES.contains(&name) {
+            self.changed_by(name);
+        }
+    }
+
+    /// An item command (`CreateItems`, `UpdateItems`, `DeleteItems`) that
+    /// KiCad answered for at least one item.
+    fn changed_by(&mut self, name: &str) {
+        self.last_acknowledged = Some(name.to_string());
+        if self.open_commit {
+            self.staged_in_open_commit = true;
+        } else {
+            self.committed = true;
+        }
+    }
+
+    fn began_commit(&mut self) {
+        self.open_commit = true;
+    }
+
+    fn ended_commit(&mut self, action: kiapi::common::commands::CommitAction) {
+        if action == kiapi::common::commands::CommitAction::CmaCommit && self.staged_in_open_commit {
+            if self.staged_unreadable {
+                self.unreadable_change = true;
+            } else {
+                self.committed = true;
+            }
+        }
+        self.open_commit = false;
+        self.open_commit_id = None;
+        self.staged_in_open_commit = false;
+        self.staged_unreadable = false;
+    }
+
+    fn unreadable(&mut self, name: &str) {
+        self.last_acknowledged = Some(name.to_string());
+        if self.open_commit {
+            self.staged_in_open_commit = true;
+            self.staged_unreadable = true;
+        } else {
+            self.unreadable_change = true;
+        }
+    }
+
+    fn failed(&mut self, type_name: &str) {
+        let name = type_name.rsplit('.').next().unwrap_or(type_name).to_string();
+        if self.changed() && self.failed_after_change.is_none() {
+            self.failed_after_change = Some(name.clone());
+        }
+        self.last_failed = Some(name);
+    }
 }
 
 #[derive(Clone)]
@@ -1039,7 +1157,18 @@ impl KiCadIpcClient {
             client_name: format!("konnect-{}", std::process::id()),
             bound_board: std::sync::Mutex::new(None),
             recovery: None,
+            ledger: Default::default(),
         }
+    }
+
+    /// What KiCad acknowledged to this client so far (review H-M1).
+    pub fn mutation_ledger(&self) -> MutationLedger {
+        self.ledger.lock().map(|l| l.clone()).unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+    }
+
+    fn with_ledger(&self, f: impl FnOnce(&mut MutationLedger)) {
+        let mut ledger = self.ledger.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(&mut ledger);
     }
 
     /// Create a client with an explicit API token.
@@ -1068,6 +1197,20 @@ impl KiCadIpcClient {
     /// failure, not a [`TransportUnreachable`] one — the caller ran out of
     /// patience, which is no evidence about the endpoint.
     fn send_command_within(
+        &self,
+        command: &impl Message,
+        type_name: &str,
+        recv_timeout: std::time::Duration,
+    ) -> Result<Option<prost_types::Any>> {
+        let answer = self.send_command_unrecorded(command, type_name, recv_timeout);
+        match &answer {
+            Ok(_) => self.with_ledger(|l| l.acknowledged(type_name)),
+            Err(_) => self.with_ledger(|l| l.failed(type_name)),
+        }
+        answer
+    }
+
+    fn send_command_unrecorded(
         &self,
         command: &impl Message,
         type_name: &str,
@@ -1344,6 +1487,7 @@ impl KiCadIpcClient {
                 budget,
                 deadline: None,
             })),
+            ledger: self.ledger.clone(),
         };
         scoped.run_commit(description, operation)
     }
@@ -2248,7 +2392,8 @@ impl KiCadIpcClient {
         let response = unpack_required::<kiapi::common::commands::CreateItemsResponse>(
             self.send_command(&cmd, "kiapi.common.commands.CreateItems")?,
             "CreateItems",
-        )?;
+        )
+        .inspect_err(|_| self.with_ledger(|l| l.unreadable("CreateItems")))?;
         ensure_item_request_ok(response.status, "item creation")?;
         if response.created_items.is_empty() {
             // KiCad 10.0's observed behaviour for a request it ignores: an
@@ -2293,6 +2438,9 @@ impl KiCadIpcClient {
                 rejections.push(format!("item {index}: {} ({message})", code.as_str_name()));
             }
         }
+        if created > 0 {
+            self.with_ledger(|l| l.changed_by("CreateItems"));
+        }
         if created != expected_count {
             anyhow::bail!(
                 "KiCad created {created} of {expected_count} requested items{}{}",
@@ -2327,8 +2475,12 @@ impl KiCadIpcClient {
         let response = unpack_required::<kiapi::common::commands::UpdateItemsResponse>(
             self.send_command(&cmd, "kiapi.common.commands.UpdateItems")?,
             "UpdateItems",
-        )?;
+        )
+        .inspect_err(|_| self.with_ledger(|l| l.unreadable("UpdateItems")))?;
         ensure_item_request_ok(response.status, "item update")?;
+        if response.updated_items.iter().any(|r| r.status.as_ref().is_some_and(|s| s.code() == kiapi::common::commands::ItemStatusCode::IscOk)) {
+            self.with_ledger(|l| l.changed_by("UpdateItems"));
+        }
         if response.updated_items.len() != expected_count {
             anyhow::bail!(
                 "KiCad returned {} update results for {} requested items",
@@ -2389,8 +2541,14 @@ impl KiCadIpcClient {
         let response = unpack_required::<kiapi::common::commands::DeleteItemsResponse>(
             self.send_command(&cmd, "kiapi.common.commands.DeleteItems")?,
             "DeleteItems",
-        )?;
+        )
+        .inspect_err(|_| self.with_ledger(|l| l.unreadable("DeleteItems")))?;
         ensure_item_request_ok(response.status, "item deletion")?;
+        // KiCad 10 never attaches per-item results (see below): an OK
+        // request is a deletion.
+        if response.deleted_items.is_empty() || response.deleted_items.iter().any(|r| r.status() == kiapi::common::commands::ItemDeletionStatus::IdsOk) {
+            self.with_ledger(|l| l.changed_by("DeleteItems"));
+        }
         // KiCad 10 builds per-item results in
         // API_HANDLER_EDITOR::handleDeleteItems and then never attaches them
         // to the response, so `deleted_items` comes back empty on every
@@ -2473,8 +2631,9 @@ impl KiCadIpcClient {
 
     /// Begin a commit (undo group).
     pub fn begin_commit(&self) -> Result<String> {
-        let cmd = kiapi::common::commands::BeginCommit {};
+        let cmd = kiapi::common::commands::BeginCommit::default();
         let response_any = self.send_command(&cmd, "kiapi.common.commands.BeginCommit")?;
+        self.with_ledger(MutationLedger::began_commit);
         let response: kiapi::common::commands::BeginCommitResponse =
             unpack_required(response_any, "BeginCommit")?;
         let id = response
@@ -2484,7 +2643,21 @@ impl KiCadIpcClient {
         if id.is_empty() {
             anyhow::bail!("KiCad returned an empty commit identifier");
         }
+        self.with_ledger(|l| l.open_commit_id = Some(id.clone()));
         Ok(id)
+    }
+
+    /// Review R3-L3: drop a commit this client opened and did not end (a
+    /// call that failed inside it). KiCad keeps a staged change off the
+    /// board until the commit ends, and refuses another commit from this
+    /// process while it is open; the drop discards the staged change, as a
+    /// failed `run_commit` does. Returns the dropped id, or `None` when no
+    /// commit was open or the drop failed (the ledger still says unknown).
+    pub fn drop_open_commit(&self) -> Option<String> {
+        let id = self.mutation_ledger().open_commit_id?;
+        self.end_commit(&id, kiapi::common::commands::CommitAction::CmaDrop, "Konnect: drop a commit a failed call left open").ok()?;
+        self.with_ledger(|l| l.dropped_open_commit = Some(id.clone()));
+        Some(id)
     }
 
     /// End a commit (push or drop).
@@ -2500,11 +2673,12 @@ impl KiCadIpcClient {
             }),
             action: action as i32,
             message: message.to_string(),
+            ..Default::default()
         };
-        let _: kiapi::common::commands::EndCommitResponse = unpack_required(
-            self.send_command(&cmd, "kiapi.common.commands.EndCommit")?,
-            "EndCommit",
-        )?;
+        let answer = self.send_command(&cmd, "kiapi.common.commands.EndCommit")?;
+        // KiCad answered OK: the commit was published or dropped.
+        self.with_ledger(|l| l.ended_commit(action));
+        let _: kiapi::common::commands::EndCommitResponse = unpack_required(answer, "EndCommit")?;
         Ok(())
     }
 
@@ -4165,6 +4339,7 @@ impl KiCadIpcClient {
                     solder_mask_settings: extras.solder_mask_margin.map(|margin| {
                         kiapi::board::types::SolderMaskOverrides {
                             solder_mask_margin: Some(crate::builders::distance(margin)),
+                            ..Default::default()
                         }
                     }),
                     solder_paste_settings: (extras.solder_paste_margin.is_some()
@@ -7218,5 +7393,103 @@ mod stackup_tests {
         assert_eq!(stackup.edge_connector, "unknown");
         assert!(!stackup.has_edge_plating);
         assert!(stackup.layers.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod mutation_ledger_tests {
+    use super::MutationLedger;
+    use crate::gen::kiapi::common::commands::CommitAction;
+    use crate::outcome::CommitOutcome;
+
+    #[test]
+    fn a_change_outside_a_commit_is_committed_and_reads_are_not_changes() {
+        let mut l = MutationLedger::default();
+        l.acknowledged("kiapi.common.commands.GetItems");
+        l.acknowledged("kiapi.board.commands.RefillZones");
+        assert_eq!(l.outcome(), CommitOutcome::NotCommitted);
+        l.acknowledged("kiapi.common.commands.CreateItems");
+        assert_eq!(l.outcome(), CommitOutcome::NotCommitted, "an item command counts by its per-item answer");
+        l.changed_by("CreateItems");
+        assert_eq!(l.outcome(), CommitOutcome::Committed);
+        assert_eq!(l.last_acknowledged.as_deref(), Some("CreateItems"));
+        let mut u = MutationLedger::default();
+        u.unreadable("UpdateItems");
+        assert_eq!(u.outcome(), CommitOutcome::Unknown);
+        let mut f = MutationLedger::default();
+        f.acknowledged("kiapi.board.commands.FlipItems");
+        assert_eq!(f.outcome(), CommitOutcome::Committed);
+    }
+
+    #[test]
+    fn staged_changes_follow_the_end_of_their_commit() {
+        let mut l = MutationLedger::default();
+        l.began_commit();
+        l.changed_by("UpdateItems");
+        assert_eq!(l.outcome(), CommitOutcome::Unknown, "staged in an open commit");
+        l.ended_commit(CommitAction::CmaDrop);
+        assert_eq!(l.outcome(), CommitOutcome::NotCommitted, "dropped");
+        l.began_commit();
+        l.ended_commit(CommitAction::CmaCommit);
+        assert_eq!(l.outcome(), CommitOutcome::NotCommitted, "an empty commit changes nothing");
+        l.began_commit();
+        l.changed_by("DeleteItems");
+        l.ended_commit(CommitAction::CmaCommit);
+        assert_eq!(l.outcome(), CommitOutcome::Committed);
+        let mut d = MutationLedger::default();
+        d.began_commit();
+        d.unreadable("UpdateItems");
+        d.ended_commit(CommitAction::CmaDrop);
+        assert_eq!(d.outcome(), CommitOutcome::NotCommitted, "an unreadable answer in a dropped commit is gone with it");
+        l.failed("kiapi.common.commands.GetItems");
+        assert_eq!(l.outcome(), CommitOutcome::Committed, "a failed read after it changes nothing");
+        assert_eq!(l.last_failed.as_deref(), Some("GetItems"));
+        assert_eq!(l.failed_after_change.as_deref(), Some("GetItems"));
+    }
+
+    /// Review R3-L5: every command this crate sends is classified for the
+    /// ledger. A new command fails this test until it is put in one list,
+    /// so a new board change cannot go uncounted.
+    #[test]
+    fn every_command_the_client_sends_is_classified_for_the_ledger() {
+        // Counted on KiCad's OK (MutationLedger::CHANGES).
+        let changes = MutationLedger::CHANGES;
+        // Counted by KiCad's per-item answer (changed_by / unreadable).
+        let items = ["CreateItems", "UpdateItems", "DeleteItems"];
+        // Commit bracket (began_commit / ended_commit).
+        let commits = ["BeginCommit", "EndCommit"];
+        // Not a board change: reads, the selection, and RefillZones (a
+        // repeated refill gives the same fills).
+        let not_changes = [
+            "Ping", "GetVersion", "GetItems", "GetNets", "GetOpenDocuments", "GetSelection", "GetTitleBlockInfo", "GetNetClassForNets",
+            "GetBoundingBox", "GetBoardStackup", "GetBoardLayerName", "GetBoardEnabledLayers", "SaveDocumentToString",
+            "AddToSelection", "RemoveFromSelection", "ClearSelection", "RefillZones",
+        ];
+        let mut sent = std::collections::BTreeSet::new();
+        for source in [include_str!("client.rs")] {
+            for (at, _) in source.match_indices(".commands.") {
+                let name: String = source[at + ".commands.".len()..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+                if !name.is_empty() && !name.ends_with("Response") && source[..at].ends_with(|c: char| c.is_ascii_lowercase()) && source[..at].rsplit('"').next().is_some_and(|p| p.starts_with("kiapi.")) {
+                    sent.insert(name);
+                }
+            }
+        }
+        assert!(sent.contains("CreateItems") && sent.contains("RefillZones"), "the scan finds the commands: {sent:?}");
+        let unclassified: Vec<&String> = sent.iter().filter(|n| ![&changes[..], &items[..], &commits[..], &not_changes[..]].iter().any(|l| l.contains(&n.as_str()))).collect();
+        assert!(unclassified.is_empty(), "commands sent but not classified for MutationLedger: {unclassified:?}");
+    }
+
+    /// Review R3-L4: a failure before any change is not the failed step;
+    /// the first failure after it is.
+    #[test]
+    fn the_failed_step_is_the_first_failure_after_the_change() {
+        let mut l = MutationLedger::default();
+        l.failed("kiapi.board.commands.GetNets");
+        assert_eq!(l.failed_after_change, None);
+        l.changed_by("CreateItems");
+        l.failed("kiapi.board.commands.RefillZones");
+        l.failed("kiapi.common.commands.GetItems");
+        assert_eq!(l.failed_after_change.as_deref(), Some("RefillZones"));
+        assert_eq!(l.last_failed.as_deref(), Some("GetItems"));
     }
 }

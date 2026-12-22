@@ -823,7 +823,11 @@ impl<'a> BoardCopper<'a> {
         for i in 0..items.len() {
             for j in i + 1..items.len() {
                 let (a, b) = (&items[i], &items[j]);
-                if (a.fill && b.fill) || (a.pad && b.pad) || !overlaps(a.span, b.span) {
+                // Review G-L5: as KiCad's connectivity, items join where their
+                // copper meets on a shared layer, two pads and two fills of one
+                // layer included (docdb kicad-10-0-8-connectivity-algo
+                // 899-940, 1003-1035; was: never pad to pad, never fill to fill).
+                if !overlaps(a.span, b.span) {
                     continue;
                 }
                 if polygon_distance(&a.outline, &b.outline) <= a.reach + b.reach + 1e-3 {
@@ -1039,6 +1043,30 @@ mod tests {
         assert!(!PlaneNets::read(&board("signal", &three, ""), &DesignIntent::default()).is_plane("+5V"));
         let p = PlaneNets::read(&board("power", &two, ""), &DesignIntent::default());
         assert!(p.is_plane("GND") && p.is_plane("+5V"), "split power layer: both rails are planes");
+    }
+
+    /// Review G-L5: as KiCad, two overlapping pads of one net are one piece,
+    /// and so are two overlapping fills of one net on one layer; fills on
+    /// different layers are not.
+    #[test]
+    fn overlapping_pads_and_same_layer_fills_join_as_in_kicad() {
+        let fill = |x0: f64, x1: f64, layer: &str| format!(
+            "(zone (net \"GND\") (layer \"{layer}\") (polygon (pts (xy {x0} 0) (xy {x1} 0) (xy {x1} 5) (xy {x0} 5))) (filled_polygon (layer \"{layer}\") (pts (xy {x0} 0) (xy {x1} 0) (xy {x1} 5) (xy {x0} 5))))"
+        );
+        let text = format!(
+            "(kicad_pcb (layers (0 \"F.Cu\" signal) (2 \"B.Cu\" signal))
+              (footprint \"X\" (layer \"F.Cu\") (at 30 30) (property \"Reference\" \"U1\")
+                (pad \"1\" smd rect (at 0 0) (size 2 2) (layers \"F.Cu\") (net \"GND\"))
+                (pad \"1\" smd rect (at 1.5 0) (size 2 2) (layers \"F.Cu\") (net \"GND\")))
+              {} {} {})",
+            fill(0.0, 10.0, "F.Cu"), fill(8.0, 20.0, "F.Cu"), fill(8.0, 20.0, "B.Cu")
+        );
+        let tree = konnect_sexp::parse_sexp(&text).unwrap();
+        let copper = BoardCopper::read(&tree);
+        let islands = copper.islands("GND");
+        assert_eq!(islands.pad_root.len(), 2);
+        assert_eq!(islands.pad_root[0], islands.pad_root[1], "overlapping pads are one piece");
+        assert_eq!(islands.fill_roots.len(), 2, "the two F.Cu fills are one piece, the B.Cu fill another: {:?}", islands.fill_roots);
     }
 
     /// Re-review Q4: a local island on a power layer is a plane only when

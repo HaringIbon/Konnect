@@ -28,29 +28,24 @@ use std::path::{Path, PathBuf};
 macro_rules! ipc {
     ($ctx:expr, $args:expr, |$c:ident| $body:expr) => {{
         let requested_board = get_path($args, "board")?;
-        match with_board_ipc_classified($ctx, &requested_board, move |$c, _| $body).await? {
+        // Review F-COMMIT1 sweep (round 3): read what KiCad acknowledged to
+        // this call's client after the body. Only an unreachable transport
+        // justifies "KiCAD must be running" (a refusal on the request's
+        // merits is its own message), and a failure after a change is that
+        // change's reply (`commit_outcome::ipc_tool_failure_reply`).
+        let ledger_cell: std::sync::Arc<std::sync::Mutex<konnect_ipc::MutationLedger>> = Default::default();
+        let ledger_out = ledger_cell.clone();
+        let answer = with_board_ipc_classified($ctx, &requested_board, move |$c, _| {
+            #[allow(clippy::redundant_closure_call)]
+            let answer = (|| $body)();
+            *ledger_out.lock().unwrap_or_else(|p| p.into_inner()) = $c.mutation_ledger();
+            answer
+        })
+        .await?;
+        let ledger = ledger_cell.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        match answer {
             Ok(v) => v,
-            // Only an unreachable transport justifies "KiCAD must be running".
-            // This used to say it for every failure, so a tool that refused a
-            // request on its merits — "a polygon needs at least 3 points" —
-            // told the reader to start a KiCad that was already running, with
-            // the actual reason parenthesised after a false statement.
-            Err(konnect_ipc::IpcFailure::Unreachable(msg)) => {
-                return Ok(CallToolResult::error(format!(
-                    "KiCAD must be running with the board loaded (IPC error: {})",
-                    msg
-                )))
-            }
-            Err(konnect_ipc::IpcFailure::Target { error, .. }) => {
-                return Ok(crate::tools::ipc_target_error_result(&error))
-            }
-            Err(konnect_ipc::IpcFailure::Rejected(msg)) => return Ok(CallToolResult::error(msg)),
-            Err(konnect_ipc::IpcFailure::Recovered(msg)) => {
-                return Ok(crate::tools::ipc_recovered_result(&msg))
-            }
-            Err(konnect_ipc::IpcFailure::Uncertain(msg)) => {
-                return Ok(crate::tools::ipc_uncertain_result(&msg))
-            }
+            Err(failure) => return Ok(crate::tools::commit_outcome::ipc_tool_failure_reply(failure, &ledger)),
         }
     }};
 }

@@ -291,6 +291,36 @@ fn review_h4_the_row_rule_is_an_estimate_and_never_dooms() {
     assert_eq!((report.interior_crossing_ring, report.ring_gap_capacity, report.layers_lower_bound), (36, 28, Some(2)));
 }
 
+/// Review G-L3: an interior ball whose airwires all end inside the ring (a
+/// part under the BGA, another interior ball) need not cross it, so the
+/// lower bound does not count it; one wired outside still counts.
+#[test]
+fn the_grid_lower_bound_counts_only_nets_that_leave_the_ring() {
+    let mut pads = Vec::new();
+    for j in 0..8 {
+        for i in 0..8 {
+            pads.push(PackagePad { number: format!("{i}{j}"), net: Some(format!("B{i}{j}")), local: (i as f64 * 0.8, j as f64 * 0.8), half: (0.2, 0.2), demand: true, round: true, rule: None });
+        }
+    }
+    let package = Package { reference: "U9".into(), pads, rotation: 0.0 };
+    // Every pad's airwire ends 10 mm away (outside), except the 36 interior
+    // balls, whose far ends sit under the package centre.
+    let destinations: Vec<Vec<(f64, f64)>> = package
+        .pads
+        .iter()
+        .map(|p| {
+            let interior = p.local.0 > 0.1 && p.local.0 < 5.5 && p.local.1 > 0.1 && p.local.1 < 5.5;
+            vec![if interior { (2.8, 2.8) } else { (p.local.0 - 10.0, p.local.1) }]
+        })
+        .collect();
+    let report = escape::analyse_package(&package, &destinations, 0.127, 0.127, (0.127, 0.127));
+    assert_eq!((report.interior_crossing_ring, report.layers_lower_bound), (0, Some(1)), "nothing must cross the ring");
+    let mut one_out = destinations.clone();
+    one_out[9] = vec![(-10.0, 0.8)]; // ball (1,1) is wired outside
+    let report = escape::analyse_package(&package, &one_out, 0.127, 0.127, (0.127, 0.127));
+    assert_eq!(report.interior_crossing_ring, 1);
+}
+
 #[test]
 fn a_ring_pad_wired_to_a_part_underneath_needs_a_via_outside_the_ring() {
     let under = "(footprint \"C\" (layer \"B.Cu\") (at 10 10) (property \"Reference\" \"C9\") \
@@ -1218,7 +1248,10 @@ fn n1_rip_up_advice_followed_converges_or_says_stop() {
     let ripped: Vec<String> = advice["rip_up_nets"].as_array().unwrap().iter().map(|r| r["net"].as_str().unwrap().to_string()).collect();
     assert_eq!(ripped, ["X", "Y"]);
     // Followed: X and Y ripped and routed again along the same lines; N still open.
-    let second = run(blockers, Some(first["rip_up_state"].clone()));
+    // Review D5: the caller says it ran the advice (`rerouted: true`).
+    let mut followed = first["rip_up_state"].clone();
+    followed["rerouted"] = json!(true);
+    let second = run(blockers, Some(followed.clone()));
     let names: Vec<&str> = second["needs_action"].as_array().unwrap().iter().map(|a| a["action"].as_str().unwrap()).collect();
     assert!(names.contains(&"stop_rip_up") && !names.contains(&"rip_up_and_reroute"), "{names:?}");
     let stop = second["needs_action"].as_array().unwrap().iter().find(|a| a["action"] == "stop_rip_up").unwrap();
@@ -1229,7 +1262,7 @@ fn n1_rip_up_advice_followed_converges_or_says_stop() {
     // Followed, and N routed this time: the open set shrank; no stop, no rip-up.
     let routed = format!("{blockers}(segment (start 3.8 10) (end 16.2 10) (width 0.2) (layer \"F.Cu\") (net \"N\"))");
     let m = model(20.0, 20.0, &format!("{parts}{routed}"));
-    let third = analyse(&m, &rules(), &[], None, &Options { previous: Some(first["rip_up_state"].clone()), ..options() }).unwrap();
+    let third = analyse(&m, &rules(), &[], None, &Options { previous: Some(followed), ..options() }).unwrap();
     assert!(third["needs_action"].as_array().unwrap().iter().all(|a| a["action"] != "stop_rip_up" && a["action"] != "rip_up_and_reroute"), "{}", third["needs_action"]);
 }
 
@@ -1260,4 +1293,101 @@ fn the_tiebreak_group_is_a_structured_field() {
     let empty = model(20.0, 20.0, "");
     let fine = analyse(&empty, &rules(), &[], None, &options()).unwrap();
     assert!(fine["tiebreak"].is_null(), "{}", fine["verdict"]);
+}
+
+/// Review H-L2: the fab rules' board-wide spacing floors (physical
+/// clearance, no net) raise a smaller class clearance for planning; a rule
+/// for pads or plated holes only, or one naming a net, is no floor.
+#[test]
+fn a_board_wide_fab_floor_raises_a_smaller_class_clearance() {
+    let project = json!({"net_settings": {"classes": [{"name": "Default", "track_width": 0.15, "clearance": 0.15}]}});
+    let dru = "(version 1)
+(rule \"fab: jlcpcb track spacing, outer\"
+  (severity error)
+  (layer outer)
+  (condition \"A.Type == 'track' && B.Type == A.Type && A.Net != B.Net\")
+  (constraint physical_clearance (min 0.127mm)))
+(rule \"fab: jlcpcb track to pad\"
+  (severity error)
+  (condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\")
+  (constraint physical_clearance (min 0.2mm)))
+(rule \"fab: jlcpcb pad/via to pad/via\"
+  (condition \"A.isPlated() && B.isPlated() && A.Net != B.Net\")
+  (constraint physical_clearance (min 0.3mm)))
+(rule \"pads\"
+  (condition \"A.Type == 'pad' && B.Type == 'pad'\")
+  (constraint clearance (min 0.4mm)))
+(rule \"hv\"
+  (condition \"A.NetName == '/HV'\")
+  (constraint clearance (min 0.5mm)))
+";
+    let r = NetRules::from_project(Some(&project)).with_dru(dru);
+    assert_eq!(r.clearance_floor(), Some((0.2, "fab: jlcpcb track to pad")));
+    assert_eq!(r.rule("/SIG"), (0.15, 0.2), "planned at the floor, not the class 0.15");
+    assert_eq!(r.rule("/HV"), (0.15, 0.5), "a net's own rule still wins when larger");
+    assert_eq!(r.class_rule("/SIG"), (0.15, 0.15), "the class itself is unchanged");
+    assert_eq!(NetRules::from_project(Some(&project)).clearance_floor(), None);
+}
+
+/// Review R3-M2 / R3-L1 (the reviewer's probe as assertions): only a rule
+/// on item types alone (any case), on every layer, is the planning floor;
+/// class, region, part, pair, zone, graphic and layer rules are listed as
+/// not applied, with why.
+#[test]
+fn only_rules_on_item_types_on_every_layer_are_the_planning_floor() {
+    let cases: &[(&str, &str, Option<f64>)] = &[
+        ("fab track to pad", "(condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\") (constraint physical_clearance (min 0.2mm))", Some(0.2)),
+        ("capital types", "(condition \"A.Type == 'Pad' && B.Type == 'Track'\") (constraint clearance (min 0.3mm))", Some(0.3)),
+        ("no condition", "(constraint clearance (min 0.25mm))", Some(0.25)),
+        ("hasNetclass", "(condition \"A.hasNetclass('HV')\") (constraint clearance (min 1.5mm))", None),
+        ("insideArea", "(condition \"A.insideArea('HV')\") (constraint clearance (min 1.5mm))", None),
+        ("intersectsCourtyard", "(condition \"A.intersectsCourtyard('U3')\") (constraint clearance (min 0.6mm))", None),
+        ("track to zone", "(condition \"A.Type == 'track' && B.Type == 'zone'\") (constraint clearance (min 0.5mm))", None),
+        ("track to graphic", "(condition \"A.Type == 'track' && B.Type == 'graphic'\") (constraint physical_clearance (min 0.8mm))", None),
+        ("inDiffPair", "(condition \"A.inDiffPair('*')\") (constraint clearance (min 0.4mm))", None),
+        ("via to via", "(condition \"A.Type == 'via' && B.Type == 'via'\") (constraint clearance (min 0.7mm))", None),
+        ("one layer", "(layer \"In1.Cu\") (constraint clearance (min 0.4mm))", None),
+        ("or", "(condition \"A.Type == 'track' || A.Type == 'zone'\") (constraint clearance (min 0.4mm))", None),
+    ];
+    for (what, body, floor) in cases {
+        let r = NetRules::from_project(None).with_dru(&format!("(version 1)\n(rule \"{what}\" {body})\n"));
+        assert_eq!(r.clearance_floor().map(|(mm, _)| mm), *floor, "{what}");
+        let report = r.floor_report();
+        if floor.is_none() {
+            let listed = report["not_applied"].as_array().unwrap();
+            assert_eq!(listed.len(), 1, "{what}: {report}");
+            assert_eq!(listed[0]["rule"], *what, "{what}: {report}");
+            assert!(listed[0]["why"].as_str().is_some_and(|w| !w.is_empty()), "{what}: {report}");
+        } else {
+            assert_eq!(report["applied"]["rule"], *what, "{what}: {report}");
+        }
+    }
+    // A net's own rule is the net's, not a floor nor "not applied".
+    let named = NetRules::from_project(None).with_dru("(version 1)\n(rule \"hv\" (condition \"A.NetClass == 'HV'\") (constraint clearance (min 1.5mm)))\n");
+    assert_eq!(named.clearance_floor(), None);
+    assert_eq!(named.floor_report()["not_applied"], json!([]));
+}
+
+/// Review R3-M2: the caller declines the floor (intent clearance_floor:
+/// "class"): planning at class clearance, the report says so.
+#[test]
+fn a_declined_floor_plans_at_class_clearance_and_says_so() {
+    let project = json!({"net_settings": {"classes": [{"name": "Default", "track_width": 0.15, "clearance": 0.15}]}});
+    let dru = "(version 1)\n(rule \"fab: jlcpcb track to pad\" (condition \"A.Type == 'pad' && B.Type == 'track' && A.Net != B.Net\") (constraint physical_clearance (min 0.2mm)))\n";
+    let r = NetRules::from_project(Some(&project)).with_dru(dru).declining_floor();
+    assert_eq!(r.rule("/SIG"), (0.15, 0.15));
+    assert_eq!(r.clearance_floor(), None);
+    let report = r.floor_report();
+    assert_eq!(report["declined"], json!(true));
+    assert_eq!(report["found"]["rule"], "fab: jlcpcb track to pad");
+    assert!(report["note"].as_str().unwrap().contains("backstop"), "{report}");
+    // Through the intent file beside the board.
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("b.kicad_pcb");
+    std::fs::write(&board, "(kicad_pcb)").unwrap();
+    std::fs::write(board.with_extension("kicad_pro"), project.to_string()).unwrap();
+    std::fs::write(board.with_extension("kicad_dru"), dru).unwrap();
+    assert_eq!(NetRules::for_board(&board).unwrap().rule("/SIG"), (0.15, 0.2), "default: the floor");
+    std::fs::write(dir.path().join("b.intent.json"), r#"{"schema": 1, "clearance_floor": "class"}"#).unwrap();
+    assert_eq!(NetRules::for_board(&board).unwrap().rule("/SIG"), (0.15, 0.15), "declined");
 }
