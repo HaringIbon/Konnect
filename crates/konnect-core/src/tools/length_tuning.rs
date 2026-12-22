@@ -187,6 +187,17 @@ fn edit_for(s: &Seg, m: &Meander, left: bool) -> TidyEdit {
     }
 }
 
+/// How close the meander's bumps come to the net's own other copper, mm. The
+/// parts that stay on the old track's line are not counted: they are where
+/// copper already was.
+fn own_net_clearance(tree: &konnect_sexp::SexpNode, edit: &TidyEdit) -> f64 {
+    let (first, last) = (edit.add[0].2, edit.add[edit.add.len() - 1].3);
+    let run = (last.0 - first.0).hypot(last.1 - first.1);
+    let off_line = |p: Pt| ((last.0 - first.0) * (p.1 - first.1) - (last.1 - first.1) * (p.0 - first.0)).abs() / run > 1e-6;
+    let bumps: Vec<(Pt, Pt)> = edit.add.iter().filter(|t| off_line(t.2) || off_line(t.3)).map(|t| (t.2, t.3)).collect();
+    crate::tools::hidden_shorts::own_net_gap(tree, &edit.net, &edit.remove[0], &edit.add[0].0, edit.add[0].1, &bumps)
+}
+
 // ─── Handler ─────────────────────────────────────────────────────────────────
 
 fn refuse(field: &str, reason: String) -> CallToolResult {
@@ -238,7 +249,13 @@ async fn handle_tune_track_length(args: &Value, ctx: &ToolContext) -> anyhow::Re
         _ => return Ok(invalid_arg("side", "must be both, left or right")),
     };
     let match_net = args["match_net"].as_str();
-    let fixed = args["target_length_mm"].as_f64();
+    let fixed = args["target_length_mm"].as_f64().filter(|t| *t > 0.0);
+    if fixed.is_none() && !args["target_length_mm"].is_null() {
+        return Ok(invalid_arg("target_length_mm", "must be a number above 0"));
+    }
+    if args["max_trials"].as_f64().is_some_and(|n| n.fract() != 0.0) {
+        return Ok(invalid_arg("max_trials", "must be a whole number"));
+    }
     if match_net.is_some() == fixed.is_some() {
         return Ok(invalid_arg("target_length_mm", "give exactly one of target_length_mm and match_net"));
     }
@@ -348,7 +365,19 @@ async fn handle_tune_track_length(args: &Value, ctx: &ToolContext) -> anyhow::Re
     let planned = candidates.len();
     let mut rejected = Vec::new();
     let mut chosen = None;
-    for edit in candidates.into_iter().take(max_trials) {
+    let mut trials = 0;
+    for edit in candidates {
+        if trials == max_trials {
+            break;
+        }
+        // DRC allows copper of one net to touch; a bump that does adds length
+        // on paper only. One track width keeps it clear.
+        let gap = own_net_clearance(&tree, &edit);
+        if gap < edit.add[0].1 {
+            rejected.push(json!({"segment": edit.remove, "at": [r3(edit.at.0), r3(edit.at.1)], "shape": edit.shape, "why": format!("a bump comes within {:.3} mm of this net's own copper (pad, via or track), which would shorten the path", gap.max(0.0))}));
+            continue;
+        }
+        trials += 1;
         let (accepted, refused, _) = route_quality::accept(&ctx.config.kicad_cli, &file, &before, vec![edit], Some(&intent)).await?;
         rejected.extend(refused.into_iter().map(|(e, why)| json!({"segment": e.remove, "at": [r3(e.at.0), r3(e.at.1)], "shape": e.shape, "why": why})));
         if let Some(edit) = accepted.into_iter().next() {
@@ -357,7 +386,7 @@ async fn handle_tune_track_length(args: &Value, ctx: &ToolContext) -> anyhow::Re
         }
     }
     body["placements_possible"] = json!(planned);
-    body["drc_trials"] = json!(rejected.len() + usize::from(chosen.is_some()));
+    body["drc_trials"] = json!(trials);
     body["rejected"] = json!(rejected);
     let Some(edit) = chosen else {
         let message = format!(
@@ -372,7 +401,7 @@ async fn handle_tune_track_length(args: &Value, ctx: &ToolContext) -> anyhow::Re
     let after_tree = konnect_sexp::parse_sexp(&after_text).context("parse the tuned board")?;
     let after = routed_length(&after_tree, &intent, &net).context("the tuned net has no copper")?;
     if (after.mm - target).abs() > tolerance || !after.unjoined.is_empty() {
-        anyhow::bail!("the meander measures {:.4} mm for a {target:.4} mm target; nothing was changed", after.mm);
+        return Ok(refuse("tolerance_mm", format!("the meander measures {:.4} mm on the board's grid for a {target:.4} mm target; allow a larger tolerance_mm", after.mm)));
     }
     body["length_after_mm"] = json!(r3(after.mm));
     body["edits"] = json!([{"segment_replaced": edit.remove, "layer": edit.add[0].0, "at": [r3(edit.at.0), r3(edit.at.1)], "segments_added": edit.add.len(), "added_mm": r3(edit.length_after - edit.length_before), "shape": edit.shape}]);
@@ -472,6 +501,24 @@ mod tests {
         }
     }
 
+    /// Review B1: a bump on the net's own pad, via or track adds no length.
+    #[test]
+    fn a_bump_over_the_nets_own_copper_is_seen() {
+        let clear = |more: &str, m: &Meander| {
+            let tree = konnect_sexp::parse_sexp(&board(more, false)).unwrap();
+            let seg = route_quality::segments(&tree).into_iter().find(|s| s.uuid.ends_with("a1")).unwrap();
+            own_net_clearance(&tree, &edit_for(&seg, m, true))
+        };
+        let two = Meander { bumps: 2, amplitude: 1.2, chamfer: 0.2, pitch: 0.8 };
+        assert!(clear("", &two) > 5.0, "{}", clear("", &two));
+        // A via of A where the bumps go, and a stub of A beside them.
+        let via = "\t(via (at 25 9.2) (size 0.6) (drill 0.3) (layers \"F.Cu\" \"B.Cu\") (net \"A\") (uuid \"00000000-0000-4000-8000-0000000000c1\"))\n";
+        assert!(clear(via, &two) < 0.0);
+        // Bumps along the whole run reach the end pads.
+        let long = Meander { bumps: 18, amplitude: 1.0, chamfer: 0.2, pitch: 0.838 };
+        assert!(clear("", &long) < 0.2, "{}", clear("", &long));
+    }
+
     #[test]
     fn capacity_is_what_the_shapes_reach() {
         for run in [1.0, 2.0, 5.0, 12.3, 40.0] {
@@ -536,6 +583,8 @@ mod tests {
             (json!({"target_length_mm": 500}), "can take"),
             (json!({"match_net": "B", "segment": "00000000-0000-4000-8000-0000000000b1"}), "KIID"),
             (json!({"match_net": "B", "side": "up"}), "both, left or right"),
+            (json!({"target_length_mm": "34"}), "must be a number"),
+            (json!({"match_net": "B", "max_trials": 2.5}), "whole number"),
             (json!({"match_net": "B", "spacing_widths": 0}), "from 1 to 10"),
         ] {
             let (err, body, after) = call(&text, "", extra.clone()).await;

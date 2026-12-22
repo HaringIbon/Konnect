@@ -96,9 +96,9 @@ impl Request {
         let text = |v: &Value, field: &str| {
             v.as_str()
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && !s.contains(char::is_control))
                 .map(str::to_string)
-                .ok_or_else(|| invalid_arg(field, "must be a nonblank string"))
+                .ok_or_else(|| invalid_arg(field, "must be a nonblank string on one line"))
         };
         let mut copper = Vec::new();
         for (i, c) in args["copper"].as_array().into_iter().flatten().enumerate() {
@@ -222,9 +222,14 @@ fn stackup_block(request: &Request, old: Option<&str>) -> (String, f64) {
         items.push(format!("(layer {}\n\t\t\t\t(type \"copper\")\n\t\t\t\t(thickness {})\n\t\t\t)", quoted(layer), num(*thickness)));
         if let Some(d) = request.dielectrics.get(i) {
             total += d.thickness;
+            // The colour is the board's own; the request does not state one.
+            let color = kept_layer(&format!("dielectric {}", i + 1))
+                .and_then(|old| child_blocks(&old, 0).into_iter().map(|(a, b)| old[a..b].to_string()).find(|c| head(c) == "color"))
+                .map(|c| format!("\n\t\t\t\t{c}"))
+                .unwrap_or_default();
             let loss = d.loss.map(|l| format!("\n\t\t\t\t(loss_tangent {})", num(l))).unwrap_or_default();
             items.push(format!(
-                "(layer \"dielectric {}\"\n\t\t\t\t(type {})\n\t\t\t\t(thickness {})\n\t\t\t\t(material {})\n\t\t\t\t(epsilon_r {}){loss}\n\t\t\t)",
+                "(layer \"dielectric {}\"\n\t\t\t\t(type {}){color}\n\t\t\t\t(thickness {})\n\t\t\t\t(material {})\n\t\t\t\t(epsilon_r {}){loss}\n\t\t\t)",
                 i + 1,
                 quoted(&d.kind),
                 num(d.thickness),
@@ -431,11 +436,12 @@ mod tests {
             .replace("(copper_finish \"None\")", "(copper_finish \"ENIG\")")
             .replace("(dielectric_constraints no)", "(dielectric_constraints yes)\n\t\t\t(edge_plating yes)")
             .replacen("(type \"Top Solder Mask\")", "(type \"Top Solder Mask\")\n\t\t\t\t(color \"Black\")", 1)
-            .replacen("(thickness 0.01)", "(thickness 0.025)", 1);
+            .replacen("(thickness 0.01)", "(thickness 0.025)", 1)
+            .replacen("(type \"core\")", "(type \"core\")\n\t\t\t\t(color \"PTFE natural\")", 1);
         let mut second = first.clone();
         second.copper[0].1 = 0.07;
         let (out, total) = board_with_stackup(&text, &second).unwrap();
-        for kept in ["(copper_finish \"ENIG\")", "(dielectric_constraints yes)", "(edge_plating yes)", "(color \"Black\")", "(thickness 0.025)"] {
+        for kept in ["(copper_finish \"ENIG\")", "(dielectric_constraints yes)", "(edge_plating yes)", "(color \"Black\")", "(color \"PTFE natural\")", "(thickness 0.025)"] {
             assert!(out.contains(kept), "{kept} was lost: {out}");
         }
         assert!((total - (1.6062 + 0.035 + 0.015)).abs() < 1e-9, "{total}");

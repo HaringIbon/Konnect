@@ -8,7 +8,10 @@
 //! The board text still says which net each item belongs to, so the overlap is
 //! found from there and added to the report.
 //!
-//! Covered: tracks, arcs (as chords), vias and pads. Zone fills are not: KiCad
+//! Covered: tracks, arcs (as chords), vias and pads. Left out, so that nothing
+//! legal is called a short: custom and chamfered pads (their outline here is
+//! larger than the copper), and tracks of tied nets where they meet their net
+//! tie. A via with unused layers removed counts by its drill only. Zone fills are not: KiCad
 //! keeps them clear of other nets when it fills them.
 
 use crate::tools::cli::{DrcReport, DrcViolation, ReportItem, ReportPos};
@@ -32,6 +35,10 @@ struct Copper {
     half_width: f64,
     outline: Vec<Pt>,
     bbox: (f64, f64, f64, f64),
+    /// The owning footprint of a pad.
+    footprint: Option<String>,
+    /// Whether the outline is the copper, not a shape around it.
+    exact: bool,
 }
 
 fn bbox(points: impl Iterator<Item = Pt>, grow: f64) -> (f64, f64, f64, f64) {
@@ -41,7 +48,7 @@ fn bbox(points: impl Iterator<Item = Pt>, grow: f64) -> (f64, f64, f64, f64) {
 
 fn line(net: String, uuid: Option<String>, label: String, layers: Option<BTreeSet<String>>, lines: Vec<(Pt, Pt)>, half_width: f64) -> Copper {
     let bbox = bbox(lines.iter().flat_map(|l| [l.0, l.1]), half_width);
-    Copper { net, uuid, label, layers, lines, half_width, outline: Vec::new(), bbox }
+    Copper { net, uuid, label, layers, lines, half_width, outline: Vec::new(), bbox, footprint: None, exact: true }
 }
 
 fn copper(tree: &SexpNode) -> Vec<Copper> {
@@ -58,6 +65,12 @@ fn copper(tree: &SexpNode) -> Vec<Copper> {
         out.push(line(a.net, a.uuid, label, on(&a.layer), a.points.windows(2).map(|w| (w[0], w[1])).collect(), a.width / 2.0));
     }
     let stack = crate::tools::layer_stack::copper_layer_names(tree);
+    let trimmed: BTreeSet<&str> = tree
+        .find_all("via")
+        .into_iter()
+        .filter(|v| v.find("remove_unused_layers").is_some_and(|r| r.get(1).and_then(|x| x.as_str()) != Some("no")))
+        .filter_map(|v| v.find_str("uuid"))
+        .collect();
     for v in konnect_sexp::board::vias(tree).items {
         if let Some(net) = v.net {
             // KiCad writes a via's two end layers; it is on all between.
@@ -67,18 +80,20 @@ fn copper(tree: &SexpNode) -> Vec<Copper> {
                 _ => None,
             };
             let label = format!("Via [{net}] on {}", v.layers.join(" - "));
-            out.push(line(net, v.uuid, label, layers, vec![((v.x, v.y), (v.x, v.y))], v.size / 2.0));
+            let across = if v.uuid.as_deref().is_some_and(|u| trimmed.contains(u)) { v.drill } else { v.size };
+            out.push(line(net, v.uuid, label, layers, vec![((v.x, v.y), (v.x, v.y))], across / 2.0));
         }
     }
-    // A net tie's pads touch each other's nets on purpose.
-    let ties: BTreeSet<String> = konnect_sexp::board::footprints(tree)
+    let inexact: BTreeSet<String> = konnect_sexp::board::pads(tree)
         .into_iter()
-        .filter(|f| f.find("net_tie_pad_groups").is_some())
-        .filter_map(|f| f.find_all("property").into_iter().find(|p| p.get(1).and_then(|n| n.as_str()) == Some("Reference")).and_then(|p| p.get(2)?.as_str().map(str::to_string)))
+        .filter(|p| p.get(3).and_then(|s| s.as_str()) == Some("custom") || p.find("chamfer_ratio").is_some())
+        .filter_map(|p| p.find_str("uuid").map(str::to_string))
         .collect();
     for p in crate::tools::fanout::copper_pads(tree) {
-        let Some(net) = p.net.filter(|_| !ties.contains(&p.reference) && p.outline.len() >= 3) else { continue };
+        let Some(net) = p.net.filter(|_| p.outline.len() >= 3) else { continue };
         out.push(Copper {
+            footprint: Some(p.reference.clone()),
+            exact: !p.uuid.as_ref().is_some_and(|u| inexact.contains(u)),
             label: format!("Pad {} [{net}] of {} on {}", p.number, p.reference, p.layer),
             net,
             uuid: p.uuid,
@@ -104,6 +119,35 @@ fn overlap(a: &Copper, b: &Copper) -> f64 {
     a.half_width + b.half_width - gap
 }
 
+/// The pads of each net tie on the board.
+fn net_ties<'a>(tree: &SexpNode, items: &'a [Copper]) -> Vec<Vec<&'a Copper>> {
+    konnect_sexp::board::footprints(tree)
+        .into_iter()
+        .filter(|f| f.find("net_tie_pad_groups").is_some())
+        .filter_map(|f| f.find_all("property").into_iter().find(|p| p.get(1).and_then(|n| n.as_str()) == Some("Reference")).and_then(|p| p.get(2)?.as_str().map(str::to_string)))
+        .map(|reference| items.iter().filter(|c| c.footprint.as_deref() == Some(reference.as_str())).collect())
+        .collect()
+}
+
+/// Whether `a` and `b` meet at a net tie of their nets: each is a pad of the
+/// tie, or copper on the tie's pad of its own net.
+fn tied(ties: &[Vec<&Copper>], a: &Copper, b: &Copper) -> bool {
+    let at = |tie: &[&Copper], c: &Copper| tie.iter().any(|p| p.net == c.net && (std::ptr::eq(*p, c) || overlap(p, c) > 0.0));
+    ties.iter().any(|tie| at(tie, a) && at(tie, b))
+}
+
+/// The smallest gap, mm, between new tracks of `net` and that net's other
+/// copper on the same layer, `replaced` left out: below zero they touch, and
+/// length added between two touching points carries no signal.
+pub(crate) fn own_net_gap(tree: &SexpNode, net: &str, replaced: &str, layer: &str, width: f64, tracks: &[(Pt, Pt)]) -> f64 {
+    let new = line(net.to_string(), None, String::new(), Some(BTreeSet::from([layer.to_string()])), tracks.to_vec(), width / 2.0);
+    copper(tree)
+        .iter()
+        .filter(|c| c.net == net && c.uuid.as_deref() != Some(replaced) && c.layers.as_ref().is_none_or(|l| l.contains(layer)))
+        .map(|c| -overlap(&new, c))
+        .fold(f64::MAX, f64::min)
+}
+
 /// The overlaps of different nets' copper that `report` does not name, as
 /// `shorting_items` errors in the report's own form.
 pub(crate) fn hidden_shorts(tree: &SexpNode, report: &DrcReport) -> Vec<DrcViolation> {
@@ -117,8 +161,9 @@ pub(crate) fn hidden_shorts(tree: &SexpNode, report: &DrcReport) -> Vec<DrcViola
         .collect();
     let mut items = copper(tree);
     items.sort_by(|a, b| a.bbox.0.total_cmp(&b.bbox.0));
+    let ties = net_ties(tree, &items);
     let mut out = Vec::new();
-    for (i, a) in items.iter().enumerate() {
+    for (i, a) in items.iter().enumerate().filter(|(_, c)| c.exact) {
         for b in items[i + 1..].iter().take_while(|b| b.bbox.0 <= a.bbox.2) {
             if a.net == b.net || b.bbox.1 > a.bbox.3 || b.bbox.3 < a.bbox.1 {
                 continue;
@@ -128,7 +173,7 @@ pub(crate) fn hidden_shorts(tree: &SexpNode, report: &DrcReport) -> Vec<DrcViola
                 _ => true,
             };
             let reported = matches!((&a.uuid, &b.uuid), (Some(x), Some(y)) if named.contains(&(x.as_str(), y.as_str())));
-            if !shared || reported || overlap(a, b) <= TOUCH_MM {
+            if !b.exact || !shared || reported || overlap(a, b) <= TOUCH_MM || tied(&ties, a, b) {
                 continue;
             }
             let item = |c: &Copper| {
@@ -138,7 +183,7 @@ pub(crate) fn hidden_shorts(tree: &SexpNode, report: &DrcReport) -> Vec<DrcViola
             let items = vec![item(a), item(b)];
             out.push(DrcViolation {
                 severity: "error".into(),
-                description: format!("Items shorting two nets (nets {} and {}; found by Konnect: KiCad merged the nets on load, because one item reaches no pad of its own net)", a.net, b.net),
+                description: format!("Items shorting two nets (nets {} and {}; found by Konnect from the board file and not in KiCad's report, which happens when one item reaches no pad of its own net, or when the project excludes it)", a.net, b.net),
                 rule: "shorting_items".into(),
                 pos: items[0].pos,
                 items,
@@ -207,6 +252,26 @@ mod tests {
             assert_eq!(got.len(), shorts, "{more}: {got:#?}");
             assert!(got.iter().all(|v| v.rule == "shorting_items" && v.severity == "error" && v.items.iter().all(|i| i.uuid.is_some())));
         }
+    }
+
+    /// Review B2, B3: copper this module knows only roughly, and copper tied
+    /// on purpose, is never called a short.
+    #[test]
+    fn inexact_pads_and_net_ties_are_left_out() {
+        // A track of A over C's pad R3 is a short; not when that pad is custom.
+        let over = seg(2, (9.0, 30.0), (11.0, 30.0), "F.Cu", "A");
+        assert_eq!(found(&over).len(), 1);
+        let custom = board(&over).replacen("(pad \"1\" smd rect (at 0 0) (size 0.6 0.6) (layers \"F.Cu\") (net \"C\")", "(pad \"1\" smd custom (at 0 0) (size 0.6 0.6) (layers \"F.Cu\") (net \"C\")", 1);
+        assert_ne!(custom, board(&over));
+        assert!(hidden_shorts(&konnect_sexp::parse_sexp(&custom).unwrap(), &empty()).is_empty());
+        // Wide tracks of two nets meeting at their net tie; the same without the tie.
+        let tie = |groups: &str| format!("(footprint \"T:NT\" (layer \"F.Cu\") (uuid \"{}\") (at 25 20) (property \"Reference\" \"NT1\" (at 0 -3 0) (layer \"F.Fab\") (uuid \"{}\")) {groups} (pad \"1\" smd rect (at -0.25 0) (size 0.5 0.5) (layers \"F.Cu\") (net \"A\") (uuid \"{}\")) (pad \"2\" smd rect (at 0.25 0) (size 0.5 0.5) (layers \"F.Cu\") (net \"C\") (uuid \"{}\")))\n", id(200), id(201), id(202), id(203));
+        let wide = seg(2, (20.0, 20.0), (24.75, 20.0), "F.Cu", "A").replace("(width 0.2)", "(width 0.6)") + &seg(3, (25.25, 20.0), (30.0, 20.0), "F.Cu", "C").replace("(width 0.2)", "(width 0.6)");
+        assert!(!found(&(tie("") + &wide)).is_empty());
+        let tied = found(&(tie("(net_tie_pad_groups \"1, 2\")") + &wide));
+        assert!(tied.is_empty(), "{tied:#?}");
+        // Away from the tie the same two nets still short.
+        assert_eq!(found(&(tie("(net_tie_pad_groups \"1, 2\")") + &wide + &seg(4, (15.0, 5.0), (15.0, 15.0), "F.Cu", "C"))).len(), 1);
     }
 
     #[test]
