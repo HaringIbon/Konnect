@@ -6,7 +6,9 @@
 //! The meander replaces one unlocked straight segment. Every placement tried
 //! is judged as `tidy_routes` judges its edits: KiCad's DRC with the project's
 //! rules must add no error and no unconnected item, and no design-intent check
-//! may get worse.
+//! may get worse. A bump must also stay a track width from the net's own pads,
+//! vias and tracks. A pour of the same net is not looked at: a meander inside
+//! one is shorted by it, and its length does not count.
 
 use crate::mcp::error::ToolErrorKind;
 use crate::mcp::protocol::CallToolResult;
@@ -390,7 +392,7 @@ async fn handle_tune_track_length(args: &Value, ctx: &ToolContext) -> anyhow::Re
     body["rejected"] = json!(rejected);
     let Some(edit) = chosen else {
         let message = format!(
-            "{TOOL} found no placement KiCad's DRC and the design intent accept ({} of {planned} tried; rejected says why). Nothing was changed. Try a lower max_amplitude_mm, another segment, more max_trials, or make room beside the net",
+            "{TOOL} found no placement that keeps clear of the net's own copper and that KiCad's DRC and the design intent accept ({} of {planned} looked at, {trials} with DRC; rejected says why). Nothing was changed. Try a lower max_amplitude_mm, another segment, more max_trials, or make room beside the net",
             rejected.len()
         );
         body["message"] = json!(message);

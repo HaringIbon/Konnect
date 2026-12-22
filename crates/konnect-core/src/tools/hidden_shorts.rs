@@ -11,7 +11,9 @@
 //! Covered: tracks, arcs (as chords), vias and pads. Left out, so that nothing
 //! legal is called a short: custom and chamfered pads (their outline here is
 //! larger than the copper), and tracks of tied nets where they meet their net
-//! tie. A via with unused layers removed counts by its drill only. Zone fills are not: KiCad
+//! tie. A via with unused layers removed counts by its drill only,
+//! on every layer, so a touch on the ring it keeps is not seen; and two tracks
+//! that both meet a net tie are not compared anywhere else on the board. Zone fills are not: KiCad
 //! keeps them clear of other nets when it fills them.
 
 use crate::tools::cli::{DrcReport, DrcViolation, ReportItem, ReportPos};
