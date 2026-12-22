@@ -2006,6 +2006,33 @@ struct NetCopper {
     has_zone: bool,
 }
 
+/// A curved track, sampled as chords.
+pub(crate) struct ArcTrack {
+    pub net: String,
+    pub layer: String,
+    pub width: f64,
+    pub uuid: Option<String>,
+    pub points: Vec<(f64, f64)>,
+}
+
+pub(crate) fn arc_tracks(tree: &SexpNode) -> Vec<ArcTrack> {
+    let table = konnect_sexp::board::net_table(tree);
+    tree.find_all("arc")
+        .into_iter()
+        .filter_map(|arc| {
+            let point = |tag: &str| arc.find(tag).and_then(|n| Some((n.get_f64(1)?, n.get_f64(2)?)));
+            Some(ArcTrack {
+                points: sample_arc(point("start")?, point("mid")?, point("end")?, 16),
+                // `(net "GND")` (KiCad 10) or `(net 3)` through the table (KiCad ≤ 9).
+                net: table.item_net(arc)?,
+                layer: arc.find_str("layer").unwrap_or("").to_string(),
+                width: arc.find_f64("width").unwrap_or(0.2),
+                uuid: arc.find_str("uuid").map(str::to_string),
+            })
+        })
+        .collect()
+}
+
 fn board_copper(tree: &SexpNode) -> BTreeMap<String, NetCopper> {
     let mut nets: BTreeMap<String, NetCopper> = BTreeMap::new();
     fn entry<'a>(nets: &'a mut BTreeMap<String, NetCopper>, net: &str) -> &'a mut NetCopper {
@@ -2016,18 +2043,10 @@ fn board_copper(tree: &SexpNode) -> BTreeMap<String, NetCopper> {
             entry(&mut nets, net).segments.push(((t.x1, t.y1), (t.x2, t.y2), t.width, t.layer.clone()));
         }
     }
-    let table = konnect_sexp::board::net_table(tree);
-    for arc in tree.find_all("arc") {
-        let point = |tag: &str| arc.find(tag).and_then(|n| Some((n.get_f64(1)?, n.get_f64(2)?)));
-        let (Some(s), Some(m), Some(e)) = (point("start"), point("mid"), point("end")) else { continue };
-        // `(net "GND")` (KiCad 10) or `(net 3)` through the table (KiCad ≤ 9).
-        let Some(net) = table.item_net(arc) else { continue };
-        let width = arc.find_f64("width").unwrap_or(0.2);
-        let layer = arc.find_str("layer").unwrap_or("").to_string();
-        let points = sample_arc(s, m, e, 16);
-        let target = entry(&mut nets, &net);
-        for w in points.windows(2) {
-            target.segments.push((w[0], w[1], width, layer.clone()));
+    for arc in arc_tracks(tree) {
+        let target = entry(&mut nets, &arc.net);
+        for w in arc.points.windows(2) {
+            target.segments.push((w[0], w[1], arc.width, arc.layer.clone()));
         }
     }
     for zone in konnect_sexp::board::zones(tree).items {
@@ -2056,6 +2075,33 @@ fn pour_pieces(tree: &SexpNode, net: &str) -> BTreeMap<String, usize> {
         }
     }
     pieces
+}
+
+/// A net's routed copper as `check_design_intent` measures it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RoutedLength {
+    /// Tracks and arcs, vias excluded.
+    pub mm: f64,
+    /// Pads the tracks and vias do not join: the length is partial.
+    pub unjoined: Vec<String>,
+    pub pads: usize,
+    pub vias: usize,
+    pub max_skew_mm: Option<f64>,
+}
+
+pub(crate) fn routed_length(tree: &SexpNode, intent: &DesignIntent, net: &str) -> Option<RoutedLength> {
+    let copper = board_copper(tree);
+    let mine = copper.get(net).filter(|c| !c.segments.is_empty())?;
+    let pads = copper_pads(tree);
+    let vias = konnect_sexp::board::vias(tree).items;
+    let (layers, _, _) = stack_and_planes(intent, Some(tree));
+    Some(RoutedLength {
+        mm: length(&mine.segments),
+        unjoined: unjoined_pads(net, mine, &pads, &vias, &layers),
+        pads: pads.iter().filter(|p| p.net.as_deref() == Some(net)).count(),
+        vias: vias.iter().filter(|v| v.net.as_deref() == Some(net)).count(),
+        max_skew_mm: requirements_on(intent, Some(tree)).into_iter().find(|r| r.net == net).and_then(|r| r.max_skew_mm),
+    })
 }
 
 fn length(segments: &[Segment]) -> f64 {
@@ -5666,6 +5712,43 @@ fn jlcpcb_rules() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+/// PCBWay's standard-process limits, only those its own capabilities page
+/// publishes ("PCB Capabilities - Standard PCB", read 2026-12-21). The page
+/// gives one track and one spacing figure for every layer, one drill range and
+/// one annular ring. Its Advanced table has more figures, for another process;
+/// they are not used here. What the page leaves out is in [`fab_not_covered`].
+fn pcbway_rules() -> Vec<(&'static str, &'static str)> {
+    vec![
+        // "Drill Sizes (CNC) 0.15-6.0mm"; under 0.2 mm costs extra.
+        ("hole diameter", "(constraint hole_size (min 0.15mm) (max 6mm))"),
+        // "Min Trace 0.1mm/4mil", "Min Spacing 4mil(0.1mm)". Spacing is a
+        // physical_clearance floor for the reason given at JLCPCB's.
+        ("track width", "(condition \"A.Type == 'track'\")\n  (constraint track_width (min 0.1mm))"),
+        ("track spacing", "(condition \"A.Type == 'track' && B.Type == A.Type && A.Net != B.Net\")\n  (constraint physical_clearance (min 0.1mm))"),
+        // "Min Width of Annular Ring 0.15mm(6mil)".
+        ("annular ring, via and PTH", "(layer outer)\n  (condition \"A.isPlated()\")\n  (constraint annular_width (min 0.15mm))"),
+        // "Minimum Character Width (Legend) 0.15mm", "... Height (Legend) 0.8mm".
+        ("silkscreen text", "(layer \"?.Silkscreen\")\n  (condition \"A.Type == 'Text' || A.Type == 'Text Box'\")\n  (constraint text_thickness (min 0.15mm))\n  (constraint text_height (min 0.8mm))"),
+    ]
+}
+
+/// Where a fab's figures come from.
+fn fab_source(fab: &str) -> &'static str {
+    match fab {
+        "pcbway" => "https://www.pcbway.com/capabilities.html, table 'PCB Capabilities - Standard PCB', read 2026-12-21; holes under 0.2 mm cost extra",
+        _ => "jlcpcb-pcb-capabilities-2026-11 (via hole to track 0.2 mm, via hole to via hole 0.2 mm, PTH to track 0.28 mm, pad hole-to-hole 0.45 mm) and labtroll-jlcpcb-kicad-dru (community rules annotated against jlcpcb.com/capabilities; the other values); standard process, 1 oz outer",
+    }
+}
+
+/// Limits other fabs publish and this one's standard table does not: DRC does
+/// not check them against the fab, so a clean run says nothing about them.
+fn fab_not_covered(fab: &str) -> &'static [&'static str] {
+    match fab {
+        "pcbway" => &["copper to routed or V-cut board edge", "hole to hole", "hole to track", "NPTH diameter and clearance", "pad to pad and pad to track", "pad to silkscreen", "track and spacing by copper weight", "solder mask bridge"],
+        _ => &[],
+    }
+}
+
 /// Review H-M3: the fab rules that are not floors of what the fab can make.
 /// JLCPCB clips silkscreen from pads and mask openings in its own CAM and
 /// prints text below its minimum size illegibly, not refusing the board, so
@@ -5681,6 +5764,7 @@ const FAB_NOT_FLOORS: [&str; 2] = ["silkscreen text", "pad to silkscreen"];
 fn fab_rules(fab: &str) -> Option<Vec<(String, String)>> {
     let table = match fab {
         "jlcpcb" => jlcpcb_rules(),
+        "pcbway" => pcbway_rules(),
         _ => return None,
     };
     Some(
@@ -5702,7 +5786,7 @@ fn fab_rules(fab: &str) -> Option<Vec<(String, String)>> {
 /// to the same floor.
 pub(crate) fn is_fab_floor_rule(rule: &str) -> bool {
     let Some(rest) = rule.strip_prefix(FAB_PREFIX) else { return false };
-    ["jlcpcb"].iter().any(|fab| {
+    ["jlcpcb", "pcbway"].iter().any(|fab| {
         rest.strip_prefix(fab).and_then(|r| r.strip_prefix(' ')).is_some_and(|name| {
             !FAB_NOT_FLOORS.contains(&name) && fab_rules(fab).is_some_and(|rules| rules.iter().any(|(full, _)| full == rule))
         })
@@ -5716,7 +5800,7 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
     };
     let fab = args["fab"].as_str().unwrap_or("jlcpcb");
     let Some(rules) = fab_rules(fab) else {
-        return Ok(invalid("fab", "supported: jlcpcb"));
+        return Ok(invalid("fab", "supported: jlcpcb, pcbway"));
     };
     let custom = match parse_custom_rules(&args["custom_rules"]) {
         Ok(custom) => custom,
@@ -5746,7 +5830,8 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
         "board_minimums": managed_rule_names(&merged, BOARD_MIN_PREFIX),
         "broad_custom_rules": broad,
         "kicad_accepts_rules": accepted,
-        "source": "jlcpcb-pcb-capabilities-2026-11 (via hole to track 0.2 mm, via hole to via hole 0.2 mm, PTH to track 0.28 mm, pad hole-to-hole 0.45 mm) and labtroll-jlcpcb-kicad-dru (community rules annotated against jlcpcb.com/capabilities; the other values); standard process, 1 oz outer",
+        "source": fab_source(fab),
+        "not_covered": fab_not_covered(fab),
         "path": dru_path,
         "kicad_open": "allowed: KiCad writes the .kicad_dru only on Save As to a new project (docdb kicad-10-0-8-files) or when a person saves rules in Board Setup > Custom Rules, so do not edit rules there at the same time; every Konnect DRC gate reads the file at each run, KiCad's own editor at its next board load (restore_checkpoint, or reopening)",
         "dru_text": if dry_run { Value::String(merged.clone()) } else { Value::Null },
@@ -5760,6 +5845,9 @@ async fn handle_apply_fab_rules(args: &Value, ctx: &ToolContext) -> anyhow::Resu
         return Ok(invalid("custom_rules", message));
     }
     let mut warnings: Vec<String> = Vec::new();
+    if !fab_not_covered(fab).is_empty() {
+        warnings.push(format!("{fab} publishes no standard limit for the items in not_covered, so DRC does not check them for this fab: ask the fab, and add each answer as a cited custom rule."));
+    }
     // Agreed 2026-11-28 row 1 (note): say where the project's Board Setup
     // hole minimums govern instead of the fab rules. KiCad applies a Board
     // Setup minimum only to pairs no custom rule matches; a matching rule
@@ -6667,7 +6755,7 @@ pub fn tools() -> Vec<ToolDef> {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
-                    "fab": { "type": "string", "enum": ["jlcpcb"], "default": "jlcpcb" },
+                    "fab": { "type": "string", "enum": ["jlcpcb", "pcbway"], "default": "jlcpcb", "description": "pcbway: only the few limits its standard-process page publishes; not_covered in the reply lists what DRC will not check for it. Changing fab replaces the other fab's rules" },
                     "custom_rules": { "type": "array", "description": "Cited custom rules, kept across calls: each {name, rule, source}; rule is the body of a KiCad rule, e.g. \"(condition \\\"A.NetName == '/RP_1V1'\\\") (constraint track_width (min 0.15mm))\"", "items": {
                         "type": "object",
                         "properties": {
@@ -6695,6 +6783,8 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_apply_fab_rules(args, ctx).await }
         ),
+        super::length_tuning::tool(),
+        super::board_stackup_write::tool(),
         tool!(
             "plan_tie_placement",
             "For each design-intent tie that the board fails, propose a position and rotation (same \
@@ -8311,6 +8401,45 @@ mod drc_oracle {
             assert!(false_alarms.is_empty(), "'{name}' fired on a near-miss: {false_alarms:?}");
         }
         assert!(missing.is_empty(), "rules that did not fire on their seeded violation: {missing:?}\nall: {bad:#?}");
+    }
+
+    /// One board with an item `e` from each PCBWay limit.
+    fn seeded_pcbway(e: f64) -> String {
+        let mut b = HEADER.to_string();
+        b += &seg(10.0, 10.0, 20.0, 10.0, 0.1 + e, "F.Cu", 1);
+        b += &seg(30.0, 10.0, 40.0, 10.0, 0.2, "F.Cu", 1);
+        b += &seg(30.0, 10.0 + 0.2 + 0.1 + e, 40.0, 10.0 + 0.2 + 0.1 + e, 0.2, "F.Cu", 2);
+        b += &via(10.0, 40.0, 1.0, 0.15 + e, 1);
+        b += &via(20.0, 40.0, 0.3 + 2.0 * (0.15 + e), 0.3, 1);
+        b += &format!("  (gr_text \"T\" (at 10 80) (layer \"F.SilkS\") (effects (font (size {h} {h}) (thickness {t}))))\n", h = 0.8 + e, t = 0.15 + e);
+        b += ")\n";
+        b
+    }
+
+    #[test]
+    #[ignore = "needs kicad-cli"]
+    fn every_pcbway_rule_fires_on_its_violation_and_not_on_a_near_miss() {
+        let rules = fab_rules("pcbway").unwrap();
+        let dru = merge_fab_rules(None, &rules);
+        let (bad, near) = (drc(&seeded_pcbway(-0.02), &dru), drc(&seeded_pcbway(0.01), &dru));
+        for (name, _) in &rules {
+            assert!(!fired(&bad, name).is_empty(), "'{name}' did not fire: {bad:#?}");
+            assert!(fired(&near, name).is_empty(), "'{name}' fired on a near-miss: {near:#?}");
+        }
+    }
+
+    #[test]
+    fn changing_fab_replaces_the_other_fabs_rules() {
+        let jlc = merge_fab_rules(None, &fab_rules("jlcpcb").unwrap());
+        let both = merge_fab_rules(Some(&jlc), &fab_rules("pcbway").unwrap());
+        let names = managed_rule_names(&both, FAB_PREFIX);
+        assert_eq!(names.len(), pcbway_rules().len());
+        assert!(names.iter().all(|n| n.starts_with("fab: pcbway ")), "{names:?}");
+        assert!(fab_rules("nofab").is_none());
+        // The package gate holds the board to PCBWay's floors too, not to its legend sizes.
+        assert!(is_fab_floor_rule("fab: pcbway track width") && is_fab_floor_rule("fab: pcbway hole diameter"));
+        assert!(!is_fab_floor_rule("fab: pcbway silkscreen text") && !is_fab_floor_rule("fab: nofab track width"));
+        assert!(!fab_not_covered("pcbway").is_empty() && fab_not_covered("jlcpcb").is_empty());
     }
 
     /// Pass 31 (board run #6): vias are held to JLCPCB's via limits (via

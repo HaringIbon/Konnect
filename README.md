@@ -34,7 +34,7 @@ with the AI driving the work. Three rules guide every change:
 
 ## What this fork changes and adds
 
-The fork serves **259 tools** (upstream: 228). All upstream tools are kept, and 31 are new.
+The fork serves **261 tools** (upstream: 228). All upstream tools are kept, and 33 are new.
 Every change is listed, with its tests and review, in [FORK_CHANGES.md](FORK_CHANGES.md).
 Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.md).
 
@@ -50,6 +50,9 @@ Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.
     used to hang it no longer do.
   - `checkpoint_board`, `restore_checkpoint` and `diff_board` take, restore and compare
     board snapshots.
+  - `set_board_stackup` writes a fabricator's stackup into a board that is closed in
+    KiCad, once KiCad has loaded the result. The original project chose not to write
+    stackups; this fork does, with a checkpoint and a dry run by default.
 - **Design intent** (`set_design_intent`, `get_design_intent`, `apply_design_intent`,
   `check_design_intent`, `engineering_calc`)
   - A per-board intent file records what the design needs: net classes, impedance-
@@ -63,9 +66,16 @@ Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.
 - **Routing toolflow**
   - Hand-routing tools: `route_path`, `fanout_to_plane` (low-inductance fan-out to planes),
     `plan_tie_placement`, `rip_up_nets`, `tidy_routes`, `delete_vias`, `lock_routing`.
+  - `tune_track_length` lengthens a net with a meander, to a length or to match another
+    net, where KiCad's DRC and the design intent accept it. One net at a time: it does
+    not tune a pair as a coupled whole.
+  - The routing gates also catch shorts KiCad's own DRC does not report: new copper that
+    touches a via or stub of another net not yet joined to a pad.
   - Freerouting chain: KiCad's own Specctra export (rotated pads, keep-outs, 4-layer boards
     with inner planes), grouped autoroute jobs, per-net import, seeded job order, and a
     `check_routability` pre-check that says what blocks a net before a long run.
+  - `check_freerouting` says available only when routing can start, and names the Java
+    release Freerouting needs when the one found is too old (`java_path` in the configuration file selects another).
   - Pad geometry follows KiCad: shape offsets and trapezoid pads.
 - **Reproducible rebuilds:** `save_route_lock` records the accepted copper, and
   `replay_route_lock` replays it on a clean rebuild, so a rebuild gives identical copper.
@@ -84,9 +94,10 @@ Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.
     flags.
   - New: `set_footprint_attributes` marks board-only footprints (fiducials, holes) "not in
     schematic" and sets their exclude flags.
-- **Manufacturing (JLCPCB)**
+- **Manufacturing (JLCPCB, and PCBWay design rules)**
   - `apply_fab_rules` writes JLCPCB's limits as design rules, without switching off
-    net-class clearances.
+    net-class clearances. With `fab: "pcbway"` it writes the few limits PCBWay publishes
+    for its standard process and lists the rest as not covered.
   - `assign_lcsc_parts` checks LCSC numbers against part and package, with explicit
     confirmations where it cannot compare.
   - `export_manufacturing_package` is tied to two DRC runs (refilled and as saved), fill
@@ -102,8 +113,10 @@ Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.
 - **Build from source** (see [Build from source](#build-from-source) below). This fork
   has no release packages; the release and plugin-manager downloads mentioned below are
   the original project's and do not contain these changes.
-- **Tested on:** Linux with KiCad 10.0.8 (including headless pcbnew under Xvfb). Windows
-  and macOS are untested for the fork's changes.
+- **Tested on:** Linux with KiCad 10.0.8 (including headless pcbnew under Xvfb), and macOS
+  on Apple Silicon with KiCad 10.0.9 (unit tests and most `kicad-cli` tests; of the edits
+  to a board open in KiCad, only `tune_track_length` was tried there). Windows is untested
+  for the fork's changes.
 - **Branches:**
   - `main`: reviewed and fully tested.
   - `dev`: integration; finished work is merged here, tested, then merged into `main`.
@@ -120,7 +133,7 @@ Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.
 Rust binary — that lets Claude and other AI assistants design schematics and PCBs
 through the [Model Context Protocol](https://modelcontextprotocol.io) (MCP).
 
-**259 tools across 22 on-demand toolsets.** Schematic capture, PCB layout and
+**261 tools across 22 on-demand toolsets.** Schematic capture, PCB layout and
 routing, ERC/DRC, design-review audits, JLCPCB part search, reference
 circuits, and a full manufacturing export pipeline — with bundled skills and agents
 that teach Claude KiCAD conventions out of the box.
@@ -161,7 +174,7 @@ through its own S-expression engine with atomic writes (write, fsync, rename), U
 preservation, and round-trip tests — no third-party schematic library with known
 gaps, no text-manipulation workarounds.
 
-**Context economy is a feature.** Exposing all 259 tools to an LLM costs roughly 23K
+**Context economy is a feature.** Exposing all 261 tools to an LLM costs roughly 23K
 tokens of context on every listing. Konnect's router loads a starter kit (~2K
 tokens) and lets the model pull in toolsets on demand — plus built-in observability
 (`get_recent_calls`, `server_stats`, JSONL call logs) so the model can diagnose its
@@ -183,7 +196,7 @@ directly:
 - **Run design checks** — ERC, DRC, connectivity validation, decoupling audits,
   power-rail review, BOM health checks
 - **Export production files** — Gerbers, drill, BOM, pick-and-place, 3D models, PDF
-- **Search JLCPCB parts** — find in-stock components in a local 2.5M-part catalog and
+- **Search JLCPCB parts** — find in-stock components in a local JLCPCB catalog (about 840,000 parts in December 2026) and
   suggest alternatives
 - **Start from reference circuits** — USB-C, LDO, buck converter, STM32, I2C, LED
   templates with verified component values
@@ -321,15 +334,16 @@ xattr -d com.apple.quarantine ./konnect   # only needed for browser downloads
 Or build from source as above (verified on Apple Silicon; the same
 `target/release/konnect` binary is the MCP server).
 
-KiCad on macOS keeps its tools inside the app bundle and they are not on
-`PATH`, so point Konnect at them in `~/Library/Application Support/konnect/config.toml`:
+Konnect finds KiCad in `/Applications` or `~/Applications`, and its API socket,
+without a configuration file. Enable the API in KiCad first: Preferences →
+Plugins → "Enable KiCad API". For another KiCad, or a Java other than the first
+on `PATH`, set them in `~/Library/Application Support/konnect/config.toml`:
 
 ```toml
-kicad_cli = "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli"
-kicad_binary = "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad"
-# KiCad 10's IPC socket on macOS (enable it in KiCad:
-# Preferences → Plugins → "Enable KiCad API")
-ipc_address = "ipc:///tmp/kicad/api.sock"
+kicad_cli = "/path/to/KiCad.app/Contents/MacOS/kicad-cli"
+kicad_binary = "/path/to/KiCad.app/Contents/MacOS/kicad"
+# Freerouting 2.3.0 needs Java 25 or later
+java_path = "/opt/homebrew/opt/openjdk/bin/java"
 ```
 
 Claude Desktop's config lives at

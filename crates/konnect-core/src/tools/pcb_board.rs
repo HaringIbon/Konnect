@@ -1692,7 +1692,7 @@ fn format_gr_poly(points: &[(f64, f64)], layer: &str) -> String {
 /// Balances parens while skipping quoted strings, so it is independent of how
 /// the file is indented — KiCad 9 writes two spaces, KiCad 10 writes tabs, and
 /// a probe for either is wrong on the other.
-fn close_of_block(content: &str, open_pos: usize) -> Option<usize> {
+pub(crate) fn close_of_block(content: &str, open_pos: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut in_str = false;
     let mut escaped = false;

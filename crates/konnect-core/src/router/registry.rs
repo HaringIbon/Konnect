@@ -94,9 +94,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "design_intent",
-        description: "Design intent (net roles, current and impedance targets, part ties), engineering calculators, intent-to-rules and checks against the board",
+        description: "Design intent (net roles, current and impedance targets, part ties), engineering calculators, intent-to-rules, checks against the board, length tuning, and writing the stackup",
         category: "pcb",
-        tool_count: 7,
+        tool_count: 9,
     },
     ToolsetMeta {
         name: "placement",

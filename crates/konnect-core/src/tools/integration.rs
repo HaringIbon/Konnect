@@ -137,7 +137,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "check_freerouting",
-            "Locate a Freerouting installation, including KiCad PCM plugin directories, and verify that its Java runtime is available.",
+            "Locate a Freerouting installation, including KiCad PCM plugin directories, and verify that it starts: 'available' is true only when routing can run. Reports the Java used, and java_required / java_found when the Java is too old for the JAR.",
             json!({
                 "type": "object",
                 "properties": {
@@ -716,7 +716,7 @@ async fn handle_search_jlcpcb_parts(
     // Arguments before environment: a missing `query` is the caller's
     // mistake and is theirs to fix, whereas a missing database is transient
     // and unrelated. Checking the database first told someone who had simply
-    // forgotten the query to go and download a 2.5M-part catalogue (#218).
+    // forgotten the query to go and download the whole parts catalogue (#218).
     let query = match require_str(args, "query") {
         Ok(v) => v.to_string(),
         Err(e) => return Ok(e),
@@ -2285,6 +2285,19 @@ async fn run_java_command(
     }
 }
 
+/// Why Freerouting cannot be used, and what to do; `None` when it can.
+fn freerouting_note(java: &Path, mismatch: Option<(u32, u32)>, error: Option<&str>) -> Option<String> {
+    match (mismatch, error) {
+        (Some((required, found)), _) => Some(format!(
+            "This Freerouting needs Java {required} or later, but {} is Java {found}. Install Java \
+             {required} or later, put it first on PATH, or set java_path in Konnect's configuration",
+            java.display()
+        )),
+        (None, Some(_)) => Some("Freerouting was found, but its MCP server did not pass the readiness check; see bridge_error".to_string()),
+        (None, None) => None,
+    }
+}
+
 async fn handle_check_freerouting(
     args: &serde_json::Value,
     _ctx: &ToolContext,
@@ -2309,7 +2322,8 @@ async fn handle_check_freerouting(
                      https://github.com/freerouting/freerouting/releases), or pass jar_path."
         }))),
         FreeroutingJar::Found(jar_path) => {
-            let mut java_command = tokio::process::Command::new("java");
+            let java_path = crate::freerouting_mcp::java_program();
+            let mut java_command = tokio::process::Command::new(&java_path);
             java_command.arg("-version");
             let java = match run_java_command(&mut java_command).await {
                 Ok(output) => output,
@@ -2321,7 +2335,8 @@ async fn handle_check_freerouting(
                         "bridge_available": false,
                         "jar_path": jar_path,
                         "java_available": false,
-                        "note": error
+                        "java_path": java_path,
+                        "note": format!("{} did not start: {error}. Install Java, or set java_path in Konnect's configuration", java_path.display())
                     })));
                 }
             };
@@ -2333,12 +2348,13 @@ async fn handle_check_freerouting(
                     "bridge_available": false,
                     "jar_path": jar_path,
                     "java_available": false,
+                    "java_path": java_path,
                     "java_output": command_output(&java),
                     "note": "Freerouting was found, but Java did not start successfully"
                 })));
             }
 
-            let mut freerouting_command = tokio::process::Command::new("java");
+            let mut freerouting_command = tokio::process::Command::new(&java_path);
             freerouting_command.args(["-jar", jar_path.to_str().unwrap_or(""), "--version"]);
             let freerouting = run_java_command(&mut freerouting_command).await;
             let (version_checked, version_output) = match freerouting {
@@ -2347,9 +2363,17 @@ async fn handle_check_freerouting(
             };
 
             let bridge = crate::freerouting_mcp::probe_local(&jar_path).await;
+            // Routing goes through the bridge, so a JAR and a Java that cannot
+            // start it are not an available router.
+            let mismatch = bridge.error.as_deref().and_then(crate::freerouting_mcp::java_version_mismatch);
+            let note = freerouting_note(&java_path, mismatch, bridge.error.as_deref());
             Ok(CallToolResult::json(&json!({
-                "available": true,
+                "available": bridge.bridge_available,
                 "engine_found": true,
+                "java_path": java_path,
+                "java_required": mismatch.map(|(required, _)| required),
+                "java_found": mismatch.map(|(_, found)| found),
+                "note": note,
                 "native_mcp_available": bridge.native_mcp_available,
                 "bridge_available": bridge.bridge_available,
                 "jar_path": jar_path,
@@ -2932,6 +2956,21 @@ mod freerouting_tests {
         assert_eq!(body["bridge_available"], true);
         assert!(body["native_mcp_tool_count"].as_u64().unwrap() >= 6);
         assert!(body["server_protocol_version"].as_str().is_some());
+        assert!(body["note"].is_null(), "{body}");
+    }
+
+    /// The text Java 24 prints for Freerouting 2.3.0.
+    const TOO_OLD: &str = "Error: LinkageError occurred while loading main class app.freerouting.Freerouting\n\tjava.lang.UnsupportedClassVersionError: app/freerouting/Freerouting has been compiled by a more recent version of the Java Runtime (class file version 69.0), this version of the Java Runtime only recognizes class file versions up to 68.0";
+
+    #[test]
+    fn a_java_too_old_for_the_jar_is_named_with_both_versions() {
+        let mismatch = crate::freerouting_mcp::java_version_mismatch(TOO_OLD);
+        assert_eq!(mismatch, Some((25, 24)));
+        let note = freerouting_note(Path::new("java"), mismatch, Some(TOO_OLD)).unwrap();
+        assert!(note.contains("needs Java 25") && note.contains("is Java 24") && note.contains("java_path"), "{note}");
+        assert_eq!(crate::freerouting_mcp::java_version_mismatch("port already in use"), None);
+        assert!(freerouting_note(Path::new("java"), None, Some("port already in use")).unwrap().contains("bridge_error"));
+        assert_eq!(freerouting_note(Path::new("java"), None, None), None);
     }
 }
 

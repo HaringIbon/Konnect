@@ -32,6 +32,10 @@ pub struct Config {
     #[serde(default = "default_http_address")]
     pub http_address: String,
 
+    /// Java executable for Freerouting. Unset or blank: `java` from PATH.
+    #[serde(default)]
+    pub java_path: Option<PathBuf>,
+
     /// JLCPCB database cache path
     #[serde(default)]
     pub jlcpcb_db_path: Option<PathBuf>,
@@ -253,6 +257,7 @@ impl Default for Config {
             ipc_address: String::new(),
             transport: TransportMode::default(),
             http_address: default_http_address(),
+            java_path: None,
             jlcpcb_db_path: None,
             log_level: default_log_level(),
             auto_load_toolsets: false,

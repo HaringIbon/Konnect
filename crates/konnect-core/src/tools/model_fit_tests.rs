@@ -1030,3 +1030,19 @@ fn fix2_an_installed_library_model_is_declared_library() {
     let v = model_source(&dir.path().join("none.step"), dir.path());
     assert_eq!(v["kind"], "undeclared");
 }
+
+/// A library reached through a symlink still holds a folder that does not
+/// exist yet (macOS puts temporary folders behind `/var` -> `/private/var`).
+#[cfg(unix)]
+#[test]
+fn a_new_folder_in_a_symlinked_library_is_inside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let vars = |p: &Path| BTreeMap::from([("KICAD10_3DMODEL_DIR".to_string(), p.display().to_string())]);
+    assert!(is_library_dir(&link.join("new/deeper"), &vars(&real)));
+    assert!(is_library_dir(&real.join("new"), &vars(&link)));
+    assert!(!is_library_dir(&dir.path().join("other/new"), &vars(&link)));
+}

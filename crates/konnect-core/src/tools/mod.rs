@@ -17,6 +17,7 @@ mod review_h_tests;
 #[cfg(test)]
 mod intent_refusal_tests;
 pub(crate) mod held_board;
+pub(crate) mod hidden_shorts;
 #[cfg(test)]
 mod board_layer_refusal_tests;
 mod board_session;
@@ -24,6 +25,7 @@ mod board_source;
 #[cfg(test)]
 mod board_source_contract_tests;
 mod board_stackup;
+mod board_stackup_write;
 #[cfg(test)]
 mod write_safety_tests;
 pub mod cli;
@@ -41,6 +43,7 @@ mod footprint_models;
 pub mod integration;
 mod jlcpcb_midpoints;
 mod layer_stack;
+mod length_tuning;
 mod lcsc_assign;
 mod lcsc_packages;
 pub mod library;

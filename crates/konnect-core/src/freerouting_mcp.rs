@@ -293,6 +293,38 @@ pub(crate) fn parse_routing_log(log: &str) -> Option<RoutingSummary> {
     (summary.initial_unrouted.is_some() || summary.final_score.is_some()).then_some(summary)
 }
 
+/// The configured Java executable, set once at start-up from `java_path`.
+static JAVA_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Use `path` for every Freerouting run of this process. A blank path means
+/// "not configured"; the first nonblank one wins.
+pub fn configure_java(path: &Path) {
+    if !path.as_os_str().to_string_lossy().trim().is_empty() {
+        let _ = JAVA_PATH.set(path.to_path_buf());
+    }
+}
+
+/// The Java executable Freerouting is started with: `java_path` from the
+/// configuration, else `java` from `PATH`.
+pub(crate) fn java_program() -> PathBuf {
+    JAVA_PATH.get().cloned().unwrap_or_else(|| PathBuf::from("java"))
+}
+
+/// The Java releases named by an `UnsupportedClassVersionError`: (needed by
+/// the JAR, provided by the runtime). A class file version is the Java
+/// release plus 44 (JVM specification, table 4.1-A).
+pub(crate) fn java_version_mismatch(log: &str) -> Option<(u32, u32)> {
+    let number_after = |marker: &str| -> Option<u32> {
+        let rest = &log[log.find(marker)? + marker.len()..];
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u32>().ok()?.checked_sub(44)
+    };
+    if !log.contains("UnsupportedClassVersionError") {
+        return None;
+    }
+    Some((number_after("(class file version ")?, number_after("class file versions up to ")?))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct BridgeProbe {
     pub native_mcp_available: bool,
@@ -782,7 +814,7 @@ impl LocalMcpClient {
     }
 
     fn spawn(jar: &Path) -> Result<Self> {
-        let mut command = Command::new("java");
+        let mut command = Command::new(java_program());
         command
             .arg("-jar")
             .arg(jar)

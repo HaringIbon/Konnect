@@ -209,7 +209,7 @@ described here, so its path does not answer "which file configured the server".
 `--config <path>` loads an explicit file and bypasses the search entirely; the
 list above is not consulted, and `get_installation_info` reports
 `source: "explicit_path"` with no skipped candidates. Relevant fields include `kicad_cli`,
-`kicad_binary`, `ipc_address`, `transport`, `http_address`, `jlcpcb_db_path`,
+`kicad_binary`, `ipc_address`, `transport`, `http_address`, `java_path`, `jlcpcb_db_path`,
 `log_level`, `auto_load_toolsets`, and `eager_toolsets`. The legacy
 `ipc_socket_path` alias is accepted by the serde definition in `config.rs`.
 

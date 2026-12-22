@@ -3490,3 +3490,14 @@ Full list: `FORK_CHANGES.md`, "Review fixes round 3, chunk 2 and the round 3 rev
 - `suggest_pin_swaps` / `apply_pin_swaps`: `limits.supply_domain` is NOT checked for STM32 parts from ST's open data (was "checked" when no VDDIO2); notes name the unchecked analog, EXTI and supply-domain limits.
 - `delete_zones`: an empty `nets` / `layers` / `names` list is refused (omit it instead). `delete_vias`: `tolerance_mm` >= 0. `route_path`: width, via size and drill must be positive, drill < size; on the saved file the reply has `zones_stale: true`, `zones_note` (also `tidy_routes`).
 - Rust: the vendored proto is KiCad 10.0.8's (`ZoneTeardropSettings`, embedded files, variants, `BeginCommit` header); `konnect_ipc::wire::{reencode_keeping_unknown, pack_keeping_unknown}`; `KiCadIpcClient::drop_open_commit`; `design_intent::kicad_accepts_rules` returns `Result<bool, String>`.
+
+## Unreleased (fork): Pass 36
+
+Full list: `FORK_CHANGES.md`, "Pass 36".
+
+- New tools `set_board_stackup` (closed boards only) and `tune_track_length`, both in `design_intent`.
+- **Behaviour change:** every DRC gate (`route_path`, `fanout_to_plane`, `bga_fanout`, `tidy_routes`, `apply_specctra_ses`, `replay_route_lock`, `export_manufacturing_package`) counts a `shorting_items` error for touching copper of two nets that KiCad does not report because one item reaches no pad of its own net. `run_drc` returns KiCad's report unchanged.
+- **Behaviour change:** `check_freerouting` `available` is `bridge_available`: false when the JAR and Java are found but cannot route. New fields `java_path`, `java_required`, `java_found` (null unless Java is too old) and `note`.
+- `apply_fab_rules`: `fab` accepts `pcbway`; the reply gains `not_covered`.
+- New configuration key `java_path` (blank or unset: `java` from `PATH`).
+- `fetch_lcsc_model` refuses a new folder inside a KiCad library that is reached through a symlink.
