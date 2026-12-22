@@ -46,6 +46,9 @@ Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.
     used to hang it no longer do.
   - `checkpoint_board`, `restore_checkpoint` and `diff_board` take, restore and compare
     board snapshots.
+  - `set_board_stackup` writes a fabricator's stackup into a board that is closed in
+    KiCad, once KiCad has loaded the result. The original project chose not to write
+    stackups; this fork does, with a checkpoint and a dry run by default.
 - **Design intent** (`set_design_intent`, `get_design_intent`, `apply_design_intent`,
   `check_design_intent`, `engineering_calc`)
   - A per-board intent file records what the design needs: net classes, impedance-
@@ -58,10 +61,17 @@ Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.
     intent.
 - **Routing toolflow**
   - Hand-routing tools: `route_path`, `fanout_to_plane` (low-inductance fan-out to planes),
-    `plan_tie_placement`, `rip_up_nets`, `tidy_routes`, `tune_track_length`, `delete_vias`, `lock_routing`.
+    `plan_tie_placement`, `rip_up_nets`, `tidy_routes`, `delete_vias`, `lock_routing`.
+  - `tune_track_length` lengthens a net with a meander, to a length or to match another
+    net, where KiCad's DRC and the design intent accept it. One net at a time: it does
+    not tune a pair as a coupled whole.
+  - The routing gates also catch shorts KiCad's own DRC does not report: new copper that
+    touches a via or stub of another net not yet joined to a pad.
   - Freerouting chain: KiCad's own Specctra export (rotated pads, keep-outs, 4-layer boards
     with inner planes), grouped autoroute jobs, per-net import, seeded job order, and a
     `check_routability` pre-check that says what blocks a net before a long run.
+  - `check_freerouting` says available only when routing can start, and names the Java
+    release Freerouting needs when the one found is too old (`java_path` in the configuration file selects another).
   - Pad geometry follows KiCad: shape offsets and trapezoid pads.
 - **Reproducible rebuilds:** `save_route_lock` records the accepted copper, and
   `replay_route_lock` replays it on a clean rebuild, so a rebuild gives identical copper.
@@ -78,9 +88,10 @@ Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.
   - The plan shows every attribute change before it is applied.
   - New: `set_symbol_flags` sets a symbol's DNP / exclude-from-BOM / exclude-from-position
     flags.
-- **Manufacturing (JLCPCB)**
-  - `apply_fab_rules` writes JLCPCB's limits (or the ones PCBWay publishes) as design rules, without switching off
-    net-class clearances.
+- **Manufacturing (JLCPCB, and PCBWay design rules)**
+  - `apply_fab_rules` writes JLCPCB's limits as design rules, without switching off
+    net-class clearances. With `fab: "pcbway"` it writes the few limits PCBWay publishes
+    for its standard process and lists the rest as not covered.
   - `assign_lcsc_parts` checks LCSC numbers against part and package, with explicit
     confirmations where it cannot compare.
   - `export_manufacturing_package` is tied to two DRC runs (refilled and as saved), fill
@@ -97,8 +108,9 @@ Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.
   has no release packages; the release and plugin-manager downloads mentioned below are
   the original project's and do not contain these changes.
 - **Tested on:** Linux with KiCad 10.0.8 (including headless pcbnew under Xvfb), and macOS
-  on Apple Silicon with KiCad 10.0.9 (unit tests and the `kicad-cli` tests; of the edits to a
-  board open in KiCad, only `tune_track_length` was tried there). Windows is untested for the fork's changes.
+  on Apple Silicon with KiCad 10.0.9 (unit tests and most `kicad-cli` tests; of the edits
+  to a board open in KiCad, only `tune_track_length` was tried there). Windows is untested
+  for the fork's changes.
 - **Branches:**
   - `main`: reviewed and fully tested.
   - `dev`: integration; finished work is merged here, tested, then merged into `main`.
