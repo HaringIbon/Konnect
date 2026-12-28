@@ -17,7 +17,7 @@ use crate::tool;
 use crate::tools::board_source::{self, BoardRead, BoardSource};
 use crate::tools::eecalc::{self, LineGeometry};
 use crate::tools::copper_path::CopperField;
-use crate::tools::fanout::{copper_pads, point_in_polygon, polygon_distance, sample_arc, BoardOutline, CopperPad};
+use crate::tools::fanout::{copper_pads, outlines_meet, point_in_polygon, polygon_distance, sample_arc, BoardOutline, CopperPad};
 use crate::tools::layer_stack::{width_bounds, LayerStack, LayerWidth};
 use crate::tools::{ToolContext, ToolDef};
 use anyhow::{bail, Context};
@@ -2284,7 +2284,7 @@ fn net_graph(net: &str, copper: &NetCopper, pads: &[CopperPad], vias: &[konnect_
         }
         // A track crossing a pad (neither end in it) gets a node inside the pad.
         for pad in net_pads.iter().filter(|p| !p.smd || p.layer == layer.as_str()) {
-            let ends_in = [*a, *b].iter().any(|e| polygon_distance(&[*e, *e, *e], &pad.outline) <= 0.02);
+            let ends_in = [*a, *b].iter().any(|e| outlines_meet(&[*e, *e, *e], &pad.outline, 0.02));
             if ends_in {
                 continue;
             }
@@ -2401,7 +2401,7 @@ fn net_graph(net: &str, copper: &NetCopper, pads: &[CopperPad], vias: &[konnect_
                 continue;
             }
             let p = (key.0 as f64 / 100.0, key.1 as f64 / 100.0);
-            if polygon_distance(&[p, p, p], &pad.outline) <= reach[*endpoint].max(0.02) + 1e-6 {
+            if outlines_meet(&[p, p, p], &pad.outline, reach[*endpoint].max(0.02) + 1e-6) {
                 edges.push((pad_node, *endpoint, EdgeKind::Pad));
             }
         }
@@ -3333,6 +3333,21 @@ type Pt = (f64, f64);
 pub(crate) struct ZoneLayers {
     outlines: BTreeMap<String, Vec<Vec<Pt>>>,
     fills: BTreeMap<String, Vec<Vec<Pt>>>,
+    /// Per layer, worked out once on first use, after `zone_layers` has
+    /// filled the maps above: every pad and via asks about every polygon.
+    extents: std::sync::OnceLock<BTreeMap<String, Extent>>,
+}
+
+/// Of the polygons in [`ZoneLayers::copper`] for one layer.
+struct Extent {
+    /// (min x, min y, max x, max y) of each.
+    boxes: Vec<[f64; 4]>,
+    main: Option<usize>,
+}
+
+fn point_box(points: &[Pt]) -> [f64; 4] {
+    let start = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    points.iter().fold(start, |b, p| [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)])
 }
 
 /// How a pour joins two pieces of copper is measured (review G-M4): the
@@ -3376,26 +3391,48 @@ impl ZoneLayers {
         }
     }
 
+    fn extent(&self, layer: &str) -> Option<&Extent> {
+        let all = self.extents.get_or_init(|| {
+            let of = |layer: &String| {
+                let copper = self.copper(layer);
+                let main = copper.iter().enumerate().max_by(|a, b| polygon_area(a.1).total_cmp(&polygon_area(b.1))).map(|(i, _)| i);
+                (layer.clone(), Extent { boxes: copper.iter().map(|p| point_box(p)).collect(), main })
+            };
+            self.layers().map(of).collect()
+        });
+        all.get(layer)
+    }
+
+    /// Indices (into [`Self::copper`]) of the polygons within `reach` of an
+    /// outline.
+    fn meeting<'a>(&'a self, layer: &str, outline: &'a [Pt], reach: f64) -> impl Iterator<Item = usize> + 'a {
+        let own = point_box(outline);
+        let near = move |b: &[f64; 4]| own[0] - reach <= b[2] && b[0] - reach <= own[2] && own[1] - reach <= b[3] && b[1] - reach <= own[3];
+        let copper = self.copper(layer);
+        let boxes = self.extent(layer).map_or(&[][..], |e| &e.boxes);
+        boxes.iter().enumerate().filter(move |(i, b)| near(b) && outlines_meet(outline, &copper[*i], reach)).map(|(i, _)| i)
+    }
+
     /// Zone copper on `layer` reaches a circle at `p` of radius `r`.
     fn touches_point(&self, layer: &str, p: Pt, r: f64) -> bool {
-        self.copper(layer).iter().any(|poly| polygon_distance(&[p, p, p], poly) <= r + 1e-6)
+        self.meeting(layer, &[p, p, p], r + 1e-6).next().is_some()
     }
 
     /// Indices (into [`Self::copper`]) of the polygons touching a pad.
     fn touching_pad(&self, layer: &str, corners: &[Pt]) -> Vec<usize> {
-        self.copper(layer).iter().enumerate().filter(|(_, poly)| polygon_distance(corners, poly) <= 0.01).map(|(i, _)| i).collect()
+        self.meeting(layer, corners, 0.01).collect()
     }
 
     /// Index (into [`Self::copper`]) of the largest polygon on `layer`: the
     /// main piece of a filled pour.
     fn main_piece(&self, layer: &str) -> Option<usize> {
-        self.copper(layer).iter().enumerate().max_by(|a, b| polygon_area(a.1).total_cmp(&polygon_area(b.1))).map(|(i, _)| i)
+        self.extent(layer)?.main
     }
 
-    /// How copper that `touches` a polygon lands on `layer`'s pour: `None`
-    /// when it misses.
-    fn landing(&self, layer: &str, touches: impl Fn(&[Pt]) -> bool) -> Option<Landing> {
-        let touched: Vec<usize> = self.copper(layer).iter().enumerate().filter(|(_, p)| touches(p)).map(|(i, _)| i).collect();
+    /// How an outline within `reach` of a polygon lands on `layer`'s pour:
+    /// `None` when it misses.
+    fn landing(&self, layer: &str, outline: &[Pt], reach: f64) -> Option<Landing> {
+        let touched: Vec<usize> = self.meeting(layer, outline, reach).collect();
         if touched.is_empty() {
             None
         } else if !self.has_fill(layer) {
@@ -3765,7 +3802,7 @@ fn plane_connection_checks(
                 if p.smd {
                     return Vec::new();
                 }
-                landing_on_plane(z.outlines.keys().filter_map(|l| z.landing(l, |poly| polygon_distance(&p.outline, poly) <= 0.01).map(|q| (l, q))).collect())
+                landing_on_plane(z.outlines.keys().filter_map(|l| z.landing(l, &p.outline, 0.01).map(|q| (l, q))).collect())
             })
             .collect();
         let names_of = |ls: &Vec<(String, Landing)>| -> Vec<String> { ls.iter().map(|(l, _)| l.clone()).collect() };
@@ -3995,7 +4032,7 @@ fn plane_connection_checks(
             let touching = z.touching_pad(pad.layer, &pad.outline);
             let pour = (!touching.is_empty()).then(|| {
                 let polys = z.copper(pad.layer);
-                let in_pour = |p: Pt, r: f64| touching.iter().any(|&t| polygon_distance(&[p, p, p], &polys[t]) <= r + 1e-6);
+                let in_pour = |p: Pt, r: f64| touching.iter().any(|&t| outlines_meet(&[p, p, p], &polys[t], r + 1e-6));
                 let edge = |p: Pt, r: f64| (polygon_distance(&[p, p, p], &pad.outline) - r).max(0.0);
                 // Review G-M4: the stub through the pour is the way through
                 // its copper (thermal spokes, slots, necks), not the straight
@@ -4040,8 +4077,8 @@ fn plane_connection_checks(
                 let main = z.main_piece(pad.layer);
                 let on_layer = |n: usize| graph.layer[n].as_deref() == Some(pad.layer);
                 let touches = |n: usize, poly: &[Pt]| match pad_of_node(n) {
-                    Some(j) => !net_pads[j].smd && polygon_distance(&net_pads[j].outline, poly) <= 0.01,
-                    None => on_layer(n) && polygon_distance(&[graph.pos[n]; 3], poly) <= node_reach[n] + 1e-6,
+                    Some(j) => !net_pads[j].smd && outlines_meet(&net_pads[j].outline, poly, 0.01),
+                    None => on_layer(n) && outlines_meet(&[graph.pos[n]; 3], poly, node_reach[n] + 1e-6),
                 };
                 let joined = |t: usize| {
                     let Some(m) = main else { return false };
@@ -4388,7 +4425,7 @@ fn via_lands_on<'z>(z: &'z ZoneLayers, v: &konnect_sexp::board::Via, layers: &La
     z.outlines
         .keys()
         .filter(|l| layers.index(l).is_some_and(|i| i >= lo && i <= hi))
-        .filter_map(|l| z.landing(l, |poly| polygon_distance(&[p, p, p], poly) <= v.size / 2.0 + 1e-6).map(|q| (l, q)))
+        .filter_map(|l| z.landing(l, &[p, p, p], v.size / 2.0 + 1e-6).map(|q| (l, q)))
         .collect()
 }
 
@@ -4495,7 +4532,7 @@ impl ExceptCtx<'_> {
             let targets: Vec<&&CopperPad> = to
                 .iter()
                 .filter(|t| t.layer == from.layer || !t.smd)
-                .filter(|t| touching.iter().any(|&i| polygon_distance(&t.outline, &polys[i]) <= 0.01))
+                .filter(|t| touching.iter().any(|&i| outlines_meet(&t.outline, &polys[i], 0.01)))
                 .collect();
             if targets.is_empty() {
                 return None;
@@ -6154,7 +6191,7 @@ fn keepout_areas(tree: &SexpNode) -> Vec<KeepoutArea> {
 /// Two polygons overlap (a corner of one inside the other, or edges cross).
 fn polygons_touch(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
     use crate::tools::fanout::point_in_polygon;
-    a.iter().any(|p| point_in_polygon(*p, b)) || b.iter().any(|p| point_in_polygon(*p, a)) || polygon_distance(a, b) <= 1e-9
+    a.iter().any(|p| point_in_polygon(*p, b)) || b.iter().any(|p| point_in_polygon(*p, a)) || outlines_meet(a, b, 1e-9)
 }
 
 fn seg_poly_distance(a: (f64, f64), b: (f64, f64), poly: &[(f64, f64)]) -> f64 {

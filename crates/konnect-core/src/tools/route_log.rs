@@ -648,6 +648,7 @@ pub(crate) fn append(board: &Path, mut event: Event) -> anyhow::Result<()> {
 /// hash changed, so a missing entry costs one board read, never a wrong log.
 const NOT_LOGGED: &[&str] = &[
     "rip_up_nets", "apply_specctra_ses", "check_routability", "apply_pin_swaps", "suggest_pin_swaps",
+    "check_net_pieces", "list_far_parts",
     "audit_manufacturing", "check_clearance", "checkpoint_board", "diff_board", "estimate_cost",
     "export_3d", "export_dxf", "export_gencad", "export_gerber", "export_ipc2581", "export_manufacturing_package",
     "export_netlist", "export_odb", "export_pdf", "export_position_file", "export_specctra_dsn", "export_svg",

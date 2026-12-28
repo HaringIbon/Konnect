@@ -217,7 +217,7 @@ pub(crate) fn plane_layers_by_net(
             let reach = intent.nets.get(net).and_then(|n| n.max_plane_stub_mm).or(intent.max_plane_stub_mm).unwrap_or(default_reach_mm);
             let unserved: Vec<String> = net_pads
                 .iter()
-                .filter(|p| !fills.iter().any(|f| crate::tools::fanout::point_in_polygon(p.center, f) || crate::tools::fanout::polygon_distance(&p.outline, f) <= reach))
+                .filter(|p| !fills.iter().any(|f| crate::tools::fanout::point_in_polygon(p.center, f) || crate::tools::fanout::outlines_meet(&p.outline, f, reach)))
                 .map(|p| format!("{}.{}", p.reference, p.number))
                 .collect();
             if !unserved.is_empty() {
@@ -419,7 +419,7 @@ pub(crate) struct Reach {
 /// The drops (vias, through-hole pads) the solid fill of `net` does not
 /// reach; see [`fill_joins_every_drop`].
 pub(crate) fn plane_reach(board: &SexpNode, net: &str, solid: &[String]) -> Reach {
-    use crate::tools::fanout::polygon_distance;
+    use crate::tools::fanout::outlines_meet;
     let solid_layer = |layer: &str| solid.iter().any(|s| s == layer);
     // Stack order by name: F.Cu, In1.Cu … InN.Cu, B.Cu.
     let order = |layer: &str| -> Option<u32> {
@@ -484,7 +484,7 @@ pub(crate) fn plane_reach(board: &SexpNode, net: &str, solid: &[String]) -> Reac
     };
     for a in 0..fills.len() {
         for b in a + 1..fills.len() {
-            if fills[a].0 == fills[b].0 && polygon_distance(&fills[a].1, &fills[b].1) <= 1e-6 {
+            if fills[a].0 == fills[b].0 && outlines_meet(&fills[a].1, &fills[b].1, 1e-6) {
                 join(&mut parent, a, b);
             }
         }
@@ -509,7 +509,7 @@ pub(crate) fn plane_reach(board: &SexpNode, net: &str, solid: &[String]) -> Reac
             fills: fills
                 .iter()
                 .enumerate()
-                .filter(|(_, (layer, f))| order(layer).is_some_and(|i| i >= lo && i <= hi) && polygon_distance(&[p, p, p], f) <= via.size / 2.0 + 1e-6)
+                .filter(|(_, (layer, f))| order(layer).is_some_and(|i| i >= lo && i <= hi) && outlines_meet(&[p, p, p], f, via.size / 2.0 + 1e-6))
                 .map(|(k, _)| k)
                 .collect(),
             at: vec![p, p, p],
@@ -526,7 +526,7 @@ pub(crate) fn plane_reach(board: &SexpNode, net: &str, solid: &[String]) -> Reac
                 pad_uuid: pad.uuid.clone(),
                 at: [(pad.center.0 * 1000.0).round() / 1000.0, (pad.center.1 * 1000.0).round() / 1000.0],
             }),
-            fills: fills.iter().enumerate().filter(|(_, (_, f))| polygon_distance(&pad.outline, f) <= 0.01).map(|(k, _)| k).collect(),
+            fills: fills.iter().enumerate().filter(|(_, (_, f))| outlines_meet(&pad.outline, f, 0.01)).map(|(k, _)| k).collect(),
             at: pad.outline.clone(),
             reach: 0.0,
             layers: None,
@@ -587,7 +587,7 @@ pub(crate) fn plane_reach(board: &SexpNode, net: &str, solid: &[String]) -> Reac
             if drop.layers.as_ref().is_some_and(|ls| !ls.contains(&track.layer)) {
                 continue;
             }
-            if ends.iter().any(|&e| polygon_distance(&[e, e, e], &drop.at) <= drop.reach + half + 1e-3) {
+            if ends.iter().any(|&e| outlines_meet(&[e, e, e], &drop.at, drop.reach + half + 1e-3)) {
                 join(&mut parent, track_node(t), base + d);
             }
         }
@@ -727,6 +727,15 @@ pub(crate) struct NetIslands<'a> {
     pub anchors: Vec<((f64, f64), usize)>,
     /// Pieces that hold a zone fill of the net.
     pub fill_roots: BTreeSet<usize>,
+    /// The net's zone fills, each with its piece.
+    pub fills: Vec<NetFill>,
+}
+
+/// One filled polygon of a net.
+pub(crate) struct NetFill {
+    pub layer: String,
+    pub outline: Vec<(f64, f64)>,
+    pub root: usize,
 }
 
 /// The board's copper, read once, for [`BoardCopper::islands`].
@@ -755,8 +764,30 @@ impl<'a> BoardCopper<'a> {
         }
     }
 
+    pub(crate) fn pads(&self) -> &[crate::tools::fanout::CopperPad] {
+        &self.pads
+    }
+
+    /// The nets of the board's tracks and vias, with repeats.
+    pub(crate) fn routed_nets(&self) -> impl Iterator<Item = &str> {
+        let tracks = self.tracks.iter().filter_map(|t| t.net.as_deref());
+        tracks.chain(self.vias.iter().filter_map(|v| v.net.as_deref()))
+    }
+
     pub(crate) fn islands(&self, net: &str) -> NetIslands<'_> {
-        use crate::tools::fanout::polygon_distance;
+        self.islands_joined(net, &[], false)
+    }
+
+    /// As [`Self::islands`], leaving out the zone fills on `skip` (`*`: all)
+    /// and joining what KiCad joins: a track or via that just abuts, or is a
+    /// micrometre short, is apart, and an arc is followed to a micrometre.
+    /// Pads sharing an edge are joined: exposed pads are often built so.
+    pub(crate) fn islands_without(&self, net: &str, skip: &[String]) -> NetIslands<'_> {
+        self.islands_joined(net, skip, true)
+    }
+
+    fn islands_joined(&self, net: &str, skip: &[String], strict: bool) -> NetIslands<'_> {
+        use crate::tools::fanout::outlines_meet;
         let order = |layer: &str| -> Option<u32> {
             match layer {
                 "F.Cu" => Some(0),
@@ -783,6 +814,7 @@ impl<'a> BoardCopper<'a> {
             anchors: Vec<(f64, f64)>,
         }
         let mut items: Vec<Item> = Vec::new();
+        let mut fill_layers: Vec<&str> = Vec::new();
         let net_pads: Vec<&crate::tools::fanout::CopperPad> = self.pads.iter().filter(|p| p.net.as_deref() == Some(net)).collect();
         for p in &net_pads {
             let span = if p.smd { order(p.layer).map(|o| (o, o)) } else { None };
@@ -802,15 +834,18 @@ impl<'a> BoardCopper<'a> {
             let (Some(st), Some(mid), Some(en)) = (point("start"), point("mid"), point("end")) else { continue };
             let span = arc.find_str("layer").and_then(order).map(|o| (o, o));
             let width = arc.find_f64("width").unwrap_or(0.2);
-            for w in crate::tools::fanout::sample_arc(st, mid, en, 8).windows(2) {
+            let steps = if strict { arc_steps(st, mid, en) } else { 8 };
+            for w in crate::tools::fanout::sample_arc(st, mid, en, steps).windows(2) {
                 items.push(Item { outline: vec![w[0], w[1], w[0]], reach: width / 2.0, span, fill: false, pad: false, anchors: vec![w[0], w[1]] });
             }
         }
         for zone in self.zones.iter().filter(|z| z.find("keepout").is_none() && self.table.item_net(z).as_deref() == Some(net)) {
             for fill in zone.find_all("filled_polygon") {
-                let Some(o) = fill.find_str("layer").and_then(order) else { continue };
+                let Some(layer) = fill.find_str("layer").filter(|l| !skip.iter().any(|s| s == "*" || s == l)) else { continue };
+                let Some(o) = order(layer) else { continue };
                 let pts: Vec<(f64, f64)> = fill.find("pts").map(|pts| pts.find_all("xy").iter().filter_map(|xy| Some((xy.get_f64(1)?, xy.get_f64(2)?))).collect()).unwrap_or_default();
                 if pts.len() >= 3 {
+                    fill_layers.push(layer);
                     items.push(Item { outline: pts, reach: 0.0, span: Some((o, o)), fill: true, pad: false, anchors: Vec::new() });
                 }
             }
@@ -819,9 +854,24 @@ impl<'a> BoardCopper<'a> {
             (Some((a0, a1)), Some((b0, b1))) => a0 <= b1 && b0 <= a1,
             _ => true,
         };
+        // Each item's box, grown by its reach: a net like GND has thousands of
+        // items, and nearly every pair is told apart by the boxes alone.
+        let boxes: Vec<[f64; 4]> = items
+            .iter()
+            .map(|item| {
+                let start = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                let b = item.outline.iter().fold(start, |b, p| [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)]);
+                let grow = item.reach + 1e-3;
+                [b[0] - grow, b[1] - grow, b[2] + grow, b[3] + grow]
+            })
+            .collect();
+        let apart = |a: &[f64; 4], b: &[f64; 4]| a[0] > b[2] || b[0] > a[2] || a[1] > b[3] || b[1] > a[3];
         let mut parent: Vec<usize> = (0..items.len()).collect();
         for i in 0..items.len() {
             for j in i + 1..items.len() {
+                if apart(&boxes[i], &boxes[j]) || root(&mut parent, i) == root(&mut parent, j) {
+                    continue;
+                }
                 let (a, b) = (&items[i], &items[j]);
                 // Review G-L5: as KiCad's connectivity, items join where their
                 // copper meets on a shared layer, two pads and two fills of one
@@ -830,7 +880,14 @@ impl<'a> BoardCopper<'a> {
                 if !overlaps(a.span, b.span) {
                     continue;
                 }
-                if polygon_distance(&a.outline, &b.outline) <= a.reach + b.reach + 1e-3 {
+                let reach = a.reach + b.reach;
+                let reach = match (strict, reach > 0.0) {
+                    (false, _) => reach + 1e-3,
+                    (true, true) => reach - 1e-6,
+                    // Two outlines on one edge can differ in the last digit.
+                    (true, false) => 1e-6,
+                };
+                if outlines_meet(&a.outline, &b.outline, reach) {
                     let (ra, rb) = (root(&mut parent, i), root(&mut parent, j));
                     parent[ra] = rb;
                 }
@@ -842,8 +899,30 @@ impl<'a> BoardCopper<'a> {
             let r = root(&mut parent, i);
             items[i].anchors.iter().map(move |a| (*a, r)).collect::<Vec<_>>()
         }).collect();
-        NetIslands { pads: net_pads, pad_root, fill_roots, anchors }
+        let mut fills = Vec::with_capacity(fill_layers.len());
+        let mut layers = fill_layers.into_iter();
+        for i in 0..items.len() {
+            if items[i].fill {
+                let layer = layers.next().unwrap_or_default().to_string();
+                fills.push(NetFill { layer, outline: std::mem::take(&mut items[i].outline), root: root(&mut parent, i) });
+            }
+        }
+        NetIslands { pads: net_pads, pad_root, fill_roots, anchors, fills }
     }
+}
+
+/// Chords that keep within a micrometre of the arc through three points.
+fn arc_steps(start: (f64, f64), mid: (f64, f64), end: (f64, f64)) -> usize {
+    let side = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+    let (a, b, c) = (side(start, mid), side(mid, end), side(start, end));
+    let area = ((mid.0 - start.0) * (end.1 - start.1) - (end.0 - start.0) * (mid.1 - start.1)).abs() / 2.0;
+    if area < 1e-9 {
+        return 8; // as good as straight
+    }
+    // A chord over the angle t strays r (1 - cos(t/2)), about r t^2 / 8.
+    let radius = a * b * c / (4.0 * area);
+    let step = (8.0 * 1e-3 / radius).sqrt();
+    ((std::f64::consts::TAU / step).ceil() as usize).clamp(8, 720)
 }
 
 /// Through-hole pads of `net` its copper does not join to one of its fills
@@ -867,7 +946,7 @@ fn mark_excepted_islands(tree: &SexpNode, pads: &mut [PlanePad]) {
     }
     let copper = BoardCopper::read(tree);
     for net in nets {
-        let NetIslands { pads: net_pads, pad_root, fill_roots, anchors } = copper.islands(&net);
+        let NetIslands { pads: net_pads, pad_root, fill_roots, anchors, .. } = copper.islands(&net);
         let mut anchored = fill_roots;
         let find = |p: &PlanePad| -> Option<usize> {
             let at = (p.at[0].as_f64()?, p.at[1].as_f64()?);

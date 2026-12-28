@@ -203,6 +203,8 @@ mod tests {
                 if policy != false {
                     assert!(
                         matches!(path,
+                        "check_netlist_rules/properties/rules/properties/rails" |
+                        "check_netlist_rules/properties/rules/properties/reset_states/items/properties/pins" |
                         "edit_schematic_component/properties/fields" |
                         "edit_schematic_component/properties/field_placements" |
                         "batch_edit_schematic_components/properties/edits/items/properties/fields" |

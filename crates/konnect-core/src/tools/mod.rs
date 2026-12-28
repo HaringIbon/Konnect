@@ -52,6 +52,9 @@ pub(crate) mod live_board;
 pub(crate) mod kicad_dru;
 pub mod manufacturing;
 pub(crate) mod navigation_target;
+mod net_pieces;
+mod netlist_rules;
+pub(crate) mod pad_array;
 pub mod pcb_board;
 pub mod pcb_components;
 pub mod pcb_export;
@@ -104,6 +107,7 @@ pub mod schematic_builder;
 #[cfg(test)]
 mod schematic_placement_tests;
 pub mod svg_import;
+mod symbol_pin_check;
 pub mod templates;
 pub mod verification;
 
@@ -968,6 +972,25 @@ mod ipc_target_error_tests {
 }
 
 // ─── Argument helpers ─────────────────────────────────────────────────────────
+
+/// Refuse line breaks, tabs and other control characters anywhere in `value`:
+/// KiCad cannot load a file with one inside a name or text written by Konnect.
+pub(crate) fn refuse_control_characters(field: &str, value: &Value) -> Result<(), CallToolResult> {
+    match value {
+        Value::String(text) if text.chars().any(char::is_control) => {
+            Err(invalid_arg(field, "contains a line break, tab or other control character"))
+        }
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, item)| refuse_control_characters(&format!("{field}[{i}]"), item)),
+        Value::Object(map) => map.iter().try_for_each(|(key, item)| {
+            let path = if field.is_empty() { key.clone() } else { format!("{field}.{key}") };
+            refuse_control_characters(&path, item)
+        }),
+        _ => Ok(()),
+    }
+}
 
 /// Build a structured `InvalidArgument` CallToolResult. Used by the
 /// `require_*` helpers so every handler that uses them emits structured

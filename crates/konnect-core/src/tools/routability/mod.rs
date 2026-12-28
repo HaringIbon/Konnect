@@ -1665,7 +1665,7 @@ pub(crate) fn analyse(model: &BoardModel, rules: &NetRules, all_airwires: &[Airw
         let mut frontier: Vec<Pt> = Vec::new();
         for (i, t) in model.tracks.iter().enumerate() {
             let Some(net) = &t.seg.net else { continue };
-            let touches = |q: Pt| open_pads.iter().any(|p| p.net.as_ref() == Some(net) && crate::tools::fanout::polygon_distance(&[q, q, q], &p.outline) <= t.width / 2.0 + 1e-3);
+            let touches = |q: Pt| open_pads.iter().any(|p| p.net.as_ref() == Some(net) && crate::tools::fanout::outlines_meet(&[q, q, q], &p.outline, t.width / 2.0 + 1e-3));
             if touches(t.seg.a) || touches(t.seg.b) {
                 taken[i] = true;
                 frontier.extend([t.seg.a, t.seg.b]);

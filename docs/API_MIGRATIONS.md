@@ -3501,3 +3501,21 @@ Full list: `FORK_CHANGES.md`, "Pass 36".
 - `apply_fab_rules`: `fab` accepts `pcbway`; the reply gains `not_covered`.
 - New configuration key `java_path` (blank or unset: `java` from `PATH`).
 - `fetch_lcsc_model` refuses a new folder inside a KiCad library that is reached through a symlink.
+
+## Unreleased (fork): Pass 37
+
+Full list: `FORK_CHANGES.md`, "Pass 37".
+
+- New tools `check_symbol_pins` (`library`), `check_netlist_rules` (`design_review`), `check_net_pieces` (`verification`) and `list_far_parts` (`placement`): 265 registered, 272 with meta-tools.
+- `create_footprint`: new arguments `pad_array`, `body_x`, `body_y`. `pads` is required only without `pad_array`.
+- **Behaviour change:** `create_footprint` draws the courtyard and silkscreen round the pads and the body, whichever reaches further. A body larger than its pads used to get a courtyard round the pads only. The fab outline is unchanged.
+- **Behaviour change:** `create_footprint` refuses `body_width` without `body_height` (or the reverse), and sizes of 0 or less, as `invalid_argument`. One alone used to be ignored.
+- `create_symbol`: a body is wider when long names face each other on rows half a pitch apart, so pins can move further out than before. The reply lists the final positions, as before.
+- `batch_connect_to_net`: new argument `nets`. The reply is then `net_count`, `added_count`, `error_count` and `nets`, a list of the one-net replies. `pins` is required only without `nets`. The one-net form is unchanged.
+- `save_project`: new argument `board`. The reply is then `{saved, board}`. Without it nothing changed.
+- `run_erc`: a violation caused by a symbol's pin type carries `likely_cause` (a rail driven only by pins marked as logic outputs, or a power flag against such a pin).
+- `batch_place_components`, `edit_schematic_component`, `batch_edit_schematic_components`: when a call sets a footprint whose pads differ from the symbol's pins, or that cannot be read, the reply gains `footprint_warnings`. The edit is made either way.
+- `create_footprint` and `create_symbol` escape quotes and backslashes in names, descriptions, values and pins; `create_footprint` refuses a pad `type` or `shape` that is not a plain word. A caller that escaped the text itself must stop doing so.
+- `delete_symbol` finds a symbol in a library KiCad saved (tab-indented), where it answered "not found", and refuses a library that changed while it was edited.
+- `create_symbol`, `create_footprint` and `batch_connect_to_net` refuse line breaks, tabs and other control characters in text, and `create_symbol` a name with `"`, `\`, `<`, `>` or `:`. KiCad could not load what they wrote.
+- `batch_connect_to_net`: an entry gains `also_joins` when its stub touches pins the call does not list.

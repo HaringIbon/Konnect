@@ -22,7 +22,7 @@ use konnect_sexp::{
     writer::{apply_edits, new_uuid, read_consistent, write_atomic_if_unchanged, SexpEdit},
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::sch_connectivity::{ConnectivityIndex, COINCIDENT_TOLERANCE};
 // Re-use the single-item component placer and pin-to-pin router.
@@ -32,7 +32,7 @@ use super::sch_components::{
     plan_component_and_item_deletions, set_property_value, ComponentDeleteTargetError,
 };
 use super::sch_wiring::{
-    add_stub_label, add_stub_wire, resolve_pin_endpoint, resolve_placed_pin, route_between,
+    add_stub_junctions, add_stub_label, resolve_pin_endpoint, resolve_placed_pin, route_between,
 };
 
 // ─── Tool definitions ─────────────────────────────────────────────────────────
@@ -44,6 +44,7 @@ pub fn tools() -> Vec<ToolDef> {
             "Connect multiple component pins to a named net. By default it adds a net label \
              at each pin endpoint with no wire. Pass stub_length, direction and label_type \
              for connect_to_net's placement, applied to every pin in the call. \
+             Pass `nets` instead of net_name and pins to wire many nets, a whole sheet, at once. \
              Single file read → all edits → single file write. \
              Labels are sheet-local: a sheet instanced N times gets N independent nets. \
              Use add_power_symbol or a global_label for a rail shared by every instance, and \
@@ -73,7 +74,7 @@ pub fn tools() -> Vec<ToolDef> {
                     },
                     "pins": {
                         "type": "array",
-                        "description": "List of {reference, pin_number} objects to connect",
+                        "description": "List of {reference, pin_number} objects to connect. Required unless nets is given.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -82,9 +83,37 @@ pub fn tools() -> Vec<ToolDef> {
                             },
                             "required": ["reference", "pin_number"]
                         }
+                    },
+                    "nets": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Several nets in one call and one write, instead of net_name and pins. \
+                                        direction, stub_length and label_type at the top level are defaults \
+                                        that each net may override. A pin listed under two nets is refused.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "net_name": { "type": "string" },
+                                "pins": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "reference": { "type": "string" },
+                                            "pin_number": { "type": "string" }
+                                        },
+                                        "required": ["reference", "pin_number"]
+                                    }
+                                },
+                                "direction": { "type": "string", "enum": ["auto", "right", "left", "up", "down"] },
+                                "stub_length": { "type": "number", "minimum": 0 },
+                                "label_type": { "type": "string", "enum": ["net_label", "global_label"] }
+                            },
+                            "required": ["net_name", "pins"]
+                        }
                     }
                 },
-                "required": ["schematic", "pins"]
+                "required": ["schematic"]
             }),
             |args, ctx| async move { handle_batch_connect_to_net(args, ctx).await }
         ),
@@ -454,28 +483,123 @@ fn batch_net_name(args: &serde_json::Value) -> Result<String, CallToolResult> {
     }
 }
 
+/// One net of a `batch_connect_to_net` call, with its placement settled.
+struct NetPins<'a> {
+    net: String,
+    pins: &'a [serde_json::Value],
+    direction: &'a str,
+    stub_length: f64,
+    label_type: &'a str,
+}
+
+impl<'a> NetPins<'a> {
+    /// `own` is where the net's options are, `call` the call's defaults.
+    fn new(
+        net: String,
+        pins: &'a [serde_json::Value],
+        own: &'a serde_json::Value,
+        call: &'a serde_json::Value,
+    ) -> Self {
+        let text = |key| opt_str(own, key).or_else(|| opt_str(call, key));
+        // Defaults are the batch tool's own output from before these options:
+        // a local label on the pin endpoint and no wire (#701).
+        NetPins {
+            net,
+            pins,
+            direction: text("direction").unwrap_or("auto"),
+            stub_length: opt_f64(own, "stub_length")
+                .or_else(|| opt_f64(call, "stub_length"))
+                .unwrap_or(0.0),
+            label_type: text("label_type").unwrap_or("net_label"),
+        }
+    }
+
+    /// Plain labels on the pin keep the string splice; anything else goes
+    /// through the editor model connect_to_net uses.
+    fn is_splice(&self) -> bool {
+        self.stub_length == 0.0 && self.label_type == "net_label"
+    }
+
+    fn is_legacy_placement(&self) -> bool {
+        self.is_splice() && self.direction == "auto"
+    }
+}
+
+/// The `nets` form: each net's pins and options. Everything that would join
+/// two nets by mistake is refused here, before the sheet is read.
+fn nets_argument(args: &serde_json::Value) -> Result<Vec<NetPins<'_>>, CallToolResult> {
+    for key in ["net_name", "net", "pins"] {
+        if !args[key].is_null() {
+            return Err(invalid_arg(
+                key,
+                "cannot be combined with 'nets'; put this net in the list",
+            ));
+        }
+    }
+    let list = args["nets"]
+        .as_array()
+        .filter(|list| !list.is_empty())
+        .ok_or_else(|| invalid_arg("nets", "must be a list with at least one net"))?;
+    let mut out: Vec<NetPins> = Vec::with_capacity(list.len());
+    let mut owner: std::collections::HashMap<(&str, &str), &str> = Default::default();
+    for (i, item) in list.iter().enumerate() {
+        let Some(net) = item["net_name"].as_str().filter(|n| !n.is_empty()) else {
+            return Err(invalid_arg(
+                &format!("nets[{i}].net_name"),
+                "missing or not a string",
+            ));
+        };
+        let Some(pins) = item["pins"].as_array() else {
+            return Err(invalid_arg(
+                &format!("nets[{i}].pins"),
+                "missing or not an array",
+            ));
+        };
+        for pin in pins {
+            let (Some(reference), Some(number)) =
+                (pin["reference"].as_str(), pin["pin_number"].as_str())
+            else {
+                continue; // reported per pin, as in the one-net form
+            };
+            let first = *owner.entry((reference, number)).or_insert(net);
+            if first != net {
+                return Err(invalid_arg(
+                    &format!("nets[{i}].pins"),
+                    &format!("{reference} pin {number} is also listed under net '{first}'"),
+                ));
+            }
+        }
+        out.push(NetPins::new(net.to_string(), pins, item, args));
+    }
+    Ok(out)
+}
+
 async fn handle_batch_connect_to_net(
     args: &serde_json::Value,
     _ctx: &crate::tools::ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     let sch_path = get_path(args, "schematic")?;
-    let net_name = match batch_net_name(args) {
-        Ok(v) => v,
-        Err(e) => return Ok(e),
+    for key in ["net_name", "net", "nets"] {
+        if let Err(refusal) = crate::tools::refuse_control_characters(key, &args[key]) {
+            return Ok(refusal);
+        }
+    }
+    let is_multi = !args["nets"].is_null();
+    let nets = if is_multi {
+        match nets_argument(args) {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
+        }
+    } else {
+        let net_name = match batch_net_name(args) {
+            Ok(v) => v,
+            Err(e) => return Ok(e),
+        };
+        match args["pins"].as_array() {
+            Some(pins) => vec![NetPins::new(net_name, pins, args, args)],
+            None => return Ok(CallToolResult::error("Missing 'pins' array")),
+        }
     };
-    let pins = match args["pins"].as_array() {
-        Some(a) => a.clone(),
-        None => return Ok(CallToolResult::error("Missing 'pins' array")),
-    };
-    // Defaults are the batch tool's own output from before these options:
-    // a local label on the pin endpoint and no wire (#701).
-    let direction = opt_str(args, "direction").unwrap_or("auto");
-    let stub_length = opt_f64(args, "stub_length").unwrap_or(0.0);
-    let label_type = opt_str(args, "label_type").unwrap_or("net_label");
-    // Plain labels on the pin keep the string splice; anything else goes
-    // through the editor model connect_to_net uses.
-    let is_splice = stub_length == 0.0 && label_type == "net_label";
-    let is_legacy_placement = is_splice && direction == "auto";
 
     let (content, tree) = read_schematic(&sch_path)?;
     let instances = extract_symbol_instances(&tree);
@@ -483,13 +607,13 @@ async fn handle_batch_connect_to_net(
         .find("lib_symbols")
         .map(|n| n.find_all("symbol"))
         .unwrap_or_default();
-    let mut sch = if is_splice {
+    let mut sch = if nets.iter().all(NetPins::is_splice) {
         None
     } else {
         Some(cse::Schematic::from_source(&sch_path, content.clone())?)
     };
     // Only a stub wire can pass over a pin mid-segment.
-    let pin_points = if stub_length > 0.0 {
+    let pin_points = if nets.iter().any(|n| n.stub_length > 0.0) {
         crate::tools::all_pin_endpoints(&tree)
     } else {
         Vec::new()
@@ -497,91 +621,171 @@ async fn handle_batch_connect_to_net(
     let mut is_changed = false;
 
     let mut inserts = String::new();
-    let mut added: Vec<serde_json::Value> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-    // Label positions already carrying this net, so a second never lands on
-    // the first. Seeded from the file, extended as we go.
-    let mut labelled: Vec<(f64, f64)> = extract_labels(&tree)
+    let mut reports: Vec<serde_json::Value> = Vec::with_capacity(nets.len());
+    // Both ends of every stub drawn by this call, with its net.
+    let mut drawn: Vec<(String, [(f64, f64); 2])> = Vec::new();
+    // Where each net's own pins are: a stub over a pin of another net joins
+    // it, in whichever order the two are listed.
+    let listed: Vec<(&str, (f64, f64))> = nets
         .iter()
-        .filter(|l| l.net == net_name)
-        .map(|l| (l.x, l.y))
+        .flat_map(|net| net.pins.iter().map(move |pin| (net.net.as_str(), pin)))
+        .filter_map(|(net, pin)| {
+            let (reference, number) = (pin["reference"].as_str()?, pin["pin_number"].as_str()?);
+            let (pin, t) = resolve_placed_pin(&instances, &lib_syms, reference, number).ok()?;
+            Some((net, pin_endpoint(&pin, t)))
+        })
         .collect();
+    // Every pin on the sheet, named, to tell which others a stub would join.
+    let sheet_pins: Vec<(String, (f64, f64))> = if pin_points.is_empty() {
+        Vec::new()
+    } else {
+        let of = |inst: &konnect_sexp::schematic::SymbolInstance| {
+            let symbol = konnect_sexp::schematic::find_lib_symbol(&lib_syms, inst)?;
+            let pins = konnect_sexp::schematic::extract_lib_pins_for_unit(symbol, inst.unit).into_iter();
+            Some(pins.map(|p| (format!("{}.{}", inst.reference, p.number), pin_endpoint(&p, inst.pin_transform()))).collect::<Vec<_>>())
+        };
+        instances.iter().filter_map(of).flatten().collect()
+    };
+    let mut stubs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+    // Label positions already carrying a net, so a second never lands on the
+    // first. Seeded from the file, extended as we go.
+    let mut labelled_by_net: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+    for label in extract_labels(&tree) {
+        labelled_by_net.entry(label.net).or_default().push((label.x, label.y));
+    }
+    for net in &nets {
+        let mut added: Vec<serde_json::Value> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        let labelled = labelled_by_net.entry(net.net.clone()).or_default();
 
-    for pin_spec in &pins {
-        let reference = match pin_spec["reference"].as_str() {
-            Some(r) => r,
-            None => {
-                errors.push("Missing 'reference' in pin spec".into());
-                continue;
-            }
-        };
-        let pin_number = match pin_spec["pin_number"].as_str() {
-            Some(p) => p,
-            None => {
-                errors.push("Missing 'pin_number' in pin spec".into());
-                continue;
-            }
-        };
+        for pin_spec in net.pins {
+            let reference = match pin_spec["reference"].as_str() {
+                Some(r) => r,
+                None => {
+                    errors.push("Missing 'reference' in pin spec".into());
+                    continue;
+                }
+            };
+            let pin_number = match pin_spec["pin_number"].as_str() {
+                Some(p) => p,
+                None => {
+                    errors.push("Missing 'pin_number' in pin spec".into());
+                    continue;
+                }
+            };
 
-        let (pin, t) = match resolve_placed_pin(&instances, &lib_syms, reference, pin_number) {
-            Ok(p) => p,
-            Err(e) => {
-                errors.push(e.to_string());
-                continue;
-            }
-        };
-        let (px, py) = pin_endpoint(&pin, t);
-        // `auto` is pin_label_rotation's direction, so the default rotation
-        // is unchanged.
-        let dir = crate::tools::stub_direction(direction, Some(pin_outward_direction(&pin, t)));
-        let (lx, ly) = dir.end((px, py), stub_length);
-        let rotation = dir.label_rotation;
+            let (pin, t) = match resolve_placed_pin(&instances, &lib_syms, reference, pin_number) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push(e.to_string());
+                    continue;
+                }
+            };
+            let (px, py) = pin_endpoint(&pin, t);
+            // `auto` is pin_label_rotation's direction, so the default rotation
+            // is unchanged.
+            let dir = crate::tools::stub_direction(net.direction, Some(pin_outward_direction(&pin, t)));
+            let (lx, ly) = dir.end((px, py), net.stub_length);
+            let rotation = dir.label_rotation;
 
-        // Symbols stack several pins on one endpoint; a label each renders as
-        // a smear. They stay connected by that endpoint. Two stubs can also
-        // end on one spot, so the label is judged apart from this pin's wire.
-        let needs_label = !labelled
-            .iter()
-            .any(|(x, y)| points_coincident(*x, *y, lx, ly, 0.01));
-        let needs_wire = match sch.as_ref() {
-            Some(sch) if stub_length > 0.0 => !has_wire(sch, (px, py), (lx, ly)),
-            _ => false,
-        };
-        if needs_wire {
-            if let Some(sch) = sch.as_mut() {
-                add_stub_wire(sch, &pin_points, (px, py), (lx, ly));
+            // Two nets of one call meeting on a point would be joined there, which
+            // neither net's own labels show. Another net's end is refused rather
+            // than drawn over.
+            // Pins the stub runs over or ends on, beyond those already at this
+            // pin and those listed for this net.
+            let joined: Vec<&str> = sheet_pins
+                .iter()
+                .filter(|(_, at)| !points_coincident(at.0, at.1, px, py, 0.01) && stubs_touch([*at, *at], [(px, py), (lx, ly)]))
+                .filter(|(_, at)| !listed.iter().any(|(own, p)| *own == net.net && points_coincident(at.0, at.1, p.0, p.1, 0.01)))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if is_multi {
+                let stub = [(px, py), (lx, ly)];
+                let on_pin = listed.iter().find(|(other, at)| *other != net.net && stubs_touch([*at, *at], stub));
+                let on_stub = drawn.iter().find(|(other, ends)| *other != net.net && stubs_touch(*ends, stub));
+                if let Some(other) = on_pin.map(|c| c.0).or(on_stub.map(|c| c.0.as_str())) {
+                    errors.push(format!(
+                        "{reference} pin {pin_number}: its label or stub would meet net '{other}' at \
+                         ({px}, {py}) to ({lx}, {ly}); use another direction or stub_length"
+                    ));
+                    continue;
+                }
+                if !joined.is_empty() {
+                    errors.push(format!(
+                        "{reference} pin {pin_number}: its stub would also join {}, not listed for this net; \
+                         use another direction or stub_length",
+                        joined.join(", ")
+                    ));
+                    continue;
+                }
+                drawn.push((net.net.clone(), [(px, py), (lx, ly)]));
             }
-        }
-        if needs_label {
-            if let Some(sch) = sch.as_mut() {
-                add_stub_label(sch, label_type, &net_name, (lx, ly), rotation);
-            } else {
-                inserts.push_str(&format_net_label(&net_name, lx, ly, rotation));
-            }
-            labelled.push((lx, ly));
-        }
-        let duplicate = !needs_wire && !needs_label;
-        is_changed |= !duplicate;
-        let mut entry = json!({
-            "reference": reference,
-            "pin": pin_number,
-            "x": px,
-            "y": py,
-            "rotation": rotation
-        });
-        if !is_legacy_placement {
-            entry["direction"] = json!(dir.name);
-            entry["label"] = json!({ "x": lx, "y": ly, "rotation": rotation });
+
+            // Symbols stack several pins on one endpoint; a label each renders as
+            // a smear. They stay connected by that endpoint. Two stubs can also
+            // end on one spot, so the label is judged apart from this pin's wire.
+            let needs_label = !labelled
+                .iter()
+                .any(|(x, y)| points_coincident(*x, *y, lx, ly, 0.01));
+            let needs_wire = match sch.as_ref() {
+                Some(sch) if net.stub_length > 0.0 => !has_wire(sch, (px, py), (lx, ly)),
+                _ => false,
+            };
             if needs_wire {
-                entry["wire"] = json!({ "x1": px, "y1": py, "x2": lx, "y2": ly });
+                if let Some(sch) = sch.as_mut() {
+                    sch.add_wire(px, py, lx, ly);
+                    stubs.push(((px, py), (lx, ly)));
+                }
             }
+            if needs_label {
+                if let Some(sch) = sch.as_mut() {
+                    add_stub_label(sch, net.label_type, &net.net, (lx, ly), rotation);
+                } else {
+                    inserts.push_str(&format_net_label(&net.net, lx, ly, rotation));
+                }
+                labelled.push((lx, ly));
+            }
+            let duplicate = !needs_wire && !needs_label;
+            is_changed |= !duplicate;
+            let mut entry = json!({
+                "reference": reference,
+                "pin": pin_number,
+                "x": px,
+                "y": py,
+                "rotation": rotation
+            });
+            if !net.is_legacy_placement() {
+                entry["direction"] = json!(dir.name);
+                entry["label"] = json!({ "x": lx, "y": ly, "rotation": rotation });
+                if needs_wire {
+                    entry["wire"] = json!({ "x1": px, "y1": py, "x2": lx, "y2": ly });
+                }
+            }
+            if duplicate {
+                entry["deduplicated"] = json!(true);
+            }
+            if !joined.is_empty() {
+                entry["also_joins"] = json!(joined);
+            }
+            added.push(entry);
         }
-        if duplicate {
-            entry["deduplicated"] = json!(true);
+
+        let mut body = json!({
+            "net": net.net,
+            "added_count": added.len(),
+            "added": added,
+            "errors": errors
+        });
+        if !net.is_legacy_placement() {
+            body["stub_length"] = json!(net.stub_length);
+            body["label_type"] = json!(net.label_type);
         }
-        added.push(entry);
+        reports.push(body);
     }
 
+    if let Some(sch) = sch.as_mut().filter(|_| !stubs.is_empty()) {
+        add_stub_junctions(sch, &pin_points, &stubs);
+    }
     if is_changed {
         match sch {
             // Revision-checked against `content`: a concurrent edit refuses
@@ -598,17 +802,37 @@ async fn handle_batch_connect_to_net(
         }
     }
 
-    let mut body = json!({
-        "net": net_name,
-        "added": added,
-        "added_count": added.len(),
-        "errors": errors
-    });
-    if !is_legacy_placement {
-        body["stub_length"] = json!(stub_length);
-        body["label_type"] = json!(label_type);
+    if !is_multi {
+        return Ok(CallToolResult::json(&reports.remove(0)));
     }
+    let total = |key: &str| -> usize {
+        let count = |report: &serde_json::Value| report[key].as_array().map_or(0, Vec::len);
+        reports.iter().map(count).sum()
+    };
+    let body = json!({
+        "net_count": reports.len(),
+        "added_count": total("added"),
+        "error_count": total("errors"),
+        "nets": reports
+    });
     Ok(CallToolResult::json(&body))
+}
+
+/// Whether KiCad would join two stubs: an end of one lies on the other. A
+/// plain crossing joins nothing. Either stub may be a bare point.
+fn stubs_touch(a: [(f64, f64); 2], b: [(f64, f64); 2]) -> bool {
+    const TOLERANCE: f64 = 0.01;
+    let is_on = |(x, y): (f64, f64), [(x1, y1), (x2, y2)]: [(f64, f64); 2]| {
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let length_sq = dx * dx + dy * dy;
+        let t = if length_sq > 0.0 {
+            (((x - x1) * dx + (y - y1) * dy) / length_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        points_coincident(x, y, x1 + t * dx, y1 + t * dy, TOLERANCE)
+    };
+    a.iter().any(|&end| is_on(end, b)) || b.iter().any(|&end| is_on(end, a))
 }
 
 /// Whether `sch` already has a wire between `a` and `b`, either way round.
@@ -840,14 +1064,26 @@ async fn handle_batch_place_components(
         crate::outcome::OutcomeStatus::Failed => Some(crate::outcome::retry_whole_request()),
         crate::outcome::OutcomeStatus::Uncertain => unreachable!(),
     };
-    let mut result = CallToolResult::json(&json!({
+    let mut body = json!({
         "placed": placed,
         "placed_count": placed.len(),
         "junctions_added_count": junctions_added,
         "junctions_pruned_count": junctions_pruned,
         "errors": errors,
         "failures": failures
-    }));
+    });
+    // Footprints the caller chose; the library's own are left to it.
+    let given_footprints: Vec<String> = components
+        .iter()
+        .filter(|c| c["footprint"].is_string())
+        .filter_map(|c| c["reference"].as_str().map(str::to_string))
+        .collect();
+    if !given_footprints.is_empty() {
+        if let Some(warnings) = super::symbol_pin_check::placed_footprint_warnings(&sch_path, &given_footprints) {
+            body["footprint_warnings"] = warnings;
+        }
+    }
+    let mut result = CallToolResult::json(&body);
     result.is_error = placed.is_empty() && !errors.is_empty();
     Ok(crate::outcome::attach(
         result,
@@ -1420,13 +1656,27 @@ pub(crate) async fn handle_batch_edit(
 
     write_atomic_if_unchanged(&sch_path, &expected, &content)?;
 
-    Ok(CallToolResult::json(&json!({
+    let given_footprints: Vec<String> = changed
+        .iter()
+        .filter(|c| {
+            let fields = c["fields"].as_array();
+            fields.is_some_and(|fields| fields.iter().any(|f| f["name"] == "Footprint"))
+        })
+        .filter_map(|c| c["reference"].as_str().map(str::to_string))
+        .collect();
+    let mut body = json!({
         "updated_count": changed.len(),
         "updated_unit_copies": updated_unit_copies,
         "created_unit_copies": created_unit_copies,
         "updated": changed,
         "errors": errors
-    })))
+    });
+    if !given_footprints.is_empty() {
+        if let Some(warnings) = super::symbol_pin_check::placed_footprint_warnings(&sch_path, &given_footprints) {
+            body["footprint_warnings"] = warnings;
+        }
+    }
+    Ok(CallToolResult::json(&body))
 }
 
 async fn handle_batch_delete_components(
@@ -4874,6 +5124,139 @@ mod batch_connect_options_tests {
                 "NetLabel N 82.550 63.500 0.000"
             ]
         );
+    }
+
+    /// One call with several nets draws what one call per net draws, each
+    /// with its own options over the call's defaults.
+    #[tokio::test]
+    async fn many_nets_draw_what_one_call_each_draws() {
+        let pin = |i: usize| json!({ "reference": PINS[i].0, "pin_number": PINS[i].1 });
+        let (_a, one_by_one) = fixture();
+        for (net, pins, options) in [
+            ("A", json!([pin(0), pin(1)]), json!({ "stub_length": 2.54 })),
+            ("B", json!([pin(2)]), json!({ "stub_length": 5.08, "label_type": "global_label" })),
+            ("C", json!([pin(3), pin(4)]), json!({ "stub_length": 0 })),
+        ] {
+            let mut args = options;
+            args["net_name"] = json!(net);
+            args["pins"] = pins;
+            assert!(!batch(&one_by_one, args).await.is_error);
+        }
+
+        let (_b, at_once) = fixture();
+        let args = json!({
+            "schematic": at_once.display().to_string(),
+            "stub_length": 2.54,
+            "nets": [
+                { "net_name": "A", "pins": [pin(0), pin(1)] },
+                { "net_name": "B", "pins": [pin(2)], "stub_length": 5.08, "label_type": "global_label" },
+                { "net_name": "C", "pins": [pin(3), pin(4)], "stub_length": 0 }
+            ]
+        });
+        let result = handle_batch_connect_to_net(&args, &ctx()).await.unwrap();
+        assert!(!result.is_error, "{result:?}");
+        let body = body(&result);
+        assert_eq!(body["net_count"], 3);
+        assert_eq!(body["added_count"], 5);
+        assert_eq!(body["error_count"], 0, "{body}");
+        assert_eq!(body["nets"][1]["label_type"], "global_label");
+        assert_eq!(drawing(&at_once), drawing(&one_by_one));
+    }
+
+    #[test]
+    fn stubs_touch_at_ends_and_overlaps_but_not_at_crossings() {
+        let stub = [(0.0, 0.0), (5.08, 0.0)];
+        assert!(stubs_touch(stub, [(5.08, 0.0), (7.62, 0.0)]), "end to end");
+        assert!(stubs_touch(stub, [(2.54, 0.0), (7.62, 0.0)]), "overlap");
+        assert!(stubs_touch(stub, [(2.54, 0.0), (2.54, 0.0)]), "a pin under it");
+        assert!(stubs_touch(stub, [(2.54, 2.54), (2.54, 0.0)]), "a T");
+        assert!(!stubs_touch(stub, [(2.54, -1.0), (2.54, 1.0)]), "a crossing");
+        assert!(!stubs_touch(stub, [(0.0, 2.54), (5.08, 2.54)]), "side by side");
+    }
+
+    #[tokio::test]
+    async fn nets_that_would_join_are_refused() {
+        // The same pin under two nets: nothing is written.
+        let (_d, path) = fixture();
+        let original = std::fs::read_to_string(&path).unwrap();
+        let pin = json!({ "reference": PINS[0].0, "pin_number": PINS[0].1 });
+        let nets = json!([{ "net_name": "A", "pins": [pin] }, { "net_name": "B", "pins": [pin] }]);
+        for (args, field) in [
+            (json!({ "nets": nets }), "nets[1].pins"),
+            (json!({ "nets": [] }), "nets"),
+            (json!({ "nets": [{ "net_name": "A" }] }), "nets[0].pins"),
+            (json!({ "nets": nets, "net_name": "A" }), "net_name"),
+        ] {
+            let mut args = args;
+            args["schematic"] = json!(path.display().to_string());
+            let result = handle_batch_connect_to_net(&args, &ctx()).await.unwrap();
+            assert_eq!(body(&result)["error"]["field"], field, "{args}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+
+        // R1 pin 2 and R2 pin 1 face each other: their stubs end on one spot.
+        let (_d, path) = fixture_named("batch_connect_facing_kicad10.kicad_sch");
+        let args = json!({
+            "schematic": path.display().to_string(),
+            "stub_length": 2.54,
+            "nets": [
+                { "net_name": "A", "pins": [{ "reference": "R1", "pin_number": "2" }] },
+                { "net_name": "B", "pins": [{ "reference": "R2", "pin_number": "1" }] }
+            ]
+        });
+        let result = handle_batch_connect_to_net(&args, &ctx()).await.unwrap();
+        let body = body(&result);
+        assert_eq!(body["added_count"], 1, "{body}");
+        assert!(body["nets"][1]["errors"][0].as_str().unwrap().contains("'A'"), "{body}");
+        assert!(!drawing(&path).iter().any(|l| l.starts_with("NetLabel B")));
+
+        // R1 pin 2's stub, long enough to run over R2 pin 1: refused whichever
+        // net comes first, and the pin it would have joined is wired as asked.
+        for order in [[0, 1], [1, 0]] {
+            let (_d, path) = fixture_named("batch_connect_facing_kicad10.kicad_sch");
+            let nets = [
+                json!({ "net_name": "A", "pins": [{ "reference": "R1", "pin_number": "2" }], "stub_length": 7.62 }),
+                json!({ "net_name": "B", "pins": [{ "reference": "R2", "pin_number": "1" }], "stub_length": 0 }),
+            ];
+            let args = json!({ "schematic": path.display().to_string(), "nets": [nets[order[0]], nets[order[1]]] });
+            let result = handle_batch_connect_to_net(&args, &ctx()).await.unwrap();
+            let body: Value = serde_json::from_str(&error_text(&result)).unwrap();
+            assert_eq!((&body["added_count"], &body["error_count"]), (&json!(1), &json!(1)), "{body}");
+            let drawn = drawing(&path);
+            assert!(!drawn.iter().any(|l| l.starts_with("NetLabel A")), "{drawn:?}");
+            assert!(drawn.iter().any(|l| l.starts_with("NetLabel B")), "{drawn:?}");
+        }
+
+        // The same stub with R2 pin 1 not listed at all: refused in `nets`,
+        // drawn and named in the one-net form, as connect_to_net draws it.
+        let pins = json!([{ "reference": "R1", "pin_number": "2" }]);
+        for nets in [true, false] {
+            let (_d, path) = fixture_named("batch_connect_facing_kicad10.kicad_sch");
+            let mut args = json!({ "schematic": path.display().to_string(), "stub_length": 7.62 });
+            if nets {
+                args["nets"] = json!([{ "net_name": "A", "pins": pins }]);
+            } else {
+                args["net_name"] = json!("A");
+                args["pins"] = pins.clone();
+            }
+            let result = handle_batch_connect_to_net(&args, &ctx()).await.unwrap();
+            let body: Value = serde_json::from_str(&error_text(&result)).unwrap();
+            if nets {
+                assert_eq!(body["added_count"], 0, "{body}");
+                assert!(body["nets"][0]["errors"][0].as_str().unwrap().contains("R2.1"), "{body}");
+            } else {
+                assert_eq!(body["added"][0]["also_joins"], json!(["R2.1"]), "{body}");
+            }
+        }
+        let (_d, path) = fixture();
+        assert!(batch(&path, json!({ "net_name": "a\nb" })).await.is_error);
+
+        // One net in two entries that share a pin gets one label there.
+        let (_d, path) = fixture();
+        let pin = json!({ "reference": PINS[0].0, "pin_number": PINS[0].1 });
+        let args = json!({ "schematic": path.display().to_string(), "nets": [{ "net_name": "A", "pins": [pin] }, { "net_name": "A", "pins": [pin] }] });
+        handle_batch_connect_to_net(&args, &ctx()).await.unwrap();
+        assert_eq!(drawing(&path).iter().filter(|l| l.starts_with("NetLabel A")).count(), 1);
     }
 
     #[tokio::test]

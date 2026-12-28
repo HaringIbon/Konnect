@@ -155,6 +155,58 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_check_bom_health(args, ctx).await }
         ),
+        tool!(
+            "check_netlist_rules",
+            "Check a schematic's netlist against rules from the datasheets, which ERC cannot know: \
+             the supply of each pin, straps, parts required between two nets, nets that may touch \
+             only certain parts, total capacitance per rail, and pull resistors against the pins' \
+             own state and pull in reset. Answers pass, fail, unverified or nothing_checked, and \
+             always lists the nominal capacitance of each rail. Parts marked DNP never satisfy a rule. \
+             Run it on the root schematic; needs kicad-cli. Changes nothing.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "schematic": { "type": "string", "description": "Path to the root .kicad_sch file" },
+                    "rules_file": { "type": "string", "description": "Path to a JSON file with the rules (the same object as `rules`), to keep beside the design" },
+                    "rules": {
+                        "type": "object",
+                        "description": "The rules. A pin is 'U1.A3' or, by name, 'U1.VDD' (every pin of that name); a net is KiCad's name or its last part when unique. Any rule may carry 'source', repeated when it fails.",
+                        "properties": {
+                            "grounds": { "type": "array", "items": { "type": "string" }, "description": "Ground nets (default ['GND'])" },
+                            "pins": { "type": "array", "description": "Each pin is on this net, or on none", "items": { "type": "object", "properties": {
+                                "pin": { "type": "string" }, "net": { "type": "string" }, "unconnected": { "type": "boolean" }, "source": { "type": "string" }
+                            }, "required": ["pin"] } },
+                            "same_net": { "type": "array", "description": "These pins are joined", "items": { "type": "object", "properties": {
+                                "pins": { "type": "array", "items": { "type": "string" } }, "source": { "type": "string" }
+                            }, "required": ["pins"] } },
+                            "parts_between": { "type": "array", "description": "At least `count` (default 1) two-pin parts of this value join two pins or nets. '10k' matches '10k 1%'; '10k 1%' needs 1 % or better.", "items": { "type": "object", "properties": {
+                                "from": { "type": "string" }, "to": { "type": "string" }, "value": { "type": "string" }, "count": { "type": "integer", "minimum": 1 }, "source": { "type": "string" }
+                            }, "required": ["from", "to", "value"] } },
+                            "only_parts": { "type": "array", "description": "The net touches exactly these parts. One marked DNP still touches it.", "items": { "type": "object", "properties": {
+                                "net": { "type": "string" }, "parts": { "type": "array", "items": { "type": "string" } }, "source": { "type": "string" }
+                            }, "required": ["net", "parts"] } },
+                            "rails": { "type": "object", "description": "By net: limits on the nominal capacitance to ground, without voltage derating", "additionalProperties": { "type": "object", "properties": {
+                                "max_uf": { "type": "number" }, "min_uf": { "type": "number" }, "source": { "type": "string" }
+                            } } },
+                            "reset_states": { "type": "array", "description": "A chip's pins in reset against the resistors that pull them. `not_judged` in the reply names pins whose resistor or inductor leads somewhere not followed. States as datasheets write them: 'Input with PD', 'pull-up', 'Output low'.", "items": { "type": "object", "properties": {
+                                "part": { "type": "string" },
+                                "pins": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Pin to state; replaces the table's" },
+                                "table": { "type": "string", "description": "CSV of states, relative to the rules file (or the schematic)" },
+                                "number_column": { "type": "string" }, "state_column": { "type": "string" },
+                                "supplies": { "type": "array", "items": { "type": "string" }, "description": "Nets a pull-up may go to" },
+                                "pull_up_ohm": { "type": "number", "description": "Smallest resistance of the chip's own pull-up" },
+                                "pull_down_ohm": { "type": "number", "description": "Smallest resistance of the chip's own pull-down" },
+                                "high_min": { "type": "number", "description": "Least share of the supply read as high (default 0.7)" },
+                                "low_max": { "type": "number", "description": "Greatest share read as low (default 0.3)" },
+                                "source": { "type": "string" }
+                            }, "required": ["part", "supplies", "pull_up_ohm", "pull_down_ohm"] } }
+                        }
+                    }
+                },
+                "required": ["schematic"]
+            }),
+            |args, ctx| async move { super::netlist_rules::handle_check_netlist_rules(args, ctx).await }
+        ),
     ]
 }
 

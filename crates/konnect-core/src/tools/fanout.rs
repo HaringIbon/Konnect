@@ -352,7 +352,12 @@ fn polygon_points(node: &SexpNode) -> Vec<Point> {
         .unwrap_or_default()
 }
 
-fn zone_layers(zone: &SexpNode) -> Vec<String> {
+/// A zone's drawn outline.
+pub(crate) fn zone_outline(zone: &SexpNode) -> Vec<Point> {
+    zone.find("polygon").map(polygon_points).unwrap_or_default()
+}
+
+pub(crate) fn zone_layers(zone: &SexpNode) -> Vec<String> {
     let mut layers = Vec::new();
     for tag in ["layers", "layer"] {
         if let Some(node) = zone.find(tag) {
@@ -4481,6 +4486,40 @@ pub(crate) fn copper_pads(tree: &SexpNode) -> Vec<CopperPad> {
             uuid: pad.uuid,
         })
         .collect()
+}
+
+/// Whether two outlines come within `reach` of each other or overlap: what
+/// [`polygon_distance`] `<= reach` says, without measuring edges that cannot
+/// decide it. Two dense fills are millions of edge pairs.
+pub(crate) fn outlines_meet(a: &[Point], b: &[Point], reach: f64) -> bool {
+    // No distance is below zero, overlapping outlines' included.
+    if reach < 0.0 {
+        return false;
+    }
+    let edge_box = |(p, q): &(Point, Point)| (p.0.min(q.0), p.1.min(q.1), p.0.max(q.0), p.1.max(q.1));
+    let near = |m: &Bbox, n: &Bbox| m.0 - reach <= n.2 && n.0 - reach <= m.2 && m.1 - reach <= n.3 && n.1 - reach <= m.3;
+    let whole = |points: &[Point]| {
+        let start = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        points.iter().fold(start, |s, p| (s.0.min(p.0), s.1.min(p.1), s.2.max(p.0), s.3.max(p.1)))
+    };
+    let (a_box, b_box) = (whole(a), whole(b));
+    if !near(&a_box, &b_box) {
+        return false;
+    }
+    // Where no edges meet, one outline is wholly inside the other or wholly
+    // outside it, so a single corner of each settles containment.
+    let inside = |p: Option<&Point>, polygon: &[Point]| p.is_some_and(|p| point_in_polygon(*p, polygon));
+    if inside(a.first(), b) || inside(b.first(), a) {
+        return true;
+    }
+    let edges_near = |points: &[Point], other: &Bbox| -> Vec<((Point, Point), Bbox)> {
+        let boxed = polygon_edges(points).map(|e| (e, edge_box(&e)));
+        boxed.filter(|(_, m)| near(m, other)).collect()
+    };
+    let b_edges = edges_near(b, &a_box);
+    edges_near(a, &b_box).iter().any(|((p, q), m)| {
+        b_edges.iter().any(|((r, s), n)| near(m, n) && segment_segment_distance(*p, *q, *r, *s) <= reach)
+    })
 }
 
 /// Edge-to-edge distance between two convex polygons (0 when they overlap).

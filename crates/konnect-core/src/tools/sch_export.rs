@@ -720,16 +720,12 @@ fn erc_response(report: &cli::ErcReport, min_severity: &str) -> serde_json::Valu
     })
 }
 
-async fn handle_run_erc(
-    args: &serde_json::Value,
-    ctx: &ToolContext,
-) -> anyhow::Result<CallToolResult> {
-    let sch_path = get_path(args, "schematic")?;
-    let min_severity = args["severity"].as_str().unwrap_or("warning");
-
-    let owning_root = match owning_project_root(&sch_path) {
+/// Refuse a sheet that belongs to another root: kicad-cli would check it, or
+/// export its netlist, as a design of its own.
+pub(crate) fn refuse_child_sheet(sch_path: &Path) -> Option<CallToolResult> {
+    let owning_root = match owning_project_root(sch_path) {
         Ok(root) => root,
-        Err(error) => return Ok(error.into_tool_result()),
+        Err(error) => return Some(error.into_tool_result()),
     };
     if let Some(root) = owning_root {
         // Structured, not free text: a caller can react to `invalid_argument`
@@ -746,7 +742,7 @@ async fn handle_run_erc(
             root.display(),
             root.display()
         );
-        return Ok(CallToolResult::error_kind(
+        return Some(CallToolResult::error_kind(
             crate::mcp::error::ToolErrorKind::InvalidArgument {
                 field: "schematic".to_string(),
                 reason: reason.clone(),
@@ -754,9 +750,51 @@ async fn handle_run_erc(
             reason,
         ));
     }
+    None
+}
+
+/// Name the cause on violations that come from a symbol's pin type. A help,
+/// not a verdict: without a netlist the violations stand as they are.
+async fn explain_pin_types(ctx: &ToolContext, sch_path: &Path, response: &mut serde_json::Value) {
+    use super::netlist_rules::{export, pin_type_cause, NOT_DRIVEN, PIN_CONFLICT};
+    let Some(violations) = response["violations"].as_array_mut() else {
+        return;
+    };
+    let about_types = |v: &serde_json::Value| matches!(v["rule"].as_str(), Some(NOT_DRIVEN | PIN_CONFLICT));
+    if !violations.iter().any(about_types) {
+        return;
+    }
+    let Ok(netlist) = export(ctx, sch_path).await else {
+        return;
+    };
+    for violation in violations {
+        let cause = {
+            let items: Vec<&str> = violation["items"]
+                .as_array()
+                .map(|items| items.iter().filter_map(|i| i["description"].as_str()).collect())
+                .unwrap_or_default();
+            pin_type_cause(&netlist, violation["rule"].as_str().unwrap_or(""), &items)
+        };
+        if let Some(cause) = cause {
+            violation["likely_cause"] = json!(cause);
+        }
+    }
+}
+
+async fn handle_run_erc(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let sch_path = get_path(args, "schematic")?;
+    let min_severity = args["severity"].as_str().unwrap_or("warning");
+
+    if let Some(refusal) = refuse_child_sheet(&sch_path) {
+        return Ok(refusal);
+    }
 
     let report = cli::run_erc(&ctx.config.kicad_cli, &sch_path).await?;
-    let response = erc_response(&report, min_severity);
+    let mut response = erc_response(&report, min_severity);
+    explain_pin_types(ctx, &sch_path, &mut response).await;
 
     // Optionally write the report to a file. The whole response goes in, not
     // the violation array alone: the file is the copy that gets handed to

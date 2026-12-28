@@ -59,6 +59,7 @@ use std::collections::{BTreeSet, HashMap};
 
 pub fn tools() -> Vec<ToolDef> {
     vec![
+        super::net_pieces::list_far_parts_tool(),
         tool!(
             "score_placement",
             "Score a board's footprint placement: scores 0-100 and explains every deduction, \

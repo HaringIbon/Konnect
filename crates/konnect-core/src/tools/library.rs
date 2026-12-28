@@ -89,7 +89,8 @@ pub fn tools() -> Vec<ToolDef> {
     let mut tools = vec![
         tool!(
             "create_footprint",
-            "Create a new footprint (.kicad_mod) file from a pad layout description.",
+            "Create a new footprint (.kicad_mod) file from a pad list (`pads`), a ball grid \
+             (`pad_array`), or both.",
             json!({
                 "type": "object",
                 "properties": {
@@ -98,7 +99,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "description": { "type": "string", "description": "Footprint description (optional)" },
                     "pads": {
                         "type": "array",
-                        "description": "Pad definitions",
+                        "description": "Pad definitions. Required unless pad_array is given.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -129,8 +130,25 @@ pub fn tools() -> Vec<ToolDef> {
                             "required": ["number", "type", "shape", "x", "y", "width", "height"]
                         }
                     },
-                    "body_width": { "type": "number", "description": "Physical component body width in mm (optional; used for silk/fab outlines). Falls back to the pad envelope if omitted." },
+                    "body_width": { "type": "number", "description": "Physical component body width in mm (optional; used for silk/fab outlines). Falls back to the pad envelope if omitted. Where the body reaches past the pads, the courtyard and silkscreen go round the body." },
                     "body_height": { "type": "number", "description": "Physical component body height in mm (optional)." },
+                    "body_x": { "type": "number", "description": "X of the body's centre in mm, from the footprint origin. Give it with body_y for a body that is not centred on its pads, such as an edge connector. Default: the centre of the pads." },
+                    "body_y": { "type": "number", "description": "Y of the body's centre in mm, from the footprint origin (Y down). Default: the centre of the pads." },
+                    "pad_array": {
+                        "type": "object",
+                        "description": "The pads of a ball-grid package, instead of (or besides) `pads`: round SMD pads named A1, A2, ... centred on the origin, A1 at the top left seen from above. Rows skip I, O, Q, S, X and Z. The courtyard defaults to package_type 'bga'.",
+                        "properties": {
+                            "rows": { "type": "integer", "minimum": 1, "maximum": 100 },
+                            "columns": { "type": "integer", "minimum": 1, "maximum": 100 },
+                            "pitch": { "type": "number", "exclusiveMinimum": 0, "description": "Column pitch in mm, and the row pitch unless pitch_y is given" },
+                            "pitch_y": { "type": "number", "exclusiveMinimum": 0, "description": "Row pitch in mm, when it differs" },
+                            "pad_diameter": { "type": "number", "exclusiveMinimum": 0, "description": "Pad diameter in mm" },
+                            "balls": { "type": "array", "items": { "type": "string" }, "description": "The balls present: names ('A1') or rectangles between two corners ('C3:F6'). A ball named twice is refused. Not with `missing`." },
+                            "missing": { "type": "array", "items": { "type": "string" }, "description": "The balls left out, written the same way. Neither list: a full grid." },
+                            "expected_count": { "type": "integer", "minimum": 1, "description": "The datasheet's ball count. A different number is refused and nothing is written." }
+                        },
+                        "required": ["rows", "columns", "pitch", "pad_diameter"]
+                    },
                     "package_type": { "type": "string", "description": "'smd' (0.25mm courtyard), 'through_hole' (0.5mm), 'small' (0.15mm, <0603), or 'bga' (1.0mm). Sets courtyard clearance when courtyard_clearance is not given." },
                     "courtyard_clearance": { "type": "number", "description": "Explicit courtyard clearance in mm (overrides package_type / auto-detection)." },
                     "model": {
@@ -145,7 +163,7 @@ pub fn tools() -> Vec<ToolDef> {
                         "required": ["path"]
                     }
                 },
-                "required": ["output", "name", "pads"]
+                "required": ["output", "name"]
             }),
             |args, ctx| async move { handle_create_footprint(args, ctx).await }
         ),
@@ -421,6 +439,27 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_get_symbol_info(args, ctx).await }
         ),
+        tool!(
+            "check_symbol_pins",
+            "Compare a library symbol's pins with a pin table (CSV) and/or a footprint's pads. \
+             Reports missing, extra, duplicate and differently named pins, and pads without a \
+             pin, such as an underside ground pad the symbol leaves out. ERC sees none of these. \
+             Case, spaces and overbar markup in names are ignored. Changes nothing.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "lib_id": { "type": "string", "description": "Library:Symbol identifier" },
+                    "pin_table": { "type": "string", "description": "Path to a CSV with a header line. Give this, footprint, or both." },
+                    "number_column": { "type": "string", "description": "Header of the pin-number column. Default: the first found of number, pin, pin_number, ball, pad." },
+                    "name_column": { "type": "string", "description": "Header of the pin-name column. Default: name, pin_name, signal or ball name, when there is one." },
+                    "type_column": { "type": "string", "description": "Header of a column with KiCad's electrical types. Default: type, pin_type or electrical_type, when there is one. Empty cells are not compared." },
+                    "footprint": { "type": "string", "description": "Path to a .kicad_mod file, or 'Library:Footprint'" },
+                    "project_dir": { "type": "string", "description": "Project directory to resolve project libraries. Defaults to the configured project_dir." }
+                },
+                "required": ["lib_id"]
+            }),
+            |args, ctx| async move { super::symbol_pin_check::handle_check_symbol_pins(args, ctx).await }
+        ),
     ];
     // Grouped after `create_footprint` so the footprint-editing tools read as
     // one family in `tools/list`. Anchored on that tool's name rather than a
@@ -599,14 +638,15 @@ fn build_model_sexp(args: &serde_json::Value) -> String {
     let (rx, ry, rz) = xyz("rotate", 0.0);
     format!(
         "\n  (model \"{}\"\n    (offset (xyz {} {} {}))\n    (scale (xyz {} {} {}))\n    (rotate (xyz {} {} {}))\n  )",
-        path, ox, oy, oz, sx, sy, sz, rx, ry, rz
+        escape_library_string(path), ox, oy, oz, sx, sy, sz, rx, ry, rz
     )
 }
 
 /// Build the courtyard, silkscreen, fab outline, reference/value text, and the
 /// pin-1 marker (silk dot + fab chamfer) for a footprint from its pad geometry.
 fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeom]) -> String {
-    let (pmin_x, pmin_y, pmax_x, pmax_y) = pads_bbox(pads);
+    let pad_box = pads_bbox(pads);
+    let pads_centre = ((pad_box.0 + pad_box.2) / 2.0, (pad_box.1 + pad_box.3) / 2.0);
 
     let body = match (args["body_width"].as_f64(), args["body_height"].as_f64()) {
         (Some(bw), Some(bh)) => Some((bw, bh)),
@@ -614,12 +654,35 @@ fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeo
     };
     let clearance = courtyard_clearance(
         args["courtyard_clearance"].as_f64(),
-        args["package_type"].as_str(),
+        args["package_type"]
+            .as_str()
+            .or((!args["pad_array"].is_null()).then_some("bga")),
         pads,
         body,
     );
 
-    // Courtyard: pad envelope + clearance.
+    // Fab: the component body when given, else the pad envelope. May overlap
+    // pads — fab is a documentation layer, not subject to silk-over-pad rules.
+    let (fmin_x, fmin_y, fmax_x, fmax_y) = match body {
+        Some((bw, bh)) => {
+            let cx = args["body_x"].as_f64().unwrap_or(pads_centre.0);
+            let cy = args["body_y"].as_f64().unwrap_or(pads_centre.1);
+            (cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0)
+        }
+        None => pad_box,
+    };
+
+    // The part's extent: whichever of pads and body reaches further on each
+    // side. Round the pads alone, another part could be placed under a body
+    // that overhangs them.
+    let (pmin_x, pmin_y, pmax_x, pmax_y) = (
+        pad_box.0.min(fmin_x),
+        pad_box.1.min(fmin_y),
+        pad_box.2.max(fmax_x),
+        pad_box.3.max(fmax_y),
+    );
+
+    // Courtyard: the part's extent + clearance.
     let (cmin_x, cmin_y, cmax_x, cmax_y) = (
         pmin_x - clearance,
         pmin_y - clearance,
@@ -627,8 +690,8 @@ fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeo
         pmax_y + clearance,
     );
 
-    // Silk: just outside the pad envelope so it clears pads (avoids the
-    // silk-over-pad DRC violation) regardless of the body outline.
+    // Silk: just outside that extent, so it clears the pads (no
+    // silk-over-pad DRC violation) and stays visible beside the body.
     let silk_margin = 0.15;
     let (smin_x, smin_y, smax_x, smax_y) = (
         pmin_x - silk_margin,
@@ -636,17 +699,6 @@ fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeo
         pmax_x + silk_margin,
         pmax_y + silk_margin,
     );
-
-    // Fab: the component body when given, else the pad envelope. May overlap
-    // pads — fab is a documentation layer, not subject to silk-over-pad rules.
-    let (fmin_x, fmin_y, fmax_x, fmax_y) = match body {
-        Some((bw, bh)) => {
-            let cx = (pmin_x + pmax_x) / 2.0;
-            let cy = (pmin_y + pmax_y) / 2.0;
-            (cx - bw / 2.0, cy - bh / 2.0, cx + bw / 2.0, cy + bh / 2.0)
-        }
-        None => (pmin_x, pmin_y, pmax_x, pmax_y),
-    };
 
     let mut s = String::new();
 
@@ -680,8 +732,7 @@ fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeo
         // pad — NOT at the footprint corner, where a dot is ambiguous between
         // pin 1 and the last pin that shares the same corner. It sits directly
         // beside pin 1 so the mark is unmistakable.
-        let bcx = (pmin_x + pmax_x) / 2.0;
-        let bcy = (pmin_y + pmax_y) / 2.0;
+        let (bcx, bcy) = pads_centre;
         let (dx, dy) = if (p1.x - bcx).abs() >= (p1.y - bcy).abs() {
             // Pin 1 is on a left/right edge: dot outside that edge, at pin 1's y.
             let sign = if p1.x < bcx { -1.0 } else { 1.0 };
@@ -713,7 +764,7 @@ fn build_footprint_graphics(args: &serde_json::Value, name: &str, pads: &[PadGeo
     ));
     s.push_str(&format!(
         "\n  (fp_text value \"{}\" (at {:.4} {:.4} 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15))))",
-        name, cx, cmax_y + 1.0
+        escape_library_string(name), cx, cmax_y + 1.0
     ));
 
     s
@@ -723,6 +774,9 @@ async fn handle_create_footprint(
     args: &serde_json::Value,
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
+    if let Err(refusal) = crate::tools::refuse_control_characters("", args) {
+        return Ok(refusal);
+    }
     let output = get_path(args, "output")?;
     // Both are schema-required. Defaulting them meant a call with neither
     // wrote `(footprint "Footprint" …)` with no pads, no courtyard, no
@@ -735,12 +789,36 @@ async fn handle_create_footprint(
     };
     let description = args["description"].as_str().unwrap_or("");
 
-    let pads_val = match require_array(args, "pads") {
-        Ok(v) => v.clone(),
-        Err(e) => return Ok(e),
+    let has_array = !args["pad_array"].is_null();
+    let mut pads_val = if has_array && args["pads"].is_null() {
+        Vec::new()
+    } else {
+        match require_array(args, "pads") {
+            Ok(v) => v.clone(),
+            Err(e) => return Ok(e),
+        }
     };
     if let Err(error) = validate_footprint_pad_items(&pads_val) {
         return Ok(error);
+    }
+    if let Err(error) = validate_footprint_body(args) {
+        return Ok(error);
+    }
+    if has_array {
+        let balls = match super::pad_array::expand(&args["pad_array"]) {
+            Ok(balls) => balls,
+            Err(error) => return Ok(error),
+        };
+        if let Some(pad) = pads_val
+            .iter()
+            .find(|pad| balls.iter().any(|ball| ball["number"] == pad["number"]))
+        {
+            return Ok(invalid_library_argument(
+                "pads",
+                format!("pad {} is also a ball of pad_array", pad["number"]),
+            ));
+        }
+        pads_val.extend(balls);
     }
     let mut pad_geoms: Vec<PadGeom> = Vec::new();
     let mut pad_sexp = String::new();
@@ -818,7 +896,7 @@ async fn handle_create_footprint(
 
         pad_sexp.push_str(&format!(
             "\n  (pad \"{}\" {} {} {} (size {} {}) {} {} {})",
-            number, pad_type, shape, at, w, h, layers, drill_sexp, roundrect_ratio
+            escape_library_string(&number), pad_type, shape, at, w, h, layers, drill_sexp, roundrect_ratio
         ));
         pad_geoms.push(PadGeom {
             number,
@@ -846,8 +924,13 @@ async fn handle_create_footprint(
 
     let content = format!(
         "(footprint \"{}\"\n  (version 20240108)\n  (generator \"konnect\")\n  (layer \"F.Cu\")\n  (descr \"{}\")\n  (attr {}){}{}{}\n)",
-        name, description, attr, pad_sexp, graphics, model_sexp
+        escape_library_string(name), escape_library_string(description), attr, pad_sexp, graphics, model_sexp
     );
+    if let Err(e) = parse_sexp(&content) {
+        return Ok(CallToolResult::error(format!(
+            "nothing was written: the footprint would not be readable: {e}"
+        )));
+    }
 
     // Ensure parent directory exists
     if let Some(parent) = output.parent() {
@@ -869,6 +952,40 @@ async fn handle_create_footprint(
     ))
 }
 
+/// A body needs both sizes, and a position only means something for a body.
+/// Drawing the outline round the pads instead would leave the courtyard too
+/// small without a word.
+fn validate_footprint_body(args: &serde_json::Value) -> Result<(), CallToolResult> {
+    let (width, height) = (&args["body_width"], &args["body_height"]);
+    for (key, value) in [("body_width", width), ("body_height", height)] {
+        if !value.is_null() && !value.as_f64().is_some_and(|v| v > 0.0) {
+            return Err(invalid_library_argument(key, "must be a number above 0"));
+        }
+    }
+    if width.is_null() != height.is_null() {
+        let absent = if width.is_null() { "body_width" } else { "body_height" };
+        return Err(invalid_library_argument(
+            absent,
+            "missing: a body needs both body_width and body_height",
+        ));
+    }
+    for key in ["body_x", "body_y"] {
+        if args[key].is_null() {
+            continue;
+        }
+        if args[key].as_f64().is_none() {
+            return Err(invalid_library_argument(key, "not a number"));
+        }
+        if width.is_null() {
+            return Err(invalid_library_argument(
+                key,
+                "needs body_width and body_height",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Enforce the nested `pads.items.required` schema before any output file is
 /// created or replaced. Top-level MCP validation is deliberately shallow, so
 /// handlers that own nested objects must preserve this invariant themselves.
@@ -885,6 +1002,16 @@ fn validate_footprint_pad_items(pads: &[serde_json::Value]) -> Result<(), CallTo
                 return Err(invalid_library_argument(
                     &format!("pads[{index}].{field}"),
                     "missing or not a string",
+                ));
+            }
+        }
+        for field in ["type", "shape"] {
+            // Written as bare words, where a quote or bracket breaks the file.
+            let word = pad[field].as_str().unwrap_or("");
+            if word.is_empty() || !word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Err(invalid_library_argument(
+                    &format!("pads[{index}].{field}"),
+                    "not a KiCad pad type or shape",
                 ));
             }
         }
@@ -1037,6 +1164,12 @@ async fn handle_edit_footprint_pad(
     }
 
     let new_content = apply_edits(content.clone(), edits);
+    if let Err(e) = parse_sexp(&new_content) {
+        return Ok(CallToolResult::error(format!(
+            "{} was not changed: the edited footprint would not be readable: {e}",
+            path.display()
+        )));
+    }
     write_atomic_if_unchanged(&path, &content, &new_content)?;
 
     let mut response = json!({
@@ -1288,11 +1421,9 @@ fn edit_footprint_pad_block(
     let mut new_pad = pad_block.to_string();
 
     if let Some(number) = new_number {
-        if let Some(number_start) = new_pad.find('"') {
-            if let Some(number_end) = new_pad[number_start + 1..].find('"') {
-                let number_end = number_start + 1 + number_end;
-                new_pad.replace_range(number_start + 1..number_end, &escape_library_string(number));
-            }
+        // The token after `(pad`, quoted or not; a quote inside it is escaped.
+        if let Some((start, end)) = skip_pad_header_token(&new_pad, "(pad".len()) {
+            new_pad.replace_range(start..end, &format!("\"{}\"", escape_library_string(number)));
         }
     }
 
@@ -2663,8 +2794,35 @@ fn symbol_body_rect(pins: &[PinGeom], show_names: bool) -> Option<(f64, f64, f64
     if show_names {
         grow_to(&mut min_x, &mut max_x, names_span(pins, Axis::Horizontal));
         grow_to(&mut min_y, &mut max_y, names_span(pins, Axis::Vertical));
+        clear_corner_names(pins, (min_x, max_x), &mut min_y, &mut max_y);
     }
     Some((min_x, min_y, max_x, max_y))
+}
+
+/// Move the top or bottom edge out where a name on it runs into the names of
+/// the side pins, until it ends clear of the outermost row it met.
+fn clear_corner_names(pins: &[PinGeom], (min_x, max_x): (f64, f64), min_y: &mut f64, max_y: &mut f64) {
+    let half = PIN_NAME_LINE / 2.0;
+    let named = |edge: PinEdge| {
+        pins.iter().filter(move |p| pin_edge(p.angle) == Some(edge)).filter_map(|p| {
+            let width = pin_name_width(&p.name, PIN_TEXT);
+            (width > 0.0).then_some((p, PIN_NAME_OFFSET + width))
+        })
+    };
+    let left = named(PinEdge::Left).map(|(p, w)| (p.y, min_x, min_x + w));
+    let sides: Vec<(f64, f64, f64)> = left.chain(named(PinEdge::Right).map(|(p, w)| (p.y, max_x - w, max_x))).collect();
+    let crosses = |x: f64, side: &&(f64, f64, f64)| x + half > side.1 && x - half < side.2;
+    // Downwards from the top edge, and the same mirrored for the bottom one.
+    for (edge, sign, limit) in [(PinEdge::Top, 1.0, max_y), (PinEdge::Bottom, -1.0, min_y)] {
+        for (pin, depth) in named(edge) {
+            let rows = sides.iter().filter(|s| crosses(pin.x, s)).map(|s| s.0 * sign + half);
+            let highest = rows.fold(f64::NEG_INFINITY, f64::max);
+            let needed = highest + depth;
+            if *limit * sign < needed {
+                *limit = sign * (needed / SYMBOL_GRID).ceil() * SYMBOL_GRID;
+            }
+        }
+    }
 }
 
 /// The pair of facing edges a name span is measured across.
@@ -2676,43 +2834,37 @@ enum Axis {
 
 /// Outer size needed so the pin names on two facing edges never meet.
 ///
-/// Pins level with each other share a row, which needs both names plus a gap.
-/// Horizontally that pairs the left and right edges with rows keyed by Y;
-/// vertically the bottom and top edges with rows keyed by X.
+/// Two facing names closer than a line of text need room for both plus a gap.
+/// Not only names exactly level: edges with an odd and an even number of pins
+/// are distributed half a pitch apart, and those names overlap too.
 fn names_span(pins: &[PinGeom], axis: Axis) -> f64 {
     let (a, b) = match axis {
         Axis::Horizontal => (PinEdge::Left, PinEdge::Right),
         Axis::Vertical => (PinEdge::Bottom, PinEdge::Top),
     };
-    let mut rows: std::collections::HashMap<i64, (f64, f64)> = std::collections::HashMap::new();
-    for p in pins {
-        let Some(edge) = pin_edge(p.angle).filter(|e| *e == a || *e == b) else {
-            continue;
-        };
-        let w = pin_name_width(&p.name, PIN_TEXT);
-        if w == 0.0 {
-            continue;
-        }
-        let across = match axis {
-            Axis::Horizontal => p.y,
-            Axis::Vertical => p.x,
-        };
-        let row = rows
-            .entry((across * 1000.0).round() as i64)
-            .or_insert((0.0, 0.0));
-        let col = if edge == a { &mut row.0 } else { &mut row.1 };
-        *col = col.max(w);
-    }
-    let widest = rows
-        .values()
-        .map(|&(a, b)| {
-            if a > 0.0 && b > 0.0 {
-                a + b + PIN_NAME_GAP
-            } else {
-                a + b
+    // (position along the edge, name width) for each edge's named pins.
+    let column = |edge: PinEdge| -> Vec<(f64, f64)> {
+        pins.iter()
+            .filter(|p| pin_edge(p.angle) == Some(edge))
+            .map(|p| {
+                let along = match axis {
+                    Axis::Horizontal => p.y,
+                    Axis::Vertical => p.x,
+                };
+                (along, pin_name_width(&p.name, PIN_TEXT))
+            })
+            .filter(|&(_, width)| width > 0.0)
+            .collect()
+    };
+    let (near, far) = (column(a), column(b));
+    let mut widest = near.iter().chain(&far).map(|n| n.1).fold(0.0, f64::max);
+    for &(at, width) in &near {
+        for &(facing_at, facing_width) in &far {
+            if (at - facing_at).abs() < PIN_NAME_LINE {
+                widest = widest.max(width + facing_width + PIN_NAME_GAP);
             }
-        })
-        .fold(0.0, f64::max);
+        }
+    }
     if widest == 0.0 {
         0.0
     } else {
@@ -3042,6 +3194,9 @@ const GLYPH_PIN_NAME_TEXT: f64 = 0.762;
 const STROKE_ADVANCE_RATIO: f64 = 1.05;
 /// Clear space kept between the two columns of pin names inside a body.
 const PIN_NAME_GAP: f64 = 2.54;
+/// Height of a line of pin names: letters plus the overbar above and the
+/// underscore below. Names on rows closer than this run into each other.
+const PIN_NAME_LINE: f64 = 1.6 * PIN_TEXT;
 /// Gap KiCad leaves between the body outline and the start of a pin name,
 /// emitted as `(pin_names (offset …))`.
 const PIN_NAME_OFFSET: f64 = 1.016;
@@ -3049,13 +3204,15 @@ const PIN_NAME_OFFSET: f64 = 1.016;
 const SYMBOL_GRID: f64 = 1.27;
 
 /// Width of a pin name as KiCad draws it. `~{FOO}` is an overbar rather than
-/// four extra glyphs, and a bare `~` means "unnamed" and draws nothing.
+/// four extra glyphs, and a bare `~` means "unnamed" and draws nothing. The
+/// widest letters are far from the average, and letters outside ASCII are not
+/// measured, so both are taken as wide.
 fn pin_name_width(name: &str, size: f64) -> f64 {
     if name == "~" {
         return 0.0;
     }
-    let glyphs = name.chars().filter(|c| !"~{}".contains(*c)).count();
-    glyphs as f64 * size * STROKE_ADVANCE_RATIO
+    let advance = |c: char| if "MWmw@%&".contains(c) || !c.is_ascii() { 1.45 } else { STROKE_ADVANCE_RATIO };
+    name.chars().filter(|c| !"~{}".contains(*c)).map(advance).sum::<f64>() * size
 }
 
 /// One `(pin …)` S-expression. `name_font` sets the pin-name text height;
@@ -3084,10 +3241,10 @@ fn emit_pin(
         fmt_f64(y),
         fmt_f64(angle),
         fmt_f64(length),
-        name,
+        escape_library_string(name),
         name_font,
         name_font,
-        number,
+        escape_library_string(number),
         PIN_TEXT,
         PIN_TEXT
     )
@@ -4190,6 +4347,9 @@ async fn handle_create_symbol(
     args: &serde_json::Value,
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
+    if let Err(refusal) = crate::tools::refuse_control_characters("", args) {
+        return Ok(refusal);
+    }
     let lib_path = get_path(args, "library_path")?;
     // Schema-required. Defaulting them appended `(symbol "Symbol" …)` with
     // reference `U` to the library — and there is no duplicate-name guard, so
@@ -4198,11 +4358,18 @@ async fn handle_create_symbol(
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
+    // One such name and KiCad refuses the whole library.
+    if let Some(bad) = name.chars().find(|c| "\"\\<>:".contains(*c)) {
+        return Ok(invalid_library_argument("name", format!("a KiCad symbol name cannot contain '{bad}'")));
+    }
     let ref_prefix = match require_str(args, "reference_prefix") {
         Ok(v) => v,
         Err(e) => return Ok(e),
     };
     let value_str = args["value"].as_str().unwrap_or(name);
+    // From here on `name` is written into quoted text.
+    let (symbol_name, name) = (name, escape_library_string(name));
+    let name = name.as_str();
     // `~` is KiCAD's legacy "no datasheet" placeholder. Its library loader
     // normalises it to the empty string and its schematic lib_symbols loader
     // does not, so a symbol carrying `~` never matches its own library copy in
@@ -4470,6 +4637,7 @@ async fn handle_create_symbol(
         )
     };
     let visible_property = |name: &str, value: &str, y: f64| {
+        let value = escape_library_string(value);
         format!(
             "\n    (property \"{name}\" \"{value}\" (at 0 {y:.4} 0) \
              (show_name no) (do_not_autoplace no) \
@@ -4477,6 +4645,7 @@ async fn handle_create_symbol(
         )
     };
     let hidden_property = |name: &str, value: &str| {
+        let value = escape_library_string(value);
         format!(
             "\n    (property \"{name}\" \"{value}\" (at 0 0 0) \
              (show_name no) (do_not_autoplace no) (hide yes) \
@@ -4519,6 +4688,13 @@ async fn handle_create_symbol(
     // Insert before closing paren of root expression
     let insert_pos = content.rfind(')').unwrap_or(content.len());
     let new_content = format!("{}{}\n)", &content[..insert_pos], symbol_sexp);
+    // One unreadable symbol makes KiCad refuse the whole library.
+    if let Err(e) = parse_sexp(&new_content) {
+        return Ok(CallToolResult::error(format!(
+            "{} was not changed: with this symbol it would not be a readable library: {e}",
+            lib_path.display()
+        )));
+    }
 
     if let Some(parent) = lib_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -4527,7 +4703,7 @@ async fn handle_create_symbol(
 
     let mut result = json!({
         "success": true,
-        "symbol": name,
+        "symbol": symbol_name,
         "library": lib_path.to_str().unwrap_or(""),
         "unit_count": unit_count,
         "power_pin_count": power_pin_count
@@ -4554,40 +4730,25 @@ async fn handle_delete_symbol(
 
     let content = tokio::fs::read_to_string(&lib_path).await?;
 
-    // Find `  (symbol "NAME"` block
-    let pat = format!(r#"  (symbol "{}""#, symbol_name);
-    let start = content
-        .find(&pat)
+    // By the parsed name, so quotes in it, brackets inside its texts and the
+    // file's indentation make no difference.
+    let is_wanted = |block: &str| {
+        parse_sexp(block).is_ok_and(|node| {
+            node.head() == Some("symbol") && node.get(1).and_then(|n| n.as_str()) == Some(symbol_name)
+        })
+    };
+    let (start, end) = find_direct_child_blocks(&content, "kicad_symbol_lib")
+        .into_iter()
+        .find(|&(start, end)| is_wanted(&content[start..end]))
         .ok_or_else(|| anyhow::anyhow!("Symbol '{}' not found in library", symbol_name))?;
 
-    // Walk back to find preceding newline
-    let block_start = content[..start].rfind('\n').map(|i| i + 1).unwrap_or(start);
+    // Its whole line, when it stands on lines of its own.
+    let line_start = content[..start].rfind('\n').map_or(0, |i| i + 1);
+    let start = if content[line_start..start].trim().is_empty() { line_start } else { start };
+    let end = if content[end..].starts_with('\n') { end + 1 } else { end };
 
-    // Walk forward to find end of block (depth count)
-    let mut depth = 0i32;
-    let mut end = start;
-    for (i, ch) in content[start..].char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = start + i + 1;
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    // Skip trailing newline
-    let end = if content[end..].starts_with('\n') {
-        end + 1
-    } else {
-        end
-    };
-
-    let new_content = format!("{}{}", &content[..block_start], &content[end..]);
-    write_atomic(&lib_path, &new_content)?;
+    let new_content = format!("{}{}", &content[..start], &content[end..]);
+    write_atomic_if_unchanged(&lib_path, &content, &new_content)?;
 
     Ok(CallToolResult::text(
         serde_json::to_string(&json!({
@@ -5030,6 +5191,107 @@ async fn handle_search_footprints(
 
 // ─── get_symbol_info (moved from verification toolset) ───────────────────────
 
+/// A library pin's identity: what a pin table can be compared with.
+#[derive(Debug)]
+pub(crate) struct SymbolPin {
+    pub(crate) number: String,
+    pub(crate) name: String,
+    pub(crate) pin_type: String,
+}
+
+impl SymbolPin {
+    fn read(pin: &SexpNode) -> Self {
+        let text = |key: &str| pin.find_str(key).unwrap_or("").to_string();
+        SymbolPin {
+            number: text("number"),
+            name: text("name"),
+            pin_type: pin.get(1).and_then(|n| n.as_str()).unwrap_or("").to_string(),
+        }
+    }
+}
+
+/// The top-level symbol with this exact name. Nested unit sub-symbols
+/// (NAME_N_M) are one level deeper, so they are not seen here.
+fn top_level_symbol<'a>(root: &'a SexpNode, sym_name: &str) -> Option<&'a SexpNode> {
+    root.find_all("symbol")
+        .into_iter()
+        .find(|s| s.get(1).and_then(|n| n.as_str()) == Some(sym_name))
+}
+
+/// The parsed library holding `lib_id`'s symbol, and the symbol's name, which
+/// [`top_level_symbol`] then finds.
+async fn read_library_of<'a>(
+    lib_id: &'a str,
+    project_dir: Option<&Path>,
+) -> anyhow::Result<Result<(SexpNode, &'a str), CallToolResult>> {
+    let Some((lib_nick, sym_name)) = lib_id.split_once(':') else {
+        return Ok(Err(CallToolResult::error(
+            "lib_id must be in 'Library:Symbol' format (e.g. 'Device:R')",
+        )));
+    };
+    let Some(lib_path) = resolve_symbol_lib_path(lib_nick, sym_name, project_dir) else {
+        return Ok(Err(CallToolResult::error(format!(
+            "Symbol '{lib_id}' not found: no library '{lib_nick}' in the project or global \
+             sym-lib-table, nor in the installed KiCad symbol libraries"
+        ))));
+    };
+    let content = tokio::fs::read_to_string(&lib_path).await?;
+    let root = parse_sexp(&content)
+        .map_err(|e| anyhow::anyhow!("failed to parse .kicad_sym library '{lib_nick}': {e}"))?;
+    if top_level_symbol(&root, sym_name).is_none() {
+        return Ok(Err(CallToolResult::error(format!(
+            "Symbol '{sym_name}' not found in library '{lib_nick}'"
+        ))));
+    }
+    Ok(Ok((root, sym_name)))
+}
+
+/// Every pin of a library symbol, over all its units and inherited ones. A
+/// number repeated in the symbol appears each time; a base symbol's pin is
+/// left out where the derived one has that number.
+pub(crate) async fn read_library_symbol_pins(
+    lib_id: &str,
+    project_dir: Option<&Path>,
+) -> anyhow::Result<Result<Vec<SymbolPin>, CallToolResult>> {
+    let (root, sym_name) = match read_library_of(lib_id, project_dir).await? {
+        Ok(found) => found,
+        Err(e) => return Ok(Err(e)),
+    };
+    let symbol = top_level_symbol(&root, sym_name).expect("read_library_of found it");
+    let mut pins: Vec<SymbolPin> = descendants_with_head(symbol, "pin")
+        .into_iter()
+        .map(SymbolPin::read)
+        .collect();
+    let own: std::collections::HashSet<String> = pins.iter().map(|p| p.number.clone()).collect();
+    let inherited = resolve_symbol_pins(&root, symbol).into_iter().map(SymbolPin::read);
+    pins.extend(inherited.filter(|p| !own.contains(&p.number)));
+    Ok(Ok(pins))
+}
+
+/// Pin numbers a symbol gives different names or types. The same pin drawn
+/// twice, as in an alternate body style, is no conflict.
+pub(crate) fn conflicting_pins(pins: &[SymbolPin]) -> Vec<serde_json::Value> {
+    let mut by_number: std::collections::BTreeMap<&str, std::collections::BTreeSet<(&str, &str)>> =
+        Default::default();
+    for pin in pins {
+        by_number
+            .entry(&pin.number)
+            .or_default()
+            .insert((&pin.name, &pin.pin_type));
+    }
+    by_number
+        .into_iter()
+        .filter(|(_, forms)| forms.len() > 1)
+        .map(|(number, forms)| {
+            let forms: Vec<_> = forms
+                .into_iter()
+                .map(|(name, kind)| json!({ "name": name, "type": kind }))
+                .collect();
+            json!({ "number": number, "as": forms })
+        })
+        .collect()
+}
+
 async fn handle_get_symbol_info(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -5039,66 +5301,33 @@ async fn handle_get_symbol_info(
         Err(e) => return Ok(e),
     };
 
-    let parts: Vec<&str> = lib_id.splitn(2, ':').collect();
-    if parts.len() != 2 {
-        return Ok(CallToolResult::error(
-            "lib_id must be in 'Library:Symbol' format (e.g. 'Device:R')",
-        ));
-    }
-    let (lib_nick, sym_name) = (parts[0], parts[1]);
-
     // Project dir is optional: an explicit arg wins, else the server default.
     let project_dir = args["project_dir"]
         .as_str()
         .map(PathBuf::from)
         .or_else(|| ctx.config.project_dir.clone());
-
-    let lib_path = match resolve_symbol_lib_path(lib_nick, sym_name, project_dir.as_deref()) {
-        Some(p) => p,
-        None => {
-            return Ok(CallToolResult::error(format!(
-                "Symbol '{}' not found: no library '{}' in the project or global \
-                 sym-lib-table, nor in the installed KiCad symbol libraries",
-                lib_id, lib_nick
-            )));
-        }
+    let (root, sym_name) = match read_library_of(lib_id, project_dir.as_deref()).await? {
+        Ok(found) => found,
+        Err(e) => return Ok(e),
     };
-
-    let content = tokio::fs::read_to_string(&lib_path).await?;
-    let root = parse_sexp(&content)
-        .map_err(|e| anyhow::anyhow!("failed to parse .kicad_sym library '{lib_nick}': {e}"))?;
-
-    // Top-level symbol with the exact name (the lib_id suffix). Nested unit
-    // sub-symbols (NAME_N_M) are one level deeper, so they are skipped here.
-    let sym_node = root
-        .find_all("symbol")
-        .into_iter()
-        .find(|s| s.get(1).and_then(|n| n.as_str()) == Some(sym_name));
-    let sym_node = match sym_node {
-        Some(n) => n,
-        None => {
-            return Ok(CallToolResult::error(format!(
-                "Symbol '{}' not found in library '{}'",
-                sym_name, lib_nick
-            )));
-        }
-    };
+    let lib_nick = lib_id.split_once(':').map_or("", |(nick, _)| nick);
+    let sym_node = top_level_symbol(&root, sym_name).expect("read_library_of found it");
 
     // Pins live inside nested unit sub-symbols, so recurse to collect them all.
     // Derived symbols (`(extends …)`) inherit pins from their base; the helper
     // walks the extends chain so derived symbols report their inherited pins.
     let pins: Vec<serde_json::Value> = resolve_symbol_pins(&root, sym_node)
         .into_iter()
-        .map(|pin| {
-            let pin_type = pin.get(1).and_then(|n| n.as_str()).unwrap_or("");
-            let (px, py) = pin
+        .map(|node| {
+            let pin = SymbolPin::read(node);
+            let (px, py) = node
                 .find("at")
                 .and_then(|a| Some((a.get_f64(1)?, a.get_f64(2)?)))
                 .unwrap_or((0.0, 0.0));
             json!({
-                "number": pin.find("number").and_then(|n| n.get(1)).and_then(|n| n.as_str()).unwrap_or(""),
-                "name": pin.find("name").and_then(|n| n.get(1)).and_then(|n| n.as_str()).unwrap_or(""),
-                "type": pin_type,
+                "number": pin.number,
+                "name": pin.name,
+                "type": pin.pin_type,
                 "x": px,
                 "y": py
             })
@@ -6698,6 +6927,51 @@ mod tests {
         );
     }
 
+    /// A long name on the top edge must end above the side names it would
+    /// otherwise cross; one that crosses none moves nothing.
+    #[test]
+    fn top_and_bottom_names_stay_clear_of_the_side_names() {
+        let pin = |x: f64, y: f64, angle: f64, name: &str| test_pin(x, y, angle, 2.54, name);
+        for (edge, sign) in [(270.0, 1.0), (90.0, -1.0)] {
+            let pins = [
+                pin(-10.16, 2.54 * sign, 0.0, "GPIO_IO00"),
+                pin(-10.16, 0.0, 0.0, "GPIO_IO01"),
+                pin(0.0, 7.62 * sign, edge, "VDD_3V3_IO"),
+            ];
+            let (_, min_y, _, max_y) = symbol_body_rect(&pins, true).unwrap();
+            let reach = if sign > 0.0 { max_y } else { -min_y };
+            let end = reach - PIN_NAME_OFFSET - pin_name_width("VDD_3V3_IO", PIN_TEXT);
+            assert!(end >= 2.54 + PIN_NAME_LINE / 2.0, "{end}");
+        }
+        let apart = [pin(-20.32, 0.0, 0.0, "A"), pin(20.32, 0.0, 180.0, "B"), pin(0.0, 7.62, 270.0, "VDD")];
+        assert_eq!(symbol_body_rect(&apart, true), symbol_body_rect(&apart, false));
+    }
+
+    /// An odd count facing an even one puts the rows half a pitch apart (29
+    /// pins against 28 on the USB5744): those names still overlap.
+    #[test]
+    fn names_half_a_pitch_apart_share_the_width() {
+        let long = "PROG_FUNC7/UART_RX_X";
+        let facing = "USB3DN_RXDP2/PRT_";
+        let pin = |angle: f64, name: &str| json!({"number": name, "name": name, "angle": angle});
+        let pins = [
+            pin(0.0, "A"),
+            pin(0.0, long),
+            pin(0.0, "B"),
+            pin(180.0, facing),
+            pin(180.0, "C"),
+        ];
+        let (_, rect, resolved) = build_rect_unit(&pins, true);
+        assert!((resolved[1].y - resolved[3].y).abs() > 1.0, "rows are staggered");
+        let (min_x, _, max_x, _) = rect.unwrap();
+        let text = pin_name_width(long, PIN_TEXT) + pin_name_width(facing, PIN_TEXT);
+        assert!(
+            max_x - min_x - 2.0 * PIN_NAME_OFFSET >= text + PIN_NAME_GAP,
+            "{:.2} mm for {text:.2} mm of names",
+            max_x - min_x
+        );
+    }
+
     /// Vertical pins get the same treatment on height — their names are drawn
     /// across it just as horizontal pins' names are drawn across the width.
     #[test]
@@ -6825,6 +7099,141 @@ mod tests {
         assert_eq!(pad_properties["layers"]["items"]["type"], json!("string"));
         assert_eq!(pad_properties["rotation"]["type"], json!("number"));
         assert_eq!(pad_properties["roundrect_rratio"]["maximum"], json!(0.5));
+    }
+
+    /// `(start x y) (end x y)` of the rectangle on `layer`.
+    fn outline(content: &str, layer: &str) -> [f64; 4] {
+        let root = parse_sexp(content).unwrap();
+        let rect = root
+            .find_all("fp_rect")
+            .into_iter()
+            .find(|r| r.find_str("layer") == Some(layer))
+            .unwrap();
+        let at = |key: &str, i| rect.find(key).unwrap().get_f64(i).unwrap();
+        [at("start", 1), at("start", 2), at("end", 1), at("end", 2)]
+    }
+
+    /// An edge connector: pads behind the origin, shell reaching 6 mm past
+    /// them on one side only.
+    #[tokio::test]
+    async fn create_footprint_keeps_other_parts_off_an_overhanging_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("CONN.kicad_mod");
+        let mut args = json!({
+            "output": out.to_string_lossy(), "name": "CONN",
+            "pads": [
+                {"number": "1", "type": "smd", "shape": "rect", "x": -2.0, "y": -3.0, "width": 1.0, "height": 2.0},
+                {"number": "2", "type": "smd", "shape": "rect", "x": 2.0, "y": -3.0, "width": 1.0, "height": 2.0}
+            ],
+            "body_width": 9.0, "body_height": 6.0, "body_x": 0.0, "body_y": 1.0,
+            "courtyard_clearance": 0.25
+        });
+        let result = handle_create_footprint(&args, &test_ctx()).await.unwrap();
+        assert!(!result.is_error, "{result:?}");
+        let content = std::fs::read_to_string(&out).unwrap();
+        // Pads reach y = -4, the body only -2; the body reaches further on
+        // the other three sides.
+        assert_eq!(outline(&content, "F.CrtYd"), [-4.75, -4.25, 4.75, 4.25]);
+        assert_eq!(outline(&content, "F.SilkS"), [-4.65, -4.15, 4.65, 4.15]);
+        assert!(content.contains("(xy 4.5000 4.0000)"), "fab: {content}");
+
+        // Half a body, or a place for none, writes nothing.
+        std::fs::remove_file(&out).unwrap();
+        let object = args.as_object_mut().unwrap();
+        object.remove("body_height");
+        for _ in 0..2 {
+            let result = handle_create_footprint(&args, &test_ctx()).await.unwrap();
+            assert!(result.is_error);
+            assert!(!out.exists());
+            args.as_object_mut().unwrap().remove("body_width");
+        }
+    }
+
+    /// A quote in any text must reach KiCad as that text, not end the string.
+    #[tokio::test]
+    async fn quotes_in_names_and_descriptions_keep_the_files_readable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (text, pad) = ("0.1\" pitch \\ \"x\"", "A\"1");
+        let out = tmp.path().join("Q.kicad_mod");
+        let args = json!({
+            "output": out, "name": text, "description": text, "model": { "path": "C:\\m\\a.step" },
+            "pads": [{"number": pad, "type": "smd", "shape": "rect", "x": 0, "y": 0, "width": 1, "height": 1}]
+        });
+        assert!(!handle_create_footprint(&args, &test_ctx()).await.unwrap().is_error);
+        let tree = parse_sexp(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(tree.get(1).unwrap().as_str(), Some(text));
+        assert_eq!(tree.find_str("descr"), Some(text));
+        assert_eq!(tree.find("pad").unwrap().get(1).unwrap().as_str(), Some(pad));
+
+        let library = tmp.path().join("Q.kicad_sym");
+        for name in ["ODD", "PLAIN"] {
+            let args = json!({ "library_path": library, "name": name, "reference_prefix": "U", "value": text, "datasheet": text,
+                "pins": [{"number": pad, "name": text, "type": "input", "angle": 0}] });
+            assert!(!handle_create_symbol(&args, &test_ctx()).await.unwrap().is_error);
+        }
+        let tree = parse_sexp(&std::fs::read_to_string(&library).unwrap()).unwrap();
+        let symbol = top_level_symbol(&tree, "ODD").unwrap();
+        assert!(top_level_symbol(&tree, "PLAIN").is_some());
+        let pin = SymbolPin::read(descendants_with_head(symbol, "pin")[0]);
+        assert_eq!((pin.number.as_str(), pin.name.as_str()), (pad, text));
+
+        // Renaming that pad, and deleting that symbol, leave the rest whole.
+        let edit = json!({ "footprint_path": out, "pad_number": pad, "new_number": "2" });
+        assert!(!handle_edit_footprint_pad(&edit, &test_ctx()).await.unwrap().is_error);
+        let tree = parse_sexp(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(tree.find("pad").unwrap().get(1).unwrap().as_str(), Some("2"));
+        let bracket = json!({ "library_path": library, "name": "B", "reference_prefix": "U", "pins": [{"number": ")", "name": ") (", "type": "input", "angle": 0}] });
+        assert!(!handle_create_symbol(&bracket, &test_ctx()).await.unwrap().is_error);
+        for name in ["B", "ODD"] {
+            let delete = json!({ "library_path": library, "symbol_name": name });
+            assert!(!handle_delete_symbol(&delete, &test_ctx()).await.unwrap().is_error);
+        }
+        let left = top_level_symbol_names(&std::fs::read_to_string(&library).unwrap()).unwrap();
+        assert_eq!(left, ["PLAIN"]);
+
+        // What KiCad cannot load is refused before the library is touched.
+        let before = std::fs::read_to_string(&library).unwrap();
+        for (name, value) in [("a\"b", "v"), ("a:b", "v"), ("a<b", "v"), ("ab", "line\nbreak")] {
+            let args = json!({ "library_path": library, "name": name, "reference_prefix": "U", "value": value, "pins": [] });
+            assert!(handle_create_symbol(&args, &test_ctx()).await.unwrap().is_error, "{name}");
+        }
+        assert_eq!(std::fs::read_to_string(&library).unwrap(), before);
+
+        // A bare word that would break the file is refused.
+        let mut bad = args.clone();
+        bad["output"] = json!(tmp.path().join("bad.kicad_mod"));
+        bad["pads"][0]["shape"] = json!("rect) (x");
+        assert!(handle_create_footprint(&bad, &test_ctx()).await.unwrap().is_error);
+        assert!(!tmp.path().join("bad.kicad_mod").exists());
+    }
+
+    #[tokio::test]
+    async fn create_footprint_builds_a_ball_grid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("BGA.kicad_mod");
+        let mut args = json!({
+            "output": out.to_string_lossy(), "name": "BGA",
+            "pad_array": {"rows": 29, "columns": 29, "pitch": 0.5, "pad_diameter": 0.25,
+                          "missing": ["B2:B4"], "expected_count": 838},
+            "body_width": 15.0, "body_height": 15.0
+        });
+        let result = handle_create_footprint(&args, &test_ctx()).await.unwrap();
+        assert!(!result.is_error, "{result:?}");
+        let content = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(content.matches("(pad \"").count(), 838);
+        assert!(content.contains("(pad \"A1\" smd circle (at -7 -7) (size 0.25 0.25)"));
+        assert!(content.contains("(pad \"AJ29\" smd circle (at 7 7)"));
+        // The 1 mm BGA courtyard, round the body rather than the balls.
+        assert_eq!(outline(&content, "F.CrtYd"), [-8.5, -8.5, 8.5, 8.5]);
+
+        // A wrong count, or a pad that repeats a ball, writes nothing.
+        std::fs::remove_file(&out).unwrap();
+        args["pads"] = json!([{"number": "A1", "type": "smd", "shape": "rect", "x": 9, "y": 9, "width": 1, "height": 1}]);
+        assert!(handle_create_footprint(&args, &test_ctx()).await.unwrap().is_error);
+        args.as_object_mut().unwrap().remove("pads");
+        args["pad_array"]["expected_count"] = json!(840);
+        assert!(handle_create_footprint(&args, &test_ctx()).await.unwrap().is_error);
+        assert!(!out.exists());
     }
 
     #[tokio::test]

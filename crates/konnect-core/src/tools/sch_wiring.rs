@@ -2616,24 +2616,26 @@ pub(crate) fn add_net_stub(
 pub(crate) fn add_stub_wire(
     sch: &mut cse::Schematic,
     pins: &[(f64, f64)],
-    (x1, y1): (f64, f64),
-    (x2, y2): (f64, f64),
+    start: (f64, f64),
+    end: (f64, f64),
 ) {
-    // T-junction detection for the wire stub
-    let mut existing_wires = cse_wires_to_sexp(sch);
-    existing_wires.push(konnect_sexp::schematic::Wire {
-        x1,
-        y1,
-        x2,
-        y2,
-        uuid: None,
-    });
-    let junctions = find_t_junctions(&existing_wires, 0.01);
+    sch.add_wire(start.0, start.1, end.0, end.1);
+    add_stub_junctions(sch, pins, &[(start, end)]);
+}
 
-    sch.add_wire(x1, y1, x2, y2);
+/// The junctions that stub wires already in `sch` need. One pass for a whole
+/// batch: finding T-junctions compares every wire with every other.
+pub(crate) fn add_stub_junctions(
+    sch: &mut cse::Schematic,
+    pins: &[(f64, f64)],
+    stubs: &[((f64, f64), (f64, f64))],
+) {
+    let junctions = find_t_junctions(&cse_wires_to_sexp(sch), 0.01);
     add_missing_junctions(sch, &junctions);
-    // Pins the stub passes over mid-segment also need junction dots.
-    add_missing_junctions(sch, &pins_mid_segment(pins, x1, y1, x2, y2));
+    // Pins a stub passes over mid-segment also need junction dots.
+    for &((x1, y1), (x2, y2)) in stubs {
+        add_missing_junctions(sch, &pins_mid_segment(pins, x1, y1, x2, y2));
+    }
 }
 
 /// The label half of [`add_net_stub`].

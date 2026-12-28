@@ -213,6 +213,7 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_set_layer_constraints(args, ctx).await }
         ),
+        super::net_pieces::check_net_pieces_tool(),
         tool!(
             "check_clearance",
             "Measure spacing between two footprints on the requested board. `mode: anchor` \

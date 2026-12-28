@@ -2963,6 +2963,12 @@ async fn handle_edit_schematic_component(
         result["requested_reference"] = json!(reference);
     }
     copy_component_observation(&mut result, &observed);
+    if expected_fields.contains_key("Footprint") {
+        let edited = [edit_reference.to_string()];
+        if let Some(warnings) = super::symbol_pin_check::placed_footprint_warnings(&sch_path, &edited) {
+            result["footprint_warnings"] = warnings;
+        }
+    }
     if !errors.is_empty() {
         result["errors"] = json!(errors);
     }

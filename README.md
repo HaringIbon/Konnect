@@ -34,7 +34,7 @@ with the AI driving the work. Three rules guide every change:
 
 ## What this fork changes and adds
 
-The fork serves **261 tools** (upstream: 228). All upstream tools are kept, and 33 are new.
+The fork serves **265 tools** (upstream: 228). All upstream tools are kept, and 37 are new.
 Every change is listed, with its tests and review, in [FORK_CHANGES.md](FORK_CHANGES.md).
 Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.md).
 
@@ -63,6 +63,16 @@ Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.
     against their pF/nH budgets.
   - An invalid intent file makes the tools that read it refuse instead of using an empty
     intent.
+- **Libraries and schematics**
+  - `check_symbol_pins` compares a symbol with a pin table and with its footprint's pads.
+  - `create_footprint` builds ball grids from rows, columns and pitch, and draws the
+    courtyard round a body that reaches past its pads.
+  - `batch_connect_to_net` wires many nets, up to a whole sheet, in one call.
+  - `check_netlist_rules` checks the netlist against rules from the datasheets: pin supplies,
+    required parts, capacitance per rail, and pull resistors against a chip's own pulls.
+  - `check_net_pieces` counts missing connections without KiCad's ceiling of 499 and shows
+    where a broken supply area comes closest. `list_far_parts` lists small parts far from
+    the pin they serve.
 - **Routing toolflow**
   - Hand-routing tools: `route_path`, `fanout_to_plane` (low-inductance fan-out to planes),
     `plan_tie_placement`, `rip_up_nets`, `tidy_routes`, `delete_vias`, `lock_routing`.
@@ -133,7 +143,7 @@ Changed reply shapes are listed in [docs/API_MIGRATIONS.md](docs/API_MIGRATIONS.
 Rust binary — that lets Claude and other AI assistants design schematics and PCBs
 through the [Model Context Protocol](https://modelcontextprotocol.io) (MCP).
 
-**261 tools across 22 on-demand toolsets.** Schematic capture, PCB layout and
+**265 tools across 22 on-demand toolsets.** Schematic capture, PCB layout and
 routing, ERC/DRC, design-review audits, JLCPCB part search, reference
 circuits, and a full manufacturing export pipeline — with bundled skills and agents
 that teach Claude KiCAD conventions out of the box.
@@ -174,7 +184,7 @@ through its own S-expression engine with atomic writes (write, fsync, rename), U
 preservation, and round-trip tests — no third-party schematic library with known
 gaps, no text-manipulation workarounds.
 
-**Context economy is a feature.** Exposing all 261 tools to an LLM costs roughly 23K
+**Context economy is a feature.** Exposing all 265 tools to an LLM costs roughly 23K
 tokens of context on every listing. Konnect's router loads a starter kit (~2K
 tokens) and lets the model pull in toolsets on demand — plus built-in observability
 (`get_recent_calls`, `server_stats`, JSONL call logs) so the model can diagnose its

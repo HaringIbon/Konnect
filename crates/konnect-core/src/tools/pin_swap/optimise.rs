@@ -54,7 +54,7 @@ pub(crate) fn attached_copper(model: &BoardModel, pi: usize) -> Cluster {
     let mut out = Cluster::default();
     let Some(net) = pad.net.as_deref() else { return out };
     let on_pad = |p: &crate::tools::fanout::CopperPad, layer: &str, at: (f64, f64), reach: f64| {
-        (!p.smd || p.layer == layer) && (crate::tools::fanout::point_in_polygon(at, &p.outline) || crate::tools::fanout::polygon_distance(&[at, at, at], &p.outline) <= reach)
+        (!p.smd || p.layer == layer) && (crate::tools::fanout::point_in_polygon(at, &p.outline) || crate::tools::fanout::outlines_meet(&[at, at, at], &p.outline, reach))
     };
     let others: Vec<&crate::tools::fanout::CopperPad> = model.pads.iter().enumerate().filter(|(i, p)| *i != pi && p.net.as_deref() == Some(net)).map(|(_, p)| p).collect();
     // An end inside another pad of the net is not walked through.

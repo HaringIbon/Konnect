@@ -482,7 +482,7 @@ fn rip_json(model: &BoardModel, rips: &Rips, changed: &BTreeSet<PadKey>) -> Valu
             let tr = &model.tracks[t];
             tr.seg.net == p.net
                 && (!p.smd || p.layer == tr.seg.layer)
-                && [tr.seg.a, tr.seg.b].iter().any(|&e| crate::tools::fanout::point_in_polygon(e, &p.outline) || crate::tools::fanout::polygon_distance(&[e, e, e], &p.outline) <= tr.width / 2.0 + 1e-3)
+                && [tr.seg.a, tr.seg.b].iter().any(|&e| crate::tools::fanout::point_in_polygon(e, &p.outline) || crate::tools::fanout::outlines_meet(&[e, e, e], &p.outline, tr.width / 2.0 + 1e-3))
         });
         let touches_via = rips.1.iter().any(|&v| model.vias[v].net == p.net && crate::tools::fanout::point_in_polygon(model.vias[v].at, &p.outline));
         if touches_track || touches_via {

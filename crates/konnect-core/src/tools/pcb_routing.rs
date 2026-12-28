@@ -2019,7 +2019,7 @@ fn reaches_pad(p: (f64, f64), reach: f64, layer: Option<&str>, pad: &WalkPad) ->
         (Some(a), Some(b)) => a == b,
         _ => true,
     };
-    shared && crate::tools::fanout::polygon_distance(&[p, p, p], &pad.outline) <= reach + 1e-3
+    shared && crate::tools::fanout::outlines_meet(&[p, p, p], &pad.outline, reach + 1e-3)
 }
 
 /// The points where an item meets other copper: a track's or arc's ends, a

@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **22 toolsets** organized into 10 categories
-- **261 registered tools** + **7 always-visible meta-tools** = **268 total**
+- **265 registered tools** + **7 always-visible meta-tools** = **272 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -64,7 +64,7 @@ and Windows servers do not.
 |------|-------------|
 | `create_project` | Create a new KiCAD project at the given path. Creates the directory, a blank `.kicad_pro`, empty `.kicad_sch`, and blank `.kicad_pcb`; refuses to replace any existing project file. |
 | `open_project` | List PCB documents open in the running KiCad UI and optionally check a specific `.kicad_pro` or `.kicad_pcb` path over IPC; when KiCad does not answer, `ipc_failure` names why. |
-| `save_project` | Save the currently open PCB board file via KiCAD IPC. Requires KiCAD to be running with IPC enabled. |
+| `save_project` | Save the currently open PCB board file via KiCAD IPC. Requires KiCAD to be running with IPC enabled. With `board`, saves that board only and refuses when KiCAD has another one open. |
 | `get_project_info` | Read project metadata from a `.kicad_pro` file. Returns name, schematic/PCB paths, last-modified time, project-file format version, and the generator versions recorded by the sibling design files. |
 | `rename_project` | Rename the `.kicad_pro`/`.kicad_sch`/`.kicad_pcb`/`.kicad_prl` files *and* the internal references that carry the old name. Renaming the files alone makes KiCad treat the design as unannotated, losing every reference designator, because each symbol instance stores `(project "name")`. Supports `dry_run`. |
 | `snapshot_project` | Export the schematic and PCB to PDF as a timestamped snapshot/checkpoint. Useful before major edits. |
@@ -177,7 +177,7 @@ and Windows servers do not.
 
 | Tool | Description |
 |------|-------------|
-| `batch_connect_to_net` | Connect many pins to a named net by adding labels at each endpoint, oriented away from the symbol body. `stub_length`, `direction` and `label_type` give `connect_to_net`'s stub and label for every pin in the call. Single read → all edits → single write. |
+| `batch_connect_to_net` | Connect many pins to a named net by adding labels at each endpoint, oriented away from the symbol body. `stub_length`, `direction` and `label_type` give `connect_to_net`'s stub and label for every pin in the call. `nets` wires many nets at once, each with its own options. Single read → all edits → single write. |
 | `batch_delete` | Delete multiple schematic items (wires, labels, junctions, components) by UUID or reference — single file write. |
 | `bulk_move_schematic_components` | Move multiple components by a uniform dx/dy offset in a single atomic write. Junction dots are re-judged, and a no-connect flag travels with the pin it protects. |
 | `batch_edit_schematic_components` | Update fields on multiple schematic components in one atomic write. Set `create_missing: true` to create missing custom fields on every placed unit; built-in fields remain update-only. Per-field `updated_units` and `created_units` report what happened. |
@@ -330,13 +330,14 @@ and Windows servers do not.
 | `tune_track_length` | Lengthen a fully routed net with a chamfered meander on one of its unlocked straight tracks, to `target_length_mm` or to `match_net`. Lengths as `check_design_intent` measures them (vias excluded). Each placement must pass KiCad's DRC and leave no intent check worse. The new tracks are locked. Never shortens a net or touches locked copper; dry run by default; one undo step or a checkpointed file write. |
 | `set_board_stackup` | Write a fabricator's stackup into a **closed** board file: copper thickness per layer, each core or prepreg with thickness, material, εr and loss tangent, finish and impedance control; the board thickness follows. Copper layers must be the board's own. KiCad must load the result first; checkpointed; dry run by default. Refused while KiCad holds the board (KiCad 10 has no live way). |
 
-### `placement` · 8 tools
+### `placement` · 9 tools
 **Purpose:** Placement quality and automation — score, pre-check routability, pin-swap optimiser, plan decoupling rows, plan BGA fanouts; every plan reports its own before/after score.
 **Source:** [`crates/konnect-core/src/tools/placement.rs`](crates/konnect-core/src/tools/placement.rs), [`crates/konnect-core/src/tools/routability/`](crates/konnect-core/src/tools/routability/), [`crates/konnect-core/src/tools/pin_swap/`](crates/konnect-core/src/tools/pin_swap/)
 
 | Tool | Description |
 |------|-------------|
 | `score_placement` | Score the placement 0-100 with named deductions (courtyard overlaps, off-board parts, connector edge distance, decoupling distance). Hard failures decide the verdict regardless of the score; a missing outline blocks a pass. Containment uses a rectangular outline directly and any other outline through its real Edge.Cuts geometry (`outline_checks`); edge-mount connectors overhanging the edge go to `edge_overhangs`. Decoupling is measured pad edge to pad edge from the cap's supply pad to the nearest IC pin on that net; `decoupling_associations` reports each, `interface_filter_caps` lists caps waived as cable filtering. |
+| `list_far_parts` | List two-pad parts by the extra line length their place costs, longest first: capacitors and resistors far from the pin they serve, series parts off the way. Read-only. |
 | `check_routability` | Read-only routability pre-check before autorouting: verdict `doomed` / `tight` / `fine`, each reason with its threshold marked `sourced` (doc-DB slug) or `judgement`, and the numbers, coordinates and nets behind it. Airwire crossings (DSatur layer estimate, via estimate, worst net pairs, rotation what-ifs for the parts most involved); pin-escape capacity per IC side (Wang channel capacity, UG1099 row rule; nets behind the part, interior nets needing a via); full-board section cuts (a failing cut proves no router can finish) and cuts through the gaps beside ICs and connectors; a RUDY congestion grid with pads, keep-outs, tracks and mixed-layer pours subtracted; Holden's U = Wd/Wc (E calibrated, default 0.13) and pin density. Airwires are KiCad's own from an offline `kicad-cli` DRC (else a per-net spanning tree, `airwires: "mst"`); plane nets the export leaves to their planes are not demand, plane nets it keeps in the job are. `doomed` only on true lower bounds at the fab minimum; estimates (UG1099 row rule, class widths) give `tight`. `needs_action` comes first: plane pads with no way down, split or unfilled planes (`join_plane_pieces`, `refill_zones`), plane-net airwires no open pad explains, kept plane nets' open pads, and airwires blocked on every layer with the nets to rip up (signal nets first); at most 20 pads per entry unless `verbosity: full` (Pass 26). `nets` / `net_classes` pre-check one routing group. `tight` recommends a short grouped Freerouting pass of the named worst nets (Pass 23). When every rung of the tiebreak ladder ran and nets stay open on a board that descends from a whole-board import, the tiebreak becomes a whole-board resample (`kind: "resample"`): restore the import's before-import checkpoint (`restore_args`), `lock_routing`, export with `export_args.order_seed` (the smallest seed not yet sampled from that start), route, import `per_net`; up to `RESAMPLE_CAP` per start, every sample listed (`samples`), and `tiebreak_exhausted` names the seeds tried (`order_seeds_tried`) and the best sample. The resample is also next whenever nets stay open and no grouped step is left (an undone rip-up round, a `fine` verdict); hand routing is then its `fallback_for` and the recommendation leads with it. A grouped rung's tried record holds on the whole-board sample it ran on (on another sample only when the rest of the job is the same); back at a sampled start the next unused seed is in progress; the check after a resample does not advise undoing it (Pass 35 and its review fixes). |
 | `suggest_pin_swaps` | Read-only pin-assignment optimiser over the design intent's `swap_groups` (GPIO, connector pins marked free, peripheral remaps from ST's open pin data, ESD channels). A proxy (airwire length + crossings + airwires blocked by copper; Hungarian start, pairwise swaps) generates candidates; each is re-checked with `check_routability`'s own analysis on the board with the swap applied, before → after. `decision` first, `best.apply_args` for `apply_pin_swaps`, the nets it frees, copper it must rip up, firmware notes (pin, AF number, instance). Plane, power, pair, clock, USB, debug, boot, reset and crystal nets never move; swaps undone from this state are not proposed again (Pass 29). |
 | `apply_pin_swaps` | Apply a pin swap to schematic and board in one step (dry run by default): labels renamed or moved to the free pin (stub + label, no-connect on the vacated pin), pad nets changed in one KiCad commit 'Swap pins' (else a revision-checked file write); attached copper refused unless `attached_copper: rip_up`; checkpoint first (with the schematic), KiCad netlist and board read-back, both sides restored on failure; logged in the route log; returns `check_routability`'s verdict (Pass 29). |
@@ -376,13 +377,13 @@ and Windows servers do not.
 
 ## Library
 
-### `library` · 17 tools
+### `library` · 18 tools
 **Purpose:** Search, register, and author symbol and footprint libraries — create symbols and footprints, edit pads, graphics, metadata and 3D models.
 **Source:** [`crates/konnect-core/src/tools/library.rs`](crates/konnect-core/src/tools/library.rs)
 
 | Tool | Description |
 |------|-------------|
-| `create_footprint` | Create a new footprint (`.kicad_mod`) file from a pad layout description. |
+| `create_footprint` | Create a new footprint (`.kicad_mod`) file from a pad list, a ball grid (`pad_array`), or both. The courtyard goes round the pads and the body; `body_x`/`body_y` place a body that is not centred on its pads. |
 | `edit_footprint_pad` | Atomically edit or renumber matching pads, including valid circle/rect/oval/roundrect shape transitions, independent dimensions, and the pad's zone connection override. |
 | `set_footprint_graphics` | Atomically append, replace, or delete line, arc, rectangle, circle, and polygon primitives on one footprint layer. Replacement/deletion preserves unrelated source and rejects graphics referenced by a group. |
 | `set_footprint_metadata` | Atomically replace a footprint description, tags, or supported attributes while preserving unrelated source. Empty tags or attributes remove their block. |
@@ -399,6 +400,7 @@ and Windows servers do not.
 | `get_footprint_info` | Return detailed information about a footprint. Set `include_graphics` (and optionally `graphics_layer`) to inspect supported top-level primitives, geometry, stroke, fill, and item IDs. |
 | `search_footprints` | Search for footprints across all registered libraries by name or keyword. |
 | `get_symbol_info` | Return detailed information about a schematic symbol: pins, properties, description. |
+| `check_symbol_pins` | Compare a symbol's pins with a CSV pin table and/or a footprint's pads: missing, extra, duplicate and differently named pins, and pads without a pin. Read-only. |
 
 ---
 
@@ -433,7 +435,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 
 ## Verification
 
-### `verification` · 10 tools
+### `verification` · 11 tools
 **Purpose:** DRC, design rules, layer constraints, clearance checks, KiCAD UI control. ERC lives in `sch_export` (`run_erc`), not here.
 **Source:** [`crates/konnect-core/src/tools/verification.rs`](crates/konnect-core/src/tools/verification.rs)
 
@@ -449,6 +451,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 | `copy_routing_pattern` | Copy a routing pattern (traces and vias) from one region of the board to another. |
 | `set_layer_constraints` | Set per-layer design constraints (min trace width, clearance) as named rules in the sibling `.kicad_dru` custom-rules file. |
 | `check_clearance` | Measure footprint spacing from the live KiCad board when open, otherwise the saved file. `mode: "anchor"` (default) preserves placement-origin distance and its deprecated `distance_mm` alias. `mode: "courtyard"` measures transformed authored-courtyard bbox edge distance, reports overlap, and refuses absent/unreadable courtyards or opposite-side comparisons. Neither mode measures copper clearance; use `run_drc` for that. |
+| `check_net_pieces` | Count missing connections per net without KiCad DRC's ceiling of 499, list the pieces of each net, where a supply in pieces comes closest, loose copper, and overlapping zones of equal priority. `without_fills_on` shows what holds without a layer's pours. Read-only. |
 
 ---
 
@@ -472,7 +475,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 
 ## Design Review
 
-### `design_review` · 6 tools
+### `design_review` · 7 tools
 **Purpose:** AI-powered design audits: decoupling, connections, power rails, DFM, BOM health.
 **Source:** [`crates/konnect-core/src/tools/design_review.rs`](crates/konnect-core/src/tools/design_review.rs)
 
@@ -484,6 +487,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 | `audit_manufacturing` | DFM checks for the configured fab house: component spacing, silkscreen overlap, via-in-pad, acid traps, board-outline issues. |
 | `run_design_review` | Run all available audit checks across every reachable schematic sheet and produce a consolidated report with status, coverage, and diagnostics. Returns `INCOMPLETE` rather than approval when coverage is partial or failed. |
 | `check_bom_health` | Analyze the BOM for supply-chain risks: parts with no MPN, lifecycle warnings, low stock, unavailable from preferred distributors. Defaults to one file; `schematic_scope: hierarchy` covers every reachable sheet instance. |
+| `check_netlist_rules` | Check the netlist against rules from the datasheets (inline or a JSON file): pin supplies, joined pins, parts between two nets, nets for certain parts only, capacitance per rail, pull resistors against reset states. Lists every rail's nominal capacitance. Read-only. |
 
 ---
 

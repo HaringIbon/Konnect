@@ -102,7 +102,7 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
         name: "placement",
         description: "Placement quality and automation: score with named deductions, routability pre-check (doomed/tight/fine), pin-swap optimiser (suggest/apply), plan decoupling rows and BGA fanouts, first placement, force-directed refinement",
         category: "pcb",
-        tool_count: 8,
+        tool_count: 9,
     },
     ToolsetMeta {
         name: "pcb_export",
@@ -112,9 +112,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "library",
-        description: "Search, register, and author symbol and footprint libraries — create symbols and footprints, edit pads, graphics, metadata and 3D models",
+        description: "Search, register, and author symbol and footprint libraries — create symbols and footprints, edit pads, graphics, metadata and 3D models; check a symbol against a pin table or footprint",
         category: "library",
-        tool_count: 17,
+        tool_count: 18,
     },
     ToolsetMeta {
         name: "integration",
@@ -126,7 +126,7 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
         name: "verification",
         description: "DRC, design rules, layer constraints, clearance checks, KiCAD UI control (ERC is in sch_export)",
         category: "verification",
-        tool_count: 10,
+        tool_count: 11,
     },
     ToolsetMeta {
         name: "config",
@@ -136,9 +136,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "design_review",
-        description: "AI-powered design audits: decoupling, connections, power rails, DFM, BOM health",
+        description: "AI-powered design audits: decoupling, connections, power rails, DFM, BOM health; netlist against datasheet rules",
         category: "review",
-        tool_count: 6,
+        tool_count: 7,
     },
     ToolsetMeta {
         name: "templates",

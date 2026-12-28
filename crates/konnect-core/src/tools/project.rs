@@ -62,10 +62,13 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "save_project",
             "Save the currently open PCB board file via KiCAD IPC. \
-             Requires KiCAD to be running with IPC enabled.",
+             Requires KiCAD to be running with IPC enabled. Give `board` to save that board \
+             only: the call is refused, and nothing is saved, when KiCAD has another one open.",
             json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "board": { "type": "string", "description": "Path to the .kicad_pcb that must be the one saved (optional)" }
+                },
                 "required": []
             }),
             |args, ctx| async move { handle_save_project(args, ctx).await }
@@ -415,9 +418,34 @@ fn unanswered_message(ping: &konnect_ipc::PingOutcome) -> &'static str {
 }
 
 async fn handle_save_project(
-    _args: &serde_json::Value,
+    args: &serde_json::Value,
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
+    if !args["board"].is_null() {
+        let board = get_path(args, "board")?;
+        // The client is bound to the board first, and `save_board` re-observes
+        // that binding, so another open board can never be saved instead.
+        let saved = crate::tools::with_board_ipc_classified(ctx, &board, |client, _| client.save_board()).await?;
+        return Ok(match saved {
+            Ok(()) => CallToolResult::json(&json!({ "saved": true, "board": board.display().to_string() })),
+            Err(konnect_ipc::IpcFailure::Target { error, .. }) => crate::tools::ipc_target_error_result(&error),
+            Err(konnect_ipc::IpcFailure::Uncertain(message)) => CallToolResult::error_kind(
+                crate::mcp::error::ToolErrorKind::IpcOutcomeUnknown {
+                    board_state: "unknown".to_string(),
+                    retry_safe: true,
+                    reason: message.clone(),
+                },
+                format!("KiCad did not confirm the save of {}: {message}. Saving again is safe.", board.display()),
+            ),
+            Err(other) => CallToolResult::error_kind(
+                crate::mcp::error::ToolErrorKind::EditorUnavailable {
+                    editor: "pcb".to_string(),
+                    reason: other.to_string(),
+                },
+                format!("{} was not saved: {other}", board.display()),
+            ),
+        });
+    }
     let ipc = konnect_ipc::KiCadIpcClient::new(&ctx.config.ipc_address);
     ipc.save_board()?;
     Ok(CallToolResult::text("Board saved successfully."))
@@ -2299,5 +2327,40 @@ mod viewer_launch_tests {
         .await
         .unwrap_err();
         assert!(err.starts_with("Failed to launch viewer:"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod save_named_board_tests {
+    use super::*;
+    use crate::tools::pcb_board::board_mock;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    /// With two boards at hand, `board` names the one to save: KiCad holding
+    /// only the other one is a refusal, and it is not sent a save.
+    #[tokio::test]
+    async fn only_the_named_board_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wanted, other) = (dir.path().join("a.kicad_pcb"), dir.path().join("b.kicad_pcb"));
+        for board in [&wanted, &other] {
+            std::fs::write(board, "(kicad_pcb (version 20241229))").unwrap();
+        }
+        for (held, saves) in [(&wanted, 1), (&other, 0)] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let seen = count.clone();
+            let server = board_mock::spawn_kicad_holding_board(held, move |command| {
+                if command.type_url.ends_with("SaveDocument") {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                None
+            });
+            let ctx = board_mock::ctx_talking_to(server.address().to_string());
+            let result = handle_save_project(&json!({ "board": wanted }), &ctx).await.unwrap();
+            assert_eq!(result.is_error, saves == 0, "{result:?}");
+            assert_eq!(count.load(Ordering::SeqCst), saves);
+        }
     }
 }

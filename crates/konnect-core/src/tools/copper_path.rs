@@ -180,12 +180,12 @@ impl CopperField {
         let (a, b) = closest_points(&self.source, target);
         let gap = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
         // A target inside or over the source (a via in the pad) is at 0.
-        let straight = if crate::tools::fanout::polygon_distance(&self.source, target) <= radius { 0.0 } else { (gap - radius).max(0.0) };
+        let straight = if crate::tools::fanout::outlines_meet(&self.source, target, radius) { 0.0 } else { (gap - radius).max(0.0) };
         let b = if gap > 1e-12 { (b.0 + (a.0 - b.0) * radius / gap, b.1 + (a.1 - b.1) * radius / gap) } else { b };
         if straight == 0.0 || self.clear_line(a, b) {
             return Some(Through { mm: straight, band_mm: 0.0 });
         }
-        let near = |p: Pt| crate::tools::fanout::point_in_polygon(p, target) || crate::tools::fanout::polygon_distance(&[p, p, p], target) <= radius + self.step * 0.5;
+        let near = |p: Pt| crate::tools::fanout::point_in_polygon(p, target) || crate::tools::fanout::outlines_meet(&[p, p, p], target, radius + self.step * 0.5);
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         for &(x, y) in target {
             (x0, y0, x1, y1) = (x0.min(x - radius), y0.min(y - radius), x1.max(x + radius), y1.max(y + radius));
