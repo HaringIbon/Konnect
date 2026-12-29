@@ -3519,3 +3519,16 @@ Full list: `FORK_CHANGES.md`, "Pass 37".
 - `delete_symbol` finds a symbol in a library KiCad saved (tab-indented), where it answered "not found", and refuses a library that changed while it was edited.
 - `create_symbol`, `create_footprint` and `batch_connect_to_net` refuse line breaks, tabs and other control characters in text, and `create_symbol` a name with `"`, `\`, `<`, `>` or `:`. KiCad could not load what they wrote.
 - `batch_connect_to_net`: an entry gains `also_joins` when its stub touches pins the call does not list.
+
+## Unreleased (fork): Pass 38
+
+Full list: `FORK_CHANGES.md`, "Pass 38".
+
+- **Behaviour change:** schematic tools refuse a file whose root is not `kicad_sch`; `create_symbol` one whose root is not `kicad_symbol_lib`.
+- **Behaviour change:** `score_placement`, `check_routability`, `audit_manufacturing` and `copy_routing_pattern` refuse, as `invalid_argument` on `board`, a file that is no board or is in the format of KiCad 5 or older.
+- **Behaviour change:** the bus tools, `copy_routing_pattern` and `set_layer_constraints` return `conflict` when the file changed since they read it; retry.
+- `copy_routing_pattern`: the reply gains `segments`, `arcs`, `vias` and `tracks_ending_outside_the_region`; arcs are copied too; an unknown target in `net_map` is refused on boards that number their nets.
+- `audit_manufacturing`: the reply gains `tracks_measured` and `not_checked`; new findings for an empty Edge.Cuts layer and for narrow tracks.
+- `validate_sheet_pins`: an unreadable root sheet is an error instead of 0 issues.
+- **Behaviour change:** `create_symbol` refuses a name the library already has, as `invalid_argument` on `name`; it used to add a second symbol of that name.
+- **Behaviour change:** `copy_routing_pattern` also copies a track that only ends in the region, not only one that starts there.

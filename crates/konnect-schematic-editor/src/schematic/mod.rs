@@ -147,6 +147,11 @@ impl Schematic {
         let path = path.as_ref();
         let content = content.into();
         let root = parser::parse(&content)?;
+        // Saving always writes a schematic: anything else would be replaced
+        // by one, without its own contents.
+        if root.tag() != Some("kicad_sch") {
+            return Err(crate::error::Error::NotASchematic(path.to_path_buf()));
+        }
         Self::from_sexp(root, path.to_path_buf(), content)
     }
 

@@ -559,6 +559,10 @@ async fn handle_audit_manufacturing(
     let content = tokio::fs::read_to_string(&board_path).await?;
     let tree = parse_sexp(&content)?;
 
+    if let Err(refusal) = crate::tools::refuse_unreadable_board(&tree) {
+        return Ok(refusal);
+    }
+
     let mut findings = Vec::new();
 
     // Get fab constraints for the target fab house
@@ -570,7 +574,10 @@ async fn handle_audit_manufacturing(
     };
 
     // Check board outline exists
-    let has_edge_cuts = content.contains("Edge.Cuts");
+    // Something drawn there: the layer itself is in every board's table.
+    let on_edge = |node: &konnect_sexp::SexpNode| node.find_str("layer") == Some("Edge.Cuts");
+    let drawn = |parent: &konnect_sexp::SexpNode| parent.children().unwrap_or_default().iter().any(|n| n.head().is_some_and(|h| h.starts_with("gr_") || h.starts_with("fp_")) && on_edge(n));
+    let has_edge_cuts = drawn(&tree) || tree.find_all("footprint").iter().any(|f| drawn(f));
     if !has_edge_cuts {
         findings.push(AuditFinding {
             severity: "error",
@@ -579,6 +586,35 @@ async fn handle_audit_manufacturing(
             issue: "No board outline found (Edge.Cuts layer is empty)".to_string(),
             recommendation: "Add a board outline on the Edge.Cuts layer using add_board_outline"
                 .to_string(),
+        });
+    }
+
+    // The tracks themselves, not only the rule that should have kept them wide.
+    let mut narrow = 0;
+    let mut narrowest: Option<(f64, String, (f64, f64))> = None;
+    let mut tracks = 0;
+    for track in tree.find_all("segment").into_iter().chain(tree.find_all("arc")) {
+        let (Some(width), Some(start)) = (track.find_f64("width"), track.find("start")) else {
+            continue;
+        };
+        tracks += 1;
+        if width < min_trace - 1e-6 {
+            narrow += 1;
+            if narrowest.as_ref().is_none_or(|n| width < n.0) {
+                let layer = track.find_str("layer").unwrap_or("?").to_string();
+                narrowest = Some((width, layer, (start.get_f64(1).unwrap_or(0.0), start.get_f64(2).unwrap_or(0.0))));
+            }
+        }
+    }
+    if let Some((width, layer, (x, y))) = narrowest {
+        findings.push(AuditFinding {
+            severity: "warning",
+            category: "dfm",
+            component: None,
+            issue: format!(
+                "{narrow} track(s) are narrower than {min_trace:.3} mm, the standard capability taken for {fab_house}; the narrowest is {width:.3} mm on {layer} at ({x}, {y})"
+            ),
+            recommendation: "Widen them, or confirm that the ordered process (more layers, finer class) allows this width.".to_string(),
         });
     }
 
@@ -646,7 +682,10 @@ async fn handle_audit_manufacturing(
             "fab_house": fab_house,
             "components": { "front": front_count, "back": back_count },
             "findings": findings,
-            "summary": format!("{} DFM issues found for {}.", findings.len(), fab_house)
+            "tracks_measured": tracks,
+            // An audit without findings has only looked at the above.
+            "not_checked": ["spacing", "drill sizes", "annular rings", "solder mask", "copper to board edge"],
+            "summary": format!("{} DFM issues found for {}. Spacing, drills, rings, mask and edge distances are not checked here: use apply_fab_rules and run_drc.", findings.len(), fab_house)
         }))
         .unwrap(),
     ))

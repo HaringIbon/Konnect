@@ -19,7 +19,7 @@ use konnect_sexp::{
         extract_wires, find_lib_symbol, format_net_label, format_wire, pin_endpoint,
         pin_outward_direction, read_schematic, symbol_bounds_for_instance, SymbolBounds,
     },
-    writer::{apply_edits, new_uuid, read_consistent, write_atomic_if_unchanged, SexpEdit},
+    writer::{apply_edits, new_uuid, write_atomic_if_unchanged, SexpEdit},
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -862,7 +862,7 @@ async fn handle_batch_place_components(
         None => return Ok(CallToolResult::error("Missing 'components' array")),
     };
 
-    let before_source = read_consistent(&sch_path)?;
+    let before_source = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let mut sch = cse::Schematic::from_source(&sch_path, before_source.clone())?;
     let context = match crate::tools::sheet_instance_context(&sch_path, &mut sch) {
         Ok(context) => context,
@@ -1259,7 +1259,7 @@ async fn handle_bulk_move(
         Err(e) => return Ok(e),
     };
 
-    let content = read_consistent(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
     let mut edits: Vec<SexpEdit> = Vec::new();
     let mut moved: Vec<serde_json::Value> = Vec::new();
@@ -1473,7 +1473,7 @@ pub(crate) async fn handle_set_symbol_flags(
         }
         parsed.push((reference.to_string(), flags));
     }
-    let expected = read_consistent(&sch_path)?;
+    let expected = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let mut content = expected.clone();
     let mut updated = Vec::new();
     let mut errors = Vec::new();
@@ -1536,7 +1536,7 @@ pub(crate) async fn handle_batch_edit(
         Some(_) => return Ok(invalid_arg("create_missing", "must be a boolean")),
     };
 
-    let expected = read_consistent(&sch_path)?;
+    let expected = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let mut content = expected.clone();
     let mut changed: Vec<serde_json::Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
@@ -1698,7 +1698,7 @@ async fn handle_structural_batch_delete(
         None => return Ok(CallToolResult::error("Missing 'references' array")),
     };
 
-    let content = read_consistent(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let tree = match konnect_sexp::parse_sexp(&content) {
         Ok(tree) => tree,
         Err(error) => {
@@ -2094,7 +2094,7 @@ async fn handle_add_schematic_text(
          (effects {font_sexp}{justify_sexp})\n    (uuid \"{uuid}\")\n  )"
     );
 
-    let content = read_consistent(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
     // Before the first symbol instance, not at the end of the file: KiCad 10
     // requires symbol instances to come last and refuses to load a schematic
@@ -3918,7 +3918,7 @@ mod multi_unit_handler_tests {
     #[test]
     fn batch_edit_candidate_refuses_a_concurrent_revision() {
         let schematic = fixture_file();
-        let expected = read_consistent(schematic.path()).unwrap();
+        let expected = konnect_sexp::read_consistent(schematic.path()).unwrap();
         let (candidate, counts) =
             set_property_value(&expected, "U1", "Tolerance", "1%", true).unwrap();
         assert_eq!(counts.added, 3);

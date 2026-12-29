@@ -900,11 +900,7 @@ fn quoted_string_contents(source: &str) -> Vec<(usize, usize)> {
 }
 
 fn escape_quoted(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\t', "\\t")
+    crate::writer::escape_text(value)
 }
 
 fn line_indent(source: &str, offset: usize) -> String {

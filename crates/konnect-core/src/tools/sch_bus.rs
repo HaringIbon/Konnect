@@ -28,7 +28,7 @@ use konnect_sexp::{
         extract_lib_pins_for_unit, extract_symbol_instances, format_bus, format_bus_entry,
         format_net_label, format_wire, pin_endpoint, BusEntryDirection,
     },
-    writer::write_atomic,
+    writer::write_atomic_if_unchanged,
 };
 use serde_json::json;
 
@@ -149,10 +149,10 @@ async fn handle_add_bus(
         ));
     }
 
-    let content = std::fs::read_to_string(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let new_content =
         crate::tools::sch_wiring::insert_before_close(&content, &format_bus(x1, y1, x2, y2));
-    write_atomic(&sch_path, &new_content)?;
+    write_atomic_if_unchanged(&sch_path, &content, &new_content)?;
 
     Ok(CallToolResult::json(&json!({
         "added": "bus",
@@ -193,9 +193,9 @@ async fn handle_batch_add_bus(
         added.push(json!({ "from": {"x": x1, "y": y1}, "to": {"x": x2, "y": y2} }));
     }
 
-    let content = std::fs::read_to_string(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let new_content = crate::tools::sch_wiring::insert_before_close(&content, &inserts);
-    write_atomic(&sch_path, &new_content)?;
+    write_atomic_if_unchanged(&sch_path, &content, &new_content)?;
 
     Ok(CallToolResult::json(&json!({
         "added_count": added.len(),
@@ -227,10 +227,10 @@ async fn handle_add_bus_entry(
         }
     };
 
-    let content = std::fs::read_to_string(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let new_content =
         crate::tools::sch_wiring::insert_before_close(&content, &format_bus_entry(x, y, direction));
-    write_atomic(&sch_path, &new_content)?;
+    write_atomic_if_unchanged(&sch_path, &content, &new_content)?;
 
     // Which end is the bus side is a fact about the sheet, not about the
     // request: the entry's `at` corner is wherever the caller put it. The
@@ -312,7 +312,7 @@ async fn handle_connect_pins_to_bus(
         }
     };
 
-    let content = std::fs::read_to_string(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let tree = match parse_sexp(&content) {
         Ok(t) => t,
         Err(e) => return Ok(CallToolResult::error(format!("Parse error: {e}"))),
@@ -398,7 +398,7 @@ async fn handle_connect_pins_to_bus(
     }
 
     let new_content = crate::tools::sch_wiring::insert_before_close(&content, &inserts);
-    write_atomic(&sch_path, &new_content)?;
+    write_atomic_if_unchanged(&sch_path, &content, &new_content)?;
 
     Ok(CallToolResult::json(&json!({
         "connected_count": added.len(),

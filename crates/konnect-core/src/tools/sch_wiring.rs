@@ -683,7 +683,7 @@ async fn handle_delete_wire(
     _ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     let sch_path = get_path(args, "schematic")?;
-    let content = read_consistent(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
 
     let (del_start, del_end) = match locate_wire_for_delete(&content, args) {
@@ -1539,7 +1539,7 @@ async fn handle_batch_delete_wire(
         Err(e) => return Ok(e),
     };
 
-    let content = read_consistent(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
     let mut errors = Vec::new();
 
@@ -1635,7 +1635,7 @@ async fn handle_split_wire_at_point(
         Err(e) => return Ok(e),
     };
 
-    let content = read_consistent(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
     let tree = parse_sexp(&content)?;
     let wires = extract_wires(&tree);
@@ -1758,7 +1758,7 @@ async fn handle_delete_net_label(
         Err(e) => return Ok(e),
     };
 
-    let content = read_consistent(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
 
     let labels = find_label_blocks(&content);
@@ -1902,7 +1902,7 @@ async fn handle_rotate_label(
         Err(e) => return Ok(e),
     };
 
-    let content = read_consistent(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
 
     let labels = find_label_blocks(&content);
@@ -2023,7 +2023,7 @@ async fn handle_move_labels_by_offset(
         Err(e) => return Ok(e),
     };
 
-    let content = read_consistent(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
     let labels = find_label_blocks(&content);
     let matching: Vec<&LabelBlock> = labels.iter().filter(|l| l.net == net).collect();
@@ -2370,7 +2370,7 @@ async fn handle_delete_no_connect(
         Err(e) => return Ok(e),
     };
 
-    let content = read_consistent(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
     let Some((del_start, del_end)) = find_no_connect_block_at(&content, x, y) else {
         return Ok(CallToolResult::error(
@@ -2428,7 +2428,7 @@ async fn handle_batch_delete_no_connect(
     // but that handler returns `Ok(CallToolResult::error(..))` when nothing
     // matches, so every failure counted as a success and the tool reported
     // deletions it had not made (#114).
-    let content = read_consistent(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
@@ -2806,7 +2806,7 @@ async fn handle_add_schematic_connection(
         Err(e) => return Ok(e),
     };
 
-    let content = read_consistent(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
     let content = route_between(content, x1, y1, x2, y2);
 

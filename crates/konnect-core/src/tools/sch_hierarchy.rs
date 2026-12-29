@@ -391,7 +391,7 @@ async fn handle_set_page(
         format!("(paper \"{size}\")")
     };
 
-    let mut content = read_consistent(&sch_path)?;
+    let mut content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
     match content.find("(paper ") {
         Some(start) => {
@@ -1286,7 +1286,7 @@ async fn handle_edit_sheet(args: &Value, _ctx: &ToolContext) -> anyhow::Result<C
         Err(error) => return Ok(error),
     };
 
-    let before = read_consistent(&sch_path)?;
+    let before = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let mut sch = cse::Schematic::load(&sch_path)?;
     let sheet = match sch.sheets.by_name_mut(&sheet_name) {
         Some(s) => s,
@@ -1374,7 +1374,7 @@ async fn handle_move_sheet(args: &Value, _ctx: &ToolContext) -> anyhow::Result<C
         Err(e) => return Ok(e),
     };
 
-    let before = read_consistent(&sch_path)?;
+    let before = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let mut sch = cse::Schematic::load(&sch_path)?;
     match sch.sheets.by_name_mut(&sheet_name) {
         Some(sheet) => {
@@ -1406,7 +1406,7 @@ async fn handle_delete_sheet(args: &Value, _ctx: &ToolContext) -> anyhow::Result
         Err(e) => return Ok(e),
     };
 
-    let before = read_consistent(&sch_path)?;
+    let before = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let sch = cse::Schematic::load(&sch_path)?;
     match sch.sheets.by_name(&sheet_name) {
         Some(removed) => {
@@ -1459,7 +1459,7 @@ async fn handle_duplicate_sheet(
         .map(str::to_string)
         .unwrap_or_else(|| project_name_for(&sch_path));
 
-    let parent_before = read_consistent(&sch_path)?;
+    let parent_before = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let parent = cse::Schematic::load(&sch_path)?;
 
     if parent.sheets.by_name(&new_name).is_some() {
@@ -1809,7 +1809,7 @@ async fn handle_import_sheet_pins(
         Err(e) => return Ok(e),
     };
 
-    let before = read_consistent(&sch_path)?;
+    let before = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let mut parent = cse::Schematic::load(&sch_path)?;
     let dir = parent_dir(&sch_path);
 
@@ -2086,7 +2086,7 @@ async fn handle_add_sheet_pin(args: &Value, _ctx: &ToolContext) -> anyhow::Resul
         Err(e) => return Ok(e),
     };
 
-    let before = read_consistent(&sch_path)?;
+    let before = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let mut sch = cse::Schematic::load(&sch_path)?;
     let sheet = match sch.sheets.by_name_mut(&sheet_name) {
         Some(s) => s,
@@ -2156,7 +2156,7 @@ async fn handle_edit_sheet_pin(args: &Value, _ctx: &ToolContext) -> anyhow::Resu
         None => None,
     };
 
-    let before = read_consistent(&sch_path)?;
+    let before = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let mut sch = cse::Schematic::load(&sch_path)?;
     let sheet = match sch.sheets.by_name_mut(&sheet_name) {
         Some(s) => s,
@@ -2273,7 +2273,7 @@ async fn handle_delete_sheet_pin(
         Err(e) => return Ok(e),
     };
 
-    let before = read_consistent(&sch_path)?;
+    let before = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let mut sch = cse::Schematic::load(&sch_path)?;
     let sheet = match sch.sheets.by_name_mut(&sheet_name) {
         Some(s) => s,
@@ -2340,10 +2340,8 @@ fn collect_pin_mismatches(
 
     let sch = match cse::Schematic::load(path) {
         Ok(s) => s,
-        Err(_) => {
-            visited.remove(&canon);
-            return Ok(());
-        }
+        // No issues found in a sheet that was not read is not "no issues".
+        Err(error) => return Err(anyhow::anyhow!("cannot check {}: {error}", path.display())),
     };
     let dir = parent_dir(path);
 

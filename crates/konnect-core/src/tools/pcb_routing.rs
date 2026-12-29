@@ -592,12 +592,7 @@ async fn handle_add_net(
         }
     }
     let net_id = highest_id.checked_add(1).context("net ID overflow")?;
-    let escaped_name = net_name
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t");
+    let escaped_name = konnect_sexp::writer::escape_text(&net_name);
     let eol = if content.contains("\r\n") {
         "\r\n"
     } else {

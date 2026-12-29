@@ -172,9 +172,10 @@ impl NetRef {
     /// The `(net …)` node — and for the legacy shape its `(net_name …)`
     /// companion — exactly as a zone should embed them.
     pub fn zone_net_nodes(&self) -> String {
+        let text = crate::writer::escape_text;
         match self {
-            NetRef::ByName(name) => format!("(net \"{name}\")"),
-            NetRef::ById { id, name } => format!("(net {id}) (net_name \"{name}\")"),
+            NetRef::ByName(name) => format!("(net \"{}\")", text(name)),
+            NetRef::ById { id, name } => format!("(net {id}) (net_name \"{}\")", text(name)),
         }
     }
 

@@ -1281,7 +1281,7 @@ async fn handle_enrich_datasheets(
             }
             return Err(error.into());
         }
-        let committed = read_consistent(&sch_path)?;
+        let committed = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
         match observe_datasheet_updates(&committed, &planned) {
             Ok(observed) => observed,
             Err(error) => return Ok(error.into_result()),

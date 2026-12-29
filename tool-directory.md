@@ -448,7 +448,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 | `get_predefined_sizes` | Return the Pre-defined Sizes list from the sibling `.kicad_pro`, including the 0 / 0,0 netclass sentinel. |
 | `check_kicad_ui` | Check whether the KiCad GUI is running and whether IPC responds within the requested bounded timeout; when it does not, `ipc_failure` names why. |
 | `launch_kicad_ui` | Launch the KiCAD GUI application and optionally open a project file. |
-| `copy_routing_pattern` | Copy a routing pattern (traces and vias) from one region of the board to another. |
+| `copy_routing_pattern` | Copy a routing pattern (traces, arcs and vias) from one region of the board to another. |
 | `set_layer_constraints` | Set per-layer design constraints (min trace width, clearance) as named rules in the sibling `.kicad_dru` custom-rules file. |
 | `check_clearance` | Measure footprint spacing from the live KiCad board when open, otherwise the saved file. `mode: "anchor"` (default) preserves placement-origin distance and its deprecated `distance_mm` alias. `mode: "courtyard"` measures transformed authored-courtyard bbox edge distance, reports overlap, and refuses absent/unreadable courtyards or opposite-side comparisons. Neither mode measures copper clearance; use `run_drc` for that. |
 | `check_net_pieces` | Count missing connections per net without KiCad DRC's ceiling of 499, list the pieces of each net, where a supply in pieces comes closest, loose copper, and overlapping zones of equal priority. `without_fills_on` shows what holds without a layer's pours. Read-only. |

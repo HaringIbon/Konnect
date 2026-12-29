@@ -1730,7 +1730,7 @@ async fn handle_delete_schematic_component(
         Err(e) => return Ok(e),
     };
 
-    let content = read_consistent(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let plan = match plan_component_deletion(&sch_path, &content, &reference) {
         Ok(plan) => plan,
         Err(error) => return Ok(error.into_result()),
@@ -2257,12 +2257,7 @@ pub(crate) struct PropertyWriteCounts {
 }
 
 fn escape_property_text(value: &str) -> String {
-    value
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t")
+    konnect_sexp::writer::escape_text(value)
 }
 
 fn closing_quote(content: &str, value_start: usize) -> Option<usize> {
@@ -2712,7 +2707,7 @@ async fn handle_edit_schematic_component(
         Err(e) => return Ok(e),
     };
 
-    let mut content = read_consistent(&sch_path)?;
+    let mut content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
     let target = match component_target_from_source(&sch_path, &expected, &reference) {
         Ok(target) => target,
@@ -3100,7 +3095,7 @@ async fn handle_move_schematic_component(
     };
     let (new_x, new_y) = snap_point(new_x, new_y, 1.27);
 
-    let before_source = read_consistent(&sch_path)?;
+    let before_source = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let mut sch = cse::Schematic::from_source(&sch_path, before_source.clone())?;
     let mut target = match component_target_from_source(&sch_path, &before_source, &reference) {
         Ok(target) => target,
@@ -3174,7 +3169,7 @@ async fn handle_rotate_schematic_component(
         Err(e) => return Ok(e),
     };
 
-    let before_source = read_consistent(&sch_path)?;
+    let before_source = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let mut sch = cse::Schematic::from_source(&sch_path, before_source.clone())?;
     let mut target = match component_target_from_source(&sch_path, &before_source, &reference) {
         Ok(target) => target,
@@ -3282,7 +3277,7 @@ async fn handle_move_region(
         Err(e) => return Ok(e),
     };
 
-    let before_source = read_consistent(&sch_path)?;
+    let before_source = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let mut sch = cse::Schematic::from_source(&sch_path, before_source.clone())?;
 
     // Select placements by UUID, not reference. A multi-unit reference may
@@ -3618,7 +3613,7 @@ async fn handle_add_component_annotation(
         )));
     }
 
-    let content = read_consistent(&sch_path)?;
+    let content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
     let target = match component_target_from_source(&sch_path, &expected, &reference) {
         Ok(target) => target,
@@ -3696,7 +3691,7 @@ async fn handle_group_components(
         return Ok(CallToolResult::error("No references provided"));
     }
 
-    let mut content = read_consistent(&sch_path)?;
+    let mut content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
     let mut item_ids = Vec::new();
     let mut targets = Vec::new();
@@ -4037,7 +4032,7 @@ async fn handle_replace_component(
         Err(error) => return Ok(error),
     };
 
-    let mut content = read_consistent(&sch_path)?;
+    let mut content = konnect_sexp::schematic::read_schematic_source(&sch_path)?;
     let expected = content.clone();
 
     let blocks = find_all_symbol_instance_blocks(&content, &reference);

@@ -8,7 +8,7 @@ use crate::tool;
 use crate::tools::{
     get_path, opt_str, require_f64, require_str, with_board_ipc_classified, ToolContext, ToolDef,
 };
-use konnect_sexp::writer::write_atomic;
+use konnect_sexp::writer::{write_atomic_if_unchanged, write_new_atomic};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tokio::task;
@@ -177,7 +177,7 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "copy_routing_pattern",
-            "Copy a routing pattern (traces and vias) from one region of the board to another.",
+            "Copy a routing pattern (traces, arcs and vias) from one region of the board to another.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1109,19 +1109,54 @@ async fn handle_copy_routing_pattern(
             std::collections::HashMap::new()
         };
 
-    let content = tokio::fs::read_to_string(&board).await?;
+    let content = konnect_sexp::read_consistent(&board)?;
+    let tree = konnect_sexp::parse_sexp(&content)?;
+    if let Err(refusal) = crate::tools::refuse_unreadable_board(&tree) {
+        return Ok(refusal);
+    }
+    // How each new net is written on this board: by name, or by number on a
+    // board from before KiCad 10.
+    let mut nets: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (old, new) in &net_map {
+        let Some(net) = konnect_sexp::net::net_ref_for_write(&tree, new) else {
+            return Ok(crate::tools::invalid_arg("net_map", &format!("the board has no net '{new}'")));
+        };
+        let node = match &net {
+            konnect_sexp::net::NetRef::ByName(_) => net.zone_net_nodes(),
+            konnect_sexp::net::NetRef::ById { id, .. } => format!("(net {id})"),
+        };
+        nets.insert(old.clone(), node);
+    }
+    let table = konnect_sexp::board::net_table(&tree);
     let mut new_tracks = Vec::new();
+    let mut counts = std::collections::BTreeMap::from([("segment", 0), ("arc", 0), ("via", 0)]);
+    let mut leaving = 0;
+    let inside = |(x, y): (f64, f64)| {
+        x >= src_x1.min(src_x2) && x <= src_x1.max(src_x2) && y >= src_y1.min(src_y2) && y <= src_y1.max(src_y2)
+    };
 
-    // Find all (segment ...) and (via ...) blocks within the bounding box
-    // and collect translated copies.
-    for (block_start, block_end, _block_type) in find_routing_blocks(&content) {
-        let block = &content[block_start..block_end];
-        if let Some((bx, by)) = extract_start_xy(block) {
-            if bx >= src_x1 && bx <= src_x2 && by >= src_y1 && by <= src_y2 {
-                let translated = translate_block(block, dx, dy, &net_map);
-                new_tracks.push(translated);
-            }
+    // Tracks and arcs with an end in the region, whichever end was drawn
+    // first, and vias that sit in it.
+    for (start, end) in konnect_sexp::writer::find_direct_child_blocks(&content, "kicad_pcb") {
+        let block = &content[start..end];
+        let Some(kind) = ["segment", "arc", "via"].into_iter().find(|k| block[1..].starts_with(&format!("{k}")) && !block[1 + k.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')) else {
+            continue;
+        };
+        let node = konnect_sexp::parse_sexp(block)?;
+        let point = |tag: &str| node.find(tag).and_then(|n| Some((n.get_f64(1)?, n.get_f64(2)?)));
+        let Some(at) = point(if kind == "via" { "at" } else { "start" }) else {
+            anyhow::bail!("a {kind} on the board has no readable position");
+        };
+        let other = if kind == "via" { at } else { point("end").unwrap_or(at) };
+        if !inside(at) && !inside(other) {
+            continue;
         }
+        if inside(at) != inside(other) {
+            leaving += 1;
+        }
+        let net = table.item_net(&node).and_then(|n| nets.get(&n));
+        new_tracks.push(translate_block(block, dx, dy, net.map(String::as_str)));
+        *counts.entry(kind).or_default() += 1;
     }
 
     if new_tracks.is_empty() {
@@ -1144,14 +1179,16 @@ async fn handle_copy_routing_pattern(
         &content[insert_pos..]
     );
 
-    // Assign new UUIDs to inserted blocks (replace uuid "ORIGINAL" with new ones)
-    let new_content = reassign_uuids(&new_content, insert_pos);
-
-    write_atomic(&board, &new_content)?;
+    konnect_sexp::parse_sexp(&new_content)?;
+    write_atomic_if_unchanged(&board, &content, &new_content)?;
 
     Ok(CallToolResult::text(
         serde_json::to_string(&json!({
             "copied": new_tracks.len(),
+            "segments": counts["segment"],
+            "arcs": counts["arc"],
+            "vias": counts["via"],
+            "tracks_ending_outside_the_region": leaving,
             "dx": dx,
             "dy": dy
         }))
@@ -1159,126 +1196,40 @@ async fn handle_copy_routing_pattern(
     ))
 }
 
-/// Find all `(segment ...)` and `(via ...)` blocks in the PCB content.
-/// Returns (start, end, type) tuples.
-fn find_routing_blocks(content: &str) -> Vec<(usize, usize, &'static str)> {
-    let mut results = Vec::new();
-    for (prefix, kind) in &[("\n  (segment ", "segment"), ("\n  (via ", "via")] {
-        let mut pos = 0;
-        while let Some(found) = content[pos..].find(prefix) {
-            let start = pos + found + 3; // skip \n
-            let mut depth = 0i32;
-            let mut end = start;
-            for (i, ch) in content[start..].char_indices() {
-                match ch {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = start + i + 1;
-                            break;
-                        }
-                    }
-                    _ => {}
+/// A track, arc or via moved by (dx, dy), on `net` (a whole `(net …)` node)
+/// when it changes nets.
+fn translate_block(block: &str, dx: f64, dy: f64, net: Option<&str>) -> String {
+    use konnect_sexp::geometry::round6;
+    let mut edits = Vec::new();
+    // "(segment", "(arc" or "(via" is the parent whose children these are.
+    let tag: String = block[1..].chars().take_while(|c| c.is_alphanumeric()).collect();
+    for (start, end) in konnect_sexp::writer::find_direct_child_blocks(block, &tag) {
+        let Ok(node) = konnect_sexp::parse_sexp(&block[start..end]) else { continue };
+        match node.head() {
+            Some(head @ ("start" | "mid" | "end" | "at")) => {
+                if let (Some(x), Some(y)) = (node.get_f64(1), node.get_f64(2)) {
+                    let text = format!("({head} {} {})", round6(x + dx), round6(y + dy));
+                    edits.push(konnect_sexp::writer::SexpEdit::replace(start, end, text));
                 }
             }
-            results.push((start, end, *kind));
-            pos = start + 1;
-        }
-    }
-    results
-}
-
-/// Extract the `(start X Y)` coordinates from a routing block.
-fn extract_start_xy(block: &str) -> Option<(f64, f64)> {
-    let pat = "(start ";
-    let pos = block.find(pat)?;
-    let after = &block[pos + pat.len()..];
-    let end = after.find(')')?;
-    let parts: Vec<&str> = after[..end].split_whitespace().collect();
-    let x = parts.first()?.parse::<f64>().ok()?;
-    let y = parts.get(1)?.parse::<f64>().ok()?;
-    Some((x, y))
-}
-
-/// Translate all coordinate pairs in a routing block by (dx, dy).
-fn translate_block(
-    block: &str,
-    dx: f64,
-    dy: f64,
-    net_map: &std::collections::HashMap<String, String>,
-) -> String {
-    let mut result = block.to_string();
-
-    // Translate (start X Y), (end X Y), (at X Y) coordinate pairs
-    for coord_key in &["start", "end", "at"] {
-        let pat = format!("({} ", coord_key);
-        let mut new_result = String::new();
-        let mut remaining = result.as_str();
-        while let Some(pos) = remaining.find(&pat) {
-            new_result.push_str(&remaining[..pos]);
-            new_result.push_str(&pat);
-            let after = &remaining[pos + pat.len()..];
-            if let Some(close) = after.find(')') {
-                let coords_str = &after[..close];
-                let parts: Vec<&str> = coords_str.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    if let (Ok(x), Ok(y)) = (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
-                        new_result.push_str(&format!("{} {}", x + dx, y + dy));
-                        if parts.len() > 2 {
-                            new_result.push(' ');
-                            new_result.push_str(&parts[2..].join(" "));
-                        }
-                        new_result.push(')');
-                        remaining = &remaining[pos + pat.len() + close + 1..];
-                        continue;
-                    }
-                }
-                // Fall through if parsing failed
-                new_result.push_str(coords_str);
-                new_result.push(')');
-                remaining = &remaining[pos + pat.len() + close + 1..];
-            } else {
-                break;
+            // A copy is a new item. KiCad 6 and 7 call its id `tstamp`.
+            Some("uuid") => {
+                let text = format!("(uuid \"{}\")", konnect_sexp::writer::new_uuid());
+                edits.push(konnect_sexp::writer::SexpEdit::replace(start, end, text));
             }
-        }
-        new_result.push_str(remaining);
-        result = new_result;
-    }
-
-    // Remap net names
-    for (old_net, new_net) in net_map {
-        let old_pat = format!("(net \"{}\")", old_net);
-        let new_pat = format!("(net \"{}\")", new_net);
-        result = result.replace(&old_pat, &new_pat);
-        // Also handle numeric net references if needed (not replaced here)
-    }
-
-    result
-}
-
-/// Reassign UUIDs in all newly inserted blocks (those after `insert_boundary`).
-fn reassign_uuids(content: &str, insert_boundary: usize) -> String {
-    let mut result = String::with_capacity(content.len() + 64);
-    result.push_str(&content[..insert_boundary]);
-    let tail = &content[insert_boundary..];
-    let mut remaining = tail;
-    while let Some(pos) = remaining.find("(uuid \"") {
-        result.push_str(&remaining[..pos]);
-        result.push_str("(uuid \"");
-        // Find end of UUID string
-        let after = &remaining[pos + 7..];
-        if let Some(end) = after.find('"') {
-            let new_uuid = uuid::Uuid::new_v4().to_string();
-            result.push_str(&new_uuid);
-            result.push('"');
-            remaining = &remaining[pos + 7 + end + 1..];
-        } else {
-            break;
+            Some("tstamp") => {
+                let text = format!("(tstamp {})", konnect_sexp::writer::new_uuid());
+                edits.push(konnect_sexp::writer::SexpEdit::replace(start, end, text));
+            }
+            Some("net") => {
+                if let Some(net) = net {
+                    edits.push(konnect_sexp::writer::SexpEdit::replace(start, end, net));
+                }
+            }
+            _ => {}
         }
     }
-    result.push_str(remaining);
-    result
+    konnect_sexp::writer::apply_edits(block.to_string(), edits)
 }
 
 // ─── Symbol info ──────────────────────────────────────────────────────────────
@@ -1304,11 +1255,12 @@ async fn handle_set_layer_constraints(
         "Layer name contains unsupported characters"
     );
     let rules_path = sibling_custom_rules_path(&board);
-    let mut content = match tokio::fs::read_to_string(&rules_path).await {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "(version 1)\n".to_string(),
+    let existing = match tokio::fs::read_to_string(&rules_path).await {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
     };
+    let mut content = existing.clone().unwrap_or_else(|| "(version 1)\n".to_string());
     let mut changed = Vec::new();
 
     if let Some(clearance) = args["min_clearance"].as_f64() {
@@ -1332,7 +1284,14 @@ async fn handle_set_layer_constraints(
     }
 
     if !changed.is_empty() {
-        write_atomic(&rules_path, &content)?;
+        match &existing {
+            Some(expected) => write_atomic_if_unchanged(&rules_path, expected, &content)?,
+            None => write_new_atomic(&rules_path, &content).map_err(|e| match e {
+                // Made by another process since this one looked.
+                konnect_sexp::SexpError::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists => konnect_sexp::SexpError::Conflict { path: rules_path.clone() },
+                e => e,
+            })?,
+        }
     }
 
     Ok(CallToolResult::text(
@@ -2187,6 +2146,56 @@ mod tests {
         let modes = &tool.input_schema["properties"]["mode"]["enum"];
         assert_eq!(modes, &json!(["anchor", "courtyard"]));
         assert_eq!(tool.input_schema["properties"]["mode"]["default"], "anchor");
+    }
+}
+
+#[cfg(test)]
+mod copy_routing_tests {
+    use super::*;
+    use crate::{router::ToolRouter, tools::ServerConfig};
+
+    /// A board as KiCad 10 saves it: tabs, nets by name, a via, an arc and a
+    /// bracket inside a text.
+    #[tokio::test]
+    async fn tracks_arcs_and_vias_are_copied_from_a_kicad_10_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = dir.path().join("b.kicad_pcb");
+        let uuid = |n: u32| format!("(uuid \"00000000-0000-4000-8000-00000000000{n}\")");
+        std::fs::write(
+            &board,
+            format!(
+                "(kicad_pcb\n\t(version 20260206)\n\t(gr_text \"a (b\"\n\t\t(at 1 1 0)\n\t)\n\t(segment\n\t\t(start 1 1)\n\t\t(end 2 1)\n\t\t(width 0.2)\n\t\t(layer \"F.Cu\")\n\t\t(net \"A\")\n\t\t{}\n\t)\n\t(arc\n\t\t(start 2 1)\n\t\t(mid 2.7 1.3)\n\t\t(end 9 2)\n\t\t(width 0.2)\n\t\t(layer \"F.Cu\")\n\t\t(net \"A\")\n\t\t{}\n\t)\n\t(via\n\t\t(at 3 2)\n\t\t(size 0.6)\n\t\t(drill 0.3)\n\t\t(layers \"F.Cu\" \"B.Cu\")\n\t\t(net \"B\")\n\t\t{}\n\t)\n\t(segment\n\t\t(start 50 50)\n\t\t(end 51 50)\n\t\t(width 0.2)\n\t\t(layer \"F.Cu\")\n\t\t(net \"A\")\n\t\t{}\n\t)\n)\n",
+                uuid(1), uuid(2), uuid(3), uuid(4)
+            ),
+        )
+        .unwrap();
+        let ctx = ToolContext::new(ServerConfig::default(), std::sync::Arc::new(ToolRouter::new()));
+        let args = json!({ "board": board, "src_x1": 0, "src_y1": 0, "src_x2": 5, "src_y2": 5, "dest_x": 10.1, "dest_y": 20, "net_map": { "A": "C\"2" } });
+        let result = handle_copy_routing_pattern(&args, &ctx).await.unwrap();
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else { panic!() };
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!((&body["copied"], &body["segments"], &body["arcs"], &body["vias"]), (&json!(3), &json!(1), &json!(1), &json!(1)), "{body}");
+        assert_eq!(body["tracks_ending_outside_the_region"], 1);
+        let tree = konnect_sexp::parse_sexp(&std::fs::read_to_string(&board).unwrap()).unwrap();
+        let arc = tree.find_all("arc")[1];
+        assert_eq!((arc.find("mid").unwrap().get_f64(1), arc.find("mid").unwrap().get_f64(2)), (Some(12.8), Some(21.3)));
+        assert_eq!(arc.find_str("net"), Some("C\"2"));
+        assert_eq!(tree.find_all("via")[1].find_str("net"), Some("B"));
+        let ids: std::collections::BTreeSet<_> = ["segment", "arc", "via"].iter().flat_map(|k| tree.find_all(k)).filter_map(|n| n.find_str("uuid")).collect();
+        assert_eq!(ids.len(), 7, "every copy has its own id");
+
+        // KiCad 7: nets by number, ids as `tstamp`, and a track drawn into the
+        // region from outside.
+        std::fs::write(&board, "(kicad_pcb (version 20221018)\n  (net 0 \"\")\n  (net 1 \"A\")\n  (net 2 \"B\")\n  (segment (start 6 1) (end 4 1) (width 0.2) (layer \"F.Cu\") (net 1) (tstamp 00000000-0000-4000-8000-000000000001))\n)\n").unwrap();
+        let args = json!({ "board": board, "src_x1": 0, "src_y1": 0, "src_x2": 5, "src_y2": 5, "dest_x": 10, "dest_y": 20, "net_map": { "A": "B" } });
+        let result = handle_copy_routing_pattern(&args, &ctx).await.unwrap();
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else { panic!() };
+        let body: Value = serde_json::from_str(text).unwrap();
+        assert_eq!((&body["copied"], &body["tracks_ending_outside_the_region"]), (&json!(1), &json!(1)), "{body}");
+        let tree = konnect_sexp::parse_sexp(&std::fs::read_to_string(&board).unwrap()).unwrap();
+        let tracks = tree.find_all("segment");
+        assert_ne!(tracks[0].find_str("tstamp"), tracks[1].find_str("tstamp"));
+        assert_eq!(tracks[1].find("net").unwrap().get_f64(1), Some(2.0));
     }
 }
 

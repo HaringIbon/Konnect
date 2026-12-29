@@ -134,7 +134,7 @@ fn back_side_layer_error(layer: &str) -> Option<CallToolResult> {
 }
 
 fn escape_sexp_string(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    konnect_sexp::writer::escape_text(value)
 }
 
 fn replace_quoted_after(source: &mut String, marker: &str, value: &str) -> anyhow::Result<()> {

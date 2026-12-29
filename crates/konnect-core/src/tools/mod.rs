@@ -973,6 +973,20 @@ mod ipc_target_error_tests {
 
 // ─── Argument helpers ─────────────────────────────────────────────────────────
 
+/// Refuse a file whose copper Konnect would not see: not a board, or one from
+/// KiCad 5, whose parts are `module`s. A check would find nothing wrong there
+/// because it found nothing at all.
+pub(crate) fn refuse_unreadable_board(tree: &konnect_sexp::SexpNode) -> Result<(), CallToolResult> {
+    match tree.head() {
+        Some("kicad_pcb") if tree.find("module").is_some() => Err(invalid_arg(
+            "board",
+            "is in the format of KiCad 5 or older: open and save it in KiCad 6 or later first",
+        )),
+        Some("kicad_pcb") => Ok(()),
+        _ => Err(invalid_arg("board", "is not a KiCad board file")),
+    }
+}
+
 /// Refuse line breaks, tabs and other control characters anywhere in `value`:
 /// KiCad cannot load a file with one inside a name or text written by Konnect.
 pub(crate) fn refuse_control_characters(field: &str, value: &Value) -> Result<(), CallToolResult> {
@@ -1804,8 +1818,9 @@ pub fn ensure_lib_symbol_in_schematic(
     src: &dyn konnect_schematic_editor::library::SymbolLibrarySource,
 ) -> bool {
     // Check if already present
-    let lib_id_check = format!("(symbol \"{}\"", lib_id);
-    if content.contains(&lib_id_check) {
+    let lib_id_check = format!("(symbol \"{}\"", konnect_sexp::writer::escape_text(lib_id));
+    let embedded = konnect_sexp::writer::find_direct_child_blocks(content, "lib_symbols");
+    if embedded.iter().any(|&(start, _)| content[start..].starts_with(&lib_id_check)) {
         return true;
     }
 
@@ -1825,24 +1840,15 @@ pub fn ensure_lib_symbol_in_schematic(
     }
 
     // Find the closing paren of lib_symbols and insert before it
-    if let Some(ls_start) = content.find("(lib_symbols") {
-        let mut depth = 0i32;
-        let mut ls_end = ls_start;
-        for (i, ch) in content[ls_start..].char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        ls_end = ls_start + i;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        content.insert_str(ls_end, &format!("\n{}\n\t", indent_lib_symbol(&sym_def)));
-    }
+    // String-aware: a bracket in an embedded symbol's text once put the new
+    // definition in the middle of another, and KiCad refused the sheet.
+    let section = konnect_sexp::writer::find_block_starts(content, "lib_symbols")
+        .first()
+        .and_then(|&start| konnect_sexp::writer::find_balanced_block(content, start));
+    let Some((_, end)) = section else {
+        return false;
+    };
+    content.insert_str(end - 1, &format!("\n{}\n\t", indent_lib_symbol(&sym_def)));
     true
 }
 

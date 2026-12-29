@@ -87,14 +87,9 @@ where
         BoardRead::Refused(refusal) => return Ok(refusal),
     };
     let answer = tokio::task::spawn_blocking(move || {
-        parse_sexp(&text).map(|tree| match tree.head() {
-            // Its footprints are `module`s, which would read as no pads at all.
-            Some("kicad_pcb") if tree.find("module").is_some() => {
-                Err(invalid_arg("board", "is in the format of KiCad 5 or older: open and save it in KiCad 6 or later first"))
-            }
-            Some("kicad_pcb") => f(&tree),
-            // Anything else has no copper, and "nothing missing" would be a lie.
-            _ => Err(invalid_arg("board", "is not a KiCad board file")),
+        parse_sexp(&text).map(|tree| {
+            crate::tools::refuse_unreadable_board(&tree)?;
+            f(&tree)
         })
     })
     .await??;

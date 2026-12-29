@@ -1376,7 +1376,7 @@ fn format_gr_text(
     mirror: bool,
 ) -> String {
     let uuid = new_uuid();
-    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = konnect_sexp::writer::escape_text(text);
     // KiCad writes a mirrored, centred text as `(justify mirror)` inside
     // `(effects …)` (EDA_TEXT::Format, doc DB `kicad-10-0-8-eda-text`).
     let justify = if mirror { " (justify mirror)" } else { "" };
@@ -1604,8 +1604,8 @@ fn format_npth_footprint(x: f64, y: f64, spec: &MountingHoleSpec) -> String {
     let val_uuid = new_uuid();
     let pad_uuid = new_uuid();
     let pad_size = mounting_hole_pad_size(spec.drill_diameter_mm);
-    let reference = &spec.reference;
-    let lib_id = &spec.lib_id;
+    let reference = konnect_sexp::writer::escape_text(&spec.reference);
+    let lib_id = konnect_sexp::writer::escape_text(&spec.lib_id);
     let drill_diameter_mm = spec.drill_diameter_mm;
     format!(
         "\n  (footprint \"{lib_id}\"\n    \
@@ -1650,7 +1650,7 @@ fn format_zone_polygon(
     let name_node = if name.is_empty() {
         String::new()
     } else {
-        let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped = konnect_sexp::writer::escape_text(name);
         format!("\n    (name \"{escaped}\")")
     };
     let priority_node = if priority == 0 {

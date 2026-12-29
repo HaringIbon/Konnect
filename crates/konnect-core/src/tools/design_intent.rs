@@ -4024,6 +4024,14 @@ fn plane_connection_checks(
         let pad_of_node = |n: usize| n.checked_sub(first_pad_node).filter(|j| *j < net_pads.len());
 
         // Phase 3: one check per pad.
+        // Whether via or pad `k` lies in polygon `t` of a layer does not
+        // depend on the pad being checked: each is worked out once.
+        #[derive(PartialEq, Eq, Hash)]
+        enum Lander {
+            Via(usize),
+            Pad(usize),
+        }
+        let landed: std::cell::RefCell<std::collections::HashMap<(&str, usize, Lander), bool>> = Default::default();
         let mut results: Vec<Check> = Vec::new();
         for (i, pad) in net_pads.iter().enumerate() {
             let Some(pp) = paths.get(&i) else { continue };
@@ -4032,18 +4040,21 @@ fn plane_connection_checks(
             let touching = z.touching_pad(pad.layer, &pad.outline);
             let pour = (!touching.is_empty()).then(|| {
                 let polys = z.copper(pad.layer);
-                let in_pour = |p: Pt, r: f64| touching.iter().any(|&t| outlines_meet(&[p, p, p], &polys[t], r + 1e-6));
+                let in_pour = |who: fn(usize) -> Lander, k: usize, p: Pt, r: f64| {
+                    let mut landed = landed.borrow_mut();
+                    touching.iter().any(|&t| *landed.entry((pad.layer, t, who(k))).or_insert_with(|| outlines_meet(&[p, p, p], &polys[t], r + 1e-6)))
+                };
                 let edge = |p: Pt, r: f64| (polygon_distance(&[p, p, p], &pad.outline) - r).max(0.0);
                 // Review G-M4: the stub through the pour is the way through
                 // its copper (thermal spokes, slots, necks), not the straight
                 // gap; a way longer than the reach is no way.
                 let pieces: Vec<&[Pt]> = touching.iter().map(|&t| polys[t].as_slice()).collect();
-                let field = CopperField::from_source(&pieces, &pad.outline, POUR_PATH_REACH_MM);
+                let field = std::cell::LazyCell::new(|| CopperField::from_source(&pieces, &pad.outline, POUR_PATH_REACH_MM));
                 // (through-copper mm, what, where, straight mm, band mm)
                 let mut nearest: Option<(f64, String, Pt, f64, f64)> = None;
                 let mut nearest_target: Option<PlaneTarget> = None;
                 for (k, v) in net_vias.iter().enumerate() {
-                    if lands_off(&via_lands[k], pad.layer) && in_pour((v.x, v.y), v.size / 2.0) {
+                    if lands_off(&via_lands[k], pad.layer) && in_pour(Lander::Via, k, (v.x, v.y), v.size / 2.0) {
                         let p = (v.x, v.y);
                         let Some(m) = field.measure_to(&[p, p, p], v.size / 2.0) else { continue };
                         let d = m.mm;
@@ -4055,7 +4066,7 @@ fn plane_connection_checks(
                 }
                 for (j, p) in net_pads.iter().enumerate() {
                     let c = pad_centre(p);
-                    if lands_off(&pad_lands[j], pad.layer) && in_pour(c, 0.0) {
+                    if lands_off(&pad_lands[j], pad.layer) && in_pour(Lander::Pad, j, c, 0.0) {
                         let Some(m) = field.measure_to(&p.outline, 0.0) else { continue };
                         let d = m.mm;
                         if nearest.as_ref().is_none_or(|n| d < n.0) {

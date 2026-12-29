@@ -1616,14 +1616,24 @@ fn under_own_body(pad: &PadInfo, site: Point, via_r: f64, part: &PartContext) ->
 
 /// Why candidate sites were refused, counted for the `no_site` reason.
 #[derive(Default)]
-struct Refusals(BTreeMap<String, usize>);
+struct Refusals {
+    counts: BTreeMap<String, usize>,
+    /// For a search whose reasons nobody reads: writing them out was a good
+    /// part of its time.
+    muted: bool,
+}
 
 impl Refusals {
-    fn add(&mut self, why: String) {
-        *self.0.entry(why).or_default() += 1;
+    fn muted() -> Self {
+        Self { muted: true, ..Self::default() }
+    }
+    fn add(&mut self, why: impl FnOnce() -> String) {
+        if !self.muted {
+            *self.counts.entry(why()).or_default() += 1;
+        }
     }
     fn summary(&self) -> String {
-        let mut v: Vec<(&String, &usize)> = self.0.iter().collect();
+        let mut v: Vec<(&String, &usize)> = self.counts.iter().collect();
         v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         v.iter().take(4).map(|(k, n)| format!("{k} ({n})")).collect::<Vec<_>>().join(", ")
     }
@@ -1758,26 +1768,26 @@ fn li_search(
         for site in ring_points(pad, r, step) {
             let centre = (site.0 - pad.center.0).hypot(site.1 - pad.center.1);
             if centre > options.max_stub_mm + 1e-9 {
-                refusals.add(format!("beyond max_stub {} mm (centre to centre)", options.max_stub_mm));
+                refusals.add(|| format!("beyond max_stub {} mm (centre to centre)", options.max_stub_mm));
                 continue;
             }
             if under_own_body(pad, site, via_r, part) {
                 continue;
             }
             if !geometry.inside_board(site, options.edge_clearance_mm + via_r) {
-                refusals.add("board edge".into());
+                refusals.add(|| "board edge".into());
                 continue;
             }
             if !geometry.reaches_plane_with(net, site, via_r) {
-                refusals.add("off the plane fill".into());
+                refusals.add(|| "off the plane fill".into());
                 continue;
             }
             if !geometry.via_allowed(site, via_r) {
-                refusals.add("keep-out".into());
+                refusals.add(|| "keep-out".into());
                 continue;
             }
             if let Some(y) = yards.iter().find(|y| y.reference != pad.reference && (y.back == (pad.layer == "B.Cu")) && y.circle_reaches_body(site, via_r, y.margin)) {
-                refusals.add(format!("under {}'s body (courtyard less {} mm)", y.reference, y.margin));
+                refusals.add(|| format!("under {}'s body (courtyard less {} mm)", y.reference, y.margin));
                 continue;
             }
             // The straight stub from the pad centre, else (Pass 32 #5) a
@@ -1804,8 +1814,8 @@ fn li_search(
                     Some((e, stub)) => (Some(e), stub),
                     None => {
                         match (straight_ok, circle_hit.or(straight_hit)) {
-                            (false, None) => refusals.add("keep-out".into()),
-                            (_, Some(hit)) => refusals.add(name_blocker(hit, net)),
+                            (false, None) => refusals.add(|| "keep-out".into()),
+                            (_, Some(hit)) => refusals.add(|| name_blocker(hit, net)),
                             _ => {}
                         }
                         continue;
@@ -1892,12 +1902,12 @@ fn site_advice(
         for site in ring_points(pad, r, step) {
             let centre = (site.0 - pad.center.0).hypot(site.1 - pad.center.1);
             if centre > options.max_stub_mm + 1e-9
+                || (centre - exit_distance(pad, site) - via_r).max(0.0) > limit + 1e-9
                 || under_own_body(pad, site, via_r, part)
                 || !geometry.inside_board(site, options.edge_clearance_mm + via_r)
                 || !geometry.reaches_plane_with(net, site, via_r)
                 || !geometry.via_allowed(site, via_r)
                 || !geometry.track_allowed(pad.center, site, part.half_w, pad.layer)
-                || (centre - exit_distance(pad, site) - via_r).max(0.0) > limit + 1e-9
             {
                 continue;
             }
@@ -1907,17 +1917,27 @@ fn site_advice(
                 .filter(|y| y.reference != pad.reference && (y.back == (pad.layer == "B.Cu")) && y.circle_reaches_body(site, via_r, y.margin))
                 .map(|y| y.reference.as_str())
                 .collect();
-            let hits: Vec<&&Obstacle> = obstacles.iter().filter(|o| !site_is_clear(site, pad, net, std::slice::from_ref(**o), via_r, part.half_w, options.clearance_mm, true)).collect();
-            let track_nets: BTreeSet<String> = hits.iter().filter_map(|o| match o {
-                Obstacle::Segment { net: Some(n), .. } => Some(n.clone()),
-                _ => None,
-            }).collect();
-            let others = hits.iter().filter(|o| !matches!(o, Obstacle::Segment { net: Some(_), .. })).count();
-            if bodies.is_empty() && others == 0 && track_nets.len() == 1 {
-                let n = track_nets.into_iter().next().unwrap_or_default();
+            // A site counts only when the tracks of one net block it, or
+            // bodies and no copper do: stop looking once neither can hold.
+            let mut track_net: Option<&String> = None;
+            let (mut blocked, mut freed_by_one_net) = (false, true);
+            for o in obstacles {
+                if site_is_clear(site, pad, net, std::slice::from_ref(*o), via_r, part.half_w, options.clearance_mm, true) {
+                    continue;
+                }
+                blocked = true;
+                match o {
+                    Obstacle::Segment { net: Some(n), .. } if track_net.is_none_or(|t| t == n) => track_net = Some(n),
+                    _ => freed_by_one_net = false,
+                }
+                if !freed_by_one_net || !bodies.is_empty() {
+                    break;
+                }
+            }
+            if let Some(n) = track_net.filter(|_| bodies.is_empty() && freed_by_one_net) {
                 net_site.entry(n.clone()).or_insert(site);
-                *by_net.entry(n).or_default() += 1;
-            } else if hits.is_empty() && !bodies.is_empty() {
+                *by_net.entry(n.clone()).or_default() += 1;
+            } else if !blocked && !bodies.is_empty() {
                 for b in bodies {
                     *by_part.entry(b.to_string()).or_default() += 1;
                 }
@@ -2097,33 +2117,34 @@ fn site_is_clear_in(site: Point, pad: &PadInfo, net: &str, obstacles: &[&Obstacl
 
 /// The obstacles that can matter within `reach` of the pad.
 fn nearby<'a>(obstacles: &'a [Obstacle], pad: &PadInfo, reach: f64) -> Vec<&'a Obstacle> {
-    let (x0, y0, x1, y1) = pad.bbox;
+    obstacles.iter().filter(|o| is_near(o, pad.bbox, reach)).collect()
+}
+
+/// Whether an obstacle's box comes within `reach` of the box.
+fn is_near(obstacle: &Obstacle, (x0, y0, x1, y1): Bbox, reach: f64) -> bool {
     let (x0, y0, x1, y1) = (x0 - reach, y0 - reach, x1 + reach, y1 + reach);
     let inside = |p: Point, m: f64| p.0 >= x0 - m && p.0 <= x1 + m && p.1 >= y0 - m && p.1 <= y1 + m;
-    obstacles
-        .iter()
-        .filter(|o| match o {
-            Obstacle::Poly { corners, .. } => {
-                let (mut a, mut b, mut c, mut d) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-                for p in corners {
-                    a = a.min(p.0);
-                    b = b.min(p.1);
-                    c = c.max(p.0);
-                    d = d.max(p.1);
-                }
-                !(c < x0 || a > x1 || d < y0 || b > y1)
+    match obstacle {
+        Obstacle::Poly { corners, .. } => {
+            let (mut a, mut b, mut c, mut d) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+            for p in corners {
+                a = a.min(p.0);
+                b = b.min(p.1);
+                c = c.max(p.0);
+                d = d.max(p.1);
             }
-            Obstacle::Segment { a, b, half_width, .. } => {
-                let (sx0, sy0, sx1, sy1) = (a.0.min(b.0) - half_width, a.1.min(b.1) - half_width, a.0.max(b.0) + half_width, a.1.max(b.1) + half_width);
-                !(sx1 < x0 || sx0 > x1 || sy1 < y0 || sy0 > y1)
-            }
-            Obstacle::Circle { center, radius, .. } => inside(*center, *radius),
-            Obstacle::Hole { a, b, radius, keep, .. } => {
-                let m = radius + keep;
-                !(a.0.max(b.0) + m < x0 || a.0.min(b.0) - m > x1 || a.1.max(b.1) + m < y0 || a.1.min(b.1) - m > y1)
-            }
-        })
-        .collect()
+            !(c < x0 || a > x1 || d < y0 || b > y1)
+        }
+        Obstacle::Segment { a, b, half_width, .. } => {
+            let (sx0, sy0, sx1, sy1) = (a.0.min(b.0) - half_width, a.1.min(b.1) - half_width, a.0.max(b.0) + half_width, a.1.max(b.1) + half_width);
+            !(sx1 < x0 || sx0 > x1 || sy1 < y0 || sy0 > y1)
+        }
+        Obstacle::Circle { center, radius, .. } => inside(*center, *radius),
+        Obstacle::Hole { a, b, radius, keep, .. } => {
+            let m = radius + keep;
+            !(a.0.max(b.0) + m < x0 || a.0.min(b.0) - m > x1 || a.1.max(b.1) + m < y0 || a.1.min(b.1) - m > y1)
+        }
+    }
 }
 
 /// The IC pin a pad's part serves: the nearest device pad on the same side
@@ -2556,7 +2577,7 @@ pub(crate) fn plan_low_inductance(
     // tried.
     if li.scope.is_none() {
         let excepted: BTreeSet<usize> = result.pads.iter().filter(|d| d.action == "exception").filter_map(|d| pads.iter().position(|p| identity_of(p) == pad_identity(&d.pad, d.pad_uuid.as_deref(), (d.at[0], d.at[1])))).collect();
-        let ctx = MoveCtx { pads: &pads, obstacles: &obstacles, skip: dead.clone(), tree, excepted: &excepted, yards: &yards_all, geometry: &geometry, li, wanted: &wanted, options_for, step3: &step3 };
+        let ctx = MoveCtx { pads: &pads, obstacles: &obstacles, skip: dead.clone(), local: Vec::new(), tree, excepted: &excepted, yards: &yards_all, geometry: &geometry, li, wanted: &wanted, options_for, step3: &step3 };
         for d in result.pads.iter_mut().filter(|d| d.action == "no_site") {
             let Some(advice) = d.site_advice.as_mut() else { continue };
             if !matches!(advice["kind"].as_str(), Some("no_single_change" | "move_part")) {
@@ -2764,10 +2785,14 @@ fn joint_repair(
             let r = c.options.max_stub_mm.max(c.limit + c.options.via_size_mm) + c.options.via_size_mm + c.options.clearance_mm + 0.5;
             let near = nearby(&live, mp, r);
             let ys: Vec<&Courtyard> = yards.iter().copied().filter(|y| c.yards.contains(&y.reference)).collect();
-            let mut sink = Refusals::default();
+            let mut sink = Refusals::muted();
             cands.push(li_search(mp, net, &c.part, &near, geometry, &c.options, li, c.limit, &ys, &mut sink, Some(JOINT_CANDIDATES)));
+            // Every member needs a site, so one without any ends the search.
+            if cands.last().is_some_and(Vec::is_empty) {
+                break;
+            }
         }
-        if cands[0].is_empty() {
+        if cands.len() < members.len() || cands[0].is_empty() {
             continue;
         }
         // Conflicts between candidates of different members.
@@ -2847,6 +2872,9 @@ struct MoveCtx<'a> {
     /// repair, the mover's own planned items, the copper it must rip).
     obstacles: &'a [Obstacle],
     skip: BTreeSet<usize>,
+    /// Of the obstacles still there, those any trial of one mover could meet
+    /// ([`around_mover`]): the trials look at these only.
+    local: Vec<&'a Obstacle>,
     tree: &'a SexpNode,
     /// Pads with a declared exception (no site needed).
     excepted: &'a BTreeSet<usize>,
@@ -2952,10 +2980,7 @@ fn moved_conflict(ctx: &MoveCtx, m: &Moved, reference: &str) -> Option<&'static 
         }
         let clear = (ctx.options_for)(p.net.as_deref().unwrap_or("")).clearance_mm;
         let corners = p.corners();
-        for (k, o) in ctx.obstacles.iter().enumerate() {
-            if ctx.skip.contains(&k) {
-                continue;
-            }
+        for o in &ctx.local {
             let hit = match o {
                 Obstacle::Poly { corners: oc, reference: r, layers, .. } => {
                     *r != reference
@@ -2978,7 +3003,7 @@ fn moved_conflict(ctx: &MoveCtx, m: &Moved, reference: &str) -> Option<&'static 
         }
     }
     if let Some(y) = &m.yard {
-        if ctx.obstacles.iter().enumerate().any(|(k, o)| !ctx.skip.contains(&k) && matches!(o, Obstacle::Circle { center, radius, .. } if y.circle_reaches_body(*center, *radius, y.margin))) {
+        if ctx.local.iter().any(|o| matches!(o, Obstacle::Circle { center, radius, .. } if y.circle_reaches_body(*center, *radius, y.margin))) {
             return Some("its body would cover a via");
         }
     }
@@ -2993,6 +3018,38 @@ fn polygon_polygon_distance(a: &[Point], b: &[Point]) -> f64 {
         return 0.0;
     }
     ea.iter().flat_map(|&(p, q)| eb.iter().map(move |&(r, t)| segment_segment_distance(p, q, r, t))).fold(f64::INFINITY, f64::min)
+}
+
+/// How far from a pad an obstacle can matter to its site search.
+fn site_reach(options: &FanoutOptions, limit: f64) -> f64 {
+    options.max_stub_mm.max(limit + options.via_size_mm) + options.via_size_mm + options.clearance_mm + 0.5
+}
+
+/// The obstacles of `ctx` (without `skip`) that a trial of the part
+/// `reference` could meet, in their order: around every place within
+/// [`MOVE_RADIUS_MM`] at any rotation, and around the target pad, as far as
+/// a site search or a clearance looks.
+fn around_mover<'a>(ctx: &MoveCtx<'a>, skip: &BTreeSet<usize>, target: usize, reference: &str, yard: Option<&Courtyard>) -> Vec<&'a Obstacle> {
+    let mine: Vec<(usize, &PadInfo)> = ctx.pads.iter().enumerate().filter(|(_, p)| p.reference == reference).collect();
+    let Some(at) = mine.first().map(|(_, p)| p.footprint_center) else { return Vec::new() };
+    let corners = mine.iter().flat_map(|(_, p)| p.corners()).chain(yard.into_iter().flat_map(|y| y.edges.iter().flat_map(|e| [e.0, e.1])));
+    let extent = corners.map(|c| (c.0 - at.0).hypot(c.1 - at.1)).fold(0.0, f64::max) + MOVE_RADIUS_MM;
+    let reach = mine
+        .iter()
+        .copied()
+        .chain([(target, &ctx.pads[target])])
+        .map(|(k, p)| {
+            let net = p.net.as_deref().unwrap_or("");
+            let fresh = (ctx.options_for)(net);
+            let planned = ctx.step3.get(&k).map_or(0.0, |c| site_reach(&c.options, c.limit));
+            planned.max(site_reach(&fresh, ctx.li.nets.get(net).map_or(FALLBACK_STUB_MM, |r| r.max_stub_mm)))
+        })
+        .fold(0.0, f64::max)
+        + yard.map_or(0.0, |y| y.margin.abs())
+        + 0.1;
+    let t = ctx.pads[target].bbox;
+    let around = (t.0.min(at.0 - extent), t.1.min(at.1 - extent), t.2.max(at.0 + extent), t.3.max(at.1 + extent));
+    ctx.obstacles.iter().enumerate().filter(|(k, o)| !skip.contains(k) && is_near(o, around, reach)).map(|(_, o)| o).collect()
 }
 
 /// A site for pad `p` (index into `ctx.pads`, possibly moved to `pad`)
@@ -3022,23 +3079,21 @@ fn site_with_move(ctx: &MoveCtx, idx: usize, pad: &PadInfo, m: &Moved, reference
             &fresh
         }
     };
-    let mut obs: Vec<Obstacle> = ctx
-        .obstacles
+    let reach = site_reach(&c.options, c.limit);
+    let own: Vec<Obstacle> = m.pads.iter().map(pad_obstacle).collect();
+    let near: Vec<&Obstacle> = ctx
+        .local
         .iter()
-        .enumerate()
-        .filter(|(k, o)| !ctx.skip.contains(k) && !matches!(o, Obstacle::Poly { reference: r, .. } if r == reference))
-        .map(|(_, o)| o.clone())
+        .copied()
+        .filter(|o| !matches!(o, Obstacle::Poly { reference: r, .. } if r == reference))
+        .chain(&own)
+        .filter(|o| is_near(o, pad.bbox, reach))
         .collect();
-    for q in &m.pads {
-        obs.push(pad_obstacle(q));
-    }
-    let reach = c.options.max_stub_mm.max(c.limit + c.options.via_size_mm) + c.options.via_size_mm + c.options.clearance_mm + 0.5;
-    let near = nearby(&obs, pad, reach);
-    let mut yards: Vec<Courtyard> = ctx.yards.iter().filter(|y| y.reference != reference && point_rect_distance(pad.center, y.bbox) <= reach).cloned().collect();
-    if let Some(y) = &m.yard {
-        yards.push(y.clone());
-    }
-    let ys: Vec<&Courtyard> = if ctx.li.avoid_courtyards { yards.iter().collect() } else { Vec::new() };
+    let ys: Vec<&Courtyard> = if ctx.li.avoid_courtyards {
+        ctx.yards.iter().filter(|y| y.reference != reference && point_rect_distance(pad.center, y.bbox) <= reach).chain(&m.yard).collect()
+    } else {
+        Vec::new()
+    };
     // The part context, from the moved pads when the pad is the mover's.
     let mut part = c.part.clone();
     if pad.reference == reference {
@@ -3053,7 +3108,7 @@ fn site_with_move(ctx: &MoveCtx, idx: usize, pad: &PadInfo, m: &Moved, reference
             }
         }
     }
-    let mut sink = Refusals::default();
+    let mut sink = Refusals::muted();
     li_site(pad, net, &part, &near, ctx.geometry, &c.options, ctx.li, c.limit, &ys, &mut sink)
 }
 
@@ -3133,7 +3188,9 @@ fn move_search(ctx: &MoveCtx, target: usize, named: &[String]) -> Result<serde_j
                 skip.extend(c.items.iter().copied());
             }
         }
-        let mover_ctx = MoveCtx { skip, ..*outer };
+        let yard = outer.yards.iter().find(|y| y.reference == *reference);
+        let local = around_mover(outer, &skip, target, reference, yard);
+        let mover_ctx = MoveCtx { skip, local, ..*outer };
         let ctx = &mover_ctx;
         let rip: Vec<serde_json::Value> = tracks
             .iter()
@@ -3142,7 +3199,6 @@ fn move_search(ctx: &MoveCtx, target: usize, named: &[String]) -> Result<serde_j
             .collect();
         let first = ctx.pads.iter().find(|p| p.reference == *reference).expect("mover pads");
         let (at0, r0, back0) = (first.footprint_center, first.footprint_rotation, first.layer == "B.Cu");
-        let yard = ctx.yards.iter().find(|y| y.reference == *reference);
         let tie = ctx.li.ties.iter().find(|t| t.0 == *reference);
         let mut trials: Vec<(Point, f64, bool)> = Vec::new();
         for back in [back0, !back0] {

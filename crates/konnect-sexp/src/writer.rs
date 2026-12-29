@@ -988,6 +988,24 @@ pub fn find_enclosing_direct_child_block(
 
 // ─── UUID Generation ─────────────────────────────────────────────────────────
 
+/// `text` as it stands between the quotes of a KiCad string. A raw line break
+/// there makes KiCad refuse the whole file, so it is written as `\n`, as KiCad
+/// writes it.
+pub fn escape_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Generate a new KiCAD-compatible UUID string.
 /// KiCAD 9+ requires UUIDs to be quoted in S-expressions: `(uuid "abc-123")`.
 pub fn new_uuid() -> String {

@@ -279,6 +279,9 @@ pub(crate) async fn handle_check_routability(args: &Value, ctx: &ToolContext) ->
     // Pass 34 (N3): read in canonical order, so the advice depends on the
     // geometry only, not on KiCad's item order or KIIDs.
     let tree = crate::tools::canonical::parse_board(&content)?;
+    if let Err(refusal) = crate::tools::refuse_unreadable_board(&tree) {
+        return Ok(refusal);
+    }
     // The rip-up memory (Pass 27 review P2): from the board's route log of
     // what rip_up_nets and apply_specctra_ses did, unless overridden.
     let board_sha = crate::tools::route_log::sha256_hex(&content);

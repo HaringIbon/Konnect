@@ -954,7 +954,7 @@ pub(crate) fn reserved_on_other_sheets(
         {
             continue;
         }
-        let content = match read_consistent(&file) {
+        let content = match konnect_sexp::schematic::read_schematic_source(&file) {
             Ok(content) => content,
             Err(_) => {
                 unreadable.push(file.display().to_string());
@@ -1065,7 +1065,7 @@ fn annotate_file_with_persistence(
     options: AnnotateOptions,
     persist: impl FnOnce(&Path, &str, &str) -> Result<(), SexpError>,
 ) -> CallToolResult {
-    let content = match read_consistent(path) {
+    let content = match konnect_sexp::schematic::read_schematic_source(path) {
         Ok(content) => content,
         Err(SexpError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return CallToolResult::error_kind(

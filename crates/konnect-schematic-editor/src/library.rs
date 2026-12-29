@@ -645,35 +645,29 @@ fn edit_distance(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// Extract a `(symbol "NAME" ...)` block from file content by balanced-paren matching.
+/// Extract a `(symbol "NAME" ...)` block from file content. Brackets inside
+/// quoted text do not count: over three hundred stock symbols have unbalanced
+/// ones in a description or a pin name.
 fn extract_symbol_block(content: &str, symbol_name: &str) -> Option<String> {
-    let pattern = format!("(symbol \"{}\"", symbol_name);
+    let pattern = format!("(symbol \"{}\"", konnect_sexp::writer::escape_text(symbol_name));
     let start = content.find(&pattern)?;
-    let mut depth = 0i32;
-    let mut end = start;
-    for (i, ch) in content[start..].char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth -= 1;
-                if depth == 0 {
-                    end = start + i + 1;
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    if end > start {
-        Some(content[start..end].to_string())
-    } else {
-        None
-    }
+    let (start, end) = konnect_sexp::writer::find_balanced_block(content, start)?;
+    Some(content[start..end].to_string())
 }
 
 #[cfg(test)]
 mod suggestion_tests {
     use super::*;
+
+    #[test]
+    fn brackets_in_text_do_not_end_a_symbol() {
+        let content = "(kicad_symbol_lib (symbol \"A\" (property \"D\" \"pins (row b\") (pin (name \")\"))) (symbol \"B\"))";
+        assert_eq!(
+            extract_symbol_block(content, "A").unwrap(),
+            "(symbol \"A\" (property \"D\" \"pins (row b\") (pin (name \")\")))"
+        );
+        assert_eq!(extract_symbol_block(content, "B").unwrap(), "(symbol \"B\")");
+    }
 
     #[test]
     fn edit_distance_basics() {

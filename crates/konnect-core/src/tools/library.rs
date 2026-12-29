@@ -1528,7 +1528,7 @@ fn edit_footprint_pad_block(
 }
 
 fn escape_library_string(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    konnect_sexp::writer::escape_text(value)
 }
 
 // ─── Library table helpers ────────────────────────────────────────────────────
@@ -4343,6 +4343,32 @@ impl BuiltUnit {
     }
 }
 
+/// A symbol library's text with one more symbol, or a new library with it.
+fn library_with_symbol(existing: Option<&str>, symbol: &str) -> Result<String, String> {
+    let mut content = match existing {
+        Some(text) => text.replace("(version 20240108)", "(version 20251024)"),
+        None => "(kicad_symbol_lib\n  (version 20251024)\n  (generator \"konnect\")\n  \
+                 (generator_version \"10.0\")\n)\n"
+            .to_string(),
+    };
+    if !content.contains("(generator_version ") {
+        if let Some(position) = content.find("(generator \"") {
+            if let Some(end) = content[position..].find(')') {
+                content.insert_str(position + end + 1, "\n  (generator_version \"10.0\")");
+            }
+        }
+    }
+    // Before the closing bracket of the root expression.
+    let insert_pos = content.rfind(')').unwrap_or(content.len());
+    let new_content = format!("{}{}\n)", &content[..insert_pos], symbol);
+    // One unreadable symbol makes KiCad refuse the whole library.
+    match parse_sexp(&new_content) {
+        Ok(tree) if tree.head() == Some("kicad_symbol_lib") => Ok(new_content),
+        Ok(_) => Err("it is not a KiCad symbol library".to_string()),
+        Err(e) => Err(format!("with this symbol it would not be a readable library: {e}")),
+    }
+}
+
 async fn handle_create_symbol(
     args: &serde_json::Value,
     _ctx: &ToolContext,
@@ -4666,40 +4692,39 @@ async fn handle_create_symbol(
         units_sexp
     );
 
-    // If file doesn't exist, create scaffold
-    let content = if lib_path.exists() {
-        let mut content = tokio::fs::read_to_string(&lib_path).await?;
-        content = content.replace("(version 20240108)", "(version 20251024)");
-        if !content.contains("(generator_version ") {
-            if let Some(position) = content.find("(generator \"") {
-                if let Some(end) = content[position..].find(')') {
-                    let insert_at = position + end + 1;
-                    content.insert_str(insert_at, "\n  (generator_version \"10.0\")");
-                }
+    // Another process may add its own symbol between this read and the write:
+    // then the write is refused, and the symbol goes onto the new contents.
+    const ATTEMPTS: usize = 50;
+    for attempt in 1.. {
+        let existing = if lib_path.exists() { Some(read_consistent(&lib_path)?) } else { None };
+        // Two symbols of one name: KiCad would show either. After a write
+        // that could not be confirmed, ours may be there already.
+        if let Some(text) = existing.as_deref().filter(|t| top_level_symbol_names(t).is_ok_and(|names| names.iter().any(|n| n == symbol_name))) {
+            if attempt > 1 && text.contains(symbol_sexp.trim()) {
+                break;
             }
+            return Ok(invalid_library_argument("name", format!("'{symbol_name}' is already in {}; delete_symbol removes it", lib_path.display())));
         }
-        content
-    } else {
-        "(kicad_symbol_lib\n  (version 20251024)\n  (generator \"konnect\")\n  \
-         (generator_version \"10.0\")\n)\n"
-            .to_string()
-    };
-
-    // Insert before closing paren of root expression
-    let insert_pos = content.rfind(')').unwrap_or(content.len());
-    let new_content = format!("{}{}\n)", &content[..insert_pos], symbol_sexp);
-    // One unreadable symbol makes KiCad refuse the whole library.
-    if let Err(e) = parse_sexp(&new_content) {
-        return Ok(CallToolResult::error(format!(
-            "{} was not changed: with this symbol it would not be a readable library: {e}",
-            lib_path.display()
-        )));
+        let new_content = match library_with_symbol(existing.as_deref(), &symbol_sexp) {
+            Ok(text) => text,
+            Err(reason) => {
+                return Ok(CallToolResult::error(format!("{} was not changed: {reason}", lib_path.display())));
+            }
+        };
+        if let Some(parent) = lib_path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let written = match &existing {
+            Some(expected) => write_atomic_if_unchanged(&lib_path, expected, &new_content),
+            None => write_new_atomic(&lib_path, &new_content),
+        };
+        match written {
+            Ok(()) => break,
+            Err(konnect_sexp::SexpError::Conflict { .. }) if attempt < ATTEMPTS => {}
+            Err(konnect_sexp::SexpError::Io(e)) if existing.is_none() && e.kind() == std::io::ErrorKind::AlreadyExists && attempt < ATTEMPTS => {}
+            Err(e) => return Err(e.into()),
+        }
     }
-
-    if let Some(parent) = lib_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    write_atomic(&lib_path, &new_content)?;
 
     let mut result = json!({
         "success": true,
@@ -7147,6 +7172,33 @@ mod tests {
             assert!(!out.exists());
             args.as_object_mut().unwrap().remove("body_width");
         }
+    }
+
+    /// Several writers at once: every symbol reported as made is there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn symbols_created_at_the_same_time_are_all_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = tmp.path().join("L.kicad_sym");
+        let jobs: Vec<_> = (0..24)
+            .map(|i| {
+                let args = json!({ "library_path": library, "name": format!("S{i}"), "reference_prefix": "U", "pins": [{"number": "1", "name": "A", "type": "input"}] });
+                tokio::spawn(async move { handle_create_symbol(&args, &test_ctx()).await.unwrap().is_error })
+            })
+            .collect();
+        for job in jobs {
+            assert!(!job.await.unwrap());
+        }
+        let names = top_level_symbol_names(&std::fs::read_to_string(&library).unwrap()).unwrap();
+        assert_eq!(names.len(), 24);
+        // A name taken already is refused, not stacked.
+        let again = json!({ "library_path": library, "name": "S3", "reference_prefix": "U", "pins": [] });
+        assert!(handle_create_symbol(&again, &test_ctx()).await.unwrap().is_error);
+        // Not a symbol library: left alone.
+        let other = tmp.path().join("x.kicad_sch");
+        std::fs::write(&other, "(kicad_sch (version 1))").unwrap();
+        let args = json!({ "library_path": other, "name": "S", "reference_prefix": "U", "pins": [] });
+        assert!(handle_create_symbol(&args, &test_ctx()).await.unwrap().is_error);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "(kicad_sch (version 1))");
     }
 
     /// A quote in any text must reach KiCad as that text, not end the string.

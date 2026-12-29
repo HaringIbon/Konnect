@@ -285,6 +285,9 @@ async fn handle_score_placement(
         }
     };
     let tree = konnect_sexp::parse_sexp(&content)?;
+    if let Err(refusal) = crate::tools::refuse_unreadable_board(&tree) {
+        return Ok(refusal);
+    }
 
     let scan = footprint_courtyards(&tree);
     let outline_shape = board_outline_shape(&tree);

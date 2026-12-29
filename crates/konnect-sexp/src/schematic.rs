@@ -27,8 +27,25 @@ pub fn format_blank_schematic_with_paper(size: &str, portrait: bool) -> String {
     )
 }
 
-pub fn read_schematic(path: &Path) -> Result<(String, SexpNode), SexpError> {
+/// Read a schematic's text, refusing any other kind of file. The writers put
+/// a schematic back whatever they were given, so a symbol library or a board
+/// passed by mistake would be turned into one and lose its contents.
+pub fn read_schematic_source(path: &Path) -> Result<String, SexpError> {
     let content = read_consistent(path)?;
+    let root = content.trim_start_matches('\u{feff}').trim_start().strip_prefix('(').map(str::trim_start);
+    let tag = root.map(|r| r.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')')).next().unwrap_or(""));
+    match tag {
+        Some("kicad_sch") => Ok(content),
+        Some(other) => Err(SexpError::InvalidValue(format!(
+            "{} is not a KiCad schematic: its contents begin with '{other}'",
+            path.display()
+        ))),
+        None => Err(SexpError::InvalidValue(format!("{} is not a KiCad schematic", path.display()))),
+    }
+}
+
+pub fn read_schematic(path: &Path) -> Result<(String, SexpNode), SexpError> {
+    let content = read_schematic_source(path)?;
     let tree = parse_sexp(&content)?;
     Ok((content, tree))
 }
@@ -1184,7 +1201,7 @@ pub fn format_sheet_pin(
 }
 
 fn escape_quoted_text(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    crate::writer::escape_text(value)
 }
 
 pub fn format_net_label(net: &str, x: f64, y: f64, rotation: f64) -> String {

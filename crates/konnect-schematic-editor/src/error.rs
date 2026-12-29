@@ -12,6 +12,9 @@ pub enum Error {
     #[error("Missing required field '{0}'")]
     MissingField(&'static str),
 
+    #[error("{0} is not a KiCad schematic")]
+    NotASchematic(PathBuf),
+
     #[error("write conflict: '{0}' changed since it was loaded")]
     Conflict(PathBuf),
 
